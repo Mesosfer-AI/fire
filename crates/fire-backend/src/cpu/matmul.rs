@@ -5,7 +5,10 @@ use std::sync::Arc;
 use fire_alloc::{CpuSlabPool, PooledCpuBuffer};
 use fire_types::{DType, FireError, FireResult, Shape};
 
-use crate::cpu::{ensure_float_dtype, f32_slice_to_cpu_buf, read_float_at, require_cpu_buf};
+use crate::cpu::{
+    ensure_float_dtype, f32_slice_to_cpu_buf, read_f64_at, read_float_at, require_cpu_buf,
+    write_f64_at,
+};
 use crate::TensorView;
 
 const BM: usize = 32;
@@ -112,6 +115,34 @@ pub(crate) fn run_matmul(
         la.validate_bounds(batch, m, k, a_s.len(), "LHS")?;
         lb.validate_bounds(batch, k, n, b_s.len(), "RHS")?;
         gemm_dispatch(a_s, la, b_s, lb, out.as_f32_mut_slice(), batch, m, n, k);
+        return Ok((out_shape, out));
+    }
+
+    if a.dtype == DType::F64 {
+        let mut out = pool.alloc_zeroed(out_numel * DType::F64.byte_size())?;
+        let a_bytes = a_buf.as_slice();
+        let b_bytes = b_buf.as_slice();
+        la.validate_bounds(batch, m, k, a_bytes.len() / 8, "LHS")?;
+        lb.validate_bounds(batch, k, n, b_bytes.len() / 8, "RHS")?;
+        let out_bytes = out.as_mut_slice();
+        for bi in 0..batch {
+            let a_batch = la.offset + bi * la.batch_stride;
+            let b_batch = lb.offset + bi * lb.batch_stride;
+            for r in 0..m {
+                let a_row = a_batch + r * la.row_stride;
+                let c_row = (bi * m + r) * n;
+                for c in 0..n {
+                    let b_col = b_batch + c * lb.col_stride;
+                    let mut acc = 0.0f64;
+                    for p in 0..k {
+                        let av = read_f64_at(a_bytes, DType::F64, a_row + p * la.col_stride)?;
+                        let bv = read_f64_at(b_bytes, DType::F64, b_col + p * lb.row_stride)?;
+                        acc += av * bv;
+                    }
+                    write_f64_at(out_bytes, DType::F64, c_row + c, acc)?;
+                }
+            }
+        }
         return Ok((out_shape, out));
     }
 

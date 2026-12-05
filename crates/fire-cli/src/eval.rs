@@ -1,11 +1,11 @@
-//! Parity evaluation engine implementing all 12 contract operations on the real Fire runtime.
+//! Parity evaluation engine implementing all 15 contract operations on the real Fire runtime.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fire_backend::{execution_stats, BinaryOp, UnaryOp};
 use fire_compile::{CompiledGraph, GraphBuilder};
 use fire_optim::{AdamW, AdamWConfig};
-use fire_tensor::{checkpoint::checkpoint, Tensor};
+use fire_tensor::{checkpoint::checkpoint, CompareOp, Tensor};
 use fire_types::{Device, FireError, FireResult};
 use serde_json::{json, Value};
 
@@ -88,6 +88,15 @@ fn opt_f32(obj: &Value, key: &str, default: f32) -> FireResult<f32> {
     }
 }
 
+fn opt_f64(obj: &Value, key: &str, default: f64) -> FireResult<f64> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => v
+            .as_f64()
+            .ok_or_else(|| FireError::InvalidArgument(format!("Field '{key}' must be a number"))),
+    }
+}
+
 fn opt_bool(obj: &Value, key: &str, default: bool) -> FireResult<bool> {
     match obj.get(key) {
         None | Some(Value::Null) => Ok(default),
@@ -95,6 +104,51 @@ fn opt_bool(obj: &Value, key: &str, default: bool) -> FireResult<bool> {
             .as_bool()
             .ok_or_else(|| FireError::InvalidArgument(format!("Field '{key}' must be a boolean"))),
     }
+}
+
+fn opt_isize(obj: &Value, key: &str, default: isize) -> FireResult<isize> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => {
+            let n = v.as_i64().ok_or_else(|| {
+                FireError::InvalidArgument(format!("Field '{key}' must be an integer"))
+            })?;
+            isize::try_from(n).map_err(|_| {
+                FireError::InvalidArgument(format!("Field '{key}' out of isize range"))
+            })
+        }
+    }
+}
+
+fn opt_some_isize(obj: &Value, key: &str) -> FireResult<Option<isize>> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let n = v.as_i64().ok_or_else(|| {
+                FireError::InvalidArgument(format!("Field '{key}' must be an integer"))
+            })?;
+            let val = isize::try_from(n).map_err(|_| {
+                FireError::InvalidArgument(format!("Field '{key}' out of isize range"))
+            })?;
+            Ok(Some(val))
+        }
+    }
+}
+
+fn parse_signed_shape(val: &Value) -> FireResult<Vec<isize>> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| FireError::InvalidArgument("Shape must be an array".into()))?;
+    let mut dims = Vec::with_capacity(arr.len());
+    for d in arr {
+        let n = d
+            .as_i64()
+            .ok_or_else(|| FireError::InvalidArgument("Shape dim must be an integer".into()))?;
+        let sz = isize::try_from(n)
+            .map_err(|_| FireError::InvalidArgument("Shape dim overflows isize".into()))?;
+        dims.push(sz);
+    }
+    Ok(dims)
 }
 
 fn parse_shape(val: &Value) -> FireResult<Vec<usize>> {
@@ -120,6 +174,22 @@ fn make_tensor(spec: &Value, device: Device, require_i32: bool) -> FireResult<Te
         numel = numel
             .checked_mul(d)
             .ok_or_else(|| FireError::InvalidArgument("Tensor numel overflow".into()))?;
+    }
+    if let Some(arr) = spec.get("bool_data").and_then(Value::as_array) {
+        if arr.len() != numel {
+            return Err(FireError::ShapeMismatch(format!(
+                "Expected {numel} bool elements, got {}",
+                arr.len()
+            )));
+        }
+        let mut vals = Vec::with_capacity(numel);
+        for item in arr {
+            let b = item.as_bool().ok_or_else(|| {
+                FireError::InvalidArgument("bool_data must contain booleans".into())
+            })?;
+            vals.push(b);
+        }
+        return Tensor::from_bool(&vals, &shape, device);
     }
     if let Some(arr) = spec.get("i32_data").and_then(Value::as_array) {
         if arr.len() != numel {
@@ -400,6 +470,262 @@ fn eval_compiled_fused_chain(payload: &Value, device: Device) -> FireResult<(Val
     ))
 }
 
+fn eval_shape_ops(payload: &Value, device: Device) -> FireResult<Value> {
+    let name = req_str(payload, "fn")?;
+    if name == "chunk" {
+        let x = make_tensor(req_field(payload, "x")?, device, false)?;
+        let chunks = req_isize(payload, "chunks")?;
+        if chunks <= 0 {
+            return Err(FireError::InvalidArgument(
+                "chunk expects chunks > 0".into(),
+            ));
+        }
+        let dim = opt_isize(payload, "dim", 0)?;
+        let parts = x.chunk(chunks as usize, dim)?;
+        let shapes: Vec<Vec<usize>> = parts.iter().map(|p| p.dims().to_vec()).collect();
+        let mut values_list = Vec::with_capacity(parts.len());
+        for p in &parts {
+            values_list.push(canon_tensor(p)?);
+        }
+        return Ok(json!({ "shapes": shapes, "values_list": values_list }));
+    }
+    let out = match name {
+        "reshape_signed" => {
+            let x = make_tensor(req_field(payload, "x")?, device, false)?;
+            let shape = parse_signed_shape(req_field(payload, "shape")?)?;
+            x.reshape_signed(&shape)?
+        }
+        "unsqueeze" => {
+            let x = make_tensor(req_field(payload, "x")?, device, false)?;
+            x.unsqueeze(req_isize(payload, "dim")?)?
+        }
+        "squeeze" => {
+            let x = make_tensor(req_field(payload, "x")?, device, false)?;
+            match opt_some_isize(payload, "dim")? {
+                Some(d) => x.squeeze_dim(d)?,
+                None => x.squeeze()?,
+            }
+        }
+        "flatten" => {
+            let x = make_tensor(req_field(payload, "x")?, device, false)?;
+            let start_dim = opt_isize(payload, "start_dim", 0)?;
+            let end_dim = opt_isize(payload, "end_dim", -1)?;
+            x.flatten(start_dim, end_dim)?
+        }
+        "select" => {
+            let x = make_tensor(req_field(payload, "x")?, device, false)?;
+            x.select(req_isize(payload, "dim")?, req_isize(payload, "index")?)?
+        }
+        "slice" => {
+            let x = make_tensor(req_field(payload, "x")?, device, false)?;
+            let dim = req_isize(payload, "dim")?;
+            let start = opt_some_isize(payload, "start")?;
+            let end = opt_some_isize(payload, "end")?;
+            let step = opt_isize(payload, "step", 1)?;
+            if step < 0 {
+                return Err(FireError::InvalidArgument(
+                    "slice step must be positive".into(),
+                ));
+            }
+            x.slice(dim, start, end, step as usize)?
+        }
+        "cat" | "stack" => {
+            let arr = req_field(payload, "tensors")?.as_array().ok_or_else(|| {
+                FireError::InvalidArgument("Field 'tensors' must be an array".into())
+            })?;
+            let mut owned = Vec::with_capacity(arr.len());
+            for item in arr {
+                owned.push(make_tensor(item, device, false)?);
+            }
+            let refs: Vec<&Tensor> = owned.iter().collect();
+            let dim = opt_isize(payload, "dim", 0)?;
+            if name == "cat" {
+                Tensor::cat(&refs, dim)?
+            } else {
+                Tensor::stack(&refs, dim)?
+            }
+        }
+        "repeat_interleave" => {
+            let x = make_tensor(req_field(payload, "x")?, device, false)?;
+            let repeats = req_isize(payload, "repeats")?;
+            if repeats < 0 {
+                return Err(FireError::InvalidArgument(
+                    "repeat_interleave repeats must be >= 0".into(),
+                ));
+            }
+            let dim = opt_isize(payload, "dim", 0)?;
+            x.repeat_interleave(repeats as usize, dim)?
+        }
+        "triu" => {
+            let x = make_tensor(req_field(payload, "x")?, device, false)?;
+            x.triu(opt_isize(payload, "diagonal", 0)?)?
+        }
+        "tril" => {
+            let x = make_tensor(req_field(payload, "x")?, device, false)?;
+            x.tril(opt_isize(payload, "diagonal", 0)?)?
+        }
+        other => {
+            return Err(FireError::InvalidArgument(format!(
+                "Unknown shape_ops fn '{other}'"
+            )))
+        }
+    };
+    Ok(json!({ "shape": out.dims(), "values": canon_tensor(&out)? }))
+}
+
+fn run_weighted_backward(
+    out: &Tensor,
+    x: &Tensor,
+    src: Option<&Tensor>,
+) -> FireResult<(Vec<f64>, Option<Vec<f64>>)> {
+    let weight = Tensor::deterministic_sin(out.dims(), 77.0, 1.0, out.device())?;
+    let loss = out.mul(&weight)?.flatten(0, -1)?.sum_dim(0, false)?;
+    loss.backward()?;
+    let gx = x
+        .grad()
+        .ok_or_else(|| FireError::BackendError("Missing backward gradient for x".into()))?;
+    let grad_src = match src {
+        Some(s) => {
+            let gs = s.grad().ok_or_else(|| {
+                FireError::BackendError("Missing backward gradient for src".into())
+            })?;
+            Some(canon_tensor(&gs)?)
+        }
+        None => None,
+    };
+    Ok((canon_tensor(&gx)?, grad_src))
+}
+
+fn eval_indexing_ops(payload: &Value, device: Device) -> FireResult<Value> {
+    let name = req_str(payload, "fn")?;
+    let do_backward = opt_bool(payload, "backward", false)?;
+    let x = make_tensor(req_field(payload, "x")?, device, false)?.with_requires_grad(do_backward);
+
+    let (out, indices_opt, src_opt) = match name {
+        "where" => {
+            let cond = make_tensor(req_field(payload, "cond")?, device, false)?;
+            let y = make_tensor(req_field(payload, "y")?, device, false)?;
+            (Tensor::where_cond(&cond, &x, &y)?, None, None)
+        }
+        "masked_fill" => {
+            let mask = make_tensor(req_field(payload, "mask")?, device, false)?;
+            let value = opt_f64(payload, "value", 0.0)?;
+            (x.masked_fill(&mask, value)?, None, None)
+        }
+        "index_select" => {
+            let dim = req_isize(payload, "dim")?;
+            let index = make_tensor(req_field(payload, "index")?, device, true)?;
+            (x.index_select(dim, &index)?, None, None)
+        }
+        "gather" => {
+            let dim = req_isize(payload, "dim")?;
+            let index = make_tensor(req_field(payload, "index")?, device, true)?;
+            (x.gather(dim, &index)?, None, None)
+        }
+        "scatter_add" => {
+            let dim = req_isize(payload, "dim")?;
+            let index = make_tensor(req_field(payload, "index")?, device, true)?;
+            let src = make_tensor(req_field(payload, "src")?, device, false)?
+                .with_requires_grad(do_backward);
+            let out = x.scatter_add(dim, &index, &src)?;
+            (out, None, Some(src))
+        }
+        "topk" => {
+            let k = req_isize(payload, "k")?;
+            if k < 0 {
+                return Err(FireError::OutOfBounds(format!("topk k ({k}) must be >= 0")));
+            }
+            let dim = opt_isize(payload, "dim", -1)?;
+            let largest = opt_bool(payload, "largest", true)?;
+            let sorted = opt_bool(payload, "sorted", true)?;
+            let (vals, idxs) = x.topk(k as usize, dim, largest, sorted)?;
+            (vals, Some(idxs.to_i32_vec()?), None)
+        }
+        "sort" => {
+            let dim = opt_isize(payload, "dim", -1)?;
+            let descending = opt_bool(payload, "descending", false)?;
+            let (vals, idxs) = x.sort(dim, descending)?;
+            (vals, Some(idxs.to_i32_vec()?), None)
+        }
+        other => {
+            return Err(FireError::InvalidArgument(format!(
+                "Unknown indexing_ops fn '{other}'"
+            )))
+        }
+    };
+
+    let mut obj = serde_json::Map::new();
+    obj.insert("shape".into(), json!(out.dims()));
+    obj.insert("values".into(), json!(canon_tensor(&out)?));
+    if let Some(idxs) = indices_opt {
+        obj.insert("indices".into(), json!(idxs));
+    }
+    if do_backward {
+        let (grad_x, grad_src) = run_weighted_backward(&out, &x, src_opt.as_ref())?;
+        obj.insert("grad_x".into(), json!(grad_x));
+        if let Some(gs) = grad_src {
+            obj.insert("grad_src".into(), json!(gs));
+        }
+    }
+    Ok(Value::Object(obj))
+}
+
+fn eval_compare_ops(payload: &Value, device: Device) -> FireResult<Value> {
+    let name = req_str(payload, "fn")?;
+    let out = match name {
+        "any_dim" | "all_dim" => {
+            let x = make_tensor(req_field(payload, "x")?, device, false)?;
+            let dim = req_isize(payload, "dim")?;
+            let keepdim = opt_bool(payload, "keepdim", false)?;
+            if name == "any_dim" {
+                x.any_dim(dim, keepdim)?
+            } else {
+                x.all_dim(dim, keepdim)?
+            }
+        }
+        "eq" | "ne" | "lt" | "le" | "gt" | "ge" => {
+            let a = make_tensor(req_field(payload, "a")?, device, false)?;
+            if let Some(b_spec) = payload.get("b") {
+                let b = make_tensor(b_spec, device, false)?;
+                let op = match name {
+                    "eq" => CompareOp::Eq,
+                    "ne" => CompareOp::Ne,
+                    "lt" => CompareOp::Lt,
+                    "le" => CompareOp::Le,
+                    "gt" => CompareOp::Gt,
+                    _ => CompareOp::Ge,
+                };
+                a.compare(op, &b)?
+            } else if let Some(sv) = payload.get("scalar") {
+                let val = sv.as_f64().ok_or_else(|| {
+                    FireError::InvalidArgument("Field 'scalar' must be a number".into())
+                })?;
+                match name {
+                    "eq" => a.eq_scalar(val)?,
+                    "ne" => a.ne_scalar(val)?,
+                    "lt" => a.lt_scalar(val)?,
+                    "le" => a.le_scalar(val)?,
+                    "gt" => a.gt_scalar(val)?,
+                    _ => a.ge_scalar(val)?,
+                }
+            } else {
+                return Err(FireError::InvalidArgument(
+                    "compare_ops requires either 'b' or 'scalar'".into(),
+                ));
+            }
+        }
+        other => {
+            return Err(FireError::InvalidArgument(format!(
+                "Unknown compare_ops fn '{other}'"
+            )))
+        }
+    };
+    Ok(json!({
+        "shape": out.dims(),
+        "bool_values": out.to_bool_vec()?,
+    }))
+}
+
 fn run_op(op: &str, payload: &Value, device: Device) -> FireResult<(Value, f64)> {
     match op {
         "view_meta" => Ok((eval_view_meta(payload, device)?, 0.0)),
@@ -461,6 +787,9 @@ fn run_op(op: &str, payload: &Value, device: Device) -> FireResult<(Value, f64)>
         "autograd_mlp" => Ok((eval_autograd_mlp(payload, device)?, 0.0)),
         "adamw_step" => Ok((eval_adamw_step(payload, device)?, 0.0)),
         "compiled_fused_chain" => eval_compiled_fused_chain(payload, device),
+        "shape_ops" => Ok((eval_shape_ops(payload, device)?, 0.0)),
+        "indexing_ops" => Ok((eval_indexing_ops(payload, device)?, 0.0)),
+        "compare_ops" => Ok((eval_compare_ops(payload, device)?, 0.0)),
         other => Err(FireError::UnknownOp(format!("Unknown op: {other}"))),
     }
 }

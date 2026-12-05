@@ -12,7 +12,7 @@ use fire_compile::{CompiledGraph, GraphBuilder};
 use fire_nn::Int8Linear;
 use fire_optim::{AdamW, AdamW8bit, Sgd};
 use fire_tensor::Tensor;
-use fire_types::{DType, Device, FireError, FireResult};
+use fire_types::{DType, Device, FireError, FireResult, Generator};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -24,6 +24,7 @@ struct Registry {
     adamw: Mutex<HashMap<u64, AdamW>>,
     adamw8bit: Mutex<HashMap<u64, AdamW8bit>>,
     sgd: Mutex<HashMap<u64, Sgd>>,
+    generators: Mutex<HashMap<u64, Generator>>,
 }
 
 static REGISTRY: OnceLock<Registry> = OnceLock::new();
@@ -37,6 +38,7 @@ fn registry() -> &'static Registry {
         adamw: Mutex::new(HashMap::new()),
         adamw8bit: Mutex::new(HashMap::new()),
         sgd: Mutex::new(HashMap::new()),
+        generators: Mutex::new(HashMap::new()),
     })
 }
 
@@ -211,6 +213,8 @@ pub(crate) fn decode_dtype(code: i32) -> FireResult<DType> {
         4 => Ok(DType::I8),
         5 => Ok(DType::U8),
         6 => Ok(DType::Bool),
+        7 => Ok(DType::I64),
+        8 => Ok(DType::F64),
         _ => Err(FireError::DTypeMismatch(format!(
             "Unknown dtype code {code}"
         ))),
@@ -505,6 +509,46 @@ pub(crate) fn remove_sgd(id: u64) -> FireResult<()> {
             .sgd
             .lock()
             .map_err(|_| lock_err("sgd"))?
+            .remove(&id);
+    }
+    Ok(())
+}
+
+pub(crate) fn insert_generator(g: Generator) -> FireResult<u64> {
+    let id = next_handle();
+    registry()
+        .generators
+        .lock()
+        .map_err(|_| lock_err("generator"))?
+        .insert(id, g);
+    Ok(id)
+}
+
+pub(crate) fn with_generator_mut<F, R>(id: u64, f: F) -> FireResult<R>
+where
+    F: FnOnce(&mut Generator) -> FireResult<R>,
+{
+    if id == 0 {
+        return Err(FireError::InvalidArgument(
+            "Null generator handle (0)".into(),
+        ));
+    }
+    let mut map = registry()
+        .generators
+        .lock()
+        .map_err(|_| lock_err("generator"))?;
+    let g = map
+        .get_mut(&id)
+        .ok_or_else(|| FireError::InvalidArgument(format!("Unknown Generator handle {id}")))?;
+    f(g)
+}
+
+pub(crate) fn remove_generator(id: u64) -> FireResult<()> {
+    if id != 0 {
+        registry()
+            .generators
+            .lock()
+            .map_err(|_| lock_err("generator"))?
             .remove(&id);
     }
     Ok(())

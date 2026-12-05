@@ -6,8 +6,37 @@ use fire_backend::StorageBuffer;
 use fire_types::{DType, Device, FireError, FireResult, Shape};
 
 use crate::autograd::{is_grad_enabled, GradNode, SavedTensor};
+use crate::ops::compare::push_f64;
 use crate::ops::{validate_float_dtype, validate_same_device};
 use crate::tensor::Tensor;
+
+/// Coerces `I32` or `I64` indices to `I32` with strict bounds checking (never wrapping modulo `2^32`).
+fn coerce_indices_to_i32(indices: &Tensor, op: &str) -> FireResult<Tensor> {
+    match indices.dtype() {
+        DType::I32 => Ok(indices.clone()),
+        DType::I64 => {
+            if indices.device() == Device::Meta {
+                return Tensor::zeros(indices.dims(), DType::I32, Device::Meta);
+            }
+            if indices.numel() == 0 {
+                return Tensor::from_i32(&[], indices.dims(), indices.device());
+            }
+            crate::record_host_fallback(indices.device());
+            let raw = indices.to_i64_vec()?;
+            let mut vals = Vec::with_capacity(raw.len());
+            for v in raw {
+                let idx = i32::try_from(v).map_err(|_| {
+                    FireError::OutOfBounds(format!("{op}: index {v} out of I32 bounds"))
+                })?;
+                vals.push(idx);
+            }
+            Tensor::from_i32(&vals, indices.dims(), indices.device())
+        }
+        other => Err(FireError::DTypeMismatch(format!(
+            "{op}: indices must be I32 or I64, got {other}"
+        ))),
+    }
+}
 
 struct CrossEntropyBackward {
     logits: Tensor,
@@ -63,8 +92,8 @@ impl GradNode for EmbeddingBackward {
 
         crate::record_host_fallback(weight.device());
         let idx_vec = indices.to_i32_vec()?;
-        let grad_vec = grad_output.to_f32_vec()?;
-        let mut grad_w = vec![0.0f32; vocab * dim];
+        let grad_vec = grad_output.to_f64_vec()?;
+        let mut grad_w = vec![0.0f64; vocab * dim];
 
         for (n, &raw_idx) in idx_vec.iter().enumerate() {
             if raw_idx < 0 || (raw_idx as usize) >= vocab {
@@ -82,24 +111,24 @@ impl GradNode for EmbeddingBackward {
             }
         }
 
-        let out = Tensor::from_f32(&grad_w, &[vocab, dim], weight.device())?;
-        let out = if weight.dtype() == DType::F32 {
-            out
-        } else {
-            out.to_dtype(weight.dtype())?
-        };
+        let dt = weight.dtype();
+        let mut bytes = Vec::with_capacity(grad_w.len() * dt.byte_size());
+        for v in grad_w {
+            push_f64(&mut bytes, v, dt);
+        }
+        let out = Tensor::from_bytes(&bytes, &[vocab, dim], dt, weight.device())?;
         Ok(vec![Some(out)])
     }
 }
 
 impl Tensor {
-    /// Mean cross-entropy loss over logits `[N, V]` and `I32` class targets `[N]`.
+    /// Mean cross-entropy loss over logits `[N, V]` and `I32`/`I64` class targets `[N]`.
     pub fn cross_entropy(&self, targets: &Tensor) -> FireResult<Self> {
         validate_same_device("cross_entropy", self, targets)?;
         validate_float_dtype("cross_entropy", self)?;
-        if targets.dtype() != DType::I32 {
+        if !matches!(targets.dtype(), DType::I32 | DType::I64) {
             return Err(FireError::DTypeMismatch(format!(
-                "cross_entropy targets must be I32, got {}",
+                "cross_entropy targets must be I32 or I64, got {}",
                 targets.dtype()
             )));
         }
@@ -111,7 +140,8 @@ impl Tensor {
             )));
         }
 
-        let loss = Tensor::with_two_views(self, targets, fire_backend::run_cross_entropy)?;
+        let targets_i32 = coerce_indices_to_i32(targets, "cross_entropy")?;
+        let loss = Tensor::with_two_views(self, &targets_i32, fire_backend::run_cross_entropy)?;
         let out_buf = if self.device() == Device::Meta {
             StorageBuffer::alloc_zeroed(Device::Meta, 4)?
         } else {
@@ -121,7 +151,7 @@ impl Tensor {
             Some(Arc::new(CrossEntropyBackward {
                 logits: self.clone(),
                 saved_logits: SavedTensor::save(self),
-                saved_targets: SavedTensor::save(targets),
+                saved_targets: SavedTensor::save(&targets_i32),
             }))
         } else {
             None
@@ -134,7 +164,7 @@ impl Tensor {
         ))
     }
 
-    /// Embedding table lookup where `self` is weight `[V, D]` and `indices` is `I32 [...]`.
+    /// Embedding table lookup where `self` is weight `[V, D]` and `indices` is `I32`/`I64 [...]`.
     pub fn embedding(&self, indices: &Tensor) -> FireResult<Self> {
         validate_same_device("embedding", self, indices)?;
         validate_float_dtype("embedding", self)?;
@@ -144,20 +174,15 @@ impl Tensor {
                 self.shape()
             )));
         }
-        if indices.dtype() != DType::I32 {
-            return Err(FireError::DTypeMismatch(format!(
-                "embedding indices must be I32, got {}",
-                indices.dtype()
-            )));
-        }
+        let indices_i32 = coerce_indices_to_i32(indices, "embedding")?;
 
         let (out_shape, out_buf) =
-            Tensor::with_two_views(self, indices, fire_backend::run_embedding)?;
+            Tensor::with_two_views(self, &indices_i32, fire_backend::run_embedding)?;
         let grad_fn: Option<Arc<dyn GradNode>> = if is_grad_enabled() && self.requires_grad() {
             Some(Arc::new(EmbeddingBackward {
                 weight: self.clone(),
                 saved_weight: SavedTensor::save(self),
-                saved_indices: SavedTensor::save(indices),
+                saved_indices: SavedTensor::save(&indices_i32),
             }))
         } else {
             None

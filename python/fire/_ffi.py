@@ -7,6 +7,7 @@ from ctypes import (
     CDLL,
     POINTER,
     c_char_p,
+    c_double,
     c_float,
     c_int32,
     c_int64,
@@ -50,6 +51,7 @@ DTYPE_TO_CODE: dict[str, int] = {
     "float": 0,
     "f16": 1,
     "float16": 1,
+    "half": 1,
     "bf16": 2,
     "bfloat16": 2,
     "i32": 3,
@@ -60,6 +62,12 @@ DTYPE_TO_CODE: dict[str, int] = {
     "u8": 5,
     "uint8": 5,
     "bool": 6,
+    "i64": 7,
+    "int64": 7,
+    "long": 7,
+    "f64": 8,
+    "float64": 8,
+    "double": 8,
 }
 CODE_TO_DTYPE: dict[int, str] = {
     0: "f32",
@@ -69,6 +77,38 @@ CODE_TO_DTYPE: dict[int, str] = {
     4: "i8",
     5: "u8",
     6: "bool",
+    7: "i64",
+    8: "f64",
+}
+DTYPE_BYTE_SIZE: dict[str, int] = {
+    "f32": 4,
+    "f16": 2,
+    "bf16": 2,
+    "i32": 4,
+    "i8": 1,
+    "u8": 1,
+    "bool": 1,
+    "i64": 8,
+    "f64": 8,
+}
+INT_DTYPES: frozenset[str] = frozenset({"i64", "i32", "i8", "u8"})
+_I64_MIN: int = -(1 << 63)
+_I64_MAX: int = (1 << 63) - 1
+_MAX_SIZE_T: int = (1 << (ctypes.sizeof(c_size_t) * 8)) - 1
+_MIN_SSIZE_T: int = -(1 << (ctypes.sizeof(c_ssize_t) * 8 - 1))
+_MAX_SSIZE_T: int = (1 << (ctypes.sizeof(c_ssize_t) * 8 - 1)) - 1
+
+
+def is_exact_int(val: Any) -> bool:
+    """Returns True when `val` is a non-bool Python `int` representable as signed `i64`."""
+    return isinstance(val, int) and not isinstance(val, bool) and _I64_MIN <= val <= _I64_MAX
+COMPARE_OP_CODES: dict[str, int] = {
+    "eq": 0,
+    "ne": 1,
+    "lt": 2,
+    "le": 3,
+    "gt": 4,
+    "ge": 5,
 }
 
 UNARY_OP_CODES: dict[str, int] = {
@@ -148,6 +188,7 @@ def _configure_signatures(lib: CDLL) -> CDLL:
         ("fire_last_error_code", [], c_char_p),
         ("fire_tensor_from_f32", [POINTER(c_float), c_size_t, POINTER(c_size_t), c_size_t, c_int32], c_uint64),
         ("fire_tensor_from_i32", [POINTER(c_int32), c_size_t, POINTER(c_size_t), c_size_t, c_int32], c_uint64),
+        ("fire_tensor_from_bytes", [c_void_p, c_size_t, POINTER(c_size_t), c_size_t, c_int32, c_int32], c_uint64),
         ("fire_tensor_zeros", [POINTER(c_size_t), c_size_t, c_int32, c_int32], c_uint64),
         ("fire_tensor_ones", [POINTER(c_size_t), c_size_t, c_int32, c_int32], c_uint64),
         ("fire_tensor_randn", [POINTER(c_size_t), c_size_t, c_uint64, c_int32], c_uint64),
@@ -169,14 +210,27 @@ def _configure_signatures(lib: CDLL) -> CDLL:
         ("fire_tensor_set_requires_grad", [c_uint64, c_int32], c_int32),
         ("fire_tensor_detach", [c_uint64], c_uint64),
         ("fire_tensor_to_device", [c_uint64, c_int32], c_uint64),
+        ("fire_tensor_to_dtype", [c_uint64, c_int32], c_uint64),
         ("fire_tensor_contiguous", [c_uint64], c_uint64),
         ("fire_tensor_copy_to_f32", [c_uint64, POINTER(c_float), c_size_t], c_int64),
         ("fire_tensor_copy_to_i32", [c_uint64, POINTER(c_int32), c_size_t], c_int64),
+        ("fire_tensor_copy_to_bytes", [c_uint64, c_void_p, c_size_t], c_int64),
         ("fire_tensor_view", [c_uint64, POINTER(c_size_t), c_size_t], c_uint64),
         ("fire_tensor_reshape", [c_uint64, POINTER(c_size_t), c_size_t], c_uint64),
+        ("fire_tensor_view_signed", [c_uint64, POINTER(c_ssize_t), c_size_t], c_uint64),
+        ("fire_tensor_reshape_signed", [c_uint64, POINTER(c_ssize_t), c_size_t], c_uint64),
+        ("fire_tensor_unsqueeze", [c_uint64, c_ssize_t], c_uint64),
+        ("fire_tensor_squeeze", [c_uint64], c_uint64),
+        ("fire_tensor_squeeze_dim", [c_uint64, c_ssize_t], c_uint64),
+        ("fire_tensor_flatten", [c_uint64, c_ssize_t, c_ssize_t], c_uint64),
+        ("fire_tensor_select", [c_uint64, c_ssize_t, c_ssize_t], c_uint64),
+        ("fire_tensor_slice", [c_uint64, c_ssize_t, c_int32, c_ssize_t, c_int32, c_ssize_t, c_size_t], c_uint64),
+        ("fire_tensor_permute", [c_uint64, POINTER(c_size_t), c_size_t], c_uint64),
         ("fire_tensor_transpose", [c_uint64, c_ssize_t, c_ssize_t], c_uint64),
         ("fire_tensor_narrow", [c_uint64, c_ssize_t, c_size_t, c_size_t], c_uint64),
         ("fire_tensor_expand", [c_uint64, POINTER(c_size_t), c_size_t], c_uint64),
+        ("fire_tensor_narrow_signed", [c_uint64, c_ssize_t, c_ssize_t, c_size_t], c_uint64),
+        ("fire_tensor_expand_signed", [c_uint64, POINTER(c_ssize_t), c_size_t], c_uint64),
         ("fire_tensor_add_scaled_inplace", [c_uint64, c_uint64, c_float], c_int32),
         ("fire_tensor_backward", [c_uint64], c_int32),
         ("fire_tensor_grad", [c_uint64], c_uint64),
@@ -195,6 +249,59 @@ def _configure_signatures(lib: CDLL) -> CDLL:
         ("fire_op_cross_entropy", [c_uint64, c_uint64], c_uint64),
         ("fire_op_sdpa", [c_uint64, c_uint64, c_uint64, c_int32], c_uint64),
         ("fire_op_embedding", [c_uint64, c_uint64], c_uint64),
+        ("fire_generator_new", [c_uint64], c_uint64),
+        ("fire_generator_free", [c_uint64], c_int32),
+        ("fire_generator_manual_seed", [c_uint64, c_uint64], c_int32),
+        ("fire_generator_initial_seed", [c_uint64], c_uint64),
+        ("fire_generator_get_state", [c_uint64], c_uint64),
+        ("fire_generator_set_state", [c_uint64, c_uint64], c_int32),
+        ("fire_tensor_empty", [POINTER(c_size_t), c_size_t, c_int32, c_int32], c_uint64),
+        ("fire_tensor_full_dtype", [POINTER(c_size_t), c_size_t, c_double, c_int32, c_int32], c_uint64),
+        ("fire_tensor_full_i64", [POINTER(c_size_t), c_size_t, c_int64, c_int32, c_int32], c_uint64),
+        ("fire_tensor_arange", [c_double, c_double, c_double, c_int32, c_int32], c_uint64),
+        ("fire_tensor_arange_i64", [c_int64, c_int64, c_int64, c_int32, c_int32], c_uint64),
+        ("fire_tensor_linspace", [c_double, c_double, c_size_t, c_int32, c_int32], c_uint64),
+        ("fire_tensor_rand_gen", [POINTER(c_size_t), c_size_t, c_uint64, c_int32], c_uint64),
+        ("fire_tensor_randn_gen", [POINTER(c_size_t), c_size_t, c_uint64, c_int32], c_uint64),
+        ("fire_tensor_randint_gen", [POINTER(c_size_t), c_size_t, c_int64, c_int64, c_int32, c_uint64, c_int32], c_uint64),
+        ("fire_tensor_bernoulli_gen", [POINTER(c_size_t), c_size_t, c_float, c_int32, c_uint64, c_int32], c_uint64),
+        ("fire_tensor_multinomial", [c_uint64, c_size_t, c_int32, c_uint64], c_uint64),
+        ("fire_tensor_fill_inplace", [c_uint64, c_double], c_int32),
+        ("fire_tensor_fill_i64_inplace", [c_uint64, c_int64], c_int32),
+        ("fire_tensor_zero_inplace", [c_uint64], c_int32),
+        ("fire_tensor_copy_inplace", [c_uint64, c_uint64], c_int32),
+        ("fire_tensor_uniform_inplace", [c_uint64, c_float, c_float, c_uint64], c_int32),
+        ("fire_tensor_normal_inplace", [c_uint64, c_float, c_float, c_uint64], c_int32),
+        ("fire_op_cat", [POINTER(c_uint64), c_size_t, c_ssize_t], c_uint64),
+        ("fire_op_stack", [POINTER(c_uint64), c_size_t, c_ssize_t], c_uint64),
+        ("fire_op_repeat_interleave", [c_uint64, c_size_t, c_ssize_t], c_uint64),
+        ("fire_op_triu", [c_uint64, c_ssize_t], c_uint64),
+        ("fire_op_tril", [c_uint64, c_ssize_t], c_uint64),
+        ("fire_op_compare", [c_int32, c_uint64, c_uint64], c_uint64),
+        ("fire_op_compare_scalar", [c_int32, c_uint64, c_double], c_uint64),
+        ("fire_op_compare_scalar_i64", [c_int32, c_uint64, c_int64], c_uint64),
+        ("fire_op_isnan", [c_uint64], c_uint64),
+        ("fire_op_isinf", [c_uint64], c_uint64),
+        ("fire_op_logical_not", [c_uint64], c_uint64),
+        ("fire_op_logical_and", [c_uint64, c_uint64], c_uint64),
+        ("fire_op_logical_or", [c_uint64, c_uint64], c_uint64),
+        ("fire_op_any_all", [c_uint64, c_int32], c_int32),
+        ("fire_op_any_all_tensor", [c_uint64, c_int32], c_uint64),
+        ("fire_op_any_all_dim", [c_uint64, c_ssize_t, c_int32, c_int32], c_uint64),
+        ("fire_op_where", [c_uint64, c_uint64, c_uint64], c_uint64),
+        ("fire_op_masked_fill", [c_uint64, c_uint64, c_double], c_uint64),
+        ("fire_op_masked_fill_inplace", [c_uint64, c_uint64, c_double], c_int32),
+        ("fire_op_masked_fill_i64", [c_uint64, c_uint64, c_int64], c_uint64),
+        ("fire_op_masked_fill_i64_inplace", [c_uint64, c_uint64, c_int64], c_int32),
+        ("fire_op_masked_select", [c_uint64, c_uint64], c_uint64),
+        ("fire_op_index_select", [c_uint64, c_ssize_t, c_uint64], c_uint64),
+        ("fire_op_gather", [c_uint64, c_ssize_t, c_uint64], c_uint64),
+        ("fire_op_scatter_add", [c_uint64, c_ssize_t, c_uint64, c_uint64], c_uint64),
+        ("fire_op_topk", [c_uint64, c_size_t, c_ssize_t, c_int32, c_int32, POINTER(c_uint64)], c_uint64),
+        ("fire_op_sort", [c_uint64, c_ssize_t, c_int32, POINTER(c_uint64)], c_uint64),
+        ("fire_op_argsort", [c_uint64, c_ssize_t, c_int32], c_uint64),
+        ("fire_op_pow_scalar", [c_uint64, c_double], c_uint64),
+        ("fire_op_pow_tensor", [c_uint64, c_uint64], c_uint64),
         ("fire_int8_linear_quantize", [c_uint64, c_uint64], c_uint64),
         ("fire_int8_linear_forward", [c_uint64, c_uint64], c_uint64),
         ("fire_int8_linear_weight_bytes", [c_uint64], c_int64),
@@ -312,11 +419,21 @@ def take_json_string(ptr: int | None) -> Any:
 
 def shape_array(shape: Sequence[int]) -> tuple[Any, int]:
     dims = [int(d) for d in shape]
-    if any(d < 0 for d in dims):
-        raise FireError(f"Negative dimension in shape {dims}", code="INVALID_ARGUMENT")
+    if any(d < 0 or d > _MAX_SIZE_T for d in dims):
+        raise FireError(f"Dimension out of range in shape {dims}", code="INVALID_ARGUMENT")
     if not dims:
         return (None, 0)
     arr_t = c_size_t * len(dims)
+    return (arr_t(*dims), len(dims))
+
+
+def signed_shape_array(shape: Sequence[int]) -> tuple[Any, int]:
+    dims = [int(d) for d in shape]
+    if any(d < _MIN_SSIZE_T or d > _MAX_SSIZE_T for d in dims):
+        raise FireError(f"Signed dimension out of range in shape {dims}", code="INVALID_ARGUMENT")
+    if not dims:
+        return (None, 0)
+    arr_t = c_ssize_t * len(dims)
     return (arr_t(*dims), len(dims))
 
 

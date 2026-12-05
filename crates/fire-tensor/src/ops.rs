@@ -1,12 +1,16 @@
 //! Differentiable tensor operations delegating kernel execution to `fire-backend`.
 
 mod binary;
+mod compare;
+mod indexing;
 mod linalg;
 mod loss_embed;
 mod norm;
 mod reduce;
 mod sdpa;
 mod unary;
+
+pub use compare::CompareOp;
 
 use fire_types::{DType, Device, FireError, FireResult};
 
@@ -57,6 +61,10 @@ pub(crate) fn scalar_const(
 ) -> FireResult<Tensor> {
     let shape: &[usize] = if is_scalar_rank { &[] } else { &[1] };
     match dtype {
+        DType::F64 => {
+            let bytes = f64::from(val).to_le_bytes();
+            Tensor::from_bytes(&bytes, shape, DType::F64, device)
+        }
         DType::F32 => Tensor::full(shape, val, device),
         DType::F16 => {
             let bytes = DType::f32_to_f16_bits(val).to_le_bytes();

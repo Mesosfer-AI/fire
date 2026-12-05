@@ -5,7 +5,9 @@ use std::sync::Arc;
 use fire_alloc::{CpuSlabPool, PooledCpuBuffer};
 use fire_types::{DType, FireError, FireResult, Shape, Strides};
 
-use crate::cpu::{ensure_float_dtype, read_float_at, require_cpu_buf, write_float_at};
+use crate::cpu::{
+    ensure_float_dtype, read_f64_at, read_float_at, require_cpu_buf, write_f64_at, write_float_at,
+};
 use crate::{BinaryOp, FusedStep, TensorView, UnaryOp};
 
 /// High-accuracy `erf(x)` via Abramowitz & Stegun formula 7.1.26 (max error `< 1.5e-7`).
@@ -77,6 +79,55 @@ pub fn apply_binary_f32(op: BinaryOp, a: f32, b: f32) -> f32 {
     }
 }
 
+/// Applies a scalar unary math operation in native 64-bit `f64` precision.
+#[inline]
+pub fn apply_unary_f64(op: UnaryOp, x: f64) -> f64 {
+    match op {
+        UnaryOp::Neg => -x,
+        UnaryOp::Abs => x.abs(),
+        UnaryOp::Exp => x.exp(),
+        UnaryOp::Log => x.ln(),
+        UnaryOp::Sqrt => x.sqrt(),
+        UnaryOp::Rsqrt => 1.0 / x.sqrt(),
+        UnaryOp::Silu => x / (1.0 + (-x).exp()),
+        UnaryOp::Gelu => 0.5 * x * (1.0 + erf_f64(x * std::f64::consts::FRAC_1_SQRT_2)),
+        UnaryOp::Relu => {
+            if x.is_nan() || x > 0.0 {
+                x
+            } else {
+                0.0
+            }
+        }
+        UnaryOp::Tanh => x.tanh(),
+        UnaryOp::Sigmoid => 1.0 / (1.0 + (-x).exp()),
+    }
+}
+
+/// Applies a scalar binary math operation in native `f64` precision with NaN propagation.
+#[inline]
+pub fn apply_binary_f64(op: BinaryOp, a: f64, b: f64) -> f64 {
+    match op {
+        BinaryOp::Add => a + b,
+        BinaryOp::Sub => a - b,
+        BinaryOp::Mul => a * b,
+        BinaryOp::Div => a / b,
+        BinaryOp::Maximum => {
+            if a.is_nan() || b.is_nan() {
+                f64::NAN
+            } else {
+                a.max(b)
+            }
+        }
+        BinaryOp::Minimum => {
+            if a.is_nan() || b.is_nan() {
+                f64::NAN
+            } else {
+                a.min(b)
+            }
+        }
+    }
+}
+
 /// Executes a unary kernel over any contiguous or strided CPU `TensorView`.
 pub(crate) fn run_unary(
     pool: &Arc<CpuSlabPool>,
@@ -121,6 +172,21 @@ pub(crate) fn run_unary(
                 })?;
                 *o = apply_unary_f32(op, v);
             }
+        }
+        return Ok(out);
+    }
+
+    if x.dtype == DType::F64 {
+        let src_bytes = src_buf.as_slice();
+        let dst_bytes = out.as_mut_slice();
+        for flat in 0..numel {
+            let idx = if x.is_contiguous() {
+                x.offset + flat
+            } else {
+                x.strides.offset_for_flat(x.shape, x.offset, flat)
+            };
+            let v = read_f64_at(src_bytes, DType::F64, idx)?;
+            write_f64_at(dst_bytes, DType::F64, flat, apply_unary_f64(op, v))?;
         }
         return Ok(out);
     }
@@ -199,6 +265,20 @@ pub(crate) fn run_binary(
                 })?;
                 *o = apply_binary_f32(op, av, bv);
             }
+        }
+        return Ok(out);
+    }
+
+    if a.dtype == DType::F64 {
+        let a_bytes = a_buf.as_slice();
+        let b_bytes = b_buf.as_slice();
+        let dst_bytes = out.as_mut_slice();
+        for flat in 0..numel {
+            let ia = a_strides.offset_for_flat(out_shape, a.offset, flat);
+            let ib = b_strides.offset_for_flat(out_shape, b.offset, flat);
+            let av = read_f64_at(a_bytes, DType::F64, ia)?;
+            let bv = read_f64_at(b_bytes, DType::F64, ib)?;
+            write_f64_at(dst_bytes, DType::F64, flat, apply_binary_f64(op, av, bv))?;
         }
         return Ok(out);
     }
@@ -299,6 +379,39 @@ pub(crate) fn run_fused_pointwise(
                 };
             }
             *o = acc;
+        }
+        return Ok(out);
+    }
+
+    if dtype == DType::F64 {
+        let dst_bytes = out.as_mut_slice();
+        for flat in 0..numel {
+            let mut acc = 0.0f64;
+            for &step in steps {
+                acc = match step {
+                    FusedStep::LoadInput(idx) => {
+                        let pos = expanded_strides[idx].offset_for_flat(
+                            out_shape,
+                            inputs[idx].offset,
+                            flat,
+                        );
+                        read_f64_at(bufs[idx].as_slice(), DType::F64, pos)?
+                    }
+                    FusedStep::AddConst(c) => acc + f64::from(c),
+                    FusedStep::MulConst(c) => acc * f64::from(c),
+                    FusedStep::Unary(op) => apply_unary_f64(op, acc),
+                    FusedStep::BinaryWithInput(op, idx) => {
+                        let pos = expanded_strides[idx].offset_for_flat(
+                            out_shape,
+                            inputs[idx].offset,
+                            flat,
+                        );
+                        let rhs = read_f64_at(bufs[idx].as_slice(), DType::F64, pos)?;
+                        apply_binary_f64(op, acc, rhs)
+                    }
+                };
+            }
+            write_f64_at(dst_bytes, DType::F64, flat, acc)?;
         }
         return Ok(out);
     }

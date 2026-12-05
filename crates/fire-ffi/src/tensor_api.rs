@@ -54,6 +54,28 @@ pub unsafe extern "C" fn fire_tensor_from_i32(
     })
 }
 
+/// Creates a tensor from raw little-endian bytes for `dtype` on the target device.
+///
+/// # Safety
+/// `data` must be valid for `byte_len` reads when `byte_len > 0` and `shape` for `rank` reads when `rank > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn fire_tensor_from_bytes(
+    data: *const u8,
+    byte_len: usize,
+    shape: *const usize,
+    rank: usize,
+    dtype: i32,
+    device: i32,
+) -> u64 {
+    catch_handle(|| {
+        let dt = decode_dtype(dtype)?;
+        let dev = decode_device(device)?;
+        let bytes = read_slice(data, byte_len, "data")?;
+        let dims = read_slice(shape, rank, "shape")?;
+        insert_tensor(Tensor::from_bytes(bytes, dims, dt, dev)?)
+    })
+}
+
 /// Allocates a zero-initialized tensor of the given shape, dtype, and device.
 ///
 /// # Safety
@@ -116,10 +138,10 @@ pub extern "C" fn fire_tensor_free(handle: u64) -> i32 {
     catch_status(|| remove_tensor(handle))
 }
 
-/// Clones a tensor handle (cheap Arc handle clone sharing storage).
+/// Deep-clones a tensor into independent storage (preserving autograd when enabled).
 #[no_mangle]
 pub extern "C" fn fire_tensor_clone(handle: u64) -> u64 {
-    catch_handle(|| insert_tensor(get_tensor(handle)?))
+    catch_handle(|| insert_tensor(get_tensor(handle)?.clone_tensor()?))
 }
 
 /// Returns the tensor rank (number of dimensions), or `-1` on error.
@@ -238,12 +260,12 @@ pub extern "C" fn fire_tensor_requires_grad(handle: u64) -> i32 {
     catch_i32(|| Ok(i32::from(get_tensor(handle)?.requires_grad())))
 }
 
-/// Updates gradient tracking on the tensor handle in-place.
+/// Updates gradient tracking on the tensor handle in-place (rejects non-float `req != 0`).
 #[no_mangle]
 pub extern "C" fn fire_tensor_set_requires_grad(handle: u64, req: i32) -> i32 {
     catch_status(|| {
         let t = get_tensor(handle)?;
-        replace_tensor(handle, t.with_requires_grad(req != 0))
+        replace_tensor(handle, t.with_requires_grad_checked(req != 0)?)
     })
 }
 
@@ -259,6 +281,15 @@ pub extern "C" fn fire_tensor_to_device(handle: u64, device: i32) -> u64 {
     catch_handle(|| {
         let dev = decode_device(device)?;
         insert_tensor(get_tensor(handle)?.to_device(dev)?)
+    })
+}
+
+/// Casts a tensor to the target dtype (returns a new handle).
+#[no_mangle]
+pub extern "C" fn fire_tensor_to_dtype(handle: u64, dtype: i32) -> u64 {
+    catch_handle(|| {
+        let dt = decode_dtype(dtype)?;
+        insert_tensor(get_tensor(handle)?.to_dtype(dt)?)
     })
 }
 
@@ -316,6 +347,30 @@ pub unsafe extern "C" fn fire_tensor_copy_to_i32(
     })
 }
 
+/// Copies logical row-major raw bytes into `out_buf` and returns bytes written, or `-1`.
+///
+/// # Safety
+/// `out_buf` must be valid for writes of at least `max_bytes` bytes when `max_bytes > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn fire_tensor_copy_to_bytes(
+    handle: u64,
+    out_buf: *mut u8,
+    max_bytes: usize,
+) -> i64 {
+    catch_i64(|| {
+        let bytes = get_tensor(handle)?.to_bytes()?;
+        if bytes.len() > max_bytes {
+            return Err(FireError::InvalidArgument(format!(
+                "Output byte buffer too small: need {}, got {max_bytes}",
+                bytes.len()
+            )));
+        }
+        let dst = write_slice(out_buf, bytes.len(), "out_buf")?;
+        dst.copy_from_slice(&bytes);
+        Ok(bytes.len() as i64)
+    })
+}
+
 /// Returns a zero-copy view with a new compatible shape.
 ///
 /// # Safety
@@ -361,6 +416,125 @@ pub unsafe extern "C" fn fire_tensor_expand(handle: u64, shape: *const usize, ra
     catch_handle(|| {
         let dims = read_slice(shape, rank, "shape")?;
         insert_tensor(get_tensor(handle)?.expand(dims)?)
+    })
+}
+
+/// Returns a zero-copy narrowed slice along `dim` starting at signed `start` with `length`.
+#[no_mangle]
+pub extern "C" fn fire_tensor_narrow_signed(
+    handle: u64,
+    dim: isize,
+    start: isize,
+    length: usize,
+) -> u64 {
+    catch_handle(|| insert_tensor(get_tensor(handle)?.narrow_signed(dim, start, length)?))
+}
+
+/// Returns a zero-copy expanded view supporting `-1` to keep existing dimension sizes.
+///
+/// # Safety
+/// `shape` must be valid for reads of `rank` elements when `rank > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn fire_tensor_expand_signed(
+    handle: u64,
+    shape: *const isize,
+    rank: usize,
+) -> u64 {
+    catch_handle(|| {
+        let dims = read_slice(shape, rank, "shape")?;
+        insert_tensor(get_tensor(handle)?.expand_signed(dims)?)
+    })
+}
+
+/// Returns a zero-copy view supporting at most one `-1` inferred dimension.
+///
+/// # Safety
+/// `shape` must be valid for reads of `rank` elements when `rank > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn fire_tensor_view_signed(
+    handle: u64,
+    shape: *const isize,
+    rank: usize,
+) -> u64 {
+    catch_handle(|| {
+        let dims = read_slice(shape, rank, "shape")?;
+        insert_tensor(get_tensor(handle)?.view_signed(dims)?)
+    })
+}
+
+/// Returns a reshaped tensor supporting at most one `-1` inferred dimension.
+///
+/// # Safety
+/// `shape` must be valid for reads of `rank` elements when `rank > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn fire_tensor_reshape_signed(
+    handle: u64,
+    shape: *const isize,
+    rank: usize,
+) -> u64 {
+    catch_handle(|| {
+        let dims = read_slice(shape, rank, "shape")?;
+        insert_tensor(get_tensor(handle)?.reshape_signed(dims)?)
+    })
+}
+
+/// Inserts a singleton dimension of size 1 at `dim` (zero-copy view).
+#[no_mangle]
+pub extern "C" fn fire_tensor_unsqueeze(handle: u64, dim: isize) -> u64 {
+    catch_handle(|| insert_tensor(get_tensor(handle)?.unsqueeze(dim)?))
+}
+
+/// Removes all singleton dimensions of size 1 (zero-copy view).
+#[no_mangle]
+pub extern "C" fn fire_tensor_squeeze(handle: u64) -> u64 {
+    catch_handle(|| insert_tensor(get_tensor(handle)?.squeeze()?))
+}
+
+/// Removes dimension `dim` if its size is 1 (zero-copy view).
+#[no_mangle]
+pub extern "C" fn fire_tensor_squeeze_dim(handle: u64, dim: isize) -> u64 {
+    catch_handle(|| insert_tensor(get_tensor(handle)?.squeeze_dim(dim)?))
+}
+
+/// Flattens dimensions from `start_dim` through `end_dim` inclusive.
+#[no_mangle]
+pub extern "C" fn fire_tensor_flatten(handle: u64, start_dim: isize, end_dim: isize) -> u64 {
+    catch_handle(|| insert_tensor(get_tensor(handle)?.flatten(start_dim, end_dim)?))
+}
+
+/// Selects a single `index` along `dim`, reducing tensor rank by 1 (zero-copy view).
+#[no_mangle]
+pub extern "C" fn fire_tensor_select(handle: u64, dim: isize, index: isize) -> u64 {
+    catch_handle(|| insert_tensor(get_tensor(handle)?.select(dim, index)?))
+}
+
+/// Returns a stepped zero-copy slice along `dim`.
+#[no_mangle]
+pub extern "C" fn fire_tensor_slice(
+    handle: u64,
+    dim: isize,
+    has_start: i32,
+    start: isize,
+    has_end: i32,
+    end: isize,
+    step: usize,
+) -> u64 {
+    catch_handle(|| {
+        let start_opt = (has_start != 0).then_some(start);
+        let end_opt = (has_end != 0).then_some(end);
+        insert_tensor(get_tensor(handle)?.slice(dim, start_opt, end_opt, step)?)
+    })
+}
+
+/// Permutes tensor dimensions according to `dims` (zero-copy view).
+///
+/// # Safety
+/// `dims` must be valid for reads of `rank` elements when `rank > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn fire_tensor_permute(handle: u64, dims: *const usize, rank: usize) -> u64 {
+    catch_handle(|| {
+        let order = read_slice(dims, rank, "dims")?;
+        insert_tensor(get_tensor(handle)?.permute(order)?)
     })
 }
 

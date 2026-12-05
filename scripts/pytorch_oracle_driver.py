@@ -46,6 +46,14 @@ def make_tensor(spec: dict[str, Any], require_i32: bool = False) -> torch.Tensor
     for d in shape:
         numel *= d
 
+    if "bool_data" in spec:
+        vals = spec["bool_data"]
+        if len(vals) != numel or not all(isinstance(v, bool) for v in vals):
+            if len(vals) != numel:
+                raise ContractError("SHAPE_MISMATCH", f"Expected {numel} bool elements, got {len(vals)}")
+            raise ContractError("INVALID_ARGUMENT", "bool_data must contain booleans")
+        return torch.tensor(vals, dtype=torch.bool).reshape(shape)
+
     if "i32_data" in spec:
         vals = spec["i32_data"]
         if len(vals) != numel:
@@ -327,6 +335,287 @@ def _eval_compiled_fused_chain(payload: dict[str, Any]) -> dict[str, Any]:
     return {"shape": list(out.shape), "values": canon_tensor(out)}
 
 
+def _validate_insertion_dim(dim: int, ndim: int) -> int:
+    out_rank = ndim + 1
+    if dim < -out_rank or dim >= out_rank:
+        raise ContractError("INVALID_ARGUMENT", f"Insertion dim {dim} out of range for ndim={ndim}")
+    return dim if dim >= 0 else dim + out_rank
+
+
+def _eval_shape_ops(payload: dict[str, Any]) -> dict[str, Any]:
+    fn = str(payload.get("fn", ""))
+    if fn == "chunk":
+        x = make_tensor(payload["x"])
+        chunks = int(payload["chunks"])
+        if chunks <= 0:
+            raise ContractError("INVALID_ARGUMENT", "chunk expects chunks > 0")
+        d = _validate_dim(int(payload.get("dim", 0)), x.ndim)
+        parts = torch.chunk(x, chunks, dim=d)
+        return {
+            "shapes": [list(p.shape) for p in parts],
+            "values_list": [canon_tensor(p) for p in parts],
+        }
+
+    if fn == "reshape_signed":
+        x = make_tensor(payload["x"])
+        raw_shape = payload.get("shape")
+        if not isinstance(raw_shape, list) or not all(isinstance(v, int) for v in raw_shape):
+            raise ContractError("INVALID_ARGUMENT", "Shape must be an integer array")
+        neg_ones = 0
+        known_prod = 1
+        for v in raw_shape:
+            if v == -1:
+                neg_ones += 1
+                if neg_ones > 1:
+                    raise ContractError("INVALID_ARGUMENT", "Only one dimension can be inferred (-1)")
+            elif v < -1:
+                raise ContractError("INVALID_ARGUMENT", f"Invalid negative dimension {v}")
+            else:
+                known_prod *= v
+        if neg_ones == 1:
+            if known_prod == 0:
+                raise ContractError("INVALID_ARGUMENT", "Ambiguous -1 with 0-sized dimension")
+            if x.numel() % known_prod != 0:
+                raise ContractError("SHAPE_MISMATCH", f"Cannot reshape {x.numel()} elements to {raw_shape}")
+        elif known_prod != x.numel():
+            raise ContractError("SHAPE_MISMATCH", f"Cannot reshape {x.numel()} elements to {raw_shape}")
+        out = x.reshape(raw_shape)
+    elif fn == "unsqueeze":
+        x = make_tensor(payload["x"])
+        d = _validate_insertion_dim(int(payload["dim"]), x.ndim)
+        out = x.unsqueeze(d)
+    elif fn == "squeeze":
+        x = make_tensor(payload["x"])
+        if payload.get("dim") is None:
+            out = x.squeeze()
+        else:
+            dim = int(payload["dim"])
+            if x.ndim == 0:
+                if dim not in (-1, 0):
+                    raise ContractError("INVALID_ARGUMENT", f"dim {dim} out of range for 0-D tensor")
+                out = x.squeeze(dim)
+            else:
+                d = _validate_dim(dim, x.ndim)
+                out = x.squeeze(d)
+    elif fn == "flatten":
+        x = make_tensor(payload["x"])
+        start_dim = int(payload.get("start_dim", 0))
+        end_dim = int(payload.get("end_dim", -1))
+        if x.ndim == 0:
+            if start_dim not in (-1, 0) or end_dim not in (-1, 0):
+                raise ContractError("INVALID_ARGUMENT", "flatten dims out of range for 0-D tensor")
+            out = torch.flatten(x, start_dim, end_dim)
+        else:
+            sd = _validate_dim(start_dim, x.ndim)
+            ed = _validate_dim(end_dim, x.ndim)
+            if sd > ed:
+                raise ContractError("INVALID_ARGUMENT", f"start_dim {sd} > end_dim {ed}")
+            out = torch.flatten(x, sd, ed)
+    elif fn == "select":
+        x = make_tensor(payload["x"])
+        if x.ndim == 0:
+            raise ContractError("INVALID_ARGUMENT", "select cannot be applied to 0-D tensor")
+        d = _validate_dim(int(payload["dim"]), x.ndim)
+        idx = int(payload["index"])
+        size = x.shape[d]
+        if idx < -size or idx >= size:
+            raise ContractError("OUT_OF_BOUNDS", f"select index {idx} out of range for size {size}")
+        out = x.select(d, idx)
+    elif fn == "slice":
+        x = make_tensor(payload["x"])
+        if x.ndim == 0:
+            raise ContractError("INVALID_ARGUMENT", "slice cannot be applied to 0-D tensor")
+        step = int(payload.get("step", 1))
+        if step <= 0:
+            raise ContractError("INVALID_ARGUMENT", "slice step must be positive")
+        d = _validate_dim(int(payload["dim"]), x.ndim)
+        start = None if payload.get("start") is None else int(payload["start"])
+        end = None if payload.get("end") is None else int(payload["end"])
+        slices: list[Any] = [slice(None)] * x.ndim
+        slices[d] = slice(start, end, step)
+        out = x[tuple(slices)]
+    elif fn in ("cat", "stack"):
+        raw_tensors = payload.get("tensors")
+        if not isinstance(raw_tensors, list) or len(raw_tensors) == 0:
+            raise ContractError("INVALID_ARGUMENT", f"{fn} expects a non-empty list of tensors")
+        ts = [make_tensor(spec) for spec in raw_tensors]
+        dim = int(payload.get("dim", 0))
+        if fn == "cat":
+            if ts[0].ndim == 0:
+                raise ContractError("INVALID_ARGUMENT", "cat cannot concatenate 0-dim tensors")
+            d = _validate_dim(dim, ts[0].ndim)
+            for t in ts[1:]:
+                if t.ndim != ts[0].ndim or any(
+                    k != d and t.shape[k] != ts[0].shape[k] for k in range(ts[0].ndim)
+                ):
+                    raise ContractError("SHAPE_MISMATCH", "cat shape mismatch")
+            out = torch.cat(ts, dim=d)
+        else:
+            d = _validate_insertion_dim(dim, ts[0].ndim)
+            for t in ts[1:]:
+                if t.shape != ts[0].shape:
+                    raise ContractError("SHAPE_MISMATCH", "stack shape mismatch")
+            out = torch.stack(ts, dim=d)
+    elif fn == "repeat_interleave":
+        x = make_tensor(payload["x"])
+        repeats = int(payload["repeats"])
+        if repeats < 0:
+            raise ContractError("INVALID_ARGUMENT", "repeats must be >= 0")
+        d = _validate_dim(int(payload.get("dim", 0)), x.ndim)
+        out = x.repeat_interleave(repeats, dim=d)
+    elif fn in ("triu", "tril"):
+        x = make_tensor(payload["x"])
+        if x.ndim < 2:
+            raise ContractError("SHAPE_MISMATCH", f"{fn} requires rank >= 2")
+        diag = int(payload.get("diagonal", 0))
+        out = torch.triu(x, diagonal=diag) if fn == "triu" else torch.tril(x, diagonal=diag)
+    else:
+        raise ContractError("INVALID_ARGUMENT", f"Unknown shape_ops fn '{fn}'")
+
+    return {"shape": list(out.shape), "values": canon_tensor(out)}
+
+
+def _run_weighted_backward(
+    out: torch.Tensor, x: torch.Tensor, src: torch.Tensor | None = None
+) -> tuple[list[float], list[float] | None]:
+    numel = out.numel()
+    w_vals = [math.sin((i + 1) * 0.37 + 77.0 * 1.13) for i in range(numel)]
+    weight = torch.tensor(w_vals, dtype=torch.float32).reshape(list(out.shape))
+    loss = (out * weight).sum()
+    loss.backward()
+    grad_src = canon_tensor(src.grad) if src is not None else None
+    return canon_tensor(x.grad), grad_src
+
+
+def _eval_indexing_ops(payload: dict[str, Any]) -> dict[str, Any]:
+    fn = str(payload.get("fn", ""))
+    do_backward = bool(payload.get("backward", False))
+    x = make_tensor(payload["x"]).requires_grad_(do_backward)
+    indices_list: list[int] | None = None
+    src_tensor: torch.Tensor | None = None
+
+    if fn == "where":
+        cond = make_tensor(payload["cond"])
+        if cond.dtype != torch.bool:
+            raise ContractError("DTYPE_MISMATCH", "where cond must be bool")
+        y = make_tensor(payload["y"])
+        try:
+            out = torch.where(cond, x, y)
+        except RuntimeError as exc:
+            raise ContractError("SHAPE_MISMATCH", str(exc)) from exc
+    elif fn == "masked_fill":
+        mask = make_tensor(payload["mask"])
+        if mask.dtype != torch.bool:
+            raise ContractError("DTYPE_MISMATCH", "masked_fill mask must be bool")
+        val = float(payload.get("value", 0.0))
+        try:
+            out = x.masked_fill(mask, val)
+        except RuntimeError as exc:
+            raise ContractError("SHAPE_MISMATCH", str(exc)) from exc
+    elif fn == "index_select":
+        d = _validate_dim(int(payload["dim"]), x.ndim)
+        index = make_tensor(payload["index"], require_i32=True)
+        if index.ndim != 1:
+            raise ContractError("SHAPE_MISMATCH", "index_select index must be 1D")
+        axis = x.shape[d]
+        if index.numel() > 0 and ((index < 0).any().item() or (index >= axis).any().item()):
+            raise ContractError("OUT_OF_BOUNDS", f"index_select index out of bounds for size {axis}")
+        out = torch.index_select(x, d, index)
+    elif fn == "gather":
+        d = _validate_dim(int(payload["dim"]), x.ndim)
+        index = make_tensor(payload["index"], require_i32=True)
+        if index.ndim != x.ndim or any(
+            k != d and index.shape[k] > x.shape[k] for k in range(x.ndim)
+        ):
+            raise ContractError("SHAPE_MISMATCH", "gather index shape incompatible")
+        axis = x.shape[d]
+        if index.numel() > 0 and ((index < 0).any().item() or (index >= axis).any().item()):
+            raise ContractError("OUT_OF_BOUNDS", f"gather index out of bounds for size {axis}")
+        out = torch.gather(x, d, index)
+    elif fn == "scatter_add":
+        d = _validate_dim(int(payload["dim"]), x.ndim)
+        index = make_tensor(payload["index"], require_i32=True)
+        src = make_tensor(payload["src"]).requires_grad_(do_backward)
+        if index.ndim != x.ndim or src.ndim != x.ndim or any(
+            index.shape[k] > src.shape[k] or (k != d and index.shape[k] > x.shape[k])
+            for k in range(x.ndim)
+        ):
+            raise ContractError("SHAPE_MISMATCH", "scatter_add shape incompatible")
+        axis = x.shape[d]
+        if index.numel() > 0 and ((index < 0).any().item() or (index >= axis).any().item()):
+            raise ContractError("OUT_OF_BOUNDS", f"scatter_add index out of bounds for size {axis}")
+        out = x.scatter_add(d, index, src)
+        src_tensor = src
+    elif fn == "topk":
+        d = _validate_dim(int(payload.get("dim", -1)), x.ndim)
+        k = int(payload["k"])
+        if k < 0 or k > x.shape[d]:
+            raise ContractError("OUT_OF_BOUNDS", f"topk k={k} out of range for size {x.shape[d]}")
+        largest = bool(payload.get("largest", True))
+        sorted_flag = bool(payload.get("sorted", True))
+        vals, idxs = torch.topk(x, k, dim=d, largest=largest, sorted=sorted_flag)
+        out = vals
+        indices_list = [int(v) for v in idxs.reshape(-1).tolist()]
+    elif fn == "sort":
+        d = _validate_dim(int(payload.get("dim", -1)), x.ndim)
+        descending = bool(payload.get("descending", False))
+        vals, idxs = torch.sort(x, dim=d, descending=descending, stable=True)
+        out = vals
+        indices_list = [int(v) for v in idxs.reshape(-1).tolist()]
+    else:
+        raise ContractError("INVALID_ARGUMENT", f"Unknown indexing_ops fn '{fn}'")
+
+    result: dict[str, Any] = {"shape": list(out.shape), "values": canon_tensor(out)}
+    if indices_list is not None:
+        result["indices"] = indices_list
+    if do_backward:
+        grad_x, grad_src = _run_weighted_backward(out, x, src_tensor)
+        result["grad_x"] = grad_x
+        if grad_src is not None:
+            result["grad_src"] = grad_src
+    return result
+
+
+def _eval_compare_ops(payload: dict[str, Any]) -> dict[str, Any]:
+    fn = str(payload.get("fn", ""))
+    if fn in ("any_dim", "all_dim"):
+        x = make_tensor(payload["x"])
+        d = _validate_dim(int(payload["dim"]), x.ndim)
+        keepdim = bool(payload.get("keepdim", False))
+        xb = x.bool()
+        out = xb.any(dim=d, keepdim=keepdim) if fn == "any_dim" else xb.all(dim=d, keepdim=keepdim)
+        return {
+            "shape": list(out.shape),
+            "bool_values": [bool(v) for v in out.reshape(-1).tolist()],
+        }
+
+    cmp_map = {
+        "eq": torch.eq,
+        "ne": torch.ne,
+        "lt": torch.lt,
+        "le": torch.le,
+        "gt": torch.gt,
+        "ge": torch.ge,
+    }
+    if fn not in cmp_map:
+        raise ContractError("INVALID_ARGUMENT", f"Unknown compare_ops fn '{fn}'")
+    a = make_tensor(payload["a"])
+    if "b" in payload:
+        b = make_tensor(payload["b"])
+        try:
+            out = cmp_map[fn](a, b)
+        except RuntimeError as exc:
+            raise ContractError("SHAPE_MISMATCH", str(exc)) from exc
+    elif "scalar" in payload:
+        out = cmp_map[fn](a, float(payload["scalar"]))
+    else:
+        raise ContractError("INVALID_ARGUMENT", "compare_ops requires either 'b' or 'scalar'")
+    return {
+        "shape": list(out.shape),
+        "bool_values": [bool(v) for v in out.reshape(-1).tolist()],
+    }
+
+
 HANDLERS = {
     "view_meta": _eval_view_meta,
     "elementwise": _eval_elementwise,
@@ -340,6 +629,9 @@ HANDLERS = {
     "autograd_mlp": _eval_autograd_mlp,
     "adamw_step": _eval_adamw_step,
     "compiled_fused_chain": _eval_compiled_fused_chain,
+    "shape_ops": _eval_shape_ops,
+    "indexing_ops": _eval_indexing_ops,
+    "compare_ops": _eval_compare_ops,
 }
 
 

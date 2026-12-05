@@ -5,7 +5,7 @@ use std::sync::Arc;
 use fire_alloc::{CpuSlabPool, PooledCpuBuffer};
 use fire_types::{DType, FireError, FireResult, Shape, Strides};
 
-use crate::cpu::{ensure_float_dtype, read_float_at, require_cpu_buf, write_float_at};
+use crate::cpu::{ensure_float_dtype, read_f64_at, require_cpu_buf, write_f64_at};
 use crate::{ReduceOp, TensorView};
 
 /// Validates `dim` and computes the output shape for a reduction along `dim`.
@@ -107,9 +107,9 @@ pub(crate) fn run_reduce(
             )?;
             let out_idx = o * inner + i;
             if x.dtype == DType::F32 {
-                out.as_f32_mut_slice()[out_idx] = val;
+                out.as_f32_mut_slice()[out_idx] = val as f32;
             } else {
-                write_float_at(out.as_mut_slice(), x.dtype, out_idx, val)?;
+                write_f64_at(out.as_mut_slice(), x.dtype, out_idx, val)?;
             }
         }
     }
@@ -118,21 +118,21 @@ pub(crate) fn run_reduce(
 }
 
 #[inline]
-fn read_elem_fast(
+fn read_elem_f64(
     src_f32: Option<&[f32]>,
     src_bytes: &[u8],
     dtype: DType,
     pos: usize,
-) -> FireResult<f32> {
+) -> FireResult<f64> {
     if let Some(s) = src_f32 {
-        s.get(pos).copied().ok_or_else(|| {
+        s.get(pos).copied().map(f64::from).ok_or_else(|| {
             FireError::OutOfBounds(format!(
                 "Reduction index {pos} out of bounds for length {}",
                 s.len()
             ))
         })
     } else {
-        read_float_at(src_bytes, dtype, pos)
+        read_f64_at(src_bytes, dtype, pos)
     }
 }
 
@@ -144,47 +144,47 @@ fn reduce_slice(
     base: usize,
     dim_stride: usize,
     reduce_len: usize,
-) -> FireResult<f32> {
+) -> FireResult<f64> {
     match op {
         ReduceOp::Sum => {
             let mut sum = 0.0f64;
             for k in 0..reduce_len {
-                sum += read_elem_fast(src_f32, src_bytes, dtype, base + k * dim_stride)? as f64;
+                sum += read_elem_f64(src_f32, src_bytes, dtype, base + k * dim_stride)?;
             }
-            Ok(sum as f32)
+            Ok(sum)
         }
         ReduceOp::Mean => {
             if reduce_len == 0 {
-                return Ok(f32::NAN);
+                return Ok(f64::NAN);
             }
             let mut sum = 0.0f64;
             for k in 0..reduce_len {
-                sum += read_elem_fast(src_f32, src_bytes, dtype, base + k * dim_stride)? as f64;
+                sum += read_elem_f64(src_f32, src_bytes, dtype, base + k * dim_stride)?;
             }
-            Ok((sum / reduce_len as f64) as f32)
+            Ok(sum / reduce_len as f64)
         }
         ReduceOp::Var => {
             if reduce_len == 0 {
-                return Ok(f32::NAN);
+                return Ok(f64::NAN);
             }
             // Welford online population variance (unbiased = false, matching PyTorch var(unbiased=False)).
             let mut count = 0.0f64;
             let mut mean = 0.0f64;
             let mut m2 = 0.0f64;
             for k in 0..reduce_len {
-                let v = read_elem_fast(src_f32, src_bytes, dtype, base + k * dim_stride)? as f64;
+                let v = read_elem_f64(src_f32, src_bytes, dtype, base + k * dim_stride)?;
                 count += 1.0;
                 let delta = v - mean;
                 mean += delta / count;
                 let delta2 = v - mean;
                 m2 += delta * delta2;
             }
-            Ok((m2 / count) as f32)
+            Ok(m2 / count)
         }
         ReduceOp::Max => {
-            let mut best = read_elem_fast(src_f32, src_bytes, dtype, base)?;
+            let mut best = read_elem_f64(src_f32, src_bytes, dtype, base)?;
             for k in 1..reduce_len {
-                let v = read_elem_fast(src_f32, src_bytes, dtype, base + k * dim_stride)?;
+                let v = read_elem_f64(src_f32, src_bytes, dtype, base + k * dim_stride)?;
                 if v.is_nan() || (!best.is_nan() && v > best) {
                     best = v;
                 }
@@ -235,9 +235,9 @@ pub(crate) fn run_argmax(
         for i in 0..inner {
             let base = slice_base_offset(x.shape, x.strides, x.offset, dim, o, i);
             let mut best_idx = 0usize;
-            let mut best_val = read_elem_fast(src_f32, src_bytes, x.dtype, base)?;
+            let mut best_val = read_elem_f64(src_f32, src_bytes, x.dtype, base)?;
             for k in 1..reduce_len {
-                let v = read_elem_fast(src_f32, src_bytes, x.dtype, base + k * dim_stride)?;
+                let v = read_elem_f64(src_f32, src_bytes, x.dtype, base + k * dim_stride)?;
                 if v > best_val {
                     best_val = v;
                     best_idx = k;
@@ -289,30 +289,30 @@ pub(crate) fn run_softmax(
             let base = slice_base_offset(x.shape, x.strides, x.offset, dim, o, i);
             let mut max_val = f64::NEG_INFINITY;
             for k in 0..reduce_len {
-                let v = read_elem_fast(src_f32, src_bytes, x.dtype, base + k * dim_stride)? as f64;
+                let v = read_elem_f64(src_f32, src_bytes, x.dtype, base + k * dim_stride)?;
                 if v > max_val {
                     max_val = v;
                 }
             }
             let mut sum_exp = 0.0f64;
             for k in 0..reduce_len {
-                let v = read_elem_fast(src_f32, src_bytes, x.dtype, base + k * dim_stride)? as f64;
+                let v = read_elem_f64(src_f32, src_bytes, x.dtype, base + k * dim_stride)?;
                 sum_exp += (v - max_val).exp();
             }
             let log_sum_exp = sum_exp.ln();
             let out_base = o * reduce_len * inner + i;
             for k in 0..reduce_len {
-                let v = read_elem_fast(src_f32, src_bytes, x.dtype, base + k * dim_stride)? as f64;
+                let v = read_elem_f64(src_f32, src_bytes, x.dtype, base + k * dim_stride)?;
                 let res = if log {
-                    ((v - max_val) - log_sum_exp) as f32
+                    (v - max_val) - log_sum_exp
                 } else {
-                    ((v - max_val).exp() / sum_exp) as f32
+                    (v - max_val).exp() / sum_exp
                 };
                 let out_pos = out_base + k * inner;
                 if x.dtype == DType::F32 {
-                    out.as_f32_mut_slice()[out_pos] = res;
+                    out.as_f32_mut_slice()[out_pos] = res as f32;
                 } else {
-                    write_float_at(out.as_mut_slice(), x.dtype, out_pos, res)?;
+                    write_f64_at(out.as_mut_slice(), x.dtype, out_pos, res)?;
                 }
             }
         }

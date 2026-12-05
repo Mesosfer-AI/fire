@@ -5,31 +5,31 @@ use std::sync::Arc;
 use fire_alloc::{CpuSlabPool, PooledCpuBuffer};
 use fire_types::{DType, FireError, FireResult, Shape};
 
-use crate::cpu::{ensure_float_dtype, read_float_at, read_i32_at, require_cpu_buf, write_float_at};
+use crate::cpu::{ensure_float_dtype, read_f64_at, read_i32_at, require_cpu_buf, write_f64_at};
 use crate::TensorView;
 
 const CE_CHUNK_SIZE: usize = 256;
 const SDPA_BLOCK_KV: usize = 16;
 
-/// Helper to read a floating-point element at logical flat index from any strided CPU view.
+/// Helper to read a floating-point element at logical flat index from any strided CPU view as `f64`.
 #[inline]
-fn read_view_float(
+fn read_view_f64(
     view: &TensorView<'_>,
     bytes: &[u8],
     f32_slice: Option<&[f32]>,
     flat: usize,
-) -> FireResult<f32> {
+) -> FireResult<f64> {
     let idx = if view.is_contiguous() {
         view.offset + flat
     } else {
         view.strides.offset_for_flat(view.shape, view.offset, flat)
     };
     if let Some(s) = f32_slice {
-        s.get(idx).copied().ok_or_else(|| {
+        s.get(idx).copied().map(f64::from).ok_or_else(|| {
             FireError::OutOfBounds(format!("Index {idx} out of bounds for length {}", s.len()))
         })
     } else {
-        read_float_at(bytes, view.dtype, idx)
+        read_f64_at(bytes, view.dtype, idx)
     }
 }
 
@@ -73,7 +73,7 @@ pub(crate) fn run_rms_norm(
 
     let mut weights = Vec::with_capacity(d);
     for j in 0..d {
-        weights.push(read_view_float(&weight, w_buf.as_slice(), w_f32, j)? as f64);
+        weights.push(read_view_f64(&weight, w_buf.as_slice(), w_f32, j)?);
     }
 
     let mut row_vals = vec![0.0f64; d];
@@ -81,17 +81,17 @@ pub(crate) fn run_rms_norm(
         let base = r * d;
         let mut sum_sq = 0.0f64;
         for (j, rv) in row_vals.iter_mut().enumerate() {
-            let v = read_view_float(&x, x_buf.as_slice(), x_f32, base + j)? as f64;
+            let v = read_view_f64(&x, x_buf.as_slice(), x_f32, base + j)?;
             *rv = v;
             sum_sq += v * v;
         }
-        let inv_rms = 1.0 / (sum_sq / d as f64 + eps as f64).sqrt();
+        let inv_rms = 1.0 / (sum_sq / d as f64 + f64::from(eps)).sqrt();
         for (j, (&rv, &wv)) in row_vals.iter().zip(&weights).enumerate() {
-            let val = (rv * inv_rms * wv) as f32;
+            let val = rv * inv_rms * wv;
             if x.dtype == DType::F32 {
-                out.as_f32_mut_slice()[base + j] = val;
+                out.as_f32_mut_slice()[base + j] = val as f32;
             } else {
-                write_float_at(out.as_mut_slice(), x.dtype, base + j, val)?;
+                write_f64_at(out.as_mut_slice(), x.dtype, base + j, val)?;
             }
         }
     }
@@ -142,8 +142,8 @@ pub(crate) fn run_layer_norm(
     let mut weights = Vec::with_capacity(d);
     let mut biases = Vec::with_capacity(d);
     for j in 0..d {
-        weights.push(read_view_float(&weight, w_buf.as_slice(), w_f32, j)? as f64);
-        biases.push(read_view_float(&bias, b_buf.as_slice(), b_f32, j)? as f64);
+        weights.push(read_view_f64(&weight, w_buf.as_slice(), w_f32, j)?);
+        biases.push(read_view_f64(&bias, b_buf.as_slice(), b_f32, j)?);
     }
 
     let mut row_vals = vec![0.0f64; d];
@@ -151,7 +151,7 @@ pub(crate) fn run_layer_norm(
         let base = r * d;
         let mut sum = 0.0f64;
         for (j, rv) in row_vals.iter_mut().enumerate() {
-            let v = read_view_float(&x, x_buf.as_slice(), x_f32, base + j)? as f64;
+            let v = read_view_f64(&x, x_buf.as_slice(), x_f32, base + j)?;
             *rv = v;
             sum += v;
         }
@@ -161,14 +161,14 @@ pub(crate) fn run_layer_norm(
             let diff = rv - mean;
             var_sum += diff * diff;
         }
-        let inv_std = 1.0 / (var_sum / d as f64 + eps as f64).sqrt();
+        let inv_std = 1.0 / (var_sum / d as f64 + f64::from(eps)).sqrt();
         for (j, ((&rv, &wv), &bv)) in row_vals.iter().zip(&weights).zip(&biases).enumerate() {
             let norm = (rv - mean) * inv_std;
-            let val = (norm * wv + bv) as f32;
+            let val = norm * wv + bv;
             if x.dtype == DType::F32 {
-                out.as_f32_mut_slice()[base + j] = val;
+                out.as_f32_mut_slice()[base + j] = val as f32;
             } else {
-                write_float_at(out.as_mut_slice(), x.dtype, base + j, val)?;
+                write_f64_at(out.as_mut_slice(), x.dtype, base + j, val)?;
             }
         }
     }
@@ -225,7 +225,7 @@ fn row_online_lse(
         let end = (start + CE_CHUNK_SIZE).min(v);
         let mut chunk_max = f64::NEG_INFINITY;
         for c in start..end {
-            let val = read_view_float(logits, bytes, f32_slice, row_base + c)? as f64;
+            let val = read_view_f64(logits, bytes, f32_slice, row_base + c)?;
             if val > chunk_max {
                 chunk_max = val;
             }
@@ -235,7 +235,7 @@ fn row_online_lse(
             running_sum *= (running_max - new_max).exp();
         }
         for c in start..end {
-            let val = read_view_float(logits, bytes, f32_slice, row_base + c)? as f64;
+            let val = read_view_f64(logits, bytes, f32_slice, row_base + c)?;
             running_sum += (val - new_max).exp();
         }
         running_max = new_max;
@@ -266,7 +266,7 @@ pub(crate) fn run_cross_entropy(
         }
         let (max_v, sum_exp) = row_online_lse(&logits, l_buf.as_slice(), l_f32, r, v)?;
         let target_logit =
-            read_view_float(&logits, l_buf.as_slice(), l_f32, r * v + target as usize)? as f64;
+            read_view_f64(&logits, l_buf.as_slice(), l_f32, r * v + target as usize)?;
         total_loss += (max_v + sum_exp.ln()) - target_logit;
     }
     Ok((total_loss / n as f64) as f32)
@@ -301,17 +301,17 @@ pub(crate) fn run_cross_entropy_backward(
         let (max_v, sum_exp) = row_online_lse(&logits, l_buf.as_slice(), l_f32, r, v)?;
         let row_base = r * v;
         for c in 0..v {
-            let z = read_view_float(&logits, l_buf.as_slice(), l_f32, row_base + c)? as f64;
+            let z = read_view_f64(&logits, l_buf.as_slice(), l_f32, row_base + c)?;
             let p = (z - max_v).exp() / sum_exp;
             let g = if c == target_u {
                 (p - 1.0) * scale
             } else {
                 p * scale
-            } as f32;
+            };
             if logits.dtype == DType::F32 {
-                out.as_f32_mut_slice()[row_base + c] = g;
+                out.as_f32_mut_slice()[row_base + c] = g as f32;
             } else {
-                write_float_at(out.as_mut_slice(), logits.dtype, row_base + c, g)?;
+                write_f64_at(out.as_mut_slice(), logits.dtype, row_base + c, g)?;
             }
         }
     }
@@ -400,7 +400,7 @@ pub(crate) fn run_sdpa(
                 let q_base = q_bh + qi * qs[2];
                 for (dim_idx, qv) in q_row.iter_mut().enumerate() {
                     let pos = q_base + dim_idx * qs[3];
-                    *qv = read_indexed_float(q_f32, q_buf.as_slice(), q.dtype, pos)? as f64;
+                    *qv = read_indexed_f64(q_f32, q_buf.as_slice(), q.dtype, pos)?;
                 }
 
                 let mut m_i = f64::NEG_INFINITY;
@@ -424,12 +424,12 @@ pub(crate) fn run_sdpa(
                         let k_base = k_bh + kj * ks[2];
                         let mut dot = 0.0f64;
                         for (dim_idx, &qv) in q_row.iter().enumerate() {
-                            let kv = read_indexed_float(
+                            let kv = read_indexed_f64(
                                 k_f32,
                                 k_buf.as_slice(),
                                 k.dtype,
                                 k_base + dim_idx * ks[3],
-                            )? as f64;
+                            )?;
                             dot += qv * kv;
                         }
                         let s = dot * scale;
@@ -462,12 +462,12 @@ pub(crate) fn run_sdpa(
                         l_i += weight;
                         let v_base = v_bh + (k_start + local_k) * vs[2];
                         for (dv, acc_slot) in acc.iter_mut().enumerate() {
-                            let vv = read_indexed_float(
+                            let vv = read_indexed_f64(
                                 v_f32,
                                 v_buf.as_slice(),
                                 v.dtype,
                                 v_base + dv * vs[3],
-                            )? as f64;
+                            )?;
                             *acc_slot += weight * vv;
                         }
                     }
@@ -476,11 +476,11 @@ pub(crate) fn run_sdpa(
 
                 let out_base = out_bh + qi * d_v;
                 for (dv, &a_val) in acc.iter().enumerate() {
-                    let val = if l_i > 0.0 { (a_val / l_i) as f32 } else { 0.0 };
+                    let val = if l_i > 0.0 { a_val / l_i } else { 0.0 };
                     if q.dtype == DType::F32 {
-                        out.as_f32_mut_slice()[out_base + dv] = val;
+                        out.as_f32_mut_slice()[out_base + dv] = val as f32;
                     } else {
-                        write_float_at(out.as_mut_slice(), q.dtype, out_base + dv, val)?;
+                        write_f64_at(out.as_mut_slice(), q.dtype, out_base + dv, val)?;
                     }
                 }
             }
@@ -491,21 +491,21 @@ pub(crate) fn run_sdpa(
 }
 
 #[inline]
-fn read_indexed_float(
+fn read_indexed_f64(
     f32_slice: Option<&[f32]>,
     bytes: &[u8],
     dtype: DType,
     idx: usize,
-) -> FireResult<f32> {
+) -> FireResult<f64> {
     if let Some(s) = f32_slice {
-        s.get(idx).copied().ok_or_else(|| {
+        s.get(idx).copied().map(f64::from).ok_or_else(|| {
             FireError::OutOfBounds(format!(
                 "SDPA index {idx} out of bounds for length {}",
                 s.len()
             ))
         })
     } else {
-        read_float_at(bytes, dtype, idx)
+        read_f64_at(bytes, dtype, idx)
     }
 }
 
@@ -568,11 +568,11 @@ pub(crate) fn run_embedding(
         let out_base = flat * dim;
         for j in 0..dim {
             let w_pos = weight.offset + row * ws[0] + j * ws[1];
-            let val = read_indexed_float(w_f32, w_buf.as_slice(), weight.dtype, w_pos)?;
+            let val = read_indexed_f64(w_f32, w_buf.as_slice(), weight.dtype, w_pos)?;
             if weight.dtype == DType::F32 {
-                out.as_f32_mut_slice()[out_base + j] = val;
+                out.as_f32_mut_slice()[out_base + j] = val as f32;
             } else {
-                write_float_at(out.as_mut_slice(), weight.dtype, out_base + j, val)?;
+                write_f64_at(out.as_mut_slice(), weight.dtype, out_base + j, val)?;
             }
         }
     }
@@ -667,7 +667,7 @@ pub(crate) fn run_int8_linear(
         for col in 0..n {
             let mut acc = 0.0f32;
             for p in 0..k {
-                let xv = read_view_float(&x, x_buf.as_slice(), x_f32, x_row_base + p)?;
+                let xv = read_view_f64(&x, x_buf.as_slice(), x_f32, x_row_base + p)? as f32;
                 let w_pos = w_q.offset + col * ws[0] + p * ws[1];
                 let wv = *w_i8.get(w_pos).ok_or_else(|| {
                     FireError::OutOfBounds(format!(
@@ -693,7 +693,7 @@ pub(crate) fn run_int8_linear(
             if x.dtype == DType::F32 {
                 out.as_f32_mut_slice()[out_idx] = val;
             } else {
-                write_float_at(out.as_mut_slice(), x.dtype, out_idx, val)?;
+                write_f64_at(out.as_mut_slice(), x.dtype, out_idx, f64::from(val))?;
             }
         }
     }

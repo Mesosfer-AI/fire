@@ -390,6 +390,43 @@ impl StorageBuffer {
         }
     }
 
+    /// Copies buffer contents to host RAM as `Vec<i64>`.
+    pub fn copy_to_host_i64(&self) -> FireResult<Vec<i64>> {
+        match self {
+            Self::Cpu(b) => cpu::bytes_to_i64_vec(b.as_slice()),
+            Self::Igpu(b) => cpu::bytes_to_i64_vec(&b.read_to_host_bytes()?),
+            Self::Meta { .. } => Err(FireError::InvalidArgument(
+                "Cannot read i64 values from a zero-byte Meta tensor".into(),
+            )),
+        }
+    }
+
+    /// Copies buffer contents to host RAM as `Vec<f64>`.
+    pub fn copy_to_host_f64(&self) -> FireResult<Vec<f64>> {
+        match self {
+            Self::Cpu(b) => cpu::bytes_to_f64_vec(b.as_slice()),
+            Self::Igpu(b) => cpu::bytes_to_f64_vec(&b.read_to_host_bytes()?),
+            Self::Meta { .. } => Err(FireError::InvalidArgument(
+                "Cannot read f64 values from a zero-byte Meta tensor".into(),
+            )),
+        }
+    }
+
+    /// Copies buffer contents to host RAM as `Vec<bool>`.
+    pub fn copy_to_host_bool(&self) -> FireResult<Vec<bool>> {
+        match self {
+            Self::Cpu(b) => Ok(b.as_slice().iter().map(|&byte| byte != 0).collect()),
+            Self::Igpu(b) => Ok(b
+                .read_to_host_bytes()?
+                .into_iter()
+                .map(|byte| byte != 0)
+                .collect()),
+            Self::Meta { .. } => Err(FireError::InvalidArgument(
+                "Cannot read bool values from a zero-byte Meta tensor".into(),
+            )),
+        }
+    }
+
     /// Borrows raw CPU bytes directly without copying (returns `DeviceMismatch` if non-CPU).
     pub fn cpu_bytes(&self) -> FireResult<&[u8]> {
         match self {

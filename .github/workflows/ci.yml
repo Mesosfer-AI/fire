@@ -74,7 +74,7 @@ jobs:
           PYTHONPATH: python
         run: python -m unittest discover -s python/tests -v
 
-      - name: Phase 8 frozen SHA-256 verify & Phase 10 live-compare (38 cases, concurrency=4)
+      - name: Phase 8 frozen SHA-256 verify & live-compare (38 foundation + 34 Wave 1 cases)
         run: |
           python scripts/traffic_diff.py self-test
           python scripts/pytorch_oracle_driver.py serve --port 18000 &
@@ -107,6 +107,14 @@ jobs:
             --ignore-fields timestamp,request_id,backend_meta \
             --concurrency 4 \
             --report .migration/foundation/live-compare-report.json
+
+          python scripts/traffic_diff.py live-compare \
+            --cases .migration/wave1/wave1-cases.jsonl \
+            --original-url http://127.0.0.1:18000 \
+            --rust-url http://127.0.0.1:18080 \
+            --ignore-fields timestamp,request_id,backend_meta \
+            --concurrency 4 \
+            --report .migration/wave1/live-compare-report.json
 
   windows-parity:
     name: Windows MSVC Rust + Python Parity

@@ -90,11 +90,11 @@ impl Embedding {
         })
     }
 
-    /// Gathers embeddings for `indices` (`DType::I32`), returning shape `[...indices.shape, dim]`.
+    /// Gathers embeddings for `indices` (`DType::I32` or `DType::I64`), returning `[...indices.shape, dim]`.
     pub fn forward_indices(&self, indices: &Tensor) -> FireResult<Tensor> {
-        if indices.dtype() != DType::I32 {
+        if !matches!(indices.dtype(), DType::I32 | DType::I64) {
             return Err(FireError::DTypeMismatch(format!(
-                "Embedding expects I32 indices, got {}",
+                "Embedding expects I32 or I64 indices, got {}",
                 indices.dtype()
             )));
         }

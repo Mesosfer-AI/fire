@@ -17,6 +17,8 @@ pub enum DType {
     I8 = 4,
     U8 = 5,
     Bool = 6,
+    I64 = 7,
+    F64 = 8,
 }
 
 impl DType {
@@ -24,6 +26,7 @@ impl DType {
     #[inline]
     pub const fn byte_size(self) -> usize {
         match self {
+            Self::F64 | Self::I64 => 8,
             Self::F32 | Self::I32 => 4,
             Self::F16 | Self::BF16 => 2,
             Self::I8 | Self::U8 | Self::Bool => 1,
@@ -33,16 +36,24 @@ impl DType {
     /// Returns true if this dtype is a floating-point representation.
     #[inline]
     pub const fn is_floating_point(self) -> bool {
-        matches!(self, Self::F32 | Self::F16 | Self::BF16)
+        matches!(self, Self::F64 | Self::F32 | Self::F16 | Self::BF16)
+    }
+
+    /// Returns true if this dtype is a signed or unsigned integer representation.
+    #[inline]
+    pub const fn is_integer(self) -> bool {
+        matches!(self, Self::I64 | Self::I32 | Self::I8 | Self::U8)
     }
 
     /// Canonical Safetensors dtype identifier string.
     #[inline]
     pub const fn safetensors_name(self) -> &'static str {
         match self {
+            Self::F64 => "F64",
             Self::F32 => "F32",
             Self::F16 => "F16",
             Self::BF16 => "BF16",
+            Self::I64 => "I64",
             Self::I32 => "I32",
             Self::I8 => "I8",
             Self::U8 => "U8",
@@ -50,12 +61,14 @@ impl DType {
         }
     }
 
-    /// Parses a dtype string (`"f32"`, `"float32"`, `"bf16"`, `"i32"`, `"int32"`, etc.).
+    /// Parses a dtype string (`"f64"`, `"f32"`, `"bf16"`, `"i64"`, `"i32"`, `"bool"`, etc.).
     pub fn parse(name: &str) -> FireResult<Self> {
         match name.to_ascii_lowercase().as_str() {
+            "f64" | "float64" | "double" => Ok(Self::F64),
             "f32" | "float32" | "float" => Ok(Self::F32),
             "f16" | "float16" | "half" => Ok(Self::F16),
             "bf16" | "bfloat16" => Ok(Self::BF16),
+            "i64" | "int64" | "long" => Ok(Self::I64),
             "i32" | "int32" | "int" => Ok(Self::I32),
             "i8" | "int8" => Ok(Self::I8),
             "u8" | "uint8" => Ok(Self::U8),
@@ -70,11 +83,14 @@ impl DType {
             return a;
         }
         match (a, b) {
+            (Self::F64, _) | (_, Self::F64) => Self::F64,
             (Self::F32, _) | (_, Self::F32) => Self::F32,
             (Self::BF16, Self::F16) | (Self::F16, Self::BF16) => Self::F32,
             (Self::BF16, _) | (_, Self::BF16) => Self::BF16,
             (Self::F16, _) | (_, Self::F16) => Self::F16,
+            (Self::I64, _) | (_, Self::I64) => Self::I64,
             (Self::I32, _) | (_, Self::I32) => Self::I32,
+            (Self::I8, Self::U8) | (Self::U8, Self::I8) => Self::I32,
             (Self::I8, _) | (_, Self::I8) => Self::I8,
             (Self::U8, _) | (_, Self::U8) => Self::U8,
             (Self::Bool, Self::Bool) => Self::Bool,
@@ -193,5 +209,21 @@ mod tests {
         }
         assert!(DType::bf16_bits_to_f32(DType::f32_to_bf16_bits(f32::NAN)).is_nan());
         assert!(DType::f16_bits_to_f32(DType::f32_to_f16_bits(f32::INFINITY)).is_infinite());
+    }
+
+    #[test]
+    fn i64_and_f64_metadata_and_promotion() {
+        assert_eq!(DType::I64.byte_size(), 8);
+        assert_eq!(DType::F64.byte_size(), 8);
+        assert!(DType::F64.is_floating_point());
+        assert!(DType::I64.is_integer());
+        assert!(!DType::Bool.is_integer());
+        assert_eq!(DType::parse("long").unwrap(), DType::I64);
+        assert_eq!(DType::parse("double").unwrap(), DType::F64);
+        assert_eq!(DType::promote(DType::F32, DType::F64), DType::F64);
+        assert_eq!(DType::promote(DType::I32, DType::I64), DType::I64);
+        assert_eq!(DType::promote(DType::I64, DType::F32), DType::F32);
+        assert_eq!(DType::promote(DType::I8, DType::U8), DType::I32);
+        assert_eq!(DType::promote(DType::U8, DType::I8), DType::I32);
     }
 }

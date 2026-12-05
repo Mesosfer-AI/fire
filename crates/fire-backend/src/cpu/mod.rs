@@ -68,6 +68,38 @@ pub(crate) fn bytes_to_i32_vec(bytes: &[u8]) -> FireResult<Vec<i32>> {
     Ok(out)
 }
 
+/// Converts little-endian bytes into `Vec<i64>`, checking length is a multiple of 8.
+pub(crate) fn bytes_to_i64_vec(bytes: &[u8]) -> FireResult<Vec<i64>> {
+    if !bytes.len().is_multiple_of(8) {
+        return Err(FireError::DTypeMismatch(format!(
+            "Cannot reinterpret {} bytes as i64 (not a multiple of 8)",
+            bytes.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 8);
+    let (chunks, _) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        out.push(i64::from_le_bytes(chunk));
+    }
+    Ok(out)
+}
+
+/// Converts little-endian bytes into `Vec<f64>`, checking length is a multiple of 8.
+pub(crate) fn bytes_to_f64_vec(bytes: &[u8]) -> FireResult<Vec<f64>> {
+    if !bytes.len().is_multiple_of(8) {
+        return Err(FireError::DTypeMismatch(format!(
+            "Cannot reinterpret {} bytes as f64 (not a multiple of 8)",
+            bytes.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 8);
+    let (chunks, _) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        out.push(f64::from_le_bytes(chunk));
+    }
+    Ok(out)
+}
+
 /// Reads a single floating-point scalar at element index `elem_idx` as `f32`.
 #[inline]
 pub(crate) fn read_float_at(bytes: &[u8], dtype: DType, elem_idx: usize) -> FireResult<f32> {
@@ -85,6 +117,16 @@ pub(crate) fn read_float_at(bytes: &[u8], dtype: DType, elem_idx: usize) -> Fire
         )));
     }
     match dtype {
+        DType::F64 => Ok(f64::from_le_bytes([
+            bytes[start],
+            bytes[start + 1],
+            bytes[start + 2],
+            bytes[start + 3],
+            bytes[start + 4],
+            bytes[start + 5],
+            bytes[start + 6],
+            bytes[start + 7],
+        ]) as f32),
         DType::F32 => Ok(f32::from_le_bytes([
             bytes[start],
             bytes[start + 1],
@@ -123,6 +165,10 @@ pub(crate) fn write_float_at(
         )));
     }
     match dtype {
+        DType::F64 => {
+            bytes[start..end].copy_from_slice(&f64::from(val).to_le_bytes());
+            Ok(())
+        }
         DType::F32 => {
             bytes[start..end].copy_from_slice(&val.to_le_bytes());
             Ok(())
@@ -133,6 +179,99 @@ pub(crate) fn write_float_at(
         }
         DType::BF16 => {
             bytes[start..end].copy_from_slice(&DType::f32_to_bf16_bits(val).to_le_bytes());
+            Ok(())
+        }
+        _ => Err(FireError::DTypeMismatch(format!(
+            "Expected floating-point dtype, got {dtype}"
+        ))),
+    }
+}
+
+/// Reads a single floating-point scalar at element index `elem_idx` as `f64`,
+/// preserving full 53-bit precision for `DType::F64`.
+#[inline]
+pub(crate) fn read_f64_at(bytes: &[u8], dtype: DType, elem_idx: usize) -> FireResult<f64> {
+    let stride = dtype.byte_size();
+    let start = elem_idx.checked_mul(stride).ok_or_else(|| {
+        FireError::OutOfBounds(format!("Element index {elem_idx} overflows byte offset"))
+    })?;
+    let end = start.checked_add(stride).ok_or_else(|| {
+        FireError::OutOfBounds(format!("Element index {elem_idx} overflows byte end"))
+    })?;
+    if end > bytes.len() {
+        return Err(FireError::OutOfBounds(format!(
+            "Element index {elem_idx} (bytes {start}..{end}) out of bounds for buffer of {} bytes",
+            bytes.len()
+        )));
+    }
+    match dtype {
+        DType::F64 => Ok(f64::from_le_bytes([
+            bytes[start],
+            bytes[start + 1],
+            bytes[start + 2],
+            bytes[start + 3],
+            bytes[start + 4],
+            bytes[start + 5],
+            bytes[start + 6],
+            bytes[start + 7],
+        ])),
+        DType::F32 => Ok(f64::from(f32::from_le_bytes([
+            bytes[start],
+            bytes[start + 1],
+            bytes[start + 2],
+            bytes[start + 3],
+        ]))),
+        DType::F16 => Ok(f64::from(DType::f16_bits_to_f32(u16::from_le_bytes([
+            bytes[start],
+            bytes[start + 1],
+        ])))),
+        DType::BF16 => Ok(f64::from(DType::bf16_bits_to_f32(u16::from_le_bytes([
+            bytes[start],
+            bytes[start + 1],
+        ])))),
+        _ => Err(FireError::DTypeMismatch(format!(
+            "Expected floating-point dtype, got {dtype}"
+        ))),
+    }
+}
+
+/// Writes a single floating-point scalar `val` at element index `elem_idx` in target `dtype`,
+/// preserving exact 64-bit precision for `DType::F64`.
+#[inline]
+pub(crate) fn write_f64_at(
+    bytes: &mut [u8],
+    dtype: DType,
+    elem_idx: usize,
+    val: f64,
+) -> FireResult<()> {
+    let stride = dtype.byte_size();
+    let start = elem_idx.checked_mul(stride).ok_or_else(|| {
+        FireError::OutOfBounds(format!("Output index {elem_idx} overflows byte offset"))
+    })?;
+    let end = start.checked_add(stride).ok_or_else(|| {
+        FireError::OutOfBounds(format!("Output index {elem_idx} overflows byte end"))
+    })?;
+    if end > bytes.len() {
+        return Err(FireError::OutOfBounds(format!(
+            "Output index {elem_idx} out of bounds for buffer of {} bytes",
+            bytes.len()
+        )));
+    }
+    match dtype {
+        DType::F64 => {
+            bytes[start..end].copy_from_slice(&val.to_le_bytes());
+            Ok(())
+        }
+        DType::F32 => {
+            bytes[start..end].copy_from_slice(&(val as f32).to_le_bytes());
+            Ok(())
+        }
+        DType::F16 => {
+            bytes[start..end].copy_from_slice(&DType::f32_to_f16_bits(val as f32).to_le_bytes());
+            Ok(())
+        }
+        DType::BF16 => {
+            bytes[start..end].copy_from_slice(&DType::f32_to_bf16_bits(val as f32).to_le_bytes());
             Ok(())
         }
         _ => Err(FireError::DTypeMismatch(format!(

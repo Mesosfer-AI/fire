@@ -88,6 +88,42 @@ impl Strides {
         Ok(Self { strides: out })
     }
 
+    /// Computes zero-copy expanded shape and strides for signed target sizes (`-1` keeps input size).
+    pub fn expand_signed(
+        &self,
+        src_shape: &Shape,
+        target_spec: &[isize],
+    ) -> FireResult<(Shape, Self)> {
+        let src_dims = src_shape.dims();
+        if target_spec.len() < src_dims.len() {
+            return Err(FireError::ShapeMismatch(format!(
+                "Cannot expand {src_shape} to lower rank {target_spec:?}"
+            )));
+        }
+        let pad = target_spec.len() - src_dims.len();
+        let mut resolved_dims = Vec::with_capacity(target_spec.len());
+        for (i, &raw_d) in target_spec.iter().enumerate() {
+            if raw_d < -1 {
+                return Err(FireError::InvalidArgument(format!(
+                    "Invalid expanded size {raw_d} at dim {i} in {target_spec:?}"
+                )));
+            } else if raw_d == -1 {
+                if i < pad {
+                    return Err(FireError::InvalidArgument(
+                        "the expanded size of the tensor (-1) isn't allowed in a leading, non-existing dimension"
+                            .into(),
+                    ));
+                }
+                resolved_dims.push(src_dims[i - pad]);
+            } else {
+                resolved_dims.push(raw_d as usize);
+            }
+        }
+        let target = Shape::try_new(&resolved_dims)?;
+        let strides = self.expand(src_shape, &target)?;
+        Ok((target, strides))
+    }
+
     /// Maps a logical flat row-major index `flat` into a physical element offset inside storage.
     #[inline]
     pub fn offset_for_flat(&self, shape: &Shape, storage_offset: usize, mut flat: usize) -> usize {

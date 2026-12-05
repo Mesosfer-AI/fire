@@ -1,8 +1,9 @@
 //! Core strided `Tensor` handle with zero-copy storage sharing and dynamic autograd metadata.
 
 mod convert;
-mod factories;
+pub(crate) mod factories;
 mod inplace;
+mod shape_ops;
 mod views;
 
 use std::fmt;
@@ -149,6 +150,17 @@ impl Tensor {
                 grad_fn: None,
             }),
         }
+    }
+
+    /// Creates a new leaf tensor sharing the same `Storage` with `requires_grad` set to `req`,
+    /// rejecting `req == true` for non-floating-point tensors.
+    pub fn with_requires_grad_checked(&self, req: bool) -> FireResult<Self> {
+        if req && !self.dtype().is_floating_point() {
+            return Err(FireError::DTypeMismatch(
+                "Only floating-point tensors can require gradients".into(),
+            ));
+        }
+        Ok(self.with_requires_grad(req))
     }
 
     /// Returns a zero-copy tensor sharing the same `Storage` detached from the autograd graph.

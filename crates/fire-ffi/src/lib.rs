@@ -5,5 +5,6 @@
 
 pub mod compile_api;
 pub mod handles;
+pub mod indexing_api;
 pub mod ops_api;
 pub mod tensor_api;

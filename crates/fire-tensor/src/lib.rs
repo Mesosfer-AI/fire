@@ -13,6 +13,8 @@ mod tests;
 
 pub use autograd::{is_grad_enabled, no_grad, NoGradGuard};
 pub use checkpoint::checkpoint;
+pub use fire_types::Generator;
+pub use ops::CompareOp;
 pub use storage::Storage;
 pub use tensor::Tensor;
 
