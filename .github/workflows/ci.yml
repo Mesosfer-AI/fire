@@ -21,7 +21,18 @@ jobs:
     env:
       FIRE_OPENCL_ALLOW_CPU_ICD: "1"
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository (SHA-256 compatible)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FETCH_REF: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.sha }}
+        run: |
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w 0)
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" \
+              -c protocol.version=2 fetch --no-tags --depth=1 origin "$FETCH_REF"
+          git checkout --detach FETCH_HEAD
 
       - name: Install OpenCL ICD (pocl) for CI kernel verification
         run: |
@@ -104,7 +115,19 @@ jobs:
     env:
       FIRE_ALLOW_NO_IGPU: "1"
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository (SHA-256 compatible)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FETCH_REF: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.sha }}
+        run: |
+          Get-ChildItem -Force | Remove-Item -Recurse -Force
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/$env:GITHUB_REPOSITORY.git"
+          $auth = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("x-access-token:$env:GH_TOKEN"))
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" `
+              -c protocol.version=2 fetch --no-tags --depth=1 origin "$env:FETCH_REF"
+          git checkout --detach FETCH_HEAD
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
