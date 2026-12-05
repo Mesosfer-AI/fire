@@ -2,9 +2,11 @@
 
 pub mod conv_pool;
 pub mod elementwise;
+pub mod fp8_gemm;
 pub mod fused;
 pub mod matmul;
 pub mod reduce;
+pub mod scan_transform;
 
 use std::sync::Arc;
 
@@ -23,6 +25,21 @@ pub(crate) fn require_cpu_buf<'a>(view: &TensorView<'a>) -> FireResult<&'a Poole
             other.device()
         ))),
     }
+}
+
+/// Returns `true` iff `buf` has both a 4-byte-multiple byte length and a 4-byte-aligned base
+/// pointer, making `buf.as_f32_slice()` / `buf.as_i32_slice()` safe without panicking on
+/// externally owned unaligned buffers.
+#[inline]
+pub(crate) fn is_aligned_4(buf: &PooledCpuBuffer) -> bool {
+    buf.len().is_multiple_of(4) && (buf.as_ptr() as usize).is_multiple_of(4)
+}
+
+/// Returns `Some(&[f32])` when `dtype == DType::F32` and `buf` satisfies [`is_aligned_4`],
+/// otherwise `None` so callers fall back cleanly to byte-wise little-endian decoding.
+#[inline]
+pub(crate) fn try_as_f32_slice(buf: &PooledCpuBuffer, dtype: DType) -> Option<&[f32]> {
+    (dtype == DType::F32 && is_aligned_4(buf)).then(|| buf.as_f32_slice())
 }
 
 /// Validates that `dtype` is a floating-point representation supported by float compute kernels.
@@ -142,6 +159,8 @@ pub(crate) fn read_float_at(bytes: &[u8], dtype: DType, elem_idx: usize) -> Fire
             bytes[start],
             bytes[start + 1],
         ]))),
+        DType::F8E4M3Fn => Ok(DType::f8e4m3fn_bits_to_f32(bytes[start])),
+        DType::F8E5M2 => Ok(DType::f8e5m2_bits_to_f32(bytes[start])),
         _ => Err(FireError::DTypeMismatch(format!(
             "Expected floating-point dtype, got {dtype}"
         ))),
@@ -184,6 +203,14 @@ pub(crate) fn write_float_at(
         }
         DType::BF16 => {
             bytes[start..end].copy_from_slice(&DType::f32_to_bf16_bits(val).to_le_bytes());
+            Ok(())
+        }
+        DType::F8E4M3Fn => {
+            bytes[start] = DType::f32_to_f8e4m3fn_bits(val);
+            Ok(())
+        }
+        DType::F8E5M2 => {
+            bytes[start] = DType::f32_to_f8e5m2_bits(val);
             Ok(())
         }
         _ => Err(FireError::DTypeMismatch(format!(
@@ -234,6 +261,8 @@ pub(crate) fn read_f64_at(bytes: &[u8], dtype: DType, elem_idx: usize) -> FireRe
             bytes[start],
             bytes[start + 1],
         ])))),
+        DType::F8E4M3Fn => Ok(f64::from(DType::f8e4m3fn_bits_to_f32(bytes[start]))),
+        DType::F8E5M2 => Ok(f64::from(DType::f8e5m2_bits_to_f32(bytes[start]))),
         _ => Err(FireError::DTypeMismatch(format!(
             "Expected floating-point dtype, got {dtype}"
         ))),
@@ -277,6 +306,14 @@ pub(crate) fn write_f64_at(
         }
         DType::BF16 => {
             bytes[start..end].copy_from_slice(&DType::f32_to_bf16_bits(val as f32).to_le_bytes());
+            Ok(())
+        }
+        DType::F8E4M3Fn => {
+            bytes[start] = DType::f32_to_f8e4m3fn_bits(val as f32);
+            Ok(())
+        }
+        DType::F8E5M2 => {
+            bytes[start] = DType::f32_to_f8e5m2_bits(val as f32);
             Ok(())
         }
         _ => Err(FireError::DTypeMismatch(format!(

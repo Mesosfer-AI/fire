@@ -3,10 +3,13 @@
 pub mod cpu;
 pub mod cuda;
 mod dispatch_ext;
+mod dispatch_hp;
 pub mod igpu;
 pub mod meta;
+pub mod rocm;
 
 pub use dispatch_ext::*;
+pub use dispatch_hp::*;
 
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -37,6 +40,20 @@ pub enum UnaryOp {
     Cos,
     Square,
     Reciprocal,
+    Asin,
+    Acos,
+    Atan,
+    Sinh,
+    Cosh,
+    Erf,
+    Erfc,
+    Expm1,
+    Log1p,
+    Floor,
+    Ceil,
+    Round,
+    Trunc,
+    Sign,
 }
 
 /// Elementwise broadcast binary operation codes.
@@ -227,7 +244,7 @@ pub fn device_name(device: Device) -> String {
         },
         Device::Meta => String::from("Meta (0-byte dry-run)"),
         Device::Cuda(i) => cuda::cuda_device_name(i),
-        Device::Rocm(i) => format!("rocm:{i} (unavailable)"),
+        Device::Rocm(i) => rocm::rocm_device_name(i),
     }
 }
 
@@ -292,6 +309,7 @@ pub fn synchronize(device: Device) -> FireResult<()> {
 pub enum StorageBuffer {
     Cpu(PooledCpuBuffer),
     Igpu(IgpuBuffer),
+    Cuda(cuda::CudaBuffer),
     Meta { byte_len: usize },
 }
 
@@ -321,6 +339,7 @@ impl StorageBuffer {
         match self {
             Self::Cpu(_) => Device::Cpu,
             Self::Igpu(_) => Device::Igpu,
+            Self::Cuda(b) => Device::Cuda(b.ordinal()),
             Self::Meta { .. } => Device::Meta,
         }
     }
@@ -330,6 +349,7 @@ impl StorageBuffer {
         match self {
             Self::Cpu(b) => b.len(),
             Self::Igpu(b) => b.len(),
+            Self::Cuda(b) => b.len(),
             Self::Meta { byte_len } => *byte_len,
         }
     }
@@ -339,6 +359,7 @@ impl StorageBuffer {
         match self {
             Self::Cpu(b) => Ok(b.as_slice().to_vec()),
             Self::Igpu(b) => b.read_to_host_bytes(),
+            Self::Cuda(b) => Err(unsupported_device_err(Device::Cuda(b.ordinal()))),
             Self::Meta { .. } => Err(FireError::InvalidArgument(
                 "Cannot copy bytes from a zero-byte Meta tensor".into(),
             )),
@@ -355,9 +376,14 @@ impl StorageBuffer {
                         b.len()
                     )));
                 }
-                Ok(b.as_f32_slice().to_vec())
+                if (b.as_ptr() as usize).is_multiple_of(4) {
+                    Ok(b.as_f32_slice().to_vec())
+                } else {
+                    cpu::bytes_to_f32_vec(b.as_slice())
+                }
             }
             Self::Igpu(b) => cpu::bytes_to_f32_vec(&b.read_to_host_bytes()?),
+            Self::Cuda(b) => Err(unsupported_device_err(Device::Cuda(b.ordinal()))),
             Self::Meta { .. } => Err(FireError::InvalidArgument(
                 "Cannot read f32 values from a zero-byte Meta tensor".into(),
             )),
@@ -374,9 +400,14 @@ impl StorageBuffer {
                         b.len()
                     )));
                 }
-                Ok(b.as_i32_slice().to_vec())
+                if (b.as_ptr() as usize).is_multiple_of(4) {
+                    Ok(b.as_i32_slice().to_vec())
+                } else {
+                    cpu::bytes_to_i32_vec(b.as_slice())
+                }
             }
             Self::Igpu(b) => cpu::bytes_to_i32_vec(&b.read_to_host_bytes()?),
+            Self::Cuda(b) => Err(unsupported_device_err(Device::Cuda(b.ordinal()))),
             Self::Meta { .. } => Err(FireError::InvalidArgument(
                 "Cannot read i32 values from a zero-byte Meta tensor".into(),
             )),
@@ -392,6 +423,7 @@ impl StorageBuffer {
                 .into_iter()
                 .map(|byte| byte as i8)
                 .collect()),
+            Self::Cuda(b) => Err(unsupported_device_err(Device::Cuda(b.ordinal()))),
             Self::Meta { .. } => Err(FireError::InvalidArgument(
                 "Cannot read i8 values from a zero-byte Meta tensor".into(),
             )),
@@ -403,6 +435,7 @@ impl StorageBuffer {
         match self {
             Self::Cpu(b) => cpu::bytes_to_i64_vec(b.as_slice()),
             Self::Igpu(b) => cpu::bytes_to_i64_vec(&b.read_to_host_bytes()?),
+            Self::Cuda(b) => Err(unsupported_device_err(Device::Cuda(b.ordinal()))),
             Self::Meta { .. } => Err(FireError::InvalidArgument(
                 "Cannot read i64 values from a zero-byte Meta tensor".into(),
             )),
@@ -414,6 +447,7 @@ impl StorageBuffer {
         match self {
             Self::Cpu(b) => cpu::bytes_to_f64_vec(b.as_slice()),
             Self::Igpu(b) => cpu::bytes_to_f64_vec(&b.read_to_host_bytes()?),
+            Self::Cuda(b) => Err(unsupported_device_err(Device::Cuda(b.ordinal()))),
             Self::Meta { .. } => Err(FireError::InvalidArgument(
                 "Cannot read f64 values from a zero-byte Meta tensor".into(),
             )),
@@ -429,6 +463,7 @@ impl StorageBuffer {
                 .into_iter()
                 .map(|byte| byte != 0)
                 .collect()),
+            Self::Cuda(b) => Err(unsupported_device_err(Device::Cuda(b.ordinal()))),
             Self::Meta { .. } => Err(FireError::InvalidArgument(
                 "Cannot read bool values from a zero-byte Meta tensor".into(),
             )),
@@ -472,6 +507,7 @@ impl StorageBuffer {
                 Ok(())
             }
             Self::Igpu(b) => b.write_from_host_bytes(bytes),
+            Self::Cuda(b) => Err(unsupported_device_err(Device::Cuda(b.ordinal()))),
             Self::Meta { .. } => Ok(()),
         }
     }
@@ -1233,5 +1269,157 @@ pub fn run_fused_pointwise(
             Ok((meta::empty_output(out_shape, dtype), 0, true))
         }
         dev => Err(unsupported_device_err(dev)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fire_alloc::ExternalCpuBuffer;
+
+    /// Builds an intentionally 1-byte-misaligned (`ptr % 4 == 1`) `StorageBuffer::Cpu`
+    /// wrapping `payload` inside a heap-allocated `Vec<u8>` freed by its custom deleter.
+    fn misaligned_external_cpu_buffer(payload: &[u8]) -> StorageBuffer {
+        unsafe extern "C" fn drop_backing_vec(ctx: *mut std::ffi::c_void) {
+            if !ctx.is_null() {
+                // SAFETY: `ctx` was produced by `Box::into_raw(Box::new(backing))`.
+                let _ = unsafe { Box::from_raw(ctx.cast::<Vec<u8>>()) };
+            }
+        }
+
+        // Allocate with extra slack so we can pick an offset with `addr % 4 == 1`.
+        let mut backing = vec![0xAAu8; payload.len() + 8];
+        let base = backing.as_ptr() as usize;
+        let shift = (5 - (base % 4)) % 4;
+        let shift = if shift == 0 { 1 } else { shift };
+        assert_eq!(
+            (base + shift) % 4,
+            1,
+            "test buffer must be 1-byte misaligned"
+        );
+        backing[shift..shift + payload.len()].copy_from_slice(payload);
+
+        let raw_box = Box::into_raw(Box::new(backing));
+        // SAFETY: `raw_box` owns the `Vec<u8>` until `drop_backing_vec` runs; `ptr` points inside
+        // its allocation for `payload.len()` bytes.
+        let data_ptr = unsafe { (*raw_box).as_mut_ptr().add(shift) };
+        assert_eq!((data_ptr as usize) % 4, 1);
+        let ext = unsafe {
+            ExternalCpuBuffer::from_raw(
+                data_ptr,
+                payload.len(),
+                raw_box.cast::<std::ffi::c_void>(),
+                Some(drop_backing_vec),
+            )
+        };
+        StorageBuffer::Cpu(PooledCpuBuffer::from_external(ext))
+    }
+
+    fn f32_bytes(vals: &[f32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    fn i32_bytes(vals: &[i32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn unaligned_external_cpu_buffer_works_across_host_copy_and_compute_ops() {
+        let f_vals = [1.0f32, -2.0, 3.0, 4.0];
+        let g_vals = [2.0f32, 1.0, -1.0, 0.5];
+        let i_vals = [10i32, -20, 16_777_217, i32::MAX];
+
+        let buf_f = misaligned_external_cpu_buffer(&f32_bytes(&f_vals));
+        let buf_g = misaligned_external_cpu_buffer(&f32_bytes(&g_vals));
+        let buf_i = misaligned_external_cpu_buffer(&i32_bytes(&i_vals));
+
+        // 1) copy_to_host_f32 / copy_to_host_i32 must decode unaligned bytes without panicking.
+        assert_eq!(buf_f.copy_to_host_f32().expect("unaligned f32"), f_vals);
+        assert_eq!(buf_i.copy_to_host_i32().expect("unaligned i32"), i_vals);
+
+        let shape_1d = Shape::new(&[4]);
+        let strides_1d = Strides::contiguous(&shape_1d);
+        let vx = TensorView {
+            buf: &buf_f,
+            shape: &shape_1d,
+            strides: &strides_1d,
+            offset: 0,
+            dtype: DType::F32,
+        };
+        let vy = TensorView {
+            buf: &buf_g,
+            shape: &shape_1d,
+            strides: &strides_1d,
+            offset: 0,
+            dtype: DType::F32,
+        };
+
+        // 2) run_unary (Neg)
+        let neg = run_unary(UnaryOp::Neg, vx)
+            .expect("unaligned unary")
+            .copy_to_host_f32()
+            .expect("d2h");
+        assert_eq!(neg, vec![-1.0, 2.0, -3.0, -4.0]);
+
+        // 3) run_binary (Add)
+        let add = run_binary(BinaryOp::Add, vx, vy, &shape_1d)
+            .expect("unaligned binary")
+            .copy_to_host_f32()
+            .expect("d2h");
+        assert_eq!(add, vec![3.0, -1.0, 2.0, 4.5]);
+
+        // 4) run_clamp
+        let clamped = run_clamp(vx, Some(0.0), Some(3.0))
+            .expect("unaligned clamp")
+            .copy_to_host_f32()
+            .expect("d2h");
+        assert_eq!(clamped, vec![1.0, 0.0, 3.0, 3.0]);
+
+        // 5) run_atan2
+        let atan2_out = run_atan2(vx, vy)
+            .expect("unaligned atan2")
+            .copy_to_host_f32()
+            .expect("d2h");
+        for (idx, (&a, &b)) in f_vals.iter().zip(g_vals.iter()).enumerate() {
+            assert!((atan2_out[idx] - a.atan2(b)).abs() < 1e-6);
+        }
+
+        // 6) run_lerp_scalar
+        let lerp_out = run_lerp_scalar(vx, vy, 0.5)
+            .expect("unaligned lerp")
+            .copy_to_host_f32()
+            .expect("d2h");
+        assert_eq!(lerp_out, vec![1.5, -0.5, 1.0, 2.25]);
+
+        // 7) run_matmul (2x2 @ 2x2)
+        let shape_2d = Shape::new(&[2, 2]);
+        let strides_2d = Strides::contiguous(&shape_2d);
+        let va = TensorView {
+            buf: &buf_f,
+            shape: &shape_2d,
+            strides: &strides_2d,
+            offset: 0,
+            dtype: DType::F32,
+        };
+        let vb = TensorView {
+            buf: &buf_g,
+            shape: &shape_2d,
+            strides: &strides_2d,
+            offset: 0,
+            dtype: DType::F32,
+        };
+        let (mm_shape, mm_buf) = run_matmul(va, vb).expect("unaligned matmul");
+        assert_eq!(mm_shape.dims(), &[2, 2]);
+        let mm = mm_buf.copy_to_host_f32().expect("d2h");
+        // [[1, -2], [3, 4]] @ [[2, 1], [-1, 0.5]] = [[4, 0], [2, 5]]
+        assert_eq!(mm, vec![4.0, 0.0, 2.0, 5.0]);
     }
 }

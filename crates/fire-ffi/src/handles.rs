@@ -6,12 +6,15 @@ use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use fire_compile::{CompiledGraph, CompiledTrainingGraph, GraphBuilder};
 use fire_data::TokenBatchLoader;
+use fire_distributed::group::{ProcessGroup, WorkHandle};
+use fire_nn::fp8_linear::Float8Linear;
 use fire_nn::{Int8Linear, KVCache};
 use fire_optim::{AdamW, AdamW8bit, Muon, Sgd};
+use fire_tensor::hooks::HookHandle;
 use fire_tensor::{GradScaler, Tensor};
 use fire_types::{DType, Device, FireError, FireResult, Generator};
 
@@ -42,6 +45,10 @@ struct Registry {
     kv_caches: Mutex<HashMap<u64, KVCache>>,
     data_loaders: Mutex<HashMap<u64, TokenBatchLoader>>,
     joint_graphs: Mutex<HashMap<u64, JointGraphEntry>>,
+    hooks: Mutex<HashMap<u64, HookHandle>>,
+    process_groups: Mutex<HashMap<u64, Arc<ProcessGroup>>>,
+    dist_works: Mutex<HashMap<u64, Arc<WorkHandle>>>,
+    float8_linears: Mutex<HashMap<u64, Float8Linear>>,
 }
 
 static REGISTRY: OnceLock<Registry> = OnceLock::new();
@@ -61,6 +68,10 @@ fn registry() -> &'static Registry {
         kv_caches: Mutex::new(HashMap::new()),
         data_loaders: Mutex::new(HashMap::new()),
         joint_graphs: Mutex::new(HashMap::new()),
+        hooks: Mutex::new(HashMap::new()),
+        process_groups: Mutex::new(HashMap::new()),
+        dist_works: Mutex::new(HashMap::new()),
+        float8_linears: Mutex::new(HashMap::new()),
     })
 }
 
@@ -203,6 +214,25 @@ where
     }
 }
 
+/// Executes a fallible FFI closure returning a raw pointer (null on error).
+pub(crate) fn catch_ptr<T, F>(f: F) -> *mut T
+where
+    F: FnOnce() -> FireResult<*mut T>,
+{
+    clear_last_error();
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(Ok(ptr)) => ptr,
+        Ok(Err(err)) => {
+            set_last_error(&err);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error_raw("BACKEND_ERROR", "Internal panic caught at FFI boundary");
+            std::ptr::null_mut()
+        }
+    }
+}
+
 pub(crate) fn decode_device(code: i32) -> FireResult<Device> {
     match code {
         0 => Ok(Device::Cpu),
@@ -237,10 +267,17 @@ pub(crate) fn decode_dtype(code: i32) -> FireResult<DType> {
         6 => Ok(DType::Bool),
         7 => Ok(DType::I64),
         8 => Ok(DType::F64),
+        9 => Ok(DType::F8E4M3Fn),
+        10 => Ok(DType::F8E5M2),
         _ => Err(FireError::DTypeMismatch(format!(
             "Unknown dtype code {code}"
         ))),
     }
+}
+
+#[allow(dead_code)]
+pub(crate) fn encode_dtype(dtype: DType) -> i32 {
+    dtype as i32
 }
 
 /// Safely reads a C pointer + length into an immutable Rust slice (handling 0-length null safely).
@@ -255,6 +292,22 @@ pub(crate) unsafe fn read_slice<'a, T>(
     if ptr.is_null() {
         return Err(FireError::InvalidArgument(format!(
             "Null pointer for '{name}' with len {len}"
+        )));
+    }
+    let align = std::mem::align_of::<T>();
+    if !(ptr as usize).is_multiple_of(align) {
+        return Err(FireError::InvalidArgument(format!(
+            "Unaligned pointer {:p} for '{name}' (required alignment {align})",
+            ptr
+        )));
+    }
+    let elem_size = std::mem::size_of::<T>();
+    if !len
+        .checked_mul(elem_size)
+        .is_some_and(|b| b <= isize::MAX as usize)
+    {
+        return Err(FireError::InvalidArgument(format!(
+            "Slice byte length overflow for '{name}' (len={len}, elem_size={elem_size})"
         )));
     }
     Ok(std::slice::from_raw_parts(ptr, len))
@@ -272,6 +325,22 @@ pub(crate) unsafe fn write_slice<'a, T>(
     if ptr.is_null() {
         return Err(FireError::InvalidArgument(format!(
             "Null output pointer for '{name}' with len {len}"
+        )));
+    }
+    let align = std::mem::align_of::<T>();
+    if !(ptr as usize).is_multiple_of(align) {
+        return Err(FireError::InvalidArgument(format!(
+            "Unaligned output pointer {:p} for '{name}' (required alignment {align})",
+            ptr
+        )));
+    }
+    let elem_size = std::mem::size_of::<T>();
+    if !len
+        .checked_mul(elem_size)
+        .is_some_and(|b| b <= isize::MAX as usize)
+    {
+        return Err(FireError::InvalidArgument(format!(
+            "Output slice byte length overflow for '{name}' (len={len}, elem_size={elem_size})"
         )));
     }
     Ok(std::slice::from_raw_parts_mut(ptr, len))
@@ -323,6 +392,18 @@ pub(crate) fn replace_tensor(id: u64, t: Tensor) -> FireResult<()> {
         .ok_or_else(|| FireError::InvalidArgument(format!("Unknown tensor handle {id}")))?;
     *slot = t;
     Ok(())
+}
+
+pub(crate) fn take_tensor(id: u64) -> FireResult<Tensor> {
+    if id == 0 {
+        return Err(FireError::InvalidArgument("Null tensor handle (0)".into()));
+    }
+    registry()
+        .tensors
+        .lock()
+        .map_err(|_| lock_err("tensor"))?
+        .remove(&id)
+        .ok_or_else(|| FireError::InvalidArgument(format!("Unknown tensor handle {id}")))
 }
 
 pub(crate) fn remove_tensor(id: u64) -> FireResult<()> {
@@ -749,6 +830,139 @@ pub(crate) fn remove_joint_graph(id: u64) -> FireResult<()> {
             .joint_graphs
             .lock()
             .map_err(|_| lock_err("joint_graph"))?
+            .remove(&id);
+    }
+    Ok(())
+}
+
+pub(crate) fn insert_hook(h: HookHandle) -> FireResult<u64> {
+    let id = next_handle();
+    registry()
+        .hooks
+        .lock()
+        .map_err(|_| lock_err("hook"))?
+        .insert(id, h);
+    Ok(id)
+}
+
+pub(crate) fn take_hook(id: u64) -> FireResult<Option<HookHandle>> {
+    if id == 0 {
+        return Ok(None);
+    }
+    Ok(registry()
+        .hooks
+        .lock()
+        .map_err(|_| lock_err("hook"))?
+        .remove(&id))
+}
+
+pub(crate) fn insert_process_group(pg: Arc<ProcessGroup>) -> FireResult<u64> {
+    let id = next_handle();
+    registry()
+        .process_groups
+        .lock()
+        .map_err(|_| lock_err("process_group"))?
+        .insert(id, pg);
+    Ok(id)
+}
+
+pub(crate) fn get_process_group(id: u64) -> FireResult<Arc<ProcessGroup>> {
+    if id == 0 {
+        return Err(FireError::InvalidArgument(
+            "Null ProcessGroup handle (0)".into(),
+        ));
+    }
+    registry()
+        .process_groups
+        .lock()
+        .map_err(|_| lock_err("process_group"))?
+        .get(&id)
+        .cloned()
+        .ok_or_else(|| FireError::InvalidArgument(format!("Unknown ProcessGroup handle {id}")))
+}
+
+pub(crate) fn remove_process_group(id: u64) -> FireResult<()> {
+    if id != 0 {
+        registry()
+            .process_groups
+            .lock()
+            .map_err(|_| lock_err("process_group"))?
+            .remove(&id);
+    }
+    Ok(())
+}
+
+pub(crate) fn insert_dist_work(w: WorkHandle) -> FireResult<u64> {
+    let id = next_handle();
+    registry()
+        .dist_works
+        .lock()
+        .map_err(|_| lock_err("dist_work"))?
+        .insert(id, Arc::new(w));
+    Ok(id)
+}
+
+pub(crate) fn get_dist_work(id: u64) -> FireResult<Arc<WorkHandle>> {
+    if id == 0 {
+        return Err(FireError::InvalidArgument(
+            "Null WorkHandle handle (0)".into(),
+        ));
+    }
+    registry()
+        .dist_works
+        .lock()
+        .map_err(|_| lock_err("dist_work"))?
+        .get(&id)
+        .cloned()
+        .ok_or_else(|| FireError::InvalidArgument(format!("Unknown WorkHandle handle {id}")))
+}
+
+pub(crate) fn remove_dist_work(id: u64) -> FireResult<()> {
+    if id != 0 {
+        registry()
+            .dist_works
+            .lock()
+            .map_err(|_| lock_err("dist_work"))?
+            .remove(&id);
+    }
+    Ok(())
+}
+
+pub(crate) fn insert_float8_linear(fl: Float8Linear) -> FireResult<u64> {
+    let id = next_handle();
+    registry()
+        .float8_linears
+        .lock()
+        .map_err(|_| lock_err("float8_linear"))?
+        .insert(id, fl);
+    Ok(id)
+}
+
+pub(crate) fn with_float8_linear<F, R>(id: u64, f: F) -> FireResult<R>
+where
+    F: FnOnce(&Float8Linear) -> FireResult<R>,
+{
+    if id == 0 {
+        return Err(FireError::InvalidArgument(
+            "Null Float8Linear handle (0)".into(),
+        ));
+    }
+    let map = registry()
+        .float8_linears
+        .lock()
+        .map_err(|_| lock_err("float8_linear"))?;
+    let fl = map
+        .get(&id)
+        .ok_or_else(|| FireError::InvalidArgument(format!("Unknown Float8Linear handle {id}")))?;
+    f(fl)
+}
+
+pub(crate) fn remove_float8_linear(id: u64) -> FireResult<()> {
+    if id != 0 {
+        registry()
+            .float8_linears
+            .lock()
+            .map_err(|_| lock_err("float8_linear"))?
             .remove(&id);
     }
     Ok(())

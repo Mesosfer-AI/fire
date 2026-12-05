@@ -9,6 +9,7 @@ description = "CLI and HTTP JSON parity verification server for the Fire Rust mi
 fire-backend.workspace = true
 fire-compile.workspace = true
 fire-data.workspace = true
+fire-distributed.workspace = true
 fire-nn.workspace = true
 fire-optim.workspace = true
 fire-tensor.workspace = true

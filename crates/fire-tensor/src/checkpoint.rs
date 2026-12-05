@@ -310,7 +310,7 @@ fn checkpoint_multi_impl(
         fwd_autocast_enabled,
         fwd_autocast_dtype,
         state: Mutex::new(CheckpointState {
-            orig_inputs: Some(inputs.iter().copied().cloned().collect()),
+            orig_inputs: Some(inputs.iter().map(|t| t.strip_grad_owner()).collect()),
             saved_inputs: Some(saved_inputs),
             recomputed: None,
             live_output_indices,
@@ -433,4 +433,52 @@ where
         fwd_autocast_enabled,
         fwd_autocast_dtype,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use fire_types::{Device, FireResult};
+
+    use super::*;
+
+    #[test]
+    fn checkpoint_create_graph_breaks_leaf_grad_arc_cycle() -> FireResult<()> {
+        let weak;
+        {
+            let x = Tensor::from_f32(&[2.0, -3.0], &[2], Device::Cpu)?.with_requires_grad(true);
+            weak = x.debug_weak_handle();
+            let y = checkpoint(|ins| ins[0].mul(&ins[0]), std::slice::from_ref(&x))?;
+            let z = y.mul(&x)?;
+            z.sum_dims(&[], false)?
+                .backward_with_options(None, true, true)?;
+            let g = x.grad().expect("missing grad on x").to_f32_vec()?;
+            // d(x^3)/dx = 3 * x^2 = [12.0, 27.0]
+            assert!((g[0] - 12.0).abs() < 1e-5, "got {g:?}");
+            assert!((g[1] - 27.0).abs() < 1e-5, "got {g:?}");
+            drop((z, y, x));
+        }
+        assert_eq!(
+            weak.strong_count(),
+            0,
+            "leaf TensorInner leaked via CheckpointMultiOutputNode orig_inputs .grad cycle"
+        );
+
+        let weak_multi;
+        {
+            let x = Tensor::from_f32(&[2.0, -3.0], &[2], Device::Cpu)?.with_requires_grad(true);
+            weak_multi = x.debug_weak_handle();
+            let outs =
+                checkpoint_multi(&[&x], |ins| Ok(vec![ins[0].mul(&ins[0])?, ins[0].clone()]))?;
+            let z = outs[0].mul(&x)?.add(&outs[1])?;
+            z.sum_dims(&[], false)?
+                .backward_with_options(None, true, true)?;
+            drop((z, outs, x));
+        }
+        assert_eq!(
+            weak_multi.strong_count(),
+            0,
+            "leaf TensorInner leaked via checkpoint_multi orig_inputs .grad cycle"
+        );
+        Ok(())
+    }
 }

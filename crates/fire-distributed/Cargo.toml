@@ -1,0 +1,15 @@
+[package]
+name = "fire-distributed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust distributed collectives, DDP, and ZeRO-2 sharded optimizers for Fire"
+
+[dependencies]
+fire-nn.workspace = true
+fire-optim.workspace = true
+fire-tensor.workspace = true
+fire-types.workspace = true
+
+[lints]
+workspace = true

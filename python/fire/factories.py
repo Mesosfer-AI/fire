@@ -18,7 +18,6 @@ _STRUCT_UNPACK: dict[str, str] = {"f32": "f", "f64": "d", "i32": "i", "i64": "q"
 
 def _tensor_cls() -> type[Tensor]:
     from .tensor import Tensor
-
     return Tensor
 
 
@@ -85,25 +84,20 @@ class Generator:
                 pass
 
     @property
-    def handle(self) -> int:
-        return self._handle
+    def handle(self) -> int: return self._handle
 
     def manual_seed(self, seed: int) -> Generator:
         _ffi.check_status(_ffi.get_lib().fire_generator_manual_seed(self._handle, int(seed) & 0xFFFFFFFFFFFFFFFF))
         return self
 
-    def initial_seed(self) -> int:
-        return _check_u64_result(_ffi.get_lib().fire_generator_initial_seed(self._handle))
-
-    def get_state(self) -> int:
-        return _check_u64_result(_ffi.get_lib().fire_generator_get_state(self._handle))
+    def initial_seed(self) -> int: return _check_u64_result(_ffi.get_lib().fire_generator_initial_seed(self._handle))
+    def get_state(self) -> int: return _check_u64_result(_ffi.get_lib().fire_generator_get_state(self._handle))
 
     def set_state(self, state: int) -> Generator:
         _ffi.check_status(_ffi.get_lib().fire_generator_set_state(self._handle, int(state) & 0xFFFFFFFFFFFFFFFF))
         return self
 
-    def __repr__(self) -> str:
-        return f"fire.Generator(handle={self._handle})"
+    def __repr__(self) -> str: return f"fire.Generator(handle={self._handle})"
 
 
 def tensor_to_bytes(t: Tensor) -> bytes:
@@ -129,7 +123,7 @@ def tensor_flat_values(t: Tensor) -> list[Any]:
     if n == 0:
         return []
     dt = t.dtype
-    if dt in ("f16", "bf16"):
+    if dt in ("f16", "bf16", "f8e4m3fn", "f8e5m2"):
         buf_f = (c_float * n)()
         written = _ffi.check_nonneg(_ffi.get_lib().fire_tensor_copy_to_f32(t.handle, buf_f, n))
         return [float(buf_f[i]) for i in range(written)]
@@ -258,33 +252,26 @@ def empty(shape: Sequence[int], *, dtype: str = "f32", device: str = "cpu", requ
     sh_arr, rank = _ffi.shape_array(shape)
     return _finish(_ffi.get_lib().fire_tensor_empty(sh_arr, rank, _ffi.parse_dtype(dtype), _ffi.parse_device(device)), requires_grad)
 
+def empty_like(t: Tensor, *, dtype: str | None = None, device: str | None = None, requires_grad: bool = False) -> Tensor:
+    dt_code = _ffi.parse_dtype(t.dtype if dtype is None else dtype)
+    dev_code = _ffi.parse_device(t.device if device is None else device)
+    return _finish(_ffi.get_lib().fire_tensor_empty_like(t.handle, dt_code, dev_code), requires_grad)
 
 def zeros(shape: Sequence[int], *, dtype: str = "f32", device: str = "cpu", requires_grad: bool = False) -> Tensor:
     sh_arr, rank = _ffi.shape_array(shape)
     return _finish(_ffi.get_lib().fire_tensor_zeros(sh_arr, rank, _ffi.parse_dtype(dtype), _ffi.parse_device(device)), requires_grad)
 
-
 def zeros_like(t: Tensor, *, dtype: str | None = None, device: str | None = None, requires_grad: bool = False) -> Tensor:
     return zeros(t.shape, dtype=dtype or t.dtype, device=device or t.device, requires_grad=requires_grad)
-
 
 def ones(shape: Sequence[int], *, dtype: str = "f32", device: str = "cpu", requires_grad: bool = False) -> Tensor:
     sh_arr, rank = _ffi.shape_array(shape)
     return _finish(_ffi.get_lib().fire_tensor_ones(sh_arr, rank, _ffi.parse_dtype(dtype), _ffi.parse_device(device)), requires_grad)
 
-
 def ones_like(t: Tensor, *, dtype: str | None = None, device: str | None = None, requires_grad: bool = False) -> Tensor:
     return ones(t.shape, dtype=dtype or t.dtype, device=device or t.device, requires_grad=requires_grad)
 
-
-def full(
-    shape: Sequence[int],
-    fill_value: float | int | bool,
-    *,
-    dtype: str = "f32",
-    device: str = "cpu",
-    requires_grad: bool = False,
-) -> Tensor:
+def full(shape: Sequence[int], fill_value: float | int | bool, *, dtype: str = "f32", device: str = "cpu", requires_grad: bool = False) -> Tensor:
     sh_arr, rank = _ffi.shape_array(shape)
     dt_code, dev_code = _ffi.parse_dtype(dtype), _ffi.parse_device(device)
     if _ffi.is_exact_int(fill_value) and _ffi.CODE_TO_DTYPE[dt_code] in _ffi.INT_DTYPES:
@@ -293,22 +280,10 @@ def full(
         handle = _ffi.get_lib().fire_tensor_full_dtype(sh_arr, rank, float(fill_value), dt_code, dev_code)
     return _finish(handle, requires_grad)
 
-
-def full_like(
-    t: Tensor, fill_value: float | int | bool, *, dtype: str | None = None, device: str | None = None, requires_grad: bool = False
-) -> Tensor:
+def full_like(t: Tensor, fill_value: float | int | bool, *, dtype: str | None = None, device: str | None = None, requires_grad: bool = False) -> Tensor:
     return full(t.shape, fill_value, dtype=dtype or t.dtype, device=device or t.device, requires_grad=requires_grad)
 
-
-def arange(
-    start: float | int,
-    end: float | int | None = None,
-    step: float | int = 1,
-    *,
-    dtype: str | None = None,
-    device: str = "cpu",
-    requires_grad: bool = False,
-) -> Tensor:
+def arange(start: float | int, end: float | int | None = None, step: float | int = 1, *, dtype: str | None = None, device: str = "cpu", requires_grad: bool = False) -> Tensor:
     s_val, e_val = (0, start) if end is None else (start, end)
     all_ints = _ffi.is_exact_int(s_val) and _ffi.is_exact_int(e_val) and _ffi.is_exact_int(step)
     dt_code = _ffi.parse_dtype(("i64" if all_ints else "f32") if dtype is None else dtype)
@@ -319,33 +294,19 @@ def arange(
         handle = _ffi.get_lib().fire_tensor_arange(float(s_val), float(e_val), float(step), dt_code, dev_code)
     return _finish(handle, requires_grad)
 
-
-def linspace(
-    start: float | int, end: float | int, steps: int, *, dtype: str = "f32", device: str = "cpu", requires_grad: bool = False
-) -> Tensor:
+def linspace(start: float | int, end: float | int, steps: int, *, dtype: str = "f32", device: str = "cpu", requires_grad: bool = False) -> Tensor:
     n = int(steps)
     if n < 0:
         raise _ffi.FireError(f"linspace steps must be non-negative, got {n}", code="INVALID_ARGUMENT")
-    handle = _ffi.get_lib().fire_tensor_linspace(
-        float(start), float(end), n, _ffi.parse_dtype(dtype), _ffi.parse_device(device)
-    )
+    handle = _ffi.get_lib().fire_tensor_linspace(float(start), float(end), n, _ffi.parse_dtype(dtype), _ffi.parse_device(device))
     return _finish(handle, requires_grad)
-
 
 def rand(shape: Sequence[int], *, generator: Generator | None = None, device: str = "cpu", requires_grad: bool = False) -> Tensor:
     sh_arr, rank = _ffi.shape_array(shape)
     gh = 0 if generator is None else generator.handle
     return _finish(_ffi.get_lib().fire_tensor_rand_gen(sh_arr, rank, gh, _ffi.parse_device(device)), requires_grad)
 
-
-def randn(
-    shape: Sequence[int],
-    *,
-    seed: int | None = None,
-    generator: Generator | None = None,
-    device: str = "cpu",
-    requires_grad: bool = False,
-) -> Tensor:
+def randn(shape: Sequence[int], *, seed: int | None = None, generator: Generator | None = None, device: str = "cpu", requires_grad: bool = False) -> Tensor:
     sh_arr, rank = _ffi.shape_array(shape)
     dev_code = _ffi.parse_device(device)
     if seed is not None and generator is not None:
@@ -357,16 +318,7 @@ def randn(
         handle = _ffi.get_lib().fire_tensor_randn(sh_arr, rank, int(seed) & 0xFFFFFFFFFFFFFFFF, dev_code)
     return _finish(handle, requires_grad)
 
-
-def randint(
-    low: int,
-    high: int | Sequence[int] | None = None,
-    size: Sequence[int] | None = None,
-    *,
-    dtype: str = "i64",
-    generator: Generator | None = None,
-    device: str = "cpu",
-) -> Tensor:
+def randint(low: int, high: int | Sequence[int] | None = None, size: Sequence[int] | None = None, *, dtype: str = "i64", generator: Generator | None = None, device: str = "cpu") -> Tensor:
     if isinstance(high, (list, tuple)):
         lo, hi, shape = 0, int(low), high
     elif high is None:
@@ -379,33 +331,25 @@ def randint(
         lo, hi, shape = int(low), int(high), size
     sh_arr, rank = _ffi.shape_array(shape)
     gh = 0 if generator is None else generator.handle
-    return _finish(
-        _ffi.get_lib().fire_tensor_randint_gen(sh_arr, rank, lo, hi, _ffi.parse_dtype(dtype), gh, _ffi.parse_device(device))
-    )
+    return _finish(_ffi.get_lib().fire_tensor_randint_gen(sh_arr, rank, lo, hi, _ffi.parse_dtype(dtype), gh, _ffi.parse_device(device)))
 
-
-def bernoulli(
-    shape: Sequence[int], p: float = 0.5, *, dtype: str = "f32", generator: Generator | None = None, device: str = "cpu"
-) -> Tensor:
+def bernoulli(shape: Sequence[int], p: float = 0.5, *, dtype: str = "f32", generator: Generator | None = None, device: str = "cpu") -> Tensor:
     sh_arr, rank = _ffi.shape_array(shape)
     gh = 0 if generator is None else generator.handle
-    return _finish(
-        _ffi.get_lib().fire_tensor_bernoulli_gen(sh_arr, rank, float(p), _ffi.parse_dtype(dtype), gh, _ffi.parse_device(device))
-    )
+    return _finish(_ffi.get_lib().fire_tensor_bernoulli_gen(sh_arr, rank, float(p), _ffi.parse_dtype(dtype), gh, _ffi.parse_device(device)))
 
 
 def _torch_dtype_pairs(torch_mod: Any) -> tuple[tuple[str, Any], ...]:
-    return (
-        ("f32", torch_mod.float32),
-        ("f64", torch_mod.float64),
-        ("f16", torch_mod.float16),
-        ("bf16", torch_mod.bfloat16),
-        ("i32", torch_mod.int32),
-        ("i64", torch_mod.int64),
-        ("i8", torch_mod.int8),
-        ("u8", torch_mod.uint8),
-        ("bool", torch_mod.bool),
-    )
+    pairs: list[tuple[str, Any]] = [
+        ("f32", torch_mod.float32), ("f64", torch_mod.float64), ("f16", torch_mod.float16),
+        ("bf16", torch_mod.bfloat16), ("i32", torch_mod.int32), ("i64", torch_mod.int64),
+        ("i8", torch_mod.int8), ("u8", torch_mod.uint8), ("bool", torch_mod.bool),
+    ]
+    if hasattr(torch_mod, "float8_e4m3fn"):
+        pairs.append(("f8e4m3fn", torch_mod.float8_e4m3fn))
+    if hasattr(torch_mod, "float8_e5m2"):
+        pairs.append(("f8e5m2", torch_mod.float8_e5m2))
+    return tuple(pairs)
 
 
 def from_torch(t: Any, *, device: str = "cpu", requires_grad: bool | None = None) -> Tensor:
@@ -442,3 +386,20 @@ def to_torch_impl(t: Tensor) -> Any:
         _ffi.get_lib().fire_tensor_copy_to_bytes(t.handle, c_void_p(ctypes.addressof(raw_arr)), nbytes)
     )
     return torch.frombuffer(buf, dtype=dt).reshape(shape)
+
+
+def finfo(dtype: str | Tensor) -> Any:
+    from . import fp8
+    return fp8.finfo(dtype)
+
+def iinfo(dtype: str | Tensor) -> Any:
+    from . import fp8
+    return fp8.iinfo(dtype)
+
+def from_numpy(ndarray: Any) -> Tensor:
+    from . import dlpack
+    return dlpack.from_numpy(ndarray)
+
+def from_dlpack(ext_tensor: Any) -> Tensor:
+    from . import dlpack
+    return dlpack.from_dlpack(ext_tensor)

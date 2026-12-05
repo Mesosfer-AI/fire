@@ -409,6 +409,15 @@ def cuda_device_count() -> int:
     return _ffi.check_nonneg(_ffi.get_lib().fire_cuda_device_count())
 
 
+from . import ops_ext  # noqa: E402
+from .ops_ext import (  # noqa: E402
+    acos, arccos, arcsin, arctan, arctan2, asin, atan, atan2, bincount, ceil, cosh, cumprod,
+    cumsum, diag, diagonal, einsum, erf, erfc, expm1, flip, floor, fmod, index_add, index_copy,
+    index_fill, index_put, lerp, log1p, moveaxis, movedim, nan_to_num, nonzero, one_hot,
+    remainder, repeat, rocm_device_count, rocm_is_available, roll, round, scatter, sign, sinh,
+    take_along_dim, tile, trace, trunc, unbind, unique,
+)
+
 __all__ = [
     "add", "sub", "mul", "div", "maximum", "minimum", "neg", "abs", "exp", "log", "sqrt", "rsqrt",
     "silu", "gelu", "relu", "tanh", "sigmoid", "sin", "cos", "square", "reciprocal", "clamp",
@@ -422,4 +431,5 @@ __all__ = [
     "topk", "sort", "argsort", "eq", "ne", "lt", "le", "gt", "ge",
     "any", "all", "isnan", "isinf", "logical_not", "logical_and", "logical_or", "multinomial",
     "inference_mode", "is_inference_mode", "cuda_is_available", "cuda_device_count",
+    *ops_ext.__all__,
 ]

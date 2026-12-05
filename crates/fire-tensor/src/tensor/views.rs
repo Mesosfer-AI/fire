@@ -110,7 +110,7 @@ impl GradNode for NarrowBackward {
             let pair_start = pad_pairs.len() - 2;
             pad_pairs[pair_start] = self.start as isize;
             pad_pairs[pair_start + 1] = right as isize;
-            let grad_in = crate::autograd::no_grad(|| grad_output.pad(&pad_pairs, 0.0))?;
+            let grad_in = grad_output.pad(&pad_pairs, 0.0)?;
             return Ok(vec![Some(grad_in)]);
         }
         let grad_in = Tensor::zeros(
@@ -219,15 +219,35 @@ impl GradNode for SelectBackward {
     }
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
+        if grad_output.numel() == 0 {
+            return Ok(vec![Some(Tensor::zeros(
+                self.input_shape.dims(),
+                grad_output.dtype(),
+                grad_output.device(),
+            )?)]);
+        }
+        if grad_output.dtype().is_floating_point() {
+            let unsqueezed = grad_output.unsqueeze(self.dim as isize)?;
+            let rank = self.input_shape.rank();
+            let dim_size = self.input_shape.dims()[self.dim];
+            let left = self.index;
+            let right = dim_size.saturating_sub(self.index + 1);
+            if left == 0 && right == 0 {
+                return Ok(vec![Some(unsqueezed)]);
+            }
+            let mut pad_pairs = vec![0isize; 2 * (rank - self.dim)];
+            let pair_start = pad_pairs.len() - 2;
+            pad_pairs[pair_start] = left as isize;
+            pad_pairs[pair_start + 1] = right as isize;
+            return Ok(vec![Some(unsqueezed.pad(&pad_pairs, 0.0)?)]);
+        }
         let grad_in = Tensor::zeros(
             self.input_shape.dims(),
             grad_output.dtype(),
             grad_output.device(),
         )?;
-        if grad_output.numel() > 0 {
-            let target = grad_in.select(self.dim as isize, self.index as isize)?;
-            target.add_scaled_(grad_output, 1.0)?;
-        }
+        let target = grad_in.select(self.dim as isize, self.index as isize)?;
+        target.add_scaled_(grad_output, 1.0)?;
         Ok(vec![Some(grad_in)])
     }
 
@@ -251,20 +271,59 @@ impl GradNode for SliceBackward {
     }
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
+        if grad_output.numel() == 0 {
+            return Ok(vec![Some(Tensor::zeros(
+                self.input_shape.dims(),
+                grad_output.dtype(),
+                grad_output.device(),
+            )?)]);
+        }
+        if grad_output.dtype().is_floating_point() && (self.step == 1 || is_grad_enabled()) {
+            let rank = self.input_shape.rank();
+            let dim_size = self.input_shape.dims()[self.dim];
+            let out_len = grad_output.dims()[self.dim];
+            let mut cur = if self.step == 1 {
+                grad_output.clone()
+            } else {
+                let expanded = grad_output.unsqueeze((self.dim + 1) as isize)?;
+                let mut step_pad = vec![0isize; 2 * (rank - self.dim)];
+                let step_pair = step_pad.len() - 2;
+                step_pad[step_pair + 1] = isize::try_from(self.step - 1).map_err(|_| {
+                    FireError::InvalidArgument("slice step exceeds isize::MAX".into())
+                })?;
+                let dilated = expanded.pad(&step_pad, 0.0)?;
+                let mut flat_dims = grad_output.dims().to_vec();
+                flat_dims[self.dim] = out_len.checked_mul(self.step).ok_or_else(|| {
+                    FireError::InvalidArgument("slice backward dilated size overflow".into())
+                })?;
+                dilated.reshape(&flat_dims)?
+            };
+            let avail = dim_size.saturating_sub(self.start);
+            if cur.dims()[self.dim] > avail {
+                cur = cur.narrow(self.dim as isize, 0, avail)?;
+            }
+            let right = avail.saturating_sub(cur.dims()[self.dim]);
+            if self.start == 0 && right == 0 {
+                return Ok(vec![Some(cur)]);
+            }
+            let mut pad_pairs = vec![0isize; 2 * (rank - self.dim)];
+            let pair_start = pad_pairs.len() - 2;
+            pad_pairs[pair_start] = self.start as isize;
+            pad_pairs[pair_start + 1] = right as isize;
+            return Ok(vec![Some(cur.pad(&pad_pairs, 0.0)?)]);
+        }
         let grad_in = Tensor::zeros(
             self.input_shape.dims(),
             grad_output.dtype(),
             grad_output.device(),
         )?;
-        if grad_output.numel() > 0 {
-            let target = grad_in.slice(
-                self.dim as isize,
-                Some(self.start as isize),
-                Some(self.end as isize),
-                self.step,
-            )?;
-            target.add_scaled_(grad_output, 1.0)?;
-        }
+        let target = grad_in.slice(
+            self.dim as isize,
+            Some(self.start as isize),
+            Some(self.end as isize),
+            self.step,
+        )?;
+        target.add_scaled_(grad_output, 1.0)?;
         Ok(vec![Some(grad_in)])
     }
 
@@ -734,5 +793,144 @@ impl Tensor {
             new_offset,
             grad_fn,
         ))
+    }
+}
+
+#[cfg(test)]
+mod create_graph_tests {
+    use fire_types::{Device, FireResult};
+
+    use crate::autograd::grad_ext;
+    use crate::tensor::Tensor;
+
+    fn assert_close(label: &str, got: &[f32], expected: &[f32], tol: f32) {
+        assert_eq!(got.len(), expected.len(), "{label}: len mismatch");
+        for (i, (&a, &b)) in got.iter().zip(expected).enumerate() {
+            assert!(
+                (a - b).abs() <= tol,
+                "{label}[{i}]: got {a}, expected {b} (diff={}, tol={tol})",
+                (a - b).abs()
+            );
+        }
+    }
+
+    #[test]
+    fn narrow_select_unbind_slice_preserve_create_graph_second_order() -> FireResult<()> {
+        // 1. narrow: y = sum(x[1..4]^2) => g1 = [0, 2x1, 2x2, 2x3, 0] => g2 = [0, 2, 2, 2, 0]
+        let x = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0], &[5], Device::Cpu)?
+            .with_requires_grad(true);
+        let n = x.narrow(0, 1, 3)?;
+        let y_n = n.mul(&n)?.sum_dims(&[], false)?;
+        let gn1 = grad_ext(&[y_n], std::slice::from_ref(&x), None, false, true, false)?[0]
+            .clone()
+            .expect("gn1");
+        assert!(gn1.requires_grad());
+        let gn2 = grad_ext(
+            &[gn1.sum_dims(&[], false)?],
+            std::slice::from_ref(&x),
+            None,
+            false,
+            false,
+            false,
+        )?[0]
+            .clone()
+            .expect("gn2");
+        assert_close(
+            "narrow.g2",
+            &gn2.to_f32_vec()?,
+            &[0.0, 2.0, 2.0, 2.0, 0.0],
+            1e-5,
+        );
+
+        // 2. select / unbind: y = sum(row_1^2) on [3, 2] => g2 = [0, 0, 2, 2, 0, 0]
+        let x2 = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[3, 2], Device::Cpu)?
+            .with_requires_grad(true);
+        let rows = x2.unbind(0)?;
+        let y_s = rows[1].mul(&rows[1])?.sum_dims(&[], false)?;
+        let gs1 = grad_ext(&[y_s], std::slice::from_ref(&x2), None, false, true, false)?[0]
+            .clone()
+            .expect("gs1");
+        assert!(gs1.requires_grad());
+        let gs2 = grad_ext(
+            &[gs1.sum_dims(&[], false)?],
+            std::slice::from_ref(&x2),
+            None,
+            false,
+            false,
+            false,
+        )?[0]
+            .clone()
+            .expect("gs2");
+        assert_close(
+            "select_unbind.g2",
+            &gs2.to_f32_vec()?,
+            &[0.0, 0.0, 2.0, 2.0, 0.0, 0.0],
+            1e-5,
+        );
+
+        // 3. slice with step = 1 and step = 2 on [5]
+        let s1 = x.slice(0, Some(1), Some(4), 1)?;
+        let y_sl1 = s1.mul(&s1)?.sum_dims(&[], false)?;
+        let gsl1_1 = grad_ext(&[y_sl1], std::slice::from_ref(&x), None, false, true, false)?[0]
+            .clone()
+            .expect("gsl1_1");
+        assert!(gsl1_1.requires_grad());
+        let gsl1_2 = grad_ext(
+            &[gsl1_1.sum_dims(&[], false)?],
+            std::slice::from_ref(&x),
+            None,
+            false,
+            false,
+            false,
+        )?[0]
+            .clone()
+            .expect("gsl1_2");
+        assert_close(
+            "slice_step1.g2",
+            &gsl1_2.to_f32_vec()?,
+            &[0.0, 2.0, 2.0, 2.0, 0.0],
+            1e-5,
+        );
+
+        let s2 = x.slice(0, Some(0), Some(5), 2)?; // indices 0, 2, 4
+        let y_sl2 = s2.mul(&s2)?.sum_dims(&[], false)?;
+        let gsl2_1 = grad_ext(&[y_sl2], std::slice::from_ref(&x), None, false, true, false)?[0]
+            .clone()
+            .expect("gsl2_1");
+        assert!(gsl2_1.requires_grad());
+        let gsl2_2 = grad_ext(
+            &[gsl2_1.sum_dims(&[], false)?],
+            &[x],
+            None,
+            false,
+            false,
+            false,
+        )?[0]
+            .clone()
+            .expect("gsl2_2");
+        assert_close(
+            "slice_step2.g2",
+            &gsl2_2.to_f32_vec()?,
+            &[2.0, 0.0, 2.0, 0.0, 2.0],
+            1e-5,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn slice_backward_create_graph_rejects_step_exceeding_isize_max() -> FireResult<()> {
+        use fire_types::FireError;
+
+        let x =
+            Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[4], Device::Cpu)?.with_requires_grad(true);
+        let s = x.slice(0, Some(0), Some(4), usize::MAX)?;
+        let y = s.mul(&s)?.sum_dims(&[], false)?;
+        let err = grad_ext(&[y], &[x], None, false, true, false)
+            .expect_err("expected InvalidArgument when slice step exceeds isize::MAX");
+        assert!(
+            matches!(err, FireError::InvalidArgument(ref msg) if msg.contains("isize::MAX")),
+            "expected InvalidArgument mentioning isize::MAX, got {err:?}"
+        );
+        Ok(())
     }
 }

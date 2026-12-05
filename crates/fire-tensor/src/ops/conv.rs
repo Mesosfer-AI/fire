@@ -206,13 +206,7 @@ impl GradNode for PadBackward {
                 })
             })
             .collect::<FireResult<_>>()?;
-        let (gx_shape, gx_buf) =
-            grad_output.with_view(|vgo| fire_backend::run_pad(vgo, &pad_neg, 0.0))?;
-        Ok(vec![Some(Tensor::from_storage_buffer(
-            gx_buf,
-            gx_shape,
-            grad_output.dtype(),
-        ))])
+        Ok(vec![Some(grad_output.pad(&pad_neg, 0.0)?)])
     }
 
     fn release_variables(&self) {
@@ -512,5 +506,139 @@ impl Tensor {
             self.dtype(),
             grad_fn,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use fire_types::{Device, FireResult};
+
+    use crate::autograd::grad_ext;
+    use crate::tensor::Tensor;
+
+    fn assert_close(label: &str, got: &[f32], expected: &[f32], tol: f32) {
+        assert_eq!(got.len(), expected.len(), "{label}: len mismatch");
+        for (i, (&a, &b)) in got.iter().zip(expected).enumerate() {
+            assert!(
+                (a - b).abs() <= tol,
+                "{label}[{i}]: got {a}, expected {b} (diff={}, tol={tol})",
+                (a - b).abs()
+            );
+        }
+    }
+
+    #[test]
+    fn pad_and_narrow_preserve_third_order_create_graph() -> FireResult<()> {
+        // 1. Direct pad: p = pad(x, [1, 2], 0), y = sum(p^3)
+        //    g1 = 3x^2 = [3, 12, 27], g2 = 6x = [6, 12, 18], g3 = [6, 6, 6].
+        let x = Tensor::from_f32(&[1.0, 2.0, 3.0], &[3], Device::Cpu)?.with_requires_grad(true);
+        let p = x.pad(&[1, 2], 0.0)?;
+        let y = p.mul(&p)?.mul(&p)?.sum_dims(&[], false)?;
+        let g1 = grad_ext(&[y], std::slice::from_ref(&x), None, false, true, false)?[0]
+            .clone()
+            .expect("g1");
+        assert!(g1.requires_grad());
+        assert_close("pad.g1", &g1.to_f32_vec()?, &[3.0, 12.0, 27.0], 1e-4);
+
+        let g2 = grad_ext(
+            &[g1.sum_dims(&[], false)?],
+            std::slice::from_ref(&x),
+            None,
+            false,
+            true,
+            false,
+        )?[0]
+            .clone()
+            .expect("g2");
+        assert!(g2.requires_grad());
+        assert_close("pad.g2", &g2.to_f32_vec()?, &[6.0, 12.0, 18.0], 1e-4);
+
+        let g3 = grad_ext(&[g2.sum_dims(&[], false)?], &[x], None, false, false, false)?[0]
+            .clone()
+            .expect("g3");
+        assert_close("pad.g3", &g3.to_f32_vec()?, &[6.0, 6.0, 6.0], 1e-4);
+
+        // 2. Narrow -> NarrowBackward calls pad() -> 2nd backward flows a grad-requiring `x`
+        //    through PadBackward -> 3rd backward differentiates through PadBackward's output!
+        //    y = sum(x[1..4]^3), g1 = [0, 3x1^2, 3x2^2, 3x3^2, 0]
+        //    loss2 = sum(g1 * x) = 3 * sum(x[1..4]^3) => g2 = [0, 9x1^2, 9x2^2, 9x3^2, 0]
+        //    g3 = d(sum(g2))/dx = [0, 18x1, 18x2, 18x3, 0] = [0, 36, 54, 72, 0].
+        let xn = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0], &[5], Device::Cpu)?
+            .with_requires_grad(true);
+        let n = xn.narrow(0, 1, 3)?;
+        let yn = n.mul(&n)?.mul(&n)?.sum_dims(&[], false)?;
+        let gn1 = grad_ext(&[yn], std::slice::from_ref(&xn), None, false, true, false)?[0]
+            .clone()
+            .expect("gn1");
+        let loss2 = gn1.mul(&xn)?.sum_dims(&[], false)?;
+        let gn2 = grad_ext(
+            &[loss2],
+            std::slice::from_ref(&xn),
+            None,
+            false,
+            true,
+            false,
+        )?[0]
+            .clone()
+            .expect("gn2");
+        assert!(gn2.requires_grad());
+        assert_close(
+            "narrow.g2",
+            &gn2.to_f32_vec()?,
+            &[0.0, 36.0, 81.0, 144.0, 0.0],
+            1e-4,
+        );
+        let gn3 = grad_ext(
+            &[gn2.sum_dims(&[], false)?],
+            &[xn],
+            None,
+            false,
+            false,
+            false,
+        )?[0]
+            .clone()
+            .expect("gn3");
+        assert_close(
+            "narrow.g3",
+            &gn3.to_f32_vec()?,
+            &[0.0, 36.0, 54.0, 72.0, 0.0],
+            1e-4,
+        );
+
+        // 3. Slice (step=2) 3rd-order create_graph through PadBackward.
+        let xs = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0], &[5], Device::Cpu)?
+            .with_requires_grad(true);
+        let sl = xs.slice(0, Some(0), Some(5), 2)?; // indices 0, 2, 4
+        let ys = sl.mul(&sl)?.mul(&sl)?.sum_dims(&[], false)?;
+        let gs1 = grad_ext(&[ys], std::slice::from_ref(&xs), None, false, true, false)?[0]
+            .clone()
+            .expect("gs1");
+        let gs2 = grad_ext(
+            &[gs1.mul(&xs)?.sum_dims(&[], false)?],
+            std::slice::from_ref(&xs),
+            None,
+            false,
+            true,
+            false,
+        )?[0]
+            .clone()
+            .expect("gs2");
+        let gs3 = grad_ext(
+            &[gs2.sum_dims(&[], false)?],
+            &[xs],
+            None,
+            false,
+            false,
+            false,
+        )?[0]
+            .clone()
+            .expect("gs3");
+        assert_close(
+            "slice_step2.g3",
+            &gs3.to_f32_vec()?,
+            &[18.0, 0.0, 54.0, 0.0, 90.0],
+            1e-4,
+        );
+        Ok(())
     }
 }

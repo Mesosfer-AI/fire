@@ -250,6 +250,11 @@ class Muon(_GroupedOptimizer):
             raise
         super().__init__(groups, handles)
 
+    @property
+    def state_bytes(self) -> int:
+        lib = _ffi.get_lib()
+        return sum(_ffi.check_nonneg(lib.fire_muon_state_bytes(h)) for h in self._handles)
+
 
 def clip_grad_norm_(parameters: Iterable[Tensor], max_norm: float, norm_type: float | str = 2.0) -> float:
     """Clips global gradient norm in-place across `parameters`, returning pre-clip total norm."""

@@ -270,6 +270,12 @@ pub extern "C" fn fire_muon_set_lr(handle: u64, lr: f32) -> i32 {
     })
 }
 
+/// Returns total physical bytes consumed by a `Muon` optimizer's momentum state, or `-1` on error.
+#[no_mangle]
+pub extern "C" fn fire_muon_state_bytes(handle: u64) -> i64 {
+    catch_i64(|| with_muon_mut(handle, |opt| Ok(opt.state_bytes() as i64)))
+}
+
 /// Releases a `Muon` optimizer handle.
 #[no_mangle]
 pub extern "C" fn fire_muon_free(handle: u64) -> i32 {

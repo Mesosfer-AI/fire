@@ -1,0 +1,1046 @@
+//! Power-of-2 bucketed CUDA VRAM slab pool (`CudaSlabPool`) and RAII device buffer (`CudaBuffer`).
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::{Arc, Mutex};
+
+use fire_alloc::{MemoryStatsSnapshot, MemoryTracker};
+use fire_types::{FireError, FireResult};
+
+use crate::cuda::driver::{cu_check, CuContext, CuDevicePtr, CuStream, LoadedCudaDriver};
+
+/// Minimum non-zero VRAM slab bucket size (256 bytes, matching NVIDIA CUDA device alignment).
+pub const CUDA_MIN_SLAB_BYTES: usize = 256;
+
+/// Maximum idle slabs retained per power-of-2 size bucket.
+const MAX_SLABS_PER_BUCKET: usize = 64;
+
+/// Default cap on idle pooled VRAM bytes retained per pool (512 MiB).
+const DEFAULT_MAX_CUDA_POOLED_BYTES: usize = 512 * 1024 * 1024;
+
+/// Shared CUDA Driver context & stream owner ensuring `CUcontext` and `CUstream` outlive every
+/// [`crate::cuda::CudaContext`], [`CudaSlabPool`], and [`CudaBuffer`].
+///
+/// Lock ordering invariant across the CUDA backend: always acquire `handle.stream` BEFORE any
+/// `CudaContext::modules`, `CudaContext::ptx_cache`, or `CudaContext::cublas` lock. Never hold
+/// `CudaSlabPool::buckets` while acquiring `handle.stream`.
+pub(crate) struct CudaRuntimeHandle {
+    pub(crate) driver: Arc<LoadedCudaDriver>,
+    pub(crate) ordinal: usize,
+    pub(crate) context: CuContext,
+    pub(crate) stream: Mutex<CuStream>,
+}
+
+// SAFETY: CUDA Driver contexts are thread-safe when bound via `cuCtxSetCurrent` before calls;
+// `stream` access is strictly serialized by `Mutex<CuStream>` and `driver` is `Send + Sync`.
+unsafe impl Send for CudaRuntimeHandle {}
+// SAFETY: Interior mutation of `stream` is synchronized by `Mutex`; other fields are immutable.
+unsafe impl Sync for CudaRuntimeHandle {}
+
+impl CudaRuntimeHandle {
+    pub(crate) fn new(
+        ordinal: usize,
+        driver: Arc<LoadedCudaDriver>,
+        context: CuContext,
+        stream: CuStream,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            driver,
+            ordinal,
+            context,
+            stream: Mutex::new(stream),
+        })
+    }
+
+    pub(crate) fn bind_context(&self) -> FireResult<()> {
+        if self.context.is_null() {
+            return Ok(());
+        }
+        // SAFETY: `self.context` is owned by `self` and alive for the entire lifetime of `Arc<Self>`.
+        let res = unsafe { (self.driver.symbols.cu_ctx_set_current)(self.context) };
+        cu_check(res, "cuCtxSetCurrent")
+    }
+}
+
+impl Drop for CudaRuntimeHandle {
+    fn drop(&mut self) {
+        if !self.context.is_null() {
+            // SAFETY: `self.context` is still valid prior to teardown.
+            unsafe {
+                let _ = (self.driver.symbols.cu_ctx_set_current)(self.context);
+            }
+        }
+        let stream = {
+            let mut guard = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *guard, std::ptr::null_mut())
+        };
+        if !stream.is_null() {
+            // SAFETY: Synchronize stream before destroying stream and context.
+            unsafe {
+                let _ = (self.driver.symbols.cu_stream_synchronize)(stream);
+            }
+        }
+        if !self.context.is_null() {
+            // SAFETY: Ensure all context work completes before tearing down stream and context.
+            unsafe {
+                let _ = (self.driver.symbols.cu_ctx_synchronize)();
+            }
+        }
+        if !stream.is_null() {
+            // SAFETY: `stream` was created on `self.context` and is destroyed once here.
+            unsafe {
+                let _ = (self.driver.symbols.cu_stream_destroy)(stream);
+            }
+        }
+        if !self.context.is_null() {
+            // SAFETY: `self.context` was created by `cuCtxCreate_v2`; every `CudaContext`,
+            // `CudaSlabPool`, and `CudaBuffer` sharing this handle has already been dropped.
+            unsafe {
+                let _ = (self.driver.symbols.cu_ctx_destroy)(self.context);
+            }
+            self.context = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Power-of-2 bucketed CUDA VRAM slab pool reusing freed `CuDevicePtr` allocations.
+pub struct CudaSlabPool {
+    handle: Arc<CudaRuntimeHandle>,
+    buckets: Mutex<BTreeMap<usize, Vec<CuDevicePtr>>>,
+    tracker: MemoryTracker,
+    max_pooled_bytes: usize,
+}
+
+// SAFETY: `handle` is `Send + Sync`, `buckets` is protected by a `Mutex`, and `tracker` is atomic.
+unsafe impl Send for CudaSlabPool {}
+// SAFETY: All interior mutation of `buckets` is synchronized by `Mutex`; `tracker` is atomic.
+unsafe impl Sync for CudaSlabPool {}
+
+impl CudaSlabPool {
+    /// Creates a new CUDA VRAM slab pool sharing `handle`.
+    pub(crate) fn new(handle: Arc<CudaRuntimeHandle>) -> Arc<Self> {
+        Self::with_max_pooled_bytes(handle, DEFAULT_MAX_CUDA_POOLED_BYTES)
+    }
+
+    /// Creates a new CUDA VRAM slab pool sharing `handle` with an explicit idle VRAM cap.
+    pub(crate) fn with_max_pooled_bytes(
+        handle: Arc<CudaRuntimeHandle>,
+        max_pooled_bytes: usize,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            handle,
+            buckets: Mutex::new(BTreeMap::new()),
+            tracker: MemoryTracker::new(),
+            max_pooled_bytes,
+        })
+    }
+
+    /// Returns the zero-based CUDA device ordinal (`cuda:<ordinal>`) served by this pool.
+    #[inline]
+    pub fn ordinal(&self) -> usize {
+        self.handle.ordinal
+    }
+
+    /// Allocates an uninitialized pooled CUDA VRAM buffer of `bytes` logical bytes.
+    pub fn alloc_uninit(self: &Arc<Self>, bytes: usize) -> FireResult<CudaBuffer> {
+        if bytes == 0 {
+            self.tracker.record_alloc(0, false);
+            return Ok(CudaBuffer {
+                ordinal: self.handle.ordinal,
+                byte_len: 0,
+                ptr: 0,
+                capacity: 0,
+                pool: Arc::clone(self),
+            });
+        }
+        let (ptr, cap, hit) = self.checkout_ptr(bytes)?;
+        self.tracker.record_alloc(bytes, hit);
+        Ok(CudaBuffer {
+            ordinal: self.handle.ordinal,
+            byte_len: bytes,
+            ptr,
+            capacity: cap,
+            pool: Arc::clone(self),
+        })
+    }
+
+    /// Allocates a zero-initialized pooled CUDA VRAM buffer of `bytes` logical bytes.
+    pub fn alloc_zeroed(self: &Arc<Self>, bytes: usize) -> FireResult<CudaBuffer> {
+        if bytes == 0 {
+            self.tracker.record_alloc(0, false);
+            return Ok(CudaBuffer {
+                ordinal: self.handle.ordinal,
+                byte_len: 0,
+                ptr: 0,
+                capacity: 0,
+                pool: Arc::clone(self),
+            });
+        }
+        let (ptr, cap, hit) = self.checkout_ptr(bytes)?;
+        if let Err(err) = self.memset_zero(ptr, bytes) {
+            self.free_ptr_raw(ptr);
+            return Err(err);
+        }
+        self.tracker.record_alloc(bytes, hit);
+        Ok(CudaBuffer {
+            ordinal: self.handle.ordinal,
+            byte_len: bytes,
+            ptr,
+            capacity: cap,
+            pool: Arc::clone(self),
+        })
+    }
+
+    /// Allocates a pooled CUDA VRAM buffer initialized from host slice `data`.
+    pub fn alloc_from_bytes(self: &Arc<Self>, data: &[u8]) -> FireResult<CudaBuffer> {
+        let bytes = data.len();
+        if bytes == 0 {
+            self.tracker.record_alloc(0, false);
+            return Ok(CudaBuffer {
+                ordinal: self.handle.ordinal,
+                byte_len: 0,
+                ptr: 0,
+                capacity: 0,
+                pool: Arc::clone(self),
+            });
+        }
+        let (ptr, cap, hit) = self.checkout_ptr(bytes)?;
+        if let Err(err) = self.write_htod(ptr, data) {
+            self.free_ptr_raw(ptr);
+            return Err(err);
+        }
+        self.tracker.record_alloc(bytes, hit);
+        Ok(CudaBuffer {
+            ordinal: self.handle.ordinal,
+            byte_len: bytes,
+            ptr,
+            capacity: cap,
+            pool: Arc::clone(self),
+        })
+    }
+
+    /// Releases every idle cached `CuDevicePtr` slab back to the CUDA Driver via `cuMemFree_v2`.
+    pub fn empty_cache(&self) {
+        let drained: BTreeMap<usize, Vec<CuDevicePtr>> = {
+            let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+            let drained = std::mem::take(&mut *guard);
+            let mut released_bytes = 0usize;
+            for (cap, ptrs) in &drained {
+                released_bytes = released_bytes.saturating_add(cap.saturating_mul(ptrs.len()));
+            }
+            if released_bytes > 0 {
+                self.tracker.record_pool_release(released_bytes);
+            }
+            drained
+        };
+        for (_, ptrs) in drained {
+            for ptr in ptrs {
+                self.free_ptr_raw(ptr);
+            }
+        }
+    }
+
+    /// Returns a point-in-time snapshot of CUDA VRAM allocator telemetry.
+    pub fn stats(&self) -> MemoryStatsSnapshot {
+        self.tracker.snapshot()
+    }
+
+    /// Resets the peak active VRAM byte counter to the current active byte level.
+    pub fn reset_peak(&self) {
+        self.tracker.reset_peak();
+    }
+
+    fn sync_stream_locked(&self, stream: CuStream) -> FireResult<()> {
+        if stream.is_null() {
+            return Ok(());
+        }
+        // SAFETY: Context is bound and caller holds `self.handle.stream` lock.
+        let res = unsafe { (self.handle.driver.symbols.cu_stream_synchronize)(stream) };
+        cu_check(res, "cuStreamSynchronize")
+    }
+
+    fn sync_context_locked(&self) -> FireResult<()> {
+        if self.handle.context.is_null() {
+            return Ok(());
+        }
+        // SAFETY: Context is bound and caller holds `self.handle.stream` lock.
+        let res = unsafe { (self.handle.driver.symbols.cu_ctx_synchronize)() };
+        cu_check(res, "cuCtxSynchronize")
+    }
+
+    fn checkout_ptr(&self, bytes: usize) -> FireResult<(CuDevicePtr, usize, bool)> {
+        let bucket = bytes
+            .max(CUDA_MIN_SLAB_BYTES)
+            .checked_next_power_of_two()
+            .ok_or_else(|| {
+                FireError::InvalidArgument(format!(
+                    "CUDA allocation size {bytes} overflows power-of-2 slab bucket"
+                ))
+            })?;
+
+        let reused = {
+            let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+            let popped = guard.get_mut(&bucket).and_then(Vec::pop);
+            if popped.is_some() {
+                self.tracker.record_pool_release(bucket);
+            }
+            popped
+        };
+        if let Some(ptr) = reused {
+            return Ok((ptr, bucket, true));
+        }
+
+        let _stream_guard = self.handle.stream.lock().unwrap_or_else(|e| e.into_inner());
+        self.handle.bind_context()?;
+        let mut dptr: CuDevicePtr = 0;
+        // SAFETY: Context is bound, stream lock is held, `&mut dptr` is valid, and `bucket > 0`.
+        let res = unsafe { (self.handle.driver.symbols.cu_mem_alloc)(&mut dptr, bucket) };
+        cu_check(res, "cuMemAlloc_v2")?;
+        if dptr == 0 {
+            return Err(FireError::BackendError(
+                "cuMemAlloc_v2 returned null device pointer (0)".into(),
+            ));
+        }
+        Ok((dptr, bucket, false))
+    }
+
+    pub(crate) fn memset_zero(&self, ptr: CuDevicePtr, bytes: usize) -> FireResult<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let stream_guard = self.handle.stream.lock().unwrap_or_else(|e| e.into_inner());
+        self.handle.bind_context()?;
+        self.sync_stream_locked(*stream_guard)?;
+        // SAFETY: `ptr` is a live CUDA device allocation with capacity >= `bytes`.
+        let res = unsafe { (self.handle.driver.symbols.cu_memset_d8)(ptr, 0, bytes) };
+        cu_check(res, "cuMemsetD8_v2")?;
+        self.sync_context_locked()
+    }
+
+    pub(crate) fn write_htod(&self, ptr: CuDevicePtr, data: &[u8]) -> FireResult<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let stream_guard = self.handle.stream.lock().unwrap_or_else(|e| e.into_inner());
+        self.handle.bind_context()?;
+        self.sync_stream_locked(*stream_guard)?;
+        // SAFETY: `ptr` has device capacity >= `data.len()` and `data.as_ptr()` is valid for
+        // `data.len()` readable bytes for the duration of the synchronous `cuMemcpyHtoD_v2` call.
+        let res = unsafe {
+            (self.handle.driver.symbols.cu_memcpy_htod)(ptr, data.as_ptr().cast(), data.len())
+        };
+        cu_check(res, "cuMemcpyHtoD_v2")?;
+        self.sync_context_locked()
+    }
+
+    pub(crate) fn read_dtoh(&self, ptr: CuDevicePtr, bytes: usize) -> FireResult<Vec<u8>> {
+        if bytes == 0 {
+            return Ok(Vec::new());
+        }
+        let stream_guard = self.handle.stream.lock().unwrap_or_else(|e| e.into_inner());
+        self.handle.bind_context()?;
+        self.sync_stream_locked(*stream_guard)?;
+        let mut out = vec![0u8; bytes];
+        // SAFETY: `out` has `bytes` writable bytes and `ptr` has device capacity >= `bytes`
+        // for the synchronous `cuMemcpyDtoH_v2` transfer.
+        let res = unsafe {
+            (self.handle.driver.symbols.cu_memcpy_dtoh)(out.as_mut_ptr().cast(), ptr, bytes)
+        };
+        cu_check(res, "cuMemcpyDtoH_v2")?;
+        Ok(out)
+    }
+
+    fn copy_dtod(&self, dst: CuDevicePtr, src: CuDevicePtr, bytes: usize) -> FireResult<()> {
+        if bytes == 0 || dst == src {
+            return Ok(());
+        }
+        let stream_guard = self.handle.stream.lock().unwrap_or_else(|e| e.into_inner());
+        self.handle.bind_context()?;
+        self.sync_stream_locked(*stream_guard)?;
+        // SAFETY: Both `dst` and `src` are valid CUDA device allocations on the same context
+        // with capacity >= `bytes`.
+        let res = unsafe { (self.handle.driver.symbols.cu_memcpy_dtod)(dst, src, bytes) };
+        cu_check(res, "cuMemcpyDtoD_v2")?;
+        self.sync_context_locked()
+    }
+
+    fn recycle_ptr(&self, ptr: CuDevicePtr, logical_len: usize, cap: usize) {
+        if ptr != 0 && cap > 0 {
+            let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+            let current_pooled = self.tracker.snapshot().reserved_pooled_bytes;
+            if current_pooled.saturating_add(cap) <= self.max_pooled_bytes {
+                let bucket = guard.entry(cap).or_default();
+                if bucket.len() < MAX_SLABS_PER_BUCKET {
+                    bucket.push(ptr);
+                    self.tracker.record_free(logical_len, cap);
+                    return;
+                }
+            }
+            drop(guard);
+            self.free_ptr_raw(ptr);
+        }
+        self.tracker.record_free(logical_len, 0);
+    }
+
+    fn free_ptr_raw(&self, ptr: CuDevicePtr) {
+        if ptr == 0 {
+            return;
+        }
+        let stream_guard = self.handle.stream.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.handle.bind_context();
+        let _ = self.sync_stream_locked(*stream_guard);
+        // SAFETY: `ptr` was allocated by `cuMemAlloc_v2` on this context and is no longer referenced.
+        unsafe {
+            let _ = (self.handle.driver.symbols.cu_mem_free)(ptr);
+        }
+    }
+}
+
+impl Drop for CudaSlabPool {
+    fn drop(&mut self) {
+        self.empty_cache();
+    }
+}
+
+impl fmt::Debug for CudaSlabPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CudaSlabPool")
+            .field("ordinal", &self.handle.ordinal)
+            .field("stats", &self.stats())
+            .finish()
+    }
+}
+
+/// RAII handle to a slab-pooled CUDA device VRAM buffer (`Device::Cuda(ordinal)`).
+///
+/// Dropping this handle returns the underlying `CuDevicePtr` slab to [`CudaSlabPool`].
+/// Every `CudaBuffer` transitively retains [`CudaRuntimeHandle`] via its [`CudaSlabPool`] so
+/// the owning CUDA context and stream stay valid until the final buffer drops.
+pub struct CudaBuffer {
+    ordinal: usize,
+    byte_len: usize,
+    ptr: CuDevicePtr,
+    capacity: usize,
+    pool: Arc<CudaSlabPool>,
+}
+
+// SAFETY: `CuDevicePtr` is an integer device address (`u64`) and `pool: Arc<CudaSlabPool>` is
+// `Send + Sync`, binding the CUDA context before every driver transfer.
+unsafe impl Send for CudaBuffer {}
+// SAFETY: Shared references perform read-only D2H transfers through the thread-safe `pool`.
+unsafe impl Sync for CudaBuffer {}
+
+impl CudaBuffer {
+    /// Returns the zero-based CUDA device ordinal (`cuda:<ordinal>`) owning this buffer.
+    #[inline]
+    pub fn ordinal(&self) -> usize {
+        self.ordinal
+    }
+
+    /// Returns the logical byte length of this CUDA buffer.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.byte_len
+    }
+
+    /// Returns `true` if this CUDA buffer has zero logical bytes.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.byte_len == 0
+    }
+
+    /// Returns the raw 64-bit CUDA device pointer (`0` for zero-length buffers).
+    #[inline]
+    pub fn device_ptr(&self) -> CuDevicePtr {
+        self.ptr
+    }
+
+    /// Returns the backing power-of-2 slab capacity in bytes.
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Returns `true` iff this buffer belongs to the exact same [`CudaSlabPool`] / CUDA context.
+    #[inline]
+    pub(crate) fn belongs_to_pool(&self, pool: &Arc<CudaSlabPool>) -> bool {
+        Arc::ptr_eq(&self.pool, pool)
+    }
+
+    /// Copies all logical bytes from device VRAM to a host `Vec<u8>` via `cuMemcpyDtoH_v2`.
+    pub fn read_to_host_bytes(&self) -> FireResult<Vec<u8>> {
+        if self.byte_len == 0 || self.ptr == 0 {
+            return Ok(Vec::new());
+        }
+        self.pool.read_dtoh(self.ptr, self.byte_len)
+    }
+
+    /// Overwrites all logical bytes of this device buffer from host slice `data` via `cuMemcpyHtoD_v2`.
+    pub fn write_from_host_bytes(&mut self, data: &[u8]) -> FireResult<()> {
+        if data.len() != self.byte_len {
+            return Err(FireError::ShapeMismatch(format!(
+                "CudaBuffer::write_from_host_bytes length mismatch: buffer {} bytes vs input {} bytes",
+                self.byte_len,
+                data.len()
+            )));
+        }
+        if self.byte_len == 0 || self.ptr == 0 {
+            return Ok(());
+        }
+        self.pool.write_htod(self.ptr, data)
+    }
+
+    /// Copies all logical bytes from `src` on the same CUDA context/pool via `cuMemcpyDtoD_v2`.
+    pub fn copy_from_device(&mut self, src: &CudaBuffer) -> FireResult<()> {
+        if !Arc::ptr_eq(&self.pool, &src.pool) {
+            return Err(FireError::DeviceMismatch(format!(
+                "CudaBuffer::copy_from_device pool/context mismatch: dst cuda:{} vs src cuda:{}",
+                self.ordinal, src.ordinal
+            )));
+        }
+        if self.byte_len != src.byte_len {
+            return Err(FireError::ShapeMismatch(format!(
+                "CudaBuffer::copy_from_device byte mismatch: dst {} vs src {}",
+                self.byte_len, src.byte_len
+            )));
+        }
+        if self.byte_len == 0 {
+            return Ok(());
+        }
+        self.pool.copy_dtod(self.ptr, src.ptr, self.byte_len)
+    }
+}
+
+impl Drop for CudaBuffer {
+    fn drop(&mut self) {
+        let ptr = std::mem::replace(&mut self.ptr, 0);
+        self.pool.recycle_ptr(ptr, self.byte_len, self.capacity);
+    }
+}
+
+impl fmt::Debug for CudaBuffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CudaBuffer")
+            .field("ordinal", &self.ordinal)
+            .field("byte_len", &self.byte_len)
+            .field("ptr", &format_args!("0x{:x}", self.ptr))
+            .field("capacity", &self.capacity)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod mock_vram {
+    use std::collections::HashMap;
+    use std::ffi::{c_char, c_int, c_uint, c_void};
+    use std::ptr;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    use crate::cuda::driver::{
+        CuContext, CuDevice, CuDevicePtr, CuFunction, CuModule, CuResult, CuStream,
+        CudaRuntimeSymbols, LoadedCudaDriver, TotalMemFn, CUDA_SUCCESS,
+    };
+
+    const POISON_BYTE: u8 = 0xCC;
+
+    static NEXT_PTR: AtomicU64 = AtomicU64::new(0x1000_0000);
+    static NEXT_HANDLE: AtomicUsize = AtomicUsize::new(0x2000);
+    pub(crate) static LAUNCH_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static SYNC_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static MODULE_LOAD_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static MODULE_UNLOAD_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static STREAM_DESTROY_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static CTX_DESTROY_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    fn vram_table() -> &'static Mutex<HashMap<CuDevicePtr, Vec<u8>>> {
+        static TABLE: OnceLock<Mutex<HashMap<CuDevicePtr, Vec<u8>>>> = OnceLock::new();
+        TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(crate) fn is_live_ptr(ptr: CuDevicePtr) -> bool {
+        vram_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&ptr)
+    }
+
+    unsafe extern "system" fn mock_cu_init(_flags: c_uint) -> CuResult {
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_driver_ver(ver: *mut c_int) -> CuResult {
+        if ver.is_null() {
+            return 1;
+        }
+        // SAFETY: Checked non-null.
+        unsafe { *ver = 12060 };
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_device_count(count: *mut c_int) -> CuResult {
+        if count.is_null() {
+            return 1;
+        }
+        // SAFETY: Checked non-null.
+        unsafe { *count = 1 };
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_device_get(dev: *mut CuDevice, ordinal: c_int) -> CuResult {
+        if dev.is_null() || !(0..1).contains(&ordinal) {
+            return 101;
+        }
+        // SAFETY: Checked non-null.
+        unsafe { *dev = ordinal };
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_device_name(
+        name: *mut c_char,
+        len: c_int,
+        _dev: CuDevice,
+    ) -> CuResult {
+        if name.is_null() || len <= 0 {
+            return 1;
+        }
+        let label = b"Mock CUDA RTX 5090\0";
+        let n = label.len().min(len as usize);
+        // SAFETY: `name` has at least `len` writable bytes and `n <= len`.
+        unsafe {
+            ptr::copy_nonoverlapping(label.as_ptr(), name.cast::<u8>(), n);
+        }
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_total_mem_v2(bytes: *mut usize, _dev: CuDevice) -> CuResult {
+        if bytes.is_null() {
+            return 1;
+        }
+        // SAFETY: Checked non-null.
+        unsafe { *bytes = 24 * 1024 * 1024 * 1024usize };
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_ctx_create(
+        pctx: *mut CuContext,
+        _flags: c_uint,
+        _dev: CuDevice,
+    ) -> CuResult {
+        if pctx.is_null() {
+            return 1;
+        }
+        let id = NEXT_HANDLE.fetch_add(16, Ordering::Relaxed);
+        // SAFETY: Checked non-null.
+        unsafe { *pctx = id as CuContext };
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_ctx_destroy(ctx: CuContext) -> CuResult {
+        if ctx.is_null() {
+            return 1;
+        }
+        CTX_DESTROY_CALLS.fetch_add(1, Ordering::Relaxed);
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_ctx_set_current(_ctx: CuContext) -> CuResult {
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_mem_alloc(
+        dptr: *mut CuDevicePtr,
+        bytesize: usize,
+    ) -> CuResult {
+        if dptr.is_null() || bytesize == 0 {
+            return 1;
+        }
+        let addr = NEXT_PTR.fetch_add(0x10_0000, Ordering::Relaxed);
+        let mut table = vram_table().lock().unwrap_or_else(|e| e.into_inner());
+        table.insert(addr, vec![POISON_BYTE; bytesize]);
+        // SAFETY: Checked non-null.
+        unsafe { *dptr = addr };
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_mem_free(dptr: CuDevicePtr) -> CuResult {
+        let mut table = vram_table().lock().unwrap_or_else(|e| e.into_inner());
+        if table.remove(&dptr).is_some() {
+            CUDA_SUCCESS
+        } else {
+            1
+        }
+    }
+
+    unsafe extern "system" fn mock_cu_memcpy_htod(
+        dst_device: CuDevicePtr,
+        src_host: *const c_void,
+        byte_count: usize,
+    ) -> CuResult {
+        if src_host.is_null() && byte_count > 0 {
+            return 1;
+        }
+        let mut table = vram_table().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(buf) = table.get_mut(&dst_device) else {
+            return 1;
+        };
+        if byte_count > buf.len() {
+            return 1;
+        }
+        // SAFETY: `src_host` is non-null with `byte_count` readable bytes; `buf` has >= `byte_count`.
+        unsafe {
+            ptr::copy_nonoverlapping(src_host.cast::<u8>(), buf.as_mut_ptr(), byte_count);
+        }
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_memcpy_dtoh(
+        dst_host: *mut c_void,
+        src_device: CuDevicePtr,
+        byte_count: usize,
+    ) -> CuResult {
+        if dst_host.is_null() && byte_count > 0 {
+            return 1;
+        }
+        let table = vram_table().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(buf) = table.get(&src_device) else {
+            return 1;
+        };
+        if byte_count > buf.len() {
+            return 1;
+        }
+        // SAFETY: `dst_host` is non-null with `byte_count` writable bytes; `buf` has >= `byte_count`.
+        unsafe {
+            ptr::copy_nonoverlapping(buf.as_ptr(), dst_host.cast::<u8>(), byte_count);
+        }
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_memcpy_dtod(
+        dst_device: CuDevicePtr,
+        src_device: CuDevicePtr,
+        byte_count: usize,
+    ) -> CuResult {
+        let mut table = vram_table().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(src_copy) = table
+            .get(&src_device)
+            .and_then(|s| s.get(..byte_count).map(|sl| sl.to_vec()))
+        else {
+            return 1;
+        };
+        let Some(dst_buf) = table.get_mut(&dst_device) else {
+            return 1;
+        };
+        if byte_count > dst_buf.len() {
+            return 1;
+        }
+        dst_buf[..byte_count].copy_from_slice(&src_copy);
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_memset_d8(
+        dst_device: CuDevicePtr,
+        uc: u8,
+        n: usize,
+    ) -> CuResult {
+        let mut table = vram_table().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(buf) = table.get_mut(&dst_device) else {
+            return 1;
+        };
+        if n > buf.len() {
+            return 1;
+        }
+        buf[..n].fill(uc);
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_module_load_data(
+        module: *mut CuModule,
+        image: *const c_void,
+    ) -> CuResult {
+        if module.is_null() || image.is_null() {
+            return 1;
+        }
+        MODULE_LOAD_CALLS.fetch_add(1, Ordering::Relaxed);
+        let id = NEXT_HANDLE.fetch_add(16, Ordering::Relaxed);
+        // SAFETY: Checked non-null.
+        unsafe { *module = id as CuModule };
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_module_unload(hmod: CuModule) -> CuResult {
+        if hmod.is_null() {
+            return 1;
+        }
+        MODULE_UNLOAD_CALLS.fetch_add(1, Ordering::Relaxed);
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_module_get_function(
+        hfunc: *mut CuFunction,
+        hmod: CuModule,
+        name: *const c_char,
+    ) -> CuResult {
+        if hfunc.is_null() || hmod.is_null() || name.is_null() {
+            return 1;
+        }
+        let id = NEXT_HANDLE.fetch_add(16, Ordering::Relaxed);
+        // SAFETY: Checked non-null.
+        unsafe { *hfunc = id as CuFunction };
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_launch_kernel(
+        f: CuFunction,
+        grid_dim_x: c_uint,
+        grid_dim_y: c_uint,
+        grid_dim_z: c_uint,
+        block_dim_x: c_uint,
+        block_dim_y: c_uint,
+        block_dim_z: c_uint,
+        _shared_mem_bytes: c_uint,
+        _h_stream: CuStream,
+        _kernel_params: *mut *mut c_void,
+        _extra: *mut *mut c_void,
+    ) -> CuResult {
+        if f.is_null()
+            || grid_dim_x == 0
+            || grid_dim_y == 0
+            || grid_dim_z == 0
+            || block_dim_x == 0
+            || block_dim_y == 0
+            || block_dim_z == 0
+        {
+            return 1;
+        }
+        LAUNCH_CALLS.fetch_add(1, Ordering::Relaxed);
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_stream_create(
+        ph_stream: *mut CuStream,
+        _flags: c_uint,
+    ) -> CuResult {
+        if ph_stream.is_null() {
+            return 1;
+        }
+        let id = NEXT_HANDLE.fetch_add(16, Ordering::Relaxed);
+        // SAFETY: Checked non-null.
+        unsafe { *ph_stream = id as CuStream };
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_stream_destroy(h_stream: CuStream) -> CuResult {
+        if h_stream.is_null() {
+            return 1;
+        }
+        STREAM_DESTROY_CALLS.fetch_add(1, Ordering::Relaxed);
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_stream_synchronize(h_stream: CuStream) -> CuResult {
+        if h_stream.is_null() {
+            return 1;
+        }
+        SYNC_CALLS.fetch_add(1, Ordering::Relaxed);
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_ctx_synchronize() -> CuResult {
+        SYNC_CALLS.fetch_add(1, Ordering::Relaxed);
+        CUDA_SUCCESS
+    }
+
+    pub(crate) fn mock_runtime_symbols() -> CudaRuntimeSymbols {
+        CudaRuntimeSymbols {
+            cu_init: mock_cu_init,
+            cu_driver_get_version: Some(mock_cu_driver_ver),
+            cu_device_get_count: mock_cu_device_count,
+            cu_device_get: mock_cu_device_get,
+            cu_device_get_name: mock_cu_device_name,
+            cu_device_total_mem: Some(TotalMemFn::V2(mock_cu_total_mem_v2)),
+            cu_ctx_create: mock_cu_ctx_create,
+            cu_ctx_destroy: mock_cu_ctx_destroy,
+            cu_ctx_set_current: mock_cu_ctx_set_current,
+            cu_mem_alloc: mock_cu_mem_alloc,
+            cu_mem_free: mock_cu_mem_free,
+            cu_memcpy_htod: mock_cu_memcpy_htod,
+            cu_memcpy_dtoh: mock_cu_memcpy_dtoh,
+            cu_memcpy_dtod: mock_cu_memcpy_dtod,
+            cu_memset_d8: mock_cu_memset_d8,
+            cu_module_load_data: mock_cu_module_load_data,
+            cu_module_unload: mock_cu_module_unload,
+            cu_module_get_function: mock_cu_module_get_function,
+            cu_launch_kernel: mock_cu_launch_kernel,
+            cu_stream_create: mock_cu_stream_create,
+            cu_stream_destroy: mock_cu_stream_destroy,
+            cu_stream_synchronize: mock_cu_stream_synchronize,
+            cu_ctx_synchronize: mock_cu_ctx_synchronize,
+        }
+    }
+
+    pub(crate) fn mock_driver() -> std::sync::Arc<LoadedCudaDriver> {
+        std::sync::Arc::new(LoadedCudaDriver::from_symbols(mock_runtime_symbols()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mock_vram::{is_live_ptr, mock_driver};
+    use super::*;
+
+    #[test]
+    fn cuda_slab_pool_reuses_slabs_zeroes_memory_and_empties_cache() {
+        let driver = mock_driver();
+        let handle =
+            CudaRuntimeHandle::new(0, driver, 0xCAFEusize as CuContext, 0xF00Dusize as CuStream);
+        let pool = CudaSlabPool::new(handle);
+
+        // 1) Initial alloc_zeroed clears uninitialized poison bytes (0xCC -> 0x00).
+        let mut buf1 = pool.alloc_zeroed(300).expect("alloc_zeroed 300");
+        let ptr1 = buf1.device_ptr();
+        assert_ne!(ptr1, 0);
+        assert_eq!(buf1.len(), 300);
+        assert_eq!(buf1.capacity(), 512);
+        assert!(is_live_ptr(ptr1));
+        assert!(buf1
+            .read_to_host_bytes()
+            .expect("d2h")
+            .iter()
+            .all(|&b| b == 0));
+
+        // 2) Write non-zero pattern H2D -> verify D2H round-trip byte integrity.
+        let pattern: Vec<u8> = (0..300).map(|i| ((i * 37 + 11) & 0xFF) as u8).collect();
+        buf1.write_from_host_bytes(&pattern).expect("h2d");
+        assert_eq!(buf1.read_to_host_bytes().expect("d2h"), pattern);
+
+        let st_live = pool.stats();
+        assert_eq!(st_live.active_bytes, 300);
+        assert_eq!(st_live.peak_active_bytes, 300);
+        assert_eq!(st_live.reserved_pooled_bytes, 0);
+        assert_eq!(st_live.alloc_calls, 1);
+        assert_eq!(st_live.pool_hits, 0);
+
+        // 3) Drop returns slab to pool (remains live in mock VRAM, tracked as reserved).
+        drop(buf1);
+        assert!(is_live_ptr(ptr1));
+        let st_pooled = pool.stats();
+        assert_eq!(st_pooled.active_bytes, 0);
+        assert_eq!(st_pooled.reserved_pooled_bytes, 512);
+
+        // 4) Next alloc_zeroed in same 512B bucket reuses exact `ptr1` AND zeroes stale bytes!
+        let buf2 = pool.alloc_zeroed(400).expect("reused alloc_zeroed 400");
+        assert_eq!(
+            buf2.device_ptr(),
+            ptr1,
+            "slab pool must reuse freed CuDevicePtr"
+        );
+        assert_eq!(pool.stats().pool_hits, 1);
+        assert_eq!(pool.stats().active_bytes, 400);
+        assert_eq!(pool.stats().peak_active_bytes, 400);
+        assert_eq!(pool.stats().reserved_pooled_bytes, 0);
+        assert!(
+            buf2.read_to_host_bytes()
+                .expect("d2h zeroed")
+                .iter()
+                .all(|&b| b == 0),
+            "reused slab must be freshly zeroed via cuMemsetD8_v2"
+        );
+
+        // 5) reset_peak lowers peak to current active bytes.
+        drop(buf2);
+        assert_eq!(pool.stats().active_bytes, 0);
+        assert_eq!(pool.stats().reserved_pooled_bytes, 512);
+        pool.reset_peak();
+        assert_eq!(pool.stats().peak_active_bytes, 0);
+
+        // 6) empty_cache invokes cuMemFree_v2 on all pooled slabs and drops reserved bytes to 0.
+        pool.empty_cache();
+        assert!(
+            !is_live_ptr(ptr1),
+            "empty_cache must free pooled VRAM pointer"
+        );
+        let st_empty = pool.stats();
+        assert_eq!(st_empty.active_bytes, 0);
+        assert_eq!(st_empty.reserved_pooled_bytes, 0);
+    }
+
+    #[test]
+    fn cuda_buffer_h2d_d2d_d2h_and_validation_checks() {
+        let driver = mock_driver();
+        let handle0 = CudaRuntimeHandle::new(
+            0,
+            Arc::clone(&driver),
+            0xBEEFusize as CuContext,
+            0x1111usize as CuStream,
+        );
+        let handle0_other = CudaRuntimeHandle::new(
+            0,
+            Arc::clone(&driver),
+            0xBEE2usize as CuContext,
+            0x2222usize as CuStream,
+        );
+        let handle1 =
+            CudaRuntimeHandle::new(1, driver, 0xBEE3usize as CuContext, 0x3333usize as CuStream);
+        let pool0 = CudaSlabPool::new(handle0);
+        let pool0_other = CudaSlabPool::new(handle0_other);
+        let pool1 = CudaSlabPool::new(handle1);
+
+        let payload: Vec<u8> = (0..1024).map(|i| (i ^ 0x5A) as u8).collect();
+        let src = pool0.alloc_from_bytes(&payload).expect("alloc_from_bytes");
+        assert_eq!(src.ordinal(), 0);
+        assert_eq!(src.read_to_host_bytes().expect("d2h src"), payload);
+
+        let mut dst = pool0.alloc_zeroed(1024).expect("alloc_zeroed dst");
+        assert_ne!(src.device_ptr(), dst.device_ptr());
+        dst.copy_from_device(&src).expect("d2d copy");
+        assert_eq!(dst.read_to_host_bytes().expect("d2h dst"), payload);
+
+        // Self-copy is a safe no-op.
+        let mut self_copy = pool0.alloc_from_bytes(&[1, 2, 3, 4]).expect("small");
+        assert!(self_copy.write_from_host_bytes(&[9, 8]).is_err());
+        let mut wrong_len = pool0.alloc_zeroed(8).expect("8B");
+        assert!(matches!(
+            wrong_len.copy_from_device(&self_copy),
+            Err(FireError::ShapeMismatch(_))
+        ));
+        let mut wrong_dev = pool1.alloc_zeroed(4).expect("dev1");
+        assert!(matches!(
+            wrong_dev.copy_from_device(&self_copy),
+            Err(FireError::DeviceMismatch(_))
+        ));
+        // Distinct pool/context on the SAME ordinal must also be rejected!
+        let mut same_ord_diff_pool = pool0_other.alloc_zeroed(4).expect("dev0 other pool");
+        assert!(matches!(
+            same_ord_diff_pool.copy_from_device(&self_copy),
+            Err(FireError::DeviceMismatch(_))
+        ));
+
+        // Zero-length allocations work cleanly without touching cuMemAlloc.
+        let mut empty = pool0.alloc_zeroed(0).expect("zero-len");
+        assert!(empty.is_empty());
+        assert_eq!(empty.device_ptr(), 0);
+        assert!(empty.read_to_host_bytes().expect("empty d2h").is_empty());
+        empty.write_from_host_bytes(&[]).expect("empty h2d");
+        let empty2 = pool0.alloc_from_bytes(&[]).expect("empty from_bytes");
+        empty.copy_from_device(&empty2).expect("empty d2d");
+
+        let src_ptr = src.device_ptr();
+        let dst_ptr = dst.device_ptr();
+        drop((
+            src,
+            dst,
+            self_copy,
+            wrong_len,
+            wrong_dev,
+            same_ord_diff_pool,
+            empty,
+            empty2,
+        ));
+        pool0.empty_cache();
+        pool0_other.empty_cache();
+        pool1.empty_cache();
+        assert!(!is_live_ptr(src_ptr));
+        assert!(!is_live_ptr(dst_ptr));
+    }
+}

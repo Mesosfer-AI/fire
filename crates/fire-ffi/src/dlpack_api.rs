@@ -1,0 +1,857 @@
+//! True zero-copy CPU DLPack (legacy v0.8 `DLManagedTensor` & v1.0+ `DLManagedTensorVersioned`)
+//! and zero-copy external CPU buffer (NumPy) C-ABI interop bindings.
+//!
+//! All struct layouts match `../pytorch/aten/src/ATen/dlpack.h` byte-for-byte.
+
+use std::ffi::c_void;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use fire_alloc::ExternalCpuBuffer;
+use fire_tensor::Tensor;
+use fire_types::{DType, Device, FireError, FireResult, Shape, Strides};
+
+use crate::handles::{
+    catch_handle, catch_i32, catch_ptr, catch_status, decode_dtype, get_tensor, insert_tensor,
+    read_slice, write_slice,
+};
+
+// ---------------------------------------------------------------------------
+// Exact DLPack C-ABI Constants & Structs (matching `aten/src/ATen/dlpack.h`)
+// ---------------------------------------------------------------------------
+
+/// Exported DLPack major ABI version (`1.0`).
+pub const DLPACK_MAJOR_VERSION: u32 = 1;
+/// Exported DLPack minor ABI version (`1.0`).
+pub const DLPACK_MINOR_VERSION: u32 = 0;
+
+/// DLPack v1.0+ `flags` bitmask: underlying buffer is read-only.
+pub const DLPACK_FLAG_BITMASK_READ_ONLY: u64 = 1 << 0;
+/// DLPack v1.0+ `flags` bitmask: exported buffer was copied.
+pub const DLPACK_FLAG_BITMASK_IS_COPIED: u64 = 1 << 1;
+
+/// DLPack `DLDeviceType` codes.
+pub const K_DL_CPU: i32 = 1;
+pub const K_DL_CUDA: i32 = 2;
+pub const K_DL_OPENCL: i32 = 4;
+pub const K_DL_ROCM: i32 = 10;
+
+/// DLPack `DLDataTypeCode` values.
+pub const K_DL_INT: u8 = 0;
+pub const K_DL_UINT: u8 = 1;
+pub const K_DL_FLOAT: u8 = 2;
+pub const K_DL_BFLOAT: u8 = 4;
+pub const K_DL_BOOL: u8 = 6;
+pub const K_DL_FLOAT8_E4M3FN: u8 = 10;
+pub const K_DL_FLOAT8_E5M2: u8 = 12;
+
+/// DLPack version header (`struct DLPackVersion`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DLPackVersion {
+    pub major: u32,
+    pub minor: u32,
+}
+
+/// DLPack device descriptor (`struct DLDevice`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DLDevice {
+    pub device_type: i32,
+    pub device_id: i32,
+}
+
+/// DLPack scalar data type descriptor (`struct DLDataType`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DLDataType {
+    pub code: u8,
+    pub bits: u8,
+    pub lanes: u16,
+}
+
+/// Non-owning strided tensor descriptor (`struct DLTensor`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DLTensor {
+    pub data: *mut c_void,
+    pub device: DLDevice,
+    pub ndim: i32,
+    pub dtype: DLDataType,
+    pub shape: *mut i64,
+    pub strides: *mut i64,
+    pub byte_offset: u64,
+}
+
+/// Legacy DLPack v0.8 owning wrapper (`struct DLManagedTensor`).
+#[repr(C)]
+pub struct DLManagedTensor {
+    pub dl_tensor: DLTensor,
+    pub manager_ctx: *mut c_void,
+    pub deleter: Option<unsafe extern "C" fn(*mut DLManagedTensor)>,
+}
+
+/// Versioned DLPack v1.0+ owning wrapper (`struct DLManagedTensorVersioned`).
+#[repr(C)]
+pub struct DLManagedTensorVersioned {
+    pub version: DLPackVersion,
+    pub manager_ctx: *mut c_void,
+    pub deleter: Option<unsafe extern "C" fn(*mut DLManagedTensorVersioned)>,
+    pub flags: u64,
+    pub dl_tensor: DLTensor,
+}
+
+// ---------------------------------------------------------------------------
+// DType Conversion & Export / Import Helpers
+// ---------------------------------------------------------------------------
+
+fn dtype_to_dlpack(dtype: DType) -> DLDataType {
+    match dtype {
+        DType::F32 => DLDataType {
+            code: K_DL_FLOAT,
+            bits: 32,
+            lanes: 1,
+        },
+        DType::F64 => DLDataType {
+            code: K_DL_FLOAT,
+            bits: 64,
+            lanes: 1,
+        },
+        DType::F16 => DLDataType {
+            code: K_DL_FLOAT,
+            bits: 16,
+            lanes: 1,
+        },
+        DType::BF16 => DLDataType {
+            code: K_DL_BFLOAT,
+            bits: 16,
+            lanes: 1,
+        },
+        DType::I32 => DLDataType {
+            code: K_DL_INT,
+            bits: 32,
+            lanes: 1,
+        },
+        DType::I64 => DLDataType {
+            code: K_DL_INT,
+            bits: 64,
+            lanes: 1,
+        },
+        DType::I8 => DLDataType {
+            code: K_DL_INT,
+            bits: 8,
+            lanes: 1,
+        },
+        DType::U8 => DLDataType {
+            code: K_DL_UINT,
+            bits: 8,
+            lanes: 1,
+        },
+        DType::Bool => DLDataType {
+            code: K_DL_BOOL,
+            bits: 8,
+            lanes: 1,
+        },
+        DType::F8E4M3Fn => DLDataType {
+            code: K_DL_FLOAT8_E4M3FN,
+            bits: 8,
+            lanes: 1,
+        },
+        DType::F8E5M2 => DLDataType {
+            code: K_DL_FLOAT8_E5M2,
+            bits: 8,
+            lanes: 1,
+        },
+    }
+}
+
+fn dtype_from_dlpack(dl: DLDataType) -> FireResult<DType> {
+    if dl.lanes != 1 {
+        return Err(FireError::DTypeMismatch(format!(
+            "DLPack import only supports lanes == 1, got lanes={}",
+            dl.lanes
+        )));
+    }
+    match (dl.code, dl.bits) {
+        (K_DL_FLOAT, 32) => Ok(DType::F32),
+        (K_DL_FLOAT, 64) => Ok(DType::F64),
+        (K_DL_FLOAT, 16) => Ok(DType::F16),
+        (K_DL_BFLOAT, 16) => Ok(DType::BF16),
+        (K_DL_INT, 32) => Ok(DType::I32),
+        (K_DL_INT, 64) => Ok(DType::I64),
+        (K_DL_INT, 8) => Ok(DType::I8),
+        (K_DL_UINT, 8) => Ok(DType::U8),
+        (K_DL_BOOL, 8) => Ok(DType::Bool),
+        (K_DL_FLOAT8_E4M3FN, 8) => Ok(DType::F8E4M3Fn),
+        (K_DL_FLOAT8_E5M2, 8) => Ok(DType::F8E5M2),
+        _ => Err(FireError::DTypeMismatch(format!(
+            "Unsupported DLPack dtype (code={}, bits={}, lanes={})",
+            dl.code, dl.bits, dl.lanes
+        ))),
+    }
+}
+
+/// Heap context keeping the exported Fire `Tensor` (and its `Storage` `Arc`) plus stable
+/// `shape`/`strides` buffers alive until the consumer invokes the DLPack deleter.
+struct DlPackExportCtx {
+    _tensor: Tensor,
+    shape: Box<[i64]>,
+    strides: Box<[i64]>,
+}
+
+fn build_export_dltensor(tensor: Tensor) -> FireResult<(DLTensor, *mut c_void)> {
+    if tensor.device() != Device::Cpu {
+        return Err(FireError::DeviceMismatch(format!(
+            "DLPack CPU export requires a CPU tensor, got {}",
+            tensor.device()
+        )));
+    }
+
+    let ndim = i32::try_from(tensor.rank()).map_err(|_| {
+        FireError::InvalidArgument(format!("Tensor rank {} exceeds i32::MAX", tensor.rank()))
+    })?;
+    let dtype = tensor.dtype();
+    let elem_size = dtype.byte_size();
+
+    let (data_ptr, byte_offset): (*mut c_void, u64) = if tensor.numel() == 0 {
+        // DLPack spec: zero-size tensors export NULL data pointer and 0 byte offset.
+        (ptr::null_mut(), 0)
+    } else {
+        let base_ptr = tensor.with_view(|view| {
+            let bytes = view.buf.cpu_bytes()?;
+            Ok(bytes.as_ptr() as *mut c_void)
+        })?;
+        let off_bytes = tensor
+            .storage_offset()
+            .checked_mul(elem_size)
+            .ok_or_else(|| FireError::OutOfBounds("DLPack byte_offset overflow".into()))?;
+        let off_u64 = u64::try_from(off_bytes)
+            .map_err(|_| FireError::OutOfBounds("DLPack byte_offset exceeds u64::MAX".into()))?;
+        (base_ptr, off_u64)
+    };
+
+    let mut shape_vec = Vec::with_capacity(tensor.rank());
+    for &d in tensor.dims() {
+        let di = i64::try_from(d).map_err(|_| {
+            FireError::InvalidArgument(format!("Dimension size {d} exceeds i64::MAX"))
+        })?;
+        shape_vec.push(di);
+    }
+
+    let mut strides_vec = Vec::with_capacity(tensor.rank());
+    for &s in tensor.strides().as_slice() {
+        let si = i64::try_from(s)
+            .map_err(|_| FireError::InvalidArgument(format!("Stride {s} exceeds i64::MAX")))?;
+        strides_vec.push(si);
+    }
+
+    let mut ctx = Box::new(DlPackExportCtx {
+        _tensor: tensor,
+        shape: shape_vec.into_boxed_slice(),
+        strides: strides_vec.into_boxed_slice(),
+    });
+    let shape_ptr = if ndim == 0 {
+        ptr::null_mut()
+    } else {
+        ctx.shape.as_mut_ptr()
+    };
+    let strides_ptr = if ndim == 0 {
+        ptr::null_mut()
+    } else {
+        ctx.strides.as_mut_ptr()
+    };
+    let manager_ctx = Box::into_raw(ctx).cast::<c_void>();
+
+    let dl_tensor = DLTensor {
+        data: data_ptr,
+        device: DLDevice {
+            device_type: K_DL_CPU,
+            device_id: 0,
+        },
+        ndim,
+        dtype: dtype_to_dlpack(dtype),
+        shape: shape_ptr,
+        strides: strides_ptr,
+        byte_offset,
+    };
+    Ok((dl_tensor, manager_ctx))
+}
+
+unsafe extern "C" fn dlpack_legacy_export_deleter(managed: *mut DLManagedTensor) {
+    if managed.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `managed` was allocated via `Box::into_raw` in `fire_tensor_to_dlpack` and the
+        // DLPack protocol guarantees `deleter` is invoked at most once.
+        let boxed = unsafe { Box::from_raw(managed) };
+        if !boxed.manager_ctx.is_null() {
+            // SAFETY: `manager_ctx` was allocated via `Box::into_raw(Box<DlPackExportCtx>)`.
+            let _ctx = unsafe { Box::from_raw(boxed.manager_ctx.cast::<DlPackExportCtx>()) };
+        }
+    }));
+}
+
+unsafe extern "C" fn dlpack_versioned_export_deleter(managed: *mut DLManagedTensorVersioned) {
+    if managed.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `managed` was allocated via `Box::into_raw` in `fire_tensor_to_dlpack_versioned`
+        // and the DLPack protocol guarantees `deleter` is invoked at most once.
+        let boxed = unsafe { Box::from_raw(managed) };
+        if !boxed.manager_ctx.is_null() {
+            // SAFETY: `manager_ctx` was allocated via `Box::into_raw(Box<DlPackExportCtx>)`.
+            let _ctx = unsafe { Box::from_raw(boxed.manager_ctx.cast::<DlPackExportCtx>()) };
+        }
+    }));
+}
+
+unsafe extern "C" fn dlpack_legacy_import_deleter(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let managed = ctx.cast::<DLManagedTensor>();
+        // SAFETY: `managed` was passed to `fire_tensor_from_dlpack` as an owning `DLManagedTensor*`
+        // and this deleter is invoked exactly once when Fire's `Storage` drops.
+        if let Some(deleter) = unsafe { (*managed).deleter } {
+            // SAFETY: Producer-provided DLPack deleter expects the original `DLManagedTensor*`.
+            unsafe { deleter(managed) };
+        }
+    }));
+}
+
+unsafe extern "C" fn dlpack_versioned_import_deleter(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let managed = ctx.cast::<DLManagedTensorVersioned>();
+        // SAFETY: `managed` was passed to `fire_tensor_from_dlpack` as an owning
+        // `DLManagedTensorVersioned*` and this deleter runs once when Fire's `Storage` drops.
+        if let Some(deleter) = unsafe { (*managed).deleter } {
+            // SAFETY: Producer-provided DLPack deleter expects the original pointer.
+            unsafe { deleter(managed) };
+        }
+    }));
+}
+
+/// Armed deleter wrapper guaranteeing caller `deleter(ctx)` is NEVER invoked on error paths
+/// prior to `insert_tensor` succeeding (eliminating any double-free with caller teardown).
+struct ArmedDeleter {
+    ctx: *mut c_void,
+    deleter: Option<unsafe extern "C" fn(*mut c_void)>,
+    armed: Arc<AtomicBool>,
+}
+
+unsafe extern "C" fn armed_external_deleter(raw: *mut c_void) {
+    if raw.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `raw` was allocated via `Box::into_raw(Box<ArmedDeleter>)` in
+        // `wrap_armed_deleter` and is reclaimed exactly once when `ExternalCpuBuffer` drops.
+        let inner = unsafe { Box::from_raw(raw.cast::<ArmedDeleter>()) };
+        if inner.armed.load(Ordering::Acquire) {
+            if let Some(deleter) = inner.deleter {
+                // SAFETY: Armed only after `insert_tensor` succeeded and Fire took ownership.
+                unsafe { deleter(inner.ctx) };
+            }
+        }
+    }));
+}
+
+fn wrap_armed_deleter(
+    ctx: *mut c_void,
+    deleter: Option<unsafe extern "C" fn(*mut c_void)>,
+) -> (
+    *mut c_void,
+    Option<unsafe extern "C" fn(*mut c_void)>,
+    Option<Arc<AtomicBool>>,
+) {
+    match deleter {
+        Some(del_fn) => {
+            let armed = Arc::new(AtomicBool::new(false));
+            let boxed = Box::new(ArmedDeleter {
+                ctx,
+                deleter: Some(del_fn),
+                armed: Arc::clone(&armed),
+            });
+            (
+                Box::into_raw(boxed).cast::<c_void>(),
+                Some(armed_external_deleter as unsafe extern "C" fn(*mut c_void)),
+                Some(armed),
+            )
+        }
+        None => (ptr::null_mut(), None, None),
+    }
+}
+
+fn validate_external_bounds(
+    shape: &Shape,
+    strides: &Strides,
+    offset: usize,
+    dtype: DType,
+    byte_len: usize,
+    ptr: *mut u8,
+    op: &str,
+) -> FireResult<()> {
+    if byte_len > isize::MAX as usize {
+        return Err(FireError::InvalidArgument(format!(
+            "{op}: byte_len {byte_len} exceeds isize::MAX"
+        )));
+    }
+    if byte_len > 0 && ptr.is_null() {
+        return Err(FireError::InvalidArgument(format!(
+            "{op}: null data pointer with non-zero byte_len {byte_len}"
+        )));
+    }
+    let elem_size = dtype.byte_size();
+    let numel = shape.checked_numel()?;
+    if numel > 0 {
+        if ptr.is_null() {
+            return Err(FireError::InvalidArgument(format!(
+                "{op}: null data pointer for non-empty tensor of shape {shape}"
+            )));
+        }
+        let mut max_elem = offset;
+        for (&dim, &st) in shape.dims().iter().zip(strides.as_slice()) {
+            let span = dim
+                .saturating_sub(1)
+                .checked_mul(st)
+                .ok_or_else(|| FireError::OutOfBounds(format!("{op}: stride span overflow")))?;
+            max_elem = max_elem
+                .checked_add(span)
+                .ok_or_else(|| FireError::OutOfBounds(format!("{op}: element offset overflow")))?;
+        }
+        let min_elems = max_elem
+            .checked_add(1)
+            .ok_or_else(|| FireError::OutOfBounds(format!("{op}: element count overflow")))?;
+        let required_bytes = min_elems
+            .checked_mul(elem_size)
+            .ok_or_else(|| FireError::OutOfBounds(format!("{op}: byte size overflow")))?;
+        if required_bytes > byte_len {
+            return Err(FireError::OutOfBounds(format!(
+                "{op}: view requires {required_bytes} bytes, but buffer has {byte_len} bytes"
+            )));
+        }
+    } else {
+        let offset_bytes = offset
+            .checked_mul(elem_size)
+            .ok_or_else(|| FireError::OutOfBounds(format!("{op}: offset byte overflow")))?;
+        if offset_bytes > byte_len {
+            return Err(FireError::OutOfBounds(format!(
+                "{op}: storage offset {offset} ({offset_bytes} bytes) exceeds buffer length {byte_len}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Exported C-ABI Entrypoints
+// ---------------------------------------------------------------------------
+
+/// Returns `1` if `handle` is backed by a read-only external buffer, `0` if writable,
+/// or `-1` on error (setting `fire_last_error`).
+#[no_mangle]
+pub extern "C" fn fire_tensor_is_read_only(handle: u64) -> i32 {
+    catch_i32(|| Ok(i32::from(get_tensor(handle)?.is_read_only())))
+}
+
+/// Exports a CPU tensor as a heap-allocated legacy v0.8 `DLManagedTensor*` with ZERO copy.
+///
+/// The exported `DLManagedTensor` keeps a cloned `Tensor` (preserving its `Storage` allocation)
+/// alive until the consumer invokes `managed->deleter(managed)`. Returns `NULL` and sets
+/// `fire_last_error` on failure (e.g. non-CPU tensor, read-only tensor, or invalid handle).
+#[no_mangle]
+pub extern "C" fn fire_tensor_to_dlpack(handle: u64) -> *mut c_void {
+    catch_ptr(|| {
+        let tensor = get_tensor(handle)?;
+        if tensor.is_read_only() {
+            return Err(FireError::InvalidArgument(
+                "Cannot export a read-only tensor via legacy DLPack v0.8; use versioned DLPack v1.0+ (__dlpack__)"
+                    .into(),
+            ));
+        }
+        let (dl_tensor, manager_ctx) = build_export_dltensor(tensor)?;
+        let managed = Box::new(DLManagedTensor {
+            dl_tensor,
+            manager_ctx,
+            deleter: Some(dlpack_legacy_export_deleter),
+        });
+        Ok(Box::into_raw(managed).cast::<c_void>())
+    })
+}
+
+/// Exports a CPU tensor as a heap-allocated v1.0 `DLManagedTensorVersioned*` with ZERO copy,
+/// propagating `DLPACK_FLAG_BITMASK_READ_ONLY` when the tensor is backed by read-only storage.
+///
+/// The exported struct keeps the underlying CPU `Storage` alive until the consumer invokes
+/// `managed->deleter(managed)`. Returns `NULL` and sets `fire_last_error` on failure.
+#[no_mangle]
+pub extern "C" fn fire_tensor_to_dlpack_versioned(handle: u64) -> *mut c_void {
+    catch_ptr(|| {
+        let tensor = get_tensor(handle)?;
+        let flags = if tensor.is_read_only() {
+            DLPACK_FLAG_BITMASK_READ_ONLY
+        } else {
+            0
+        };
+        let (dl_tensor, manager_ctx) = build_export_dltensor(tensor)?;
+        let managed = Box::new(DLManagedTensorVersioned {
+            version: DLPackVersion {
+                major: DLPACK_MAJOR_VERSION,
+                minor: DLPACK_MINOR_VERSION,
+            },
+            manager_ctx,
+            deleter: Some(dlpack_versioned_export_deleter),
+            flags,
+            dl_tensor,
+        });
+        Ok(Box::into_raw(managed).cast::<c_void>())
+    })
+}
+
+/// Imports a CPU `DLManagedTensor*` (`is_versioned == 0`) or `DLManagedTensorVersioned*`
+/// (`is_versioned != 0`) into Fire with ZERO copy, returning a new tensor handle (`0` on error).
+///
+/// Ownership contract:
+/// - On success (non-zero handle), Fire takes ownership of `managed_ptr` and invokes
+///   `managed->deleter(managed)` exactly once when the resulting `Storage` drops.
+/// - On error (`0`), validation fails *before* taking ownership so the caller (e.g. Python
+///   `PyCapsule` destructor) remains responsible for invoking `deleter` without double-free.
+///
+/// # Safety
+/// `managed_ptr` must be a valid pointer to a live `DLManagedTensor` (when `is_versioned == 0`)
+/// or `DLManagedTensorVersioned` (when `is_versioned != 0`), with valid `shape`, `strides` (if
+/// non-null), and `data` memory until its `deleter` is invoked.
+#[no_mangle]
+pub unsafe extern "C" fn fire_tensor_from_dlpack(
+    managed_ptr: *mut c_void,
+    is_versioned: i32,
+) -> u64 {
+    catch_handle(|| {
+        if managed_ptr.is_null() {
+            return Err(FireError::InvalidArgument(
+                "fire_tensor_from_dlpack: null managed_ptr".into(),
+            ));
+        }
+
+        let (dl_tensor, import_deleter, read_only): (
+            DLTensor,
+            Option<unsafe extern "C" fn(*mut c_void)>,
+            bool,
+        ) = if is_versioned != 0 {
+            let align = std::mem::align_of::<DLManagedTensorVersioned>();
+            if !(managed_ptr as usize).is_multiple_of(align) {
+                return Err(FireError::InvalidArgument(format!(
+                    "fire_tensor_from_dlpack: unaligned DLManagedTensorVersioned pointer {managed_ptr:p}"
+                )));
+            }
+            // SAFETY: Caller guarantees `managed_ptr` points to a valid aligned `DLManagedTensorVersioned`.
+            let managed = unsafe { &*managed_ptr.cast::<DLManagedTensorVersioned>() };
+            if managed.version.major != DLPACK_MAJOR_VERSION {
+                return Err(FireError::InvalidArgument(format!(
+                    "Unsupported DLPack major version {} (expected {DLPACK_MAJOR_VERSION})",
+                    managed.version.major
+                )));
+            }
+            let del = managed
+                .deleter
+                .map(|_| dlpack_versioned_import_deleter as unsafe extern "C" fn(*mut c_void));
+            let ro = (managed.flags & DLPACK_FLAG_BITMASK_READ_ONLY) != 0;
+            (managed.dl_tensor, del, ro)
+        } else {
+            let align = std::mem::align_of::<DLManagedTensor>();
+            if !(managed_ptr as usize).is_multiple_of(align) {
+                return Err(FireError::InvalidArgument(format!(
+                    "fire_tensor_from_dlpack: unaligned DLManagedTensor pointer {managed_ptr:p}"
+                )));
+            }
+            // SAFETY: Caller guarantees `managed_ptr` points to a valid aligned `DLManagedTensor`.
+            let managed = unsafe { &*managed_ptr.cast::<DLManagedTensor>() };
+            let del = managed
+                .deleter
+                .map(|_| dlpack_legacy_import_deleter as unsafe extern "C" fn(*mut c_void));
+            (managed.dl_tensor, del, false)
+        };
+
+        if dl_tensor.device.device_type != K_DL_CPU {
+            return Err(FireError::DeviceMismatch(format!(
+                "fire_tensor_from_dlpack only supports kDLCPU (1), got device_type={}",
+                dl_tensor.device.device_type
+            )));
+        }
+        if dl_tensor.ndim < 0 {
+            return Err(FireError::InvalidArgument(format!(
+                "fire_tensor_from_dlpack: negative ndim {}",
+                dl_tensor.ndim
+            )));
+        }
+        let ndim = dl_tensor.ndim as usize;
+        let dtype = dtype_from_dlpack(dl_tensor.dtype)?;
+        let elem_size = dtype.byte_size();
+
+        if !dl_tensor.byte_offset.is_multiple_of(elem_size as u64) {
+            return Err(FireError::InvalidArgument(format!(
+                "fire_tensor_from_dlpack: byte_offset {} is not a multiple of element size {elem_size}",
+                dl_tensor.byte_offset
+            )));
+        }
+        let byte_offset = usize::try_from(dl_tensor.byte_offset)
+            .map_err(|_| FireError::OutOfBounds("DLPack byte_offset overflows usize".into()))?;
+        if byte_offset > isize::MAX as usize {
+            return Err(FireError::OutOfBounds(format!(
+                "fire_tensor_from_dlpack: byte_offset {byte_offset} exceeds isize::MAX"
+            )));
+        }
+
+        let mut dims = Vec::with_capacity(ndim);
+        if ndim > 0 {
+            // SAFETY: `ndim > 0`; `read_slice` validates `dl_tensor.shape` is non-null and aligned.
+            let raw_shape = unsafe { read_slice(dl_tensor.shape, ndim, "dl_tensor.shape")? };
+            for &d in raw_shape {
+                if d < 0 {
+                    return Err(FireError::InvalidArgument(format!(
+                        "fire_tensor_from_dlpack: negative dimension {d}"
+                    )));
+                }
+                dims.push(usize::try_from(d).map_err(|_| {
+                    FireError::InvalidArgument(format!("DLPack dimension {d} overflows usize"))
+                })?);
+            }
+        }
+        let shape_obj = Shape::try_new(&dims)?;
+
+        let strides_obj = if ndim == 0 || dl_tensor.strides.is_null() {
+            Strides::contiguous(&shape_obj)
+        } else {
+            // SAFETY: `ndim > 0` and `dl_tensor.strides` was verified non-null.
+            let raw_strides = unsafe { read_slice(dl_tensor.strides, ndim, "dl_tensor.strides")? };
+            let mut stride_vals = Vec::with_capacity(ndim);
+            for &s in raw_strides {
+                if s < 0 {
+                    return Err(FireError::InvalidArgument(format!(
+                        "fire_tensor_from_dlpack: negative stride {s} is not supported for zero-copy import"
+                    )));
+                }
+                stride_vals.push(usize::try_from(s).map_err(|_| {
+                    FireError::InvalidArgument(format!("DLPack stride {s} overflows usize"))
+                })?);
+            }
+            Strides::new(&stride_vals)
+        };
+
+        // Shift base pointer by `byte_offset` with `offset_elems = 0` so disjoint slices of a
+        // shared allocation occupy strictly non-overlapping `ExternalCpuBuffer` byte ranges.
+        let numel = shape_obj.checked_numel()?;
+        let (shifted_ptr, byte_len): (*mut u8, usize) = if numel == 0 {
+            if dl_tensor.data.is_null() {
+                (ptr::null_mut(), 0)
+            } else {
+                let ptr_u8 = if byte_offset == 0 {
+                    dl_tensor.data.cast::<u8>()
+                } else {
+                    // SAFETY: `dl_tensor.data` is non-null and `byte_offset <= isize::MAX`.
+                    unsafe { dl_tensor.data.cast::<u8>().add(byte_offset) }
+                };
+                (ptr_u8, 0)
+            }
+        } else {
+            if dl_tensor.data.is_null() {
+                return Err(FireError::InvalidArgument(
+                    "fire_tensor_from_dlpack: null data pointer for non-empty tensor".into(),
+                ));
+            }
+            let mut max_elem = 0usize;
+            for (&dim, &st) in shape_obj.dims().iter().zip(strides_obj.as_slice()) {
+                let span = dim
+                    .saturating_sub(1)
+                    .checked_mul(st)
+                    .ok_or_else(|| FireError::OutOfBounds("DLPack stride span overflow".into()))?;
+                max_elem = max_elem.checked_add(span).ok_or_else(|| {
+                    FireError::OutOfBounds("DLPack element offset overflow".into())
+                })?;
+            }
+            let required_elems = max_elem
+                .checked_add(1)
+                .ok_or_else(|| FireError::OutOfBounds("DLPack element span overflow".into()))?;
+            let span_bytes = required_elems
+                .checked_mul(elem_size)
+                .ok_or_else(|| FireError::OutOfBounds("DLPack byte span overflow".into()))?;
+            let _ = byte_offset
+                .checked_add(span_bytes)
+                .filter(|&end| end <= isize::MAX as usize)
+                .ok_or_else(|| {
+                    FireError::OutOfBounds("DLPack total byte span exceeds isize::MAX".into())
+                })?;
+            let ptr_u8 = if byte_offset == 0 {
+                dl_tensor.data.cast::<u8>()
+            } else {
+                // SAFETY: `dl_tensor.data` is non-null and `byte_offset + span_bytes <= isize::MAX`.
+                unsafe { dl_tensor.data.cast::<u8>().add(byte_offset) }
+            };
+            (ptr_u8, span_bytes)
+        };
+
+        validate_external_bounds(
+            &shape_obj,
+            &strides_obj,
+            0,
+            dtype,
+            byte_len,
+            shifted_ptr,
+            "fire_tensor_from_dlpack",
+        )?;
+
+        let (ext_ctx, ext_del, armed_opt) = wrap_armed_deleter(managed_ptr, import_deleter);
+        // SAFETY: All bounds and non-null checks succeeded above; `shifted_ptr` remains valid for
+        // `byte_len` bytes until `import_deleter(managed_ptr)` runs on drop (only after arming).
+        let ext = unsafe { ExternalCpuBuffer::from_raw(shifted_ptr, byte_len, ext_ctx, ext_del) };
+        let tensor = Tensor::from_external_cpu_with_readonly(
+            ext,
+            shape_obj,
+            strides_obj,
+            0,
+            dtype,
+            read_only,
+        )?;
+        let h = insert_tensor(tensor)?;
+        if let Some(flag) = armed_opt {
+            flag.store(true, Ordering::Release);
+        }
+        Ok(h)
+    })
+}
+
+/// Writes the exact CPU memory address (`base_ptr + storage_offset * elem_size`) of `handle`
+/// into `*out_ptr`, returning `0` on success or `-1` on error (e.g. non-CPU tensor).
+///
+/// # Safety
+/// `out_ptr` must be a valid non-null writable pointer to a `usize`.
+#[no_mangle]
+pub unsafe extern "C" fn fire_tensor_data_ptr(handle: u64, out_ptr: *mut usize) -> i32 {
+    catch_status(|| {
+        // SAFETY: Caller guarantees `out_ptr` is writable; `write_slice` rejects null pointers.
+        let slot = unsafe { write_slice(out_ptr, 1, "out_ptr")? };
+        let addr = get_tensor(handle)?.cpu_data_ptr()?;
+        slot[0] = addr;
+        Ok(())
+    })
+}
+
+/// Creates a zero-copy CPU `Tensor` backed directly by an external byte buffer with explicit
+/// `read_only` protection (`read_only != 0` rejects any in-place write with `INVALID_ARGUMENT`).
+///
+/// Ownership contract:
+/// - On success (non-zero handle), `deleter(ctx)` is invoked once when the `Storage` drops.
+/// - On ANY error (`0`), `ArmedDeleter` stays disarmed so `deleter(ctx)` is NEVER invoked by
+///   Rust, eliminating double-free while the caller releases `ctx`.
+///
+/// # Safety
+/// - When `byte_len > 0`, `ptr` must be non-null and valid for reads (and writes when
+///   `read_only == 0`) of `byte_len` bytes until `deleter(ctx)` is invoked.
+/// - `shape_ptr` must be valid for reads of `ndim` elements when `ndim > 0`.
+/// - `strides_ptr` must be `NULL` or valid for reads of `ndim` elements when `ndim > 0`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn fire_tensor_from_external_cpu_ro(
+    ptr: *mut u8,
+    byte_len: usize,
+    shape_ptr: *const usize,
+    strides_ptr: *const isize,
+    ndim: usize,
+    dtype_code: i32,
+    read_only: i32,
+    ctx: *mut c_void,
+    deleter: Option<unsafe extern "C" fn(*mut c_void)>,
+) -> u64 {
+    catch_handle(|| {
+        let dtype = decode_dtype(dtype_code)?;
+        // SAFETY: Caller guarantees `shape_ptr` is readable for `ndim` elements when `ndim > 0`.
+        let shape_slice = unsafe { read_slice(shape_ptr, ndim, "shape_ptr")? };
+        let shape_obj = Shape::try_new(shape_slice)?;
+
+        let strides_obj = if ndim == 0 || strides_ptr.is_null() {
+            Strides::contiguous(&shape_obj)
+        } else {
+            // SAFETY: `ndim > 0` and `strides_ptr` was checked non-null.
+            let raw_strides = unsafe { read_slice(strides_ptr, ndim, "strides_ptr")? };
+            let mut stride_vals = Vec::with_capacity(ndim);
+            for &s in raw_strides {
+                if s < 0 {
+                    return Err(FireError::InvalidArgument(format!(
+                        "fire_tensor_from_external_cpu_ro: negative stride {s} is not supported for zero-copy import"
+                    )));
+                }
+                stride_vals.push(s as usize);
+            }
+            Strides::new(&stride_vals)
+        };
+
+        validate_external_bounds(
+            &shape_obj,
+            &strides_obj,
+            0,
+            dtype,
+            byte_len,
+            ptr,
+            "fire_tensor_from_external_cpu_ro",
+        )?;
+
+        let (ext_ctx, ext_del, armed_opt) = wrap_armed_deleter(ctx, deleter);
+        // SAFETY: Validation above guarantees `ptr` is valid for `byte_len` bytes (or `byte_len == 0`)
+        // and all indexed elements fall within `0..byte_len` until `deleter(ctx)` runs.
+        let ext = unsafe { ExternalCpuBuffer::from_raw(ptr, byte_len, ext_ctx, ext_del) };
+        let tensor = Tensor::from_external_cpu_with_readonly(
+            ext,
+            shape_obj,
+            strides_obj,
+            0,
+            dtype,
+            read_only != 0,
+        )?;
+        let h = insert_tensor(tensor)?;
+        if let Some(flag) = armed_opt {
+            flag.store(true, Ordering::Release);
+        }
+        Ok(h)
+    })
+}
+
+/// Creates a writable zero-copy CPU `Tensor` backed directly by an external byte buffer
+/// (delegates to [`fire_tensor_from_external_cpu_ro`] with `read_only = 0`).
+///
+/// # Safety
+/// See [`fire_tensor_from_external_cpu_ro`].
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn fire_tensor_from_external_cpu(
+    ptr: *mut u8,
+    byte_len: usize,
+    shape_ptr: *const usize,
+    strides_ptr: *const isize,
+    ndim: usize,
+    dtype_code: i32,
+    ctx: *mut c_void,
+    deleter: Option<unsafe extern "C" fn(*mut c_void)>,
+) -> u64 {
+    // SAFETY: Identical caller safety preconditions with `read_only = 0`.
+    unsafe {
+        fire_tensor_from_external_cpu_ro(
+            ptr,
+            byte_len,
+            shape_ptr,
+            strides_ptr,
+            ndim,
+            dtype_code,
+            0,
+            ctx,
+            deleter,
+        )
+    }
+}

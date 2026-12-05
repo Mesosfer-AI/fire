@@ -1,10 +1,15 @@
 //! Tensor factory constructors (`from_*`, `zeros`, `ones`, `empty`, `full*`, `*_like`,
 //! `arange`, `linspace`, random generators, `multinomial`, and `deterministic_sin`).
 
-use fire_backend::StorageBuffer;
-use fire_types::{DType, Device, FireError, FireResult, Generator, Shape};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
-use crate::tensor::{checked_byte_len, Tensor};
+use fire_alloc::ExternalCpuBuffer;
+use fire_backend::StorageBuffer;
+use fire_types::{DType, Device, FireError, FireResult, Generator, Shape, Strides};
+
+use crate::storage::Storage;
+use crate::tensor::{checked_byte_len, next_tensor_id, Tensor, TensorInner};
 
 /// Encodes a scalar `f64` value into little-endian bytes for any supported `DType`.
 pub(crate) fn encode_scalar(val: f64, dtype: DType) -> ([u8; 8], usize) {
@@ -25,6 +30,14 @@ pub(crate) fn encode_scalar(val: f64, dtype: DType) -> ([u8; 8], usize) {
         DType::BF16 => {
             buf[..2].copy_from_slice(&DType::f32_to_bf16_bits(val as f32).to_le_bytes());
             (buf, 2)
+        }
+        DType::F8E4M3Fn => {
+            buf[0] = DType::f32_to_f8e4m3fn_bits(val as f32);
+            (buf, 1)
+        }
+        DType::F8E5M2 => {
+            buf[0] = DType::f32_to_f8e5m2_bits(val as f32);
+            (buf, 1)
         }
         DType::I64 => {
             buf.copy_from_slice(&(val as i64).to_le_bytes());
@@ -73,7 +86,9 @@ pub(crate) fn encode_scalar_i64(val: i64, dtype: DType) -> ([u8; 8], usize) {
             buf[0] = u8::from(val != 0);
             (buf, 1)
         }
-        DType::F64 | DType::F32 | DType::F16 | DType::BF16 => encode_scalar(val as f64, dtype),
+        DType::F64 | DType::F32 | DType::F16 | DType::BF16 | DType::F8E4M3Fn | DType::F8E5M2 => {
+            encode_scalar(val as f64, dtype)
+        }
     }
 }
 
@@ -221,6 +236,133 @@ impl Tensor {
     /// Allocates a safely zeroed pooled tensor of `shape` and `dtype` on `device`.
     pub fn empty(shape: &[usize], dtype: DType, device: Device) -> FireResult<Self> {
         Self::zeros(shape, dtype, device)
+    }
+
+    /// Allocates a contiguous pooled tensor matching `self`'s shape, with optional `dtype` and
+    /// `device` overrides (matching `torch.empty_like`).
+    pub fn empty_like(&self, dtype: Option<DType>, device: Option<Device>) -> FireResult<Self> {
+        Self::empty(
+            self.dims(),
+            dtype.unwrap_or(self.dtype()),
+            device.unwrap_or(self.device()),
+        )
+    }
+
+    /// Constructs a tensor directly from an existing `Storage` and explicit strided layout metadata.
+    pub fn from_storage_with_meta(
+        storage: Storage,
+        shape: Shape,
+        strides: Strides,
+        storage_offset: usize,
+        dtype: DType,
+    ) -> Self {
+        Self {
+            inner: Arc::new(TensorInner {
+                id: next_tensor_id(),
+                storage,
+                shape,
+                strides,
+                storage_offset,
+                is_view: false,
+                is_inference: crate::autograd::is_inference_mode(),
+                dtype,
+                requires_grad: false,
+                has_hooks: AtomicBool::new(false),
+                grad_owner_alive: AtomicBool::new(true),
+                grad: Mutex::new(None),
+                grad_fn: None,
+            }),
+            leaf_grad_owner: None,
+        }
+    }
+
+    /// Wraps an externally owned CPU buffer (e.g. DLPack or NumPy) as a zero-copy `Tensor`,
+    /// validating that all indexed elements lie within the buffer's byte length.
+    pub fn from_external_cpu(
+        ext: ExternalCpuBuffer,
+        shape: Shape,
+        strides: Strides,
+        offset: usize,
+        dtype: DType,
+    ) -> FireResult<Self> {
+        Self::from_external_cpu_with_readonly(ext, shape, strides, offset, dtype, false)
+    }
+
+    /// Wraps an externally owned CPU buffer (e.g. DLPack or NumPy) as a zero-copy `Tensor`
+    /// with optional read-only enforcement, validating that all indexed elements lie within
+    /// the buffer's byte length.
+    pub fn from_external_cpu_with_readonly(
+        ext: ExternalCpuBuffer,
+        shape: Shape,
+        strides: Strides,
+        offset: usize,
+        dtype: DType,
+        read_only: bool,
+    ) -> FireResult<Self> {
+        let rank = shape.rank();
+        if strides.as_slice().len() != rank {
+            return Err(FireError::ShapeMismatch(format!(
+                "from_external_cpu: strides len {} does not match shape rank {rank}",
+                strides.as_slice().len()
+            )));
+        }
+        let numel = shape.checked_numel()?;
+        if numel > 0 {
+            let mut max_elem = offset;
+            for (&dim, &st) in shape.dims().iter().zip(strides.as_slice()) {
+                let span = dim.saturating_sub(1).checked_mul(st).ok_or_else(|| {
+                    FireError::OutOfBounds("from_external_cpu: stride span overflow".into())
+                })?;
+                max_elem = max_elem.checked_add(span).ok_or_else(|| {
+                    FireError::OutOfBounds("from_external_cpu: element offset overflow".into())
+                })?;
+            }
+            let min_elems = max_elem.checked_add(1).ok_or_else(|| {
+                FireError::OutOfBounds("from_external_cpu: element count overflow".into())
+            })?;
+            let required_bytes = checked_byte_len(min_elems, dtype)?;
+            if required_bytes > ext.len() {
+                return Err(FireError::OutOfBounds(format!(
+                    "from_external_cpu: view requires {required_bytes} bytes, but external buffer has {} bytes",
+                    ext.len()
+                )));
+            }
+        } else {
+            let offset_bytes = checked_byte_len(offset, dtype)?;
+            if offset_bytes > ext.len() {
+                return Err(FireError::OutOfBounds(format!(
+                    "from_external_cpu: storage offset {offset} ({offset_bytes} bytes) exceeds external buffer length {}",
+                    ext.len()
+                )));
+            }
+        }
+        let buf = fire_backend::storage_buffer_from_external_cpu(ext);
+        let storage = if read_only {
+            Storage::from_buffer_read_only(buf)
+        } else {
+            Storage::from_buffer(buf)
+        };
+        Ok(Self::from_storage_with_meta(
+            storage, shape, strides, offset, dtype,
+        ))
+    }
+
+    /// Returns the raw CPU data address (including `storage_offset`) as `usize` for zero-copy
+    /// DLPack / NumPy interop (returns `DeviceMismatch` for non-CPU tensors).
+    pub fn cpu_data_ptr(&self) -> FireResult<usize> {
+        if self.device() != Device::Cpu {
+            return Err(FireError::DeviceMismatch(format!(
+                "cpu_data_ptr() requires a CPU tensor, got {}",
+                self.device()
+            )));
+        }
+        let base_ptr = self
+            .storage()
+            .with_buffer(fire_backend::storage_buffer_cpu_ptr)?;
+        let byte_off = checked_byte_len(self.storage_offset(), self.dtype())?;
+        (base_ptr as usize)
+            .checked_add(byte_off)
+            .ok_or_else(|| FireError::OutOfBounds("cpu_data_ptr(): pointer offset overflow".into()))
     }
 
     /// Allocates a zero-filled tensor matching `self`'s shape, dtype, and device.

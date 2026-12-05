@@ -5,10 +5,11 @@ from __future__ import annotations
 from ctypes import byref, c_size_t, c_uint64
 from typing import Any, Sequence
 
-from . import _ffi, _indexing, factories
+from . import _ffi, _indexing, _tensor_ext, factories
 from .factories import (
-    Generator, arange, bernoulli, empty, from_bytes, from_torch, full, full_like,
-    linspace, ones, ones_like, rand, randint, randn, tensor, zeros, zeros_like,
+    Generator, arange, bernoulli, empty, empty_like, finfo, from_bytes, from_dlpack,
+    from_numpy, from_torch, full, full_like, iinfo, linspace, ones, ones_like, rand,
+    randint, randn, tensor, zeros, zeros_like,
 )
 
 
@@ -18,7 +19,7 @@ def _normalize_shape_args(shape: tuple[Any, ...]) -> list[int]:
     return [int(d) for d in shape]
 
 
-class Tensor:
+class Tensor(_tensor_ext.TensorHpMixin):
     """N-dimensional tensor backed by Fire's Rust storage, view algebra, and autograd engine."""
 
     __slots__ = ("_handle",)
@@ -321,10 +322,6 @@ class Tensor:
         lib = _ffi.get_lib()
         return Tensor._from_handle(lib.fire_op_any_all_tensor(self._handle, 1) if dim is None else lib.fire_op_any_all_dim(self._handle, int(dim), int(bool(keepdim)), 1))
 
-    def backward(self, *, retain_graph: bool = False) -> None:
-        lib = _ffi.get_lib()
-        _ffi.check_status(lib.fire_backward_ext(self._handle, 1) if retain_graph else lib.fire_tensor_backward(self._handle))
-
     @property
     def grad(self) -> Tensor | None:
         h = int(_ffi.get_lib().fire_tensor_grad(self._handle))
@@ -443,6 +440,7 @@ class Tensor:
 
 
 __all__ = [
-    "Generator", "Tensor", "arange", "bernoulli", "empty", "from_bytes", "from_torch", "full",
-    "full_like", "linspace", "ones", "ones_like", "rand", "randint", "randn", "tensor", "zeros", "zeros_like",
+    "Generator", "Tensor", "arange", "bernoulli", "empty", "empty_like", "finfo", "from_bytes",
+    "from_dlpack", "from_numpy", "from_torch", "full", "full_like", "iinfo", "linspace",
+    "ones", "ones_like", "rand", "randint", "randn", "tensor", "zeros", "zeros_like",
 ]

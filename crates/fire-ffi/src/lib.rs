@@ -5,7 +5,10 @@
 
 pub mod compile_api;
 pub mod data_amp_api;
+pub mod dist_api;
+pub mod dlpack_api;
 pub mod handles;
+pub mod high_priority_api;
 pub mod indexing_api;
 pub mod nn_optim_api;
 pub mod ops_api;

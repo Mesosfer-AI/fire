@@ -529,12 +529,12 @@ class FireWave1ParityTest(unittest.TestCase):
         x_t = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=torch.float32)
         x_f = fire.from_torch(x_t)
 
-        with self.assertRaises(fire.FireError) as multi_l:
-            _ = x_f[[0, 1], [1, 2]]
-        self.assertEqual(multi_l.exception.code, "INVALID_ARGUMENT")
-        with self.assertRaises(fire.FireError) as multi_t:
-            _ = x_f[fire.tensor([0, 1]), fire.tensor([1, 2])]
-        self.assertEqual(multi_t.exception.code, "INVALID_ARGUMENT")
+        # Wave 7 implemented PyTorch-compatible multi-axis advanced indexing:
+        self._assert_close(x_f[[0, 1], [1, 2]], x_t[[0, 1], [1, 2]])
+        self._assert_close(
+            x_f[fire.tensor([0, 1]), fire.tensor([1, 2])],
+            x_t[torch.tensor([0, 1]), torch.tensor([1, 2])],
+        )
 
         self._assert_close(x_f[[True, False]], x_t[[True, False]])
         self._assert_close(x_f[:, [True, False, True]], x_t[:, [True, False, True]])

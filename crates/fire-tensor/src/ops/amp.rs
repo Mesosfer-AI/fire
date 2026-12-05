@@ -278,6 +278,25 @@ impl GradScaler {
             ));
         }
 
+        for param in params {
+            let Some(g) = param.grad() else {
+                continue;
+            };
+            if self.unscaled_grad_ids.contains(&g.id()) {
+                continue;
+            }
+            validate_float_dtype("GradScaler::unscale_grads", &g)?;
+            if !matches!(
+                g.dtype(),
+                DType::F64 | DType::F32 | DType::F16 | DType::BF16
+            ) {
+                return Err(FireError::DTypeMismatch(format!(
+                    "GradScaler does not support unscaling {} gradients directly",
+                    g.dtype()
+                )));
+            }
+        }
+
         let inv_scale = 1.0_f64 / self.scale;
         let mut local_found_inf = false;
 
@@ -364,7 +383,11 @@ impl GradScaler {
                         bytes.extend_from_slice(&bits.to_le_bytes());
                         DType::bf16_bits_to_f32(bits).is_finite()
                     }
-                    _ => unreachable!("validate_float_dtype ensures floating-point dtype"),
+                    other => {
+                        return Err(FireError::DTypeMismatch(format!(
+                            "GradScaler does not support unscaling {other} gradients directly"
+                        )));
+                    }
                 };
                 if !is_finite {
                     local_found_inf = true;
@@ -453,6 +476,41 @@ impl GradScaler {
         self.checked_this_step = false;
         self.found_inf = false;
         self.scaled_called = false;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grad_scaler_unscale_rejects_fp8_grads_without_panic() -> FireResult<()> {
+        for fp8_dt in [DType::F8E4M3Fn, DType::F8E5M2] {
+            let mut scaler = GradScaler::new(GradScalerConfig {
+                init_scale: 8.0,
+                ..Default::default()
+            })?;
+            let loss = Tensor::from_f32(&[1.0], &[], Device::Cpu)?;
+            let _ = scaler.scale(&loss)?;
+
+            let p_ok = Tensor::from_f32(&[1.0, 2.0], &[2], Device::Cpu)?.with_requires_grad(true);
+            p_ok.set_grad(Some(Tensor::from_f32(&[8.0, 16.0], &[2], Device::Cpu)?));
+
+            let p_fp8 = Tensor::from_f32(&[1.0, 2.0], &[2], Device::Cpu)?.with_requires_grad(true);
+            let g_fp8 = Tensor::from_f32(&[4.0, 8.0], &[2], Device::Cpu)?.to_dtype(fp8_dt)?;
+            p_fp8.set_grad(Some(g_fp8));
+
+            let err = scaler
+                .unscale_grads(&[p_ok.clone(), p_fp8])
+                .expect_err("expected DTypeMismatch for FP8 grad");
+            assert!(matches!(err, FireError::DTypeMismatch(_)));
+            // Pre-validation must not have mutated `p_ok`'s gradient.
+            assert_eq!(
+                p_ok.grad().expect("p_ok grad").to_f32_vec()?,
+                vec![8.0, 16.0]
+            );
+        }
         Ok(())
     }
 }

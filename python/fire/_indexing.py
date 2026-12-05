@@ -73,8 +73,179 @@ def expand_index_tuple(t: Tensor, key: Any) -> list[Any]:
     return expanded
 
 
+def _is_nested_int_seq(it: Any) -> bool:
+    return (
+        isinstance(it, (list, tuple))
+        and not _is_bool_sequence(it)
+        and any(isinstance(el, (list, tuple)) for el in it)
+    )
+
+
+def _broadcast_shapes(shapes: Sequence[tuple[int, ...]]) -> tuple[int, ...]:
+    if not shapes:
+        return ()
+    max_nd = max(len(s) for s in shapes)
+    out: list[int] = []
+    for k in range(max_nd):
+        dim = 1
+        for s in shapes:
+            off = k - (max_nd - len(s))
+            d = s[off] if off >= 0 else 1
+            if d != 1:
+                if dim == 1:
+                    dim = d
+                elif dim != d:
+                    raise _ffi.FireError(
+                        f"Index shapes {[tuple(x) for x in shapes]} cannot be broadcast together",
+                        code="SHAPE_MISMATCH",
+                    )
+        out.append(dim)
+    return tuple(out)
+
+
+def _broadcast_value_to(val_t: Tensor, target_shape: tuple[int, ...]) -> Tensor:
+    src = val_t.shape
+    if len(src) > len(target_shape):
+        raise _ffi.FireError(
+            f"Cannot broadcast value shape {src} to indexed shape {target_shape}",
+            code="SHAPE_MISMATCH",
+        )
+    pad = len(target_shape) - len(src)
+    for s_d, t_d in zip((1,) * pad + src, target_shape):
+        if s_d != t_d and s_d != 1:
+            raise _ffi.FireError(
+                f"Cannot broadcast value shape {src} to indexed shape {target_shape}",
+                code="SHAPE_MISMATCH",
+            )
+    if src == target_shape or not target_shape:
+        return val_t
+    return val_t.expand(*target_shape)
+
+
+def _to_adv_index_tensor(it: Any, device: str, dim_size: int, axis: int) -> Tensor:
+    from .tensor import Tensor
+
+    if isinstance(it, Tensor):
+        if it.dtype == "bool":
+            if it.ndim != 1:
+                raise _ffi.FireError("Boolean mask in multi-axis indexing must be 1D", code="SHAPE_MISMATCH")
+            if it.shape[0] != dim_size:
+                raise _ffi.FireError(
+                    f"Boolean index length {it.shape[0]} does not match dimension {axis} size {dim_size}",
+                    code="SHAPE_MISMATCH",
+                )
+            return it.nonzero().reshape(-1)
+        if it.dtype not in ("i32", "i64"):
+            raise _ffi.FireError(
+                f"Tensor indexing requires i32 or i64 integer dtype, got '{it.dtype}'",
+                code="DTYPE_MISMATCH",
+            )
+        return it
+    if isinstance(it, int) and not isinstance(it, bool):
+        dt = "i64" if abs(it) > 0x7FFFFFFF else "i32"
+        return tensor(it, dtype=dt, device=device)
+    if isinstance(it, (list, tuple)):
+        if _is_bool_sequence(it):
+            mask_t = tensor(it, dtype="bool", device=device)
+            if mask_t.ndim != 1:
+                raise _ffi.FireError("Boolean mask in multi-axis indexing must be 1D", code="SHAPE_MISMATCH")
+            if mask_t.shape[0] != dim_size:
+                raise _ffi.FireError(
+                    f"Boolean index length {mask_t.shape[0]} does not match dimension {axis} size {dim_size}",
+                    code="SHAPE_MISMATCH",
+                )
+            return mask_t.nonzero().reshape(-1)
+        return tensor(it, dtype="i32", device=device)
+    raise _ffi.FireError(f"Unsupported advanced index type: {type(it).__name__}", code="INVALID_ARGUMENT")
+
+
+def _prepare_adv_view(t: Tensor, expanded: list[Any]) -> tuple[Tensor, list[int], list[Tensor]]:
+    """Applies basic slices/unsqueeze views and collects `(adv_axes, idx_tensors)`."""
+    cur = t
+    axis = 0
+    adv_axes: list[int] = []
+    idx_tensors: list[Tensor] = []
+    for it in expanded:
+        if it is None:
+            cur = cur.unsqueeze(axis)
+            axis += 1
+        elif isinstance(it, bool):
+            raise _ffi.FireError("Scalar bool index is not supported", code="INVALID_ARGUMENT")
+        elif isinstance(it, slice):
+            step = 1 if it.step is None else int(it.step)
+            if step <= 0:
+                raise _ffi.FireError(f"Slice step must be > 0, got {step}", code="INVALID_ARGUMENT")
+            if it.start is not None or it.stop is not None or step != 1:
+                cur = cur.slice(axis, it.start, it.stop, step)
+            axis += 1
+        else:
+            adv_axes.append(axis)
+            idx_tensors.append(_to_adv_index_tensor(it, cur.device, cur.shape[axis], axis))
+            axis += 1
+    return (cur, adv_axes, idx_tensors)
+
+
+def _adv_index_getitem(t: Tensor, expanded: list[Any]) -> Tensor:
+    from .tensor import Tensor
+
+    cur, adv_axes, idx_tensors = _prepare_adv_view(t, expanded)
+    other_axes = [a for a in range(cur.ndim) if a not in adv_axes]
+    perm = adv_axes + other_axes
+    cur_perm = cur if perm == list(range(cur.ndim)) else cur.permute(*perm)
+    arr, n = _ffi.handle_array([idx.handle for idx in idx_tensors])
+    out = Tensor._from_handle(_ffi.get_lib().fire_tensor_adv_index(cur_perm.handle, arr, n))
+    is_contig = adv_axes == list(range(adv_axes[0], adv_axes[0] + len(adv_axes)))
+    if is_contig and adv_axes[0] > 0:
+        bcast_ndim = out.ndim - len(other_axes)
+        prefix = adv_axes[0]
+        front_other = list(range(bcast_ndim, bcast_ndim + prefix))
+        bcast_dims = list(range(bcast_ndim))
+        tail_other = list(range(bcast_ndim + prefix, out.ndim))
+        out = out.permute(*(front_other + bcast_dims + tail_other))
+    return out
+
+
+def _adv_index_setitem(t: Tensor, expanded: list[Any], value: Any) -> None:
+    from .tensor import Tensor
+
+    cur, adv_axes, idx_tensors = _prepare_adv_view(t, expanded)
+    other_axes = [a for a in range(cur.ndim) if a not in adv_axes]
+    perm = adv_axes + other_axes
+    cur_view = cur if perm == list(range(cur.ndim)) else cur.permute(*perm)
+    if isinstance(value, Tensor):
+        val_t = value if value.dtype == t.dtype else value.to(dtype=t.dtype)
+    else:
+        val_t = tensor(value, dtype=t.dtype, device=t.device)
+    bcast_shape = _broadcast_shapes([idx.shape for idx in idx_tensors])
+    is_contig = adv_axes == list(range(adv_axes[0], adv_axes[0] + len(adv_axes)))
+    prefix = adv_axes[0] if is_contig else 0
+    if is_contig and prefix > 0:
+        prefix_shape = tuple(cur.shape[a] for a in other_axes[:prefix])
+        suffix_shape = tuple(cur.shape[a] for a in other_axes[prefix:])
+        indexed_shape = prefix_shape + bcast_shape + suffix_shape
+    else:
+        indexed_shape = bcast_shape + tuple(cur.shape[a] for a in other_axes)
+    val_t = _broadcast_value_to(val_t, indexed_shape)
+    if is_contig and prefix > 0 and len(bcast_shape) > 0:
+        bcast_ndim = len(bcast_shape)
+        bcast_dims = list(range(prefix, prefix + bcast_ndim))
+        front_other = list(range(prefix))
+        tail_other = list(range(prefix + bcast_ndim, len(indexed_shape)))
+        val_t = val_t.permute(*(bcast_dims + front_other + tail_other))
+    arr, n = _ffi.handle_array([idx.handle for idx in idx_tensors])
+    _ffi.check_status(_ffi.get_lib().fire_tensor_adv_index_put_(cur_view.handle, arr, n, val_t.handle, 0))
+
+
+def _is_fancy_item(it: Any) -> bool:
+    from .tensor import Tensor
+
+    return isinstance(it, (list, tuple)) or (
+        isinstance(it, Tensor) and not (it.ndim == 0 and it.dtype in ("i32", "i64"))
+    )
+
+
 def tensor_getitem(t: Tensor, key: Any) -> Tensor:
-    """Implements `Tensor.__getitem__` with views, bool masks, 0-D int tensors, and 1-axis fancy indexing."""
+    """Implements `Tensor.__getitem__` with views, bool masks, 0-D int tensors, and multi-axis fancy indexing."""
     from .tensor import Tensor
 
     if isinstance(key, Tensor) and key.dtype == "bool":
@@ -96,17 +267,13 @@ def tensor_getitem(t: Tensor, key: Any) -> Tensor:
                 return t.masked_select(mask_t)
 
     expanded = expand_index_tuple(t, key)
-    fancy_count = sum(
-        1
-        for it in expanded
-        if isinstance(it, (list, tuple))
-        or (isinstance(it, Tensor) and not (it.ndim == 0 and it.dtype in ("i32", "i64")))
+    fancy_items = [it for it in expanded if _is_fancy_item(it)]
+    has_nd_fancy = any(
+        (isinstance(it, Tensor) and it.dtype in ("i32", "i64") and it.ndim >= 2) or _is_nested_int_seq(it)
+        for it in fancy_items
     )
-    if fancy_count > 1:
-        raise _ffi.FireError(
-            "Multi-axis advanced fancy indexing is not yet supported; use gather() or single-axis indexing",
-            code="INVALID_ARGUMENT",
-        )
+    if len(fancy_items) > 1 or has_nd_fancy:
+        return _adv_index_getitem(t, expanded)
 
     cur = t
     axis = 0
@@ -195,14 +362,9 @@ def tensor_setitem(t: Tensor, key: Any, value: Any) -> None:
         return
 
     expanded = expand_index_tuple(t, key)
-    for it in expanded:
-        if isinstance(it, (list, tuple)) or (
-            isinstance(it, Tensor) and not (it.ndim == 0 and it.dtype in ("i32", "i64"))
-        ):
-            raise _ffi.FireError(
-                "In-place __setitem__ only supports views (int/slice/None/...) or a bool mask",
-                code="INVALID_ARGUMENT",
-            )
+    if any(_is_fancy_item(it) for it in expanded):
+        _adv_index_setitem(t, expanded, value)
+        return
     target = tensor_getitem(t, key)
     if isinstance(value, Tensor):
         target.copy_(value)

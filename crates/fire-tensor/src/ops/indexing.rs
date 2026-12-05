@@ -8,12 +8,13 @@ use fire_types::{DType, Device, FireError, FireResult, Shape, Strides};
 use crate::autograd::{
     is_grad_enabled, no_grad, reduce_grad_to_shape, GradNode, SavedSlot, SavedTensor,
 };
-use crate::ops::compare::{decode_bytes_to_f64, decode_bytes_to_i64, push_f64};
+use crate::ops::adv_indexing::gather_validated_for_backward;
+use crate::ops::compare::{decode_bytes_to_f64, decode_bytes_to_i64};
 use crate::ops::{validate_same_device, validate_same_dtype};
 use crate::tensor::factories::{encode_scalar, encode_scalar_i64};
 use crate::tensor::{checked_byte_len, Tensor};
 
-fn validate_index_dtype(op: &str, idx: &Tensor) -> FireResult<()> {
+pub(crate) fn validate_index_dtype(op: &str, idx: &Tensor) -> FireResult<()> {
     if !matches!(idx.dtype(), DType::I32 | DType::I64) {
         let msg = format!("{op}: expected I32/I64 index, got {}", idx.dtype());
         return Err(FireError::DTypeMismatch(msg));
@@ -21,7 +22,7 @@ fn validate_index_dtype(op: &str, idx: &Tensor) -> FireResult<()> {
     Ok(())
 }
 
-fn validate_gather_index(
+pub(crate) fn validate_gather_index(
     op: &str,
     t: &Tensor,
     dim: isize,
@@ -104,20 +105,36 @@ fn write_masked(
     Ok(())
 }
 
-/// Embeds `src` into the prefix corner `[0..src.dims[k]]` of a zero-initialized tensor.
-fn pad_prefix_zeros(src: &Tensor, target: &Shape) -> FireResult<Tensor> {
-    if src.device() == Device::Meta || src.numel() == 0 {
+/// Embeds `src` into the prefix corner `[0..src.dims[k]]` of a zero-initialized tensor using
+/// native `Tensor::pad` (zero iGPU CPU fallback and differentiable for `create_graph = true`).
+pub(crate) fn pad_prefix_zeros(src: &Tensor, target: &Shape) -> FireResult<Tensor> {
+    if src.shape() == target {
+        return Ok(src.clone());
+    }
+    if src.numel() == 0 {
         return Tensor::zeros(target.dims(), src.dtype(), src.device());
     }
-    crate::record_host_fallback(src.device());
-    let (sb, es) = (src.to_bytes()?, src.dtype().byte_size());
-    let mut out = vec![0u8; checked_byte_len(target.numel(), src.dtype())?];
-    let dst_st = Strides::contiguous(target);
-    for (flat, chunk) in sb.chunks_exact(es).enumerate() {
-        let off = map_coords(flat, src.dims(), dst_st.as_slice(), None) * es;
-        out[off..off + es].copy_from_slice(chunk);
+    let rank = target.rank();
+    if src.rank() != rank {
+        return Err(FireError::ShapeMismatch(format!(
+            "pad_prefix_zeros: source rank {} != target rank {rank}",
+            src.rank()
+        )));
     }
-    Tensor::from_bytes(&out, target.dims(), src.dtype(), src.device())
+    let mut pad_pairs = Vec::with_capacity(2 * rank);
+    for d in (0..rank).rev() {
+        let s_d = src.dims()[d];
+        let t_d = target.dims()[d];
+        if t_d < s_d {
+            return Err(FireError::ShapeMismatch(format!(
+                "pad_prefix_zeros: source shape {} exceeds target shape {target} at dim {d}",
+                src.shape()
+            )));
+        }
+        pad_pairs.push(0isize);
+        pad_pairs.push((t_d - s_d) as isize);
+    }
+    src.pad(&pad_pairs, 0.0)
 }
 
 fn topk_lanes<T: Copy>(
@@ -149,52 +166,8 @@ fn topk_lanes<T: Copy>(
     idx
 }
 
-fn scatter_add_bytes(
-    dt: DType,
-    (self_b, src_b): (&[u8], &[u8]),
-    idx_vals: &[usize],
-    (idims, dst_s, src_s): (&[usize], &[usize], &[usize]),
-    d: usize,
-) -> FireResult<Vec<u8>> {
-    let mut out = Vec::with_capacity(self_b.len());
-    if dt.is_floating_point() {
-        let mut acc = decode_bytes_to_f64(self_b, dt)?;
-        let sv = decode_bytes_to_f64(src_b, dt)?;
-        for (f, &di) in idx_vals.iter().enumerate() {
-            let df = map_coords(f, idims, dst_s, Some((d, di)));
-            acc[df] += sv[map_coords(f, idims, src_s, None)];
-        }
-        acc.into_iter().for_each(|v| push_f64(&mut out, v, dt));
-    } else if dt == DType::Bool {
-        let mut acc: Vec<bool> = self_b.iter().map(|&b| b != 0).collect();
-        let sv: Vec<bool> = src_b.iter().map(|&b| b != 0).collect();
-        for (f, &di) in idx_vals.iter().enumerate() {
-            let df = map_coords(f, idims, dst_s, Some((d, di)));
-            acc[df] |= sv[map_coords(f, idims, src_s, None)];
-        }
-        out.extend(acc.into_iter().map(u8::from));
-    } else {
-        let mut acc = decode_bytes_to_i64(self_b, dt)?;
-        let sv = decode_bytes_to_i64(src_b, dt)?;
-        for (f, &di) in idx_vals.iter().enumerate() {
-            let df = map_coords(f, idims, dst_s, Some((d, di)));
-            acc[df] = acc[df].wrapping_add(sv[map_coords(f, idims, src_s, None)]);
-        }
-        for v in acc {
-            match dt {
-                DType::I64 => out.extend_from_slice(&v.to_le_bytes()),
-                DType::I32 => out.extend_from_slice(&(v as i32).to_le_bytes()),
-                DType::I8 => out.push((v as i8) as u8),
-                DType::U8 => out.push(v as u8),
-                _ => unreachable!(),
-            }
-        }
-    }
-    Ok(out)
-}
-
 #[inline]
-fn attach_if_grad<G: GradNode + 'static>(
+pub(crate) fn attach_if_grad<G: GradNode + 'static>(
     out: Tensor,
     req: bool,
     f: impl FnOnce() -> FireResult<G>,
@@ -330,12 +303,17 @@ impl GradNode for ScatterAddBackward {
         let (dst, src, saved_idx) = self.0.get()?;
         let g_self = dst.requires_grad().then(|| g.clone());
         let g_src = if src.requires_grad() {
-            let gath = g.gather(self.1 as isize, saved_idx.check_and_get()?)?;
-            Some(if gath.shape() == src.shape() {
-                gath
+            let idx = saved_idx.check_and_get()?;
+            if idx.numel() == 0 {
+                Some(Tensor::zeros(src.dims(), g.dtype(), g.device())?)
             } else {
-                pad_prefix_zeros(&gath, src.shape())?
-            })
+                let gath = gather_validated_for_backward(g, self.1, idx)?;
+                Some(if gath.shape() == src.shape() {
+                    gath
+                } else {
+                    pad_prefix_zeros(&gath, src.shape())?
+                })
+            }
         } else {
             None
         };
@@ -417,6 +395,7 @@ impl Tensor {
     }
 
     fn masked_fill_inplace_bytes(&self, mask: &Tensor, fill: &[u8]) -> FireResult<()> {
+        self.storage().ensure_writable()?;
         validate_same_device("masked_fill_", self, mask)?;
         if mask.dtype() != DType::Bool {
             return Err(FireError::DTypeMismatch(format!(
@@ -599,49 +578,11 @@ impl Tensor {
             );
             return Err(FireError::ShapeMismatch(msg));
         }
-        let Some(d) = d_opt else {
-            if self.device() != Device::Meta {
-                crate::record_host_fallback(self.device());
-                let _ = index.to_index_usize_vec(1, "scatter_add")?;
-            }
-            if dt.is_floating_point() {
-                return self.add(src);
-            }
-            if self.device() == Device::Meta {
-                return Tensor::zeros(&[], dt, Device::Meta);
-            }
-            let out = scatter_add_bytes(
-                dt,
-                (&self.to_bytes()?, &src.to_bytes()?),
-                &[0],
-                (&[], &[], &[]),
-                0,
-            )?;
-            return Tensor::from_bytes(&out, &[], dt, self.device());
-        };
-
-        let raw = if self.device() == Device::Meta {
-            Tensor::zeros(self.dims(), dt, Device::Meta)?
-        } else {
-            crate::record_host_fallback(self.device());
-            let idx_vals = index.to_index_usize_vec(self.dims()[d], "scatter_add")?;
-            let self_b = self.to_bytes()?;
-            if index.numel() == 0 {
-                Tensor::from_bytes(&self_b, self.dims(), dt, self.device())?
-            } else {
-                let src_b = src.to_bytes()?;
-                let dst_st = Strides::contiguous(self.shape());
-                let src_st = Strides::contiguous(src.shape());
-                let out = scatter_add_bytes(
-                    dt,
-                    (&self_b, &src_b),
-                    &idx_vals,
-                    (index.dims(), dst_st.as_slice(), src_st.as_slice()),
-                    d,
-                )?;
-                Tensor::from_bytes(&out, self.dims(), dt, self.device())?
-            }
-        };
+        let d = d_opt.unwrap_or(0);
+        let buf = Tensor::with_three_views(self, index, src, |vx, vi, vs| {
+            fire_backend::run_scatter_add_hp(vx, d, vi, vs)
+        })?;
+        let raw = Tensor::from_storage_buffer(buf, self.shape().clone(), dt);
         attach_if_grad(raw, self.requires_grad() || src.requires_grad(), || {
             Ok(ScatterAddBackward(
                 SavedSlot::new((self.clone(), src.clone(), SavedTensor::save(index)?)),

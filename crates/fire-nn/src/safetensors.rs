@@ -196,6 +196,23 @@ pub fn load_safetensors_with_metadata(
     Ok((out, metadata))
 }
 
+fn parse_safetensors_dtype(dtype_str: &str) -> FireResult<DType> {
+    match dtype_str {
+        "F64" => Ok(DType::F64),
+        "F32" => Ok(DType::F32),
+        "F16" => Ok(DType::F16),
+        "BF16" => Ok(DType::BF16),
+        "F8_E4M3" => Ok(DType::F8E4M3Fn),
+        "F8_E5M2" => Ok(DType::F8E5M2),
+        "I64" => Ok(DType::I64),
+        "I32" => Ok(DType::I32),
+        "I8" => Ok(DType::I8),
+        "U8" => Ok(DType::U8),
+        "BOOL" => Ok(DType::Bool),
+        other => DType::parse(other),
+    }
+}
+
 fn parse_tensor_entry(
     name: &str,
     entry: &Value,
@@ -209,7 +226,7 @@ fn parse_tensor_entry(
     let dtype_str = obj.get("dtype").and_then(Value::as_str).ok_or_else(|| {
         FireError::IoError(format!("Safetensors entry '{name}' missing string 'dtype'"))
     })?;
-    let dtype = DType::parse(dtype_str)?;
+    let dtype = parse_safetensors_dtype(dtype_str)?;
 
     let shape_arr = obj.get("shape").and_then(Value::as_array).ok_or_else(|| {
         FireError::IoError(format!("Safetensors entry '{name}' missing array 'shape'"))
@@ -299,4 +316,87 @@ fn parse_tensor_entry(
         ))
     })?;
     Tensor::from_bytes(slice, &shape, dtype, device)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_safetensors_dtype_supports_fp8_and_rejects_unknown() {
+        assert_eq!(
+            parse_safetensors_dtype("F8_E4M3").expect("F8_E4M3"),
+            DType::F8E4M3Fn
+        );
+        assert_eq!(
+            parse_safetensors_dtype("F8_E5M2").expect("F8_E5M2"),
+            DType::F8E5M2
+        );
+        assert_eq!(DType::F8E4M3Fn.safetensors_name(), "F8_E4M3");
+        assert_eq!(DType::F8E5M2.safetensors_name(), "F8_E5M2");
+        assert!(matches!(
+            parse_safetensors_dtype("F8_UNKNOWN"),
+            Err(FireError::DTypeMismatch(_))
+        ));
+    }
+
+    #[test]
+    fn fp8_safetensors_roundtrip_e4m3fn_and_e5m2() {
+        let e4_bytes: [u8; 8] = [0x00, 0x80, 0x38, 0xBC, 0x01, 0x08, 0x7E, 0x7F];
+        let e5_bytes: [u8; 8] = [0x00, 0x80, 0x3C, 0xBD, 0x04, 0x7B, 0x7C, 0x7F];
+
+        let t_e4 = Tensor::from_bytes(&e4_bytes, &[2, 4], DType::F8E4M3Fn, Device::Cpu)
+            .expect("create F8E4M3Fn tensor");
+        let t_e5 = Tensor::from_bytes(&e5_bytes, &[4, 2], DType::F8E5M2, Device::Cpu)
+            .expect("create F8E5M2 tensor");
+
+        let mut meta = BTreeMap::new();
+        meta.insert("format".to_string(), "fp8_roundtrip_test".to_string());
+
+        let path = std::env::temp_dir().join(format!(
+            "fire_safetensors_fp8_roundtrip_{}.safetensors",
+            std::process::id()
+        ));
+        save_safetensors_with_metadata(
+            &path,
+            &[("weight_e4m3", &t_e4), ("grad_e5m2", &t_e5)],
+            &meta,
+        )
+        .expect("save FP8 safetensors");
+
+        // Verify the JSON header carries canonical Safetensors FP8 dtype tags.
+        let raw = fs::read(&path).expect("read written safetensors");
+        let header_len = u64::from_le_bytes(
+            raw.get(0..8)
+                .and_then(|s| s.try_into().ok())
+                .expect("header length prefix"),
+        ) as usize;
+        let header_json: Value =
+            serde_json::from_slice(&raw[8..8 + header_len]).expect("parse JSON header");
+        assert_eq!(header_json["weight_e4m3"]["dtype"], "F8_E4M3");
+        assert_eq!(header_json["grad_e5m2"]["dtype"], "F8_E5M2");
+
+        let (loaded, loaded_meta) =
+            load_safetensors_with_metadata(&path, Device::Cpu).expect("load FP8 safetensors");
+        assert_eq!(loaded_meta, meta);
+
+        let l_e4 = loaded.get("weight_e4m3").expect("weight_e4m3 present");
+        assert_eq!(l_e4.dtype(), DType::F8E4M3Fn);
+        assert_eq!(l_e4.dims(), &[2, 4]);
+        assert_eq!(l_e4.to_bytes().expect("e4 bytes"), e4_bytes);
+
+        let l_e5 = loaded.get("grad_e5m2").expect("grad_e5m2 present");
+        assert_eq!(l_e5.dtype(), DType::F8E5M2);
+        assert_eq!(l_e5.dims(), &[4, 2]);
+        assert_eq!(l_e5.to_bytes().expect("e5 bytes"), e5_bytes);
+
+        // Verify Meta device loading preserves FP8 dtype and shape without allocating data.
+        let meta_loaded = load_safetensors(&path, Device::Meta).expect("load FP8 meta");
+        assert_eq!(meta_loaded["weight_e4m3"].dtype(), DType::F8E4M3Fn);
+        assert_eq!(meta_loaded["weight_e4m3"].dims(), &[2, 4]);
+        assert_eq!(meta_loaded["grad_e5m2"].dtype(), DType::F8E5M2);
+        assert_eq!(meta_loaded["grad_e5m2"].dims(), &[4, 2]);
+
+        let _ = fs::remove_file(&path);
+    }
 }

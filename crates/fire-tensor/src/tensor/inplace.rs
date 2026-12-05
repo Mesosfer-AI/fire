@@ -1,10 +1,13 @@
 //! Version-bumping in-place storage mutations (`add_scaled_`, `copy_from_f32_`,
-//! `fill_`, `zero_`, `copy_`, `uniform_`, `normal_`).
+//! `fill_`, `zero_`, `copy_`, `uniform_`, `normal_`, `scatter_*_`, `index_*_`,
+//! `adv_index_put_`, `lerp_*_`).
 
 use std::ops::Range;
 
-use fire_types::{DType, Device, FireError, FireResult, Generator};
+use fire_types::{DType, Device, FireError, FireResult, Generator, Shape};
 
+use crate::autograd::{is_grad_enabled, is_inference_mode, no_grad};
+use crate::ops::{validate_float_dtype, validate_same_device, validate_same_dtype};
 use crate::tensor::convert::convert_raw_bytes;
 use crate::tensor::factories::{encode_scalar, encode_scalar_i64};
 use crate::tensor::{checked_byte_len, Tensor};
@@ -15,6 +18,7 @@ impl Tensor {
     /// Any `SavedTensor` referencing this storage (or any view of it) will fail with
     /// `FireError::VersionMismatch` during `backward()`.
     pub fn add_scaled_(&self, other: &Tensor, alpha: f32) -> FireResult<()> {
+        self.storage().ensure_writable()?;
         if self.device() != other.device() {
             return Err(FireError::DeviceMismatch(format!(
                 "add_scaled_: device mismatch ({} vs {})",
@@ -165,6 +169,7 @@ impl Tensor {
 
     /// Overwrites this tensor's storage elements in place from `vals`, bumping storage version.
     pub fn copy_from_f32_(&self, vals: &[f32]) -> FireResult<()> {
+        self.storage().ensure_writable()?;
         if !self.dtype().is_floating_point() {
             return Err(FireError::DTypeMismatch(format!(
                 "copy_from_f32_ requires floating-point dtype, got {}",
@@ -213,6 +218,7 @@ impl Tensor {
     }
 
     fn fill_pattern_(&self, pat: [u8; 8], width: usize) -> FireResult<()> {
+        self.storage().ensure_writable()?;
         if self.device() == Device::Meta || self.numel() == 0 {
             self.storage().bump_version();
             return Ok(());
@@ -260,6 +266,7 @@ impl Tensor {
 
     /// Fills all elements of this tensor (including strided views and any dtype) with `val` in place.
     pub fn fill_(&self, val: f64) -> FireResult<()> {
+        self.storage().ensure_writable()?;
         if self.device() == Device::Meta || self.numel() == 0 {
             self.storage().bump_version();
             return Ok(());
@@ -302,6 +309,7 @@ impl Tensor {
     /// Copies elements from `src` into `self` in place (supporting broadcasting, dtype casts,
     /// cross-device copies, strided views, and self-aliasing), bumping the storage version.
     pub fn copy_(&self, src: &Tensor) -> FireResult<()> {
+        self.storage().ensure_writable()?;
         let aligned_src = if src.shape() == self.shape() {
             src.clone()
         } else {
@@ -423,6 +431,7 @@ impl Tensor {
 
     /// Fills a floating-point tensor in place with uniform samples in `[low, high)`.
     pub fn uniform_(&self, low: f32, high: f32, rng: &mut Generator) -> FireResult<()> {
+        self.storage().ensure_writable()?;
         if !self.dtype().is_floating_point() {
             return Err(FireError::DTypeMismatch(format!(
                 "uniform_() requires floating-point dtype, got {}",
@@ -446,6 +455,7 @@ impl Tensor {
 
     /// Fills a floating-point tensor in place with normal `N(mean, std^2)` samples.
     pub fn normal_(&self, mean: f32, std: f32, rng: &mut Generator) -> FireResult<()> {
+        self.storage().ensure_writable()?;
         if !self.dtype().is_floating_point() {
             return Err(FireError::DTypeMismatch(format!(
                 "normal_() requires floating-point dtype, got {}",
@@ -465,6 +475,144 @@ impl Tensor {
             .map(|_| rng.next_normal_scaled_f32(mean, std))
             .collect();
         self.copy_from_f32_(&vals)
+    }
+
+    /// Rejects in-place mutation of read-only external buffers, inference tensors outside
+    /// `inference_mode()`, and any `requires_grad` tensor (leaf, leaf view, or non-leaf without
+    /// `grad_fn` rebasing) while gradient tracking is enabled.
+    pub(crate) fn ensure_inplace_allowed(&self, op: &str) -> FireResult<()> {
+        self.ensure_writable()?;
+        if self.is_inference() && !is_inference_mode() {
+            return Err(FireError::InvalidArgument(format!(
+                "{op}: in-place update to inference tensor outside inference_mode is not allowed"
+            )));
+        }
+        if is_grad_enabled() && self.requires_grad() {
+            return Err(FireError::InvalidArgument(format!(
+                "{op}: in-place operation is not allowed on a tensor that requires grad while grad is enabled"
+            )));
+        }
+        Ok(())
+    }
+
+    /// In-place scatter writing elements from `src` into `self` along `dim` via `index`,
+    /// bumping storage version and copying back device-to-device with zero CPU fallback on iGPU.
+    pub fn scatter_(&self, dim: isize, index: &Tensor, src: &Tensor) -> FireResult<()> {
+        self.ensure_inplace_allowed("scatter_")?;
+        let out = no_grad(|| self.scatter(dim, index, src))?;
+        self.copy_(&out)
+    }
+
+    /// In-place scatter filling scalar `value` into `self` along `dim` via `index`,
+    /// bumping storage version and copying back device-to-device with zero CPU fallback on iGPU.
+    pub fn scatter_scalar_(&self, dim: isize, index: &Tensor, value: f64) -> FireResult<()> {
+        self.ensure_inplace_allowed("scatter_scalar_")?;
+        let out = no_grad(|| self.scatter_scalar(dim, index, value))?;
+        self.copy_(&out)
+    }
+
+    /// In-place scatter-add accumulating `src` into `self` along `dim` via `index`,
+    /// bumping storage version and copying back device-to-device with zero CPU fallback on iGPU.
+    pub fn scatter_add_(&self, dim: isize, index: &Tensor, src: &Tensor) -> FireResult<()> {
+        self.ensure_inplace_allowed("scatter_add_")?;
+        let out = no_grad(|| self.scatter_add(dim, index, src))?;
+        self.copy_(&out)
+    }
+
+    /// In-place scaled index accumulation `self[index] += alpha * source` along `dim`,
+    /// bumping storage version and copying back device-to-device with zero CPU fallback on iGPU.
+    pub fn index_add_(
+        &self,
+        dim: isize,
+        index: &Tensor,
+        source: &Tensor,
+        alpha: f64,
+    ) -> FireResult<()> {
+        self.ensure_inplace_allowed("index_add_")?;
+        let out = no_grad(|| self.index_add(dim, index, source, alpha))?;
+        self.copy_(&out)
+    }
+
+    /// In-place slice copy `self[index] = source` along `dim`,
+    /// bumping storage version and copying back device-to-device with zero CPU fallback on iGPU.
+    pub fn index_copy_(&self, dim: isize, index: &Tensor, source: &Tensor) -> FireResult<()> {
+        self.ensure_inplace_allowed("index_copy_")?;
+        let out = no_grad(|| self.index_copy(dim, index, source))?;
+        self.copy_(&out)
+    }
+
+    /// In-place slice fill `self[index] = value` along `dim`,
+    /// bumping storage version and copying back device-to-device with zero CPU fallback on iGPU.
+    pub fn index_fill_(&self, dim: isize, index: &Tensor, value: f64) -> FireResult<()> {
+        self.ensure_inplace_allowed("index_fill_")?;
+        let out = no_grad(|| self.index_fill(dim, index, value))?;
+        self.copy_(&out)
+    }
+
+    /// In-place multi-tensor indexed assignment or accumulation (`torch.index_put_`),
+    /// bumping storage version and copying back device-to-device on iGPU.
+    pub fn adv_index_put_(
+        &self,
+        indices: &[Tensor],
+        values: &Tensor,
+        accumulate: bool,
+    ) -> FireResult<()> {
+        self.ensure_inplace_allowed("adv_index_put_")?;
+        let out = no_grad(|| self.adv_index_put(indices, values, accumulate))?;
+        self.copy_(&out)
+    }
+
+    /// In-place linear interpolation `self = lerp(self, end, weight)` with scalar `weight`,
+    /// bumping storage version and copying back device-to-device with zero CPU fallback on iGPU.
+    pub fn lerp_scalar_(&self, end: &Tensor, weight: f64) -> FireResult<()> {
+        self.ensure_inplace_allowed("lerp_")?;
+        validate_same_device("lerp_", self, end)?;
+        validate_float_dtype("lerp_", self)?;
+        validate_same_dtype("lerp_", self, end)?;
+        let out_shape = Shape::broadcast(self.shape(), end.shape())?;
+        if out_shape != *self.shape() {
+            return Err(FireError::ShapeMismatch(format!(
+                "lerp_: broadcast shape {out_shape} cannot write in-place into shape {}",
+                self.shape()
+            )));
+        }
+        let out = no_grad(|| self.lerp_scalar(end, weight))?;
+        self.copy_(&out)
+    }
+
+    /// In-place linear interpolation `self = lerp(self, end, weight)` with broadcasted tensor `weight`,
+    /// bumping storage version and copying back device-to-device with zero CPU fallback on iGPU.
+    pub fn lerp_tensor_(&self, end: &Tensor, weight: &Tensor) -> FireResult<()> {
+        self.ensure_inplace_allowed("lerp_")?;
+        validate_same_device("lerp_", self, end)?;
+        validate_same_device("lerp_", self, weight)?;
+        validate_float_dtype("lerp_", self)?;
+        validate_same_dtype("lerp_", self, end)?;
+        validate_float_dtype("lerp_", weight)?;
+        if weight.rank() > 0 && weight.dtype() != self.dtype() {
+            return Err(FireError::DTypeMismatch(format!(
+                "lerp_: expected weight dtype {}, got {}",
+                self.dtype(),
+                weight.dtype()
+            )));
+        }
+        let se_shape = Shape::broadcast(self.shape(), end.shape())?;
+        let out_shape = Shape::broadcast(&se_shape, weight.shape())?;
+        if out_shape != *self.shape() {
+            return Err(FireError::ShapeMismatch(format!(
+                "lerp_: broadcast shape {out_shape} cannot write in-place into shape {}",
+                self.shape()
+            )));
+        }
+        let out = no_grad(|| {
+            let w = if weight.dtype() == self.dtype() {
+                weight.clone()
+            } else {
+                weight.to_dtype(self.dtype())?
+            };
+            self.lerp_tensor(end, &w)
+        })?;
+        self.copy_(&out)
     }
 }
 
@@ -546,6 +694,8 @@ fn read_float_at(raw: &[u8], elem_off: usize, dtype: DType) -> FireResult<f32> {
         DType::BF16 => Ok(DType::bf16_bits_to_f32(u16::from_le_bytes([
             slice[0], slice[1],
         ]))),
+        DType::F8E4M3Fn => Ok(DType::f8e4m3fn_bits_to_f32(slice[0])),
+        DType::F8E5M2 => Ok(DType::f8e5m2_bits_to_f32(slice[0])),
         other => Err(FireError::DTypeMismatch(format!(
             "Expected floating-point dtype, got {other}"
         ))),
@@ -561,6 +711,8 @@ fn write_float_at(raw: &mut [u8], elem_off: usize, dtype: DType, val: f32) -> Fi
         DType::F32 => slice.copy_from_slice(&val.to_le_bytes()),
         DType::F16 => slice.copy_from_slice(&DType::f32_to_f16_bits(val).to_le_bytes()),
         DType::BF16 => slice.copy_from_slice(&DType::f32_to_bf16_bits(val).to_le_bytes()),
+        DType::F8E4M3Fn => slice[0] = DType::f32_to_f8e4m3fn_bits(val),
+        DType::F8E5M2 => slice[0] = DType::f32_to_f8e5m2_bits(val),
         other => {
             return Err(FireError::DTypeMismatch(format!(
                 "Expected floating-point dtype, got {other}"
@@ -591,6 +743,16 @@ fn encode_f32_slice(vals: &[f32], dtype: DType) -> FireResult<Vec<u8>> {
         DType::BF16 => {
             for &v in vals {
                 out.extend_from_slice(&DType::f32_to_bf16_bits(v).to_le_bytes());
+            }
+        }
+        DType::F8E4M3Fn => {
+            for &v in vals {
+                out.push(DType::f32_to_f8e4m3fn_bits(v));
+            }
+        }
+        DType::F8E5M2 => {
+            for &v in vals {
+                out.push(DType::f32_to_f8e5m2_bits(v));
             }
         }
         other => {

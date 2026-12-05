@@ -1349,6 +1349,9 @@ fn unary_backward(op: UnaryOp, grad_out: &Tensor, saved: Option<&Tensor>) -> Fir
             let neg_y2 = run_unary_op(UnaryOp::Neg, &run_unary_op(UnaryOp::Square, y)?)?;
             run_binary_op(BinaryOp::Mul, grad_out, &neg_y2)
         }
+        other => Err(FireError::BackendError(format!(
+            "AOT unary_backward not implemented for {other:?}"
+        ))),
     }
 }
 

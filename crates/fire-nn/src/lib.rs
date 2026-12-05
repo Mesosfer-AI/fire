@@ -5,6 +5,7 @@ pub mod attention;
 pub mod containers;
 pub mod conv_norm;
 pub mod embedding;
+pub mod fp8_linear;
 pub mod init;
 pub mod linear;
 pub mod mlp_drop;

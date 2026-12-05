@@ -105,6 +105,14 @@ pub(crate) fn decode_bytes_to_f64(b: &[u8], dtype: DType) -> FireResult<Vec<f64>
         DType::BF16 => {
             map_chunks::<2, _>(b, |c| DType::bf16_bits_to_f32(u16::from_le_bytes(c)) as f64)
         }
+        DType::F8E4M3Fn => b
+            .iter()
+            .map(|&x| f64::from(DType::f8e4m3fn_bits_to_f32(x)))
+            .collect(),
+        DType::F8E5M2 => b
+            .iter()
+            .map(|&x| f64::from(DType::f8e5m2_bits_to_f32(x)))
+            .collect(),
         DType::I64 => map_chunks::<8, _>(b, |c| i64::from_le_bytes(c) as f64),
         DType::I32 => map_chunks::<4, _>(b, |c| f64::from(i32::from_le_bytes(c))),
         DType::I8 => b.iter().map(|&x| f64::from(x as i8)).collect(),
@@ -137,6 +145,8 @@ pub(crate) fn push_f64(out: &mut Vec<u8>, v: f64, dtype: DType) {
         DType::F32 => out.extend_from_slice(&(v as f32).to_le_bytes()),
         DType::F16 => out.extend_from_slice(&DType::f32_to_f16_bits(v as f32).to_le_bytes()),
         DType::BF16 => out.extend_from_slice(&DType::f32_to_bf16_bits(v as f32).to_le_bytes()),
+        DType::F8E4M3Fn => out.push(DType::f32_to_f8e4m3fn_bits(v as f32)),
+        DType::F8E5M2 => out.push(DType::f32_to_f8e5m2_bits(v as f32)),
         DType::I64 => out.extend_from_slice(&(v as i64).to_le_bytes()),
         DType::I32 => out.extend_from_slice(&(v as i32).to_le_bytes()),
         DType::I8 => out.push((v as i8) as u8),

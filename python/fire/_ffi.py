@@ -34,12 +34,16 @@ DTYPE_TO_CODE: dict[str, int] = {
     "bf16": 2, "bfloat16": 2, "i32": 3, "int32": 3, "int": 3,
     "i8": 4, "int8": 4, "u8": 5, "uint8": 5, "bool": 6,
     "i64": 7, "int64": 7, "long": 7, "f64": 8, "float64": 8, "double": 8,
+    "f8e4m3fn": 9, "float8_e4m3fn": 9, "f8_e4m3": 9,
+    "f8e5m2": 10, "float8_e5m2": 10, "f8_e5m2": 10,
 }
 CODE_TO_DTYPE: dict[int, str] = {
     0: "f32", 1: "f16", 2: "bf16", 3: "i32", 4: "i8", 5: "u8", 6: "bool", 7: "i64", 8: "f64",
+    9: "f8e4m3fn", 10: "f8e5m2",
 }
 DTYPE_BYTE_SIZE: dict[str, int] = {
     "f32": 4, "f16": 2, "bf16": 2, "i32": 4, "i8": 1, "u8": 1, "bool": 1, "i64": 8, "f64": 8,
+    "f8e4m3fn": 1, "f8e5m2": 1,
 }
 INT_DTYPES: frozenset[str] = frozenset({"i64", "i32", "i8", "u8"})
 _I64_MIN: int = -(1 << 63)
@@ -301,6 +305,9 @@ def _configure_signatures(lib: CDLL) -> CDLL:
         fn = getattr(lib, name)
         fn.argtypes = argtypes
         fn.restype = restype
+    from . import _ffi_hp
+
+    _ffi_hp.configure_hp_signatures(lib)
     return lib
 
 

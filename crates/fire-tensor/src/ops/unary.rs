@@ -1,6 +1,7 @@
 //! Differentiable unary elementwise ops (`neg`, `abs`, `exp`, `log`, `sqrt`, `rsqrt`,
 //! `silu`, `gelu`, `relu`, `tanh`, `sigmoid`, `sin`, `cos`, `square`, `reciprocal`,
-//! `clamp`, `pow_scalar`, `pow_tensor`).
+//! `asin`, `acos`, `atan`, `sinh`, `cosh`, `erf`, `erfc`, `expm1`, `log1p`,
+//! `floor`, `ceil`, `round`, `trunc`, `sign`, `nan_to_num`, `clamp`, `pow_scalar`, `pow_tensor`).
 
 use std::sync::Arc;
 
@@ -8,16 +9,22 @@ use fire_backend::UnaryOp;
 use fire_types::{DType, Device, FireError, FireResult, Shape, Strides};
 
 use crate::autograd::{is_grad_enabled, reduce_grad_to_shape, GradNode, SavedSlot, SavedTensor};
-use crate::ops::compare::push_f64;
-use crate::ops::{scalar_const_like, validate_float_dtype, validate_same_device};
+use crate::ops::{
+    scalar_const_f64_like, scalar_const_like, validate_float_dtype, validate_same_device,
+};
+use crate::tensor::factories::encode_scalar;
 use crate::tensor::Tensor;
 
 struct UnaryBackward {
     op: UnaryOp,
+    /// Storage version of the forward input, validated under `create_graph = true` before
+    /// recomputing output-based unary ops (`Exp`, `Sqrt`, `Rsqrt`, `Tanh`, `Sigmoid`, `Reciprocal`).
+    saved_input_version: usize,
     /// Saved `(input, saved_tensor)` where `saved_tensor` is:
-    /// - `None` for `Neg`
+    /// - `None` for `Neg`, `Floor`, `Ceil`, `Round`, `Trunc`, `Sign`
     /// - output (`y`) for `Exp`, `Sqrt`, `Rsqrt`, `Tanh`, `Sigmoid`, `Reciprocal`
-    /// - input (`x`) for `Abs`, `Log`, `Silu`, `Gelu`, `Relu`, `Sin`, `Cos`, `Square`
+    /// - input (`x`) for `Abs`, `Log`, `Silu`, `Gelu`, `Relu`, `Sin`, `Cos`, `Square`,
+    ///   `Asin`, `Acos`, `Atan`, `Sinh`, `Cosh`, `Erf`, `Erfc`, `Expm1`, `Log1p`
     state: SavedSlot<(Tensor, Option<SavedTensor>)>,
 }
 
@@ -29,7 +36,133 @@ impl GradNode for UnaryBackward {
     }
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
-        let (_, saved) = self.state.get()?;
+        let (inp, saved) = self.state.get()?;
+        if is_grad_enabled() {
+            if let Some(ref s) = saved {
+                let _ = s.check_and_get()?;
+            }
+            if matches!(
+                self.op,
+                UnaryOp::Exp
+                    | UnaryOp::Sqrt
+                    | UnaryOp::Rsqrt
+                    | UnaryOp::Tanh
+                    | UnaryOp::Sigmoid
+                    | UnaryOp::Reciprocal
+            ) {
+                let cur_ver = inp.storage_version();
+                if cur_ver != self.saved_input_version {
+                    return Err(FireError::VersionMismatch(format!(
+                        "Input tensor saved for {:?} higher-order backward was modified in place (saved version {}, current version {})",
+                        self.op, self.saved_input_version, cur_ver
+                    )));
+                }
+            }
+            let gx = match self.op {
+                UnaryOp::Neg => grad_output.neg()?,
+                UnaryOp::Exp => grad_output.mul(&inp.exp()?)?,
+                UnaryOp::Log => grad_output.div(&inp)?,
+                UnaryOp::Sqrt => {
+                    let y = inp.sqrt()?;
+                    let two = scalar_const_like(2.0, &y)?;
+                    grad_output.div(&y.mul(&two)?)?
+                }
+                UnaryOp::Rsqrt => {
+                    let y = inp.rsqrt()?;
+                    let neg_half = scalar_const_like(-0.5, &y)?;
+                    let y3 = y.mul(&y)?.mul(&y)?;
+                    grad_output.mul(&y3)?.mul(&neg_half)?
+                }
+                UnaryOp::Tanh => {
+                    let y = inp.tanh()?;
+                    let one = scalar_const_like(1.0, &y)?;
+                    grad_output.mul(&one.sub(&y.mul(&y)?)?)?
+                }
+                UnaryOp::Sigmoid => {
+                    let y = inp.sigmoid()?;
+                    let one = scalar_const_like(1.0, &y)?;
+                    grad_output.mul(&y)?.mul(&one.sub(&y)?)?
+                }
+                UnaryOp::Silu => {
+                    let s = inp.sigmoid()?;
+                    let one = scalar_const_like(1.0, &inp)?;
+                    let deriv = s.mul(&one.add(&inp.mul(&one.sub(&s)?)?)?)?;
+                    grad_output.mul(&deriv)?
+                }
+                UnaryOp::Relu => {
+                    let pos = inp.gt_scalar(0.0)?;
+                    let zero = Tensor::zeros_like(grad_output)?;
+                    Tensor::where_cond(&pos, grad_output, &zero)?
+                }
+                UnaryOp::Abs => {
+                    let pos = inp.gt_scalar(0.0)?;
+                    let neg = inp.lt_scalar(0.0)?;
+                    let zero = Tensor::zeros_like(grad_output)?;
+                    let g_neg = grad_output.neg()?;
+                    let signed = Tensor::where_cond(
+                        &pos,
+                        grad_output,
+                        &Tensor::where_cond(&neg, &g_neg, &zero)?,
+                    )?;
+                    Tensor::where_cond(&inp.isnan()?, &inp, &signed)?
+                }
+                UnaryOp::Gelu => {
+                    const INV_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
+                    let inv_sqrt2 = scalar_const_f64_like(std::f64::consts::FRAC_1_SQRT_2, &inp)?;
+                    let half = scalar_const_f64_like(0.5, &inp)?;
+                    let neg_half = scalar_const_f64_like(-0.5, &inp)?;
+                    let one = scalar_const_f64_like(1.0, &inp)?;
+                    let inv_sqrt_2pi = scalar_const_f64_like(INV_SQRT_2PI, &inp)?;
+                    let cdf = half.mul(&one.add(&inp.mul(&inv_sqrt2)?.erf()?)?)?;
+                    let is_inf = inp.isinf()?;
+                    let safe_x = inp.masked_fill(&is_inf, 0.0)?;
+                    let pdf = safe_x.square()?.mul(&neg_half)?.exp()?.mul(&inv_sqrt_2pi)?;
+                    let x_pdf = safe_x.mul(&pdf)?.masked_fill(&is_inf, 0.0)?;
+                    grad_output.mul(&cdf.add(&x_pdf)?)?
+                }
+                UnaryOp::Sin => grad_output.mul(&inp.cos()?)?,
+                UnaryOp::Cos => grad_output.mul(&inp.sin()?.neg()?)?,
+                UnaryOp::Square => {
+                    let two = scalar_const_like(2.0, &inp)?;
+                    grad_output.mul(&inp.mul(&two)?)?
+                }
+                UnaryOp::Reciprocal => grad_output.neg()?.div(&inp.square()?)?,
+                UnaryOp::Asin => {
+                    let one = scalar_const_like(1.0, &inp)?;
+                    grad_output.mul(&one.sub(&inp.square()?)?.rsqrt()?)?
+                }
+                UnaryOp::Acos => {
+                    let one = scalar_const_like(1.0, &inp)?;
+                    grad_output.neg()?.mul(&one.sub(&inp.square()?)?.rsqrt()?)?
+                }
+                UnaryOp::Atan => {
+                    let one = scalar_const_like(1.0, &inp)?;
+                    grad_output.div(&one.add(&inp.square()?)?)?
+                }
+                UnaryOp::Sinh => grad_output.mul(&inp.cosh()?)?,
+                UnaryOp::Cosh => grad_output.mul(&inp.sinh()?)?,
+                UnaryOp::Erf => {
+                    let c = scalar_const_f64_like(std::f64::consts::FRAC_2_SQRT_PI, &inp)?;
+                    grad_output.mul(&c.mul(&inp.square()?.neg()?.exp()?)?)?
+                }
+                UnaryOp::Erfc => {
+                    let c = scalar_const_f64_like(-std::f64::consts::FRAC_2_SQRT_PI, &inp)?;
+                    grad_output.mul(&c.mul(&inp.square()?.neg()?.exp()?)?)?
+                }
+                UnaryOp::Expm1 => grad_output.mul(&inp.exp()?)?,
+                UnaryOp::Log1p => {
+                    let one = scalar_const_like(1.0, &inp)?;
+                    grad_output.div(&one.add(&inp)?)?
+                }
+                UnaryOp::Floor
+                | UnaryOp::Ceil
+                | UnaryOp::Round
+                | UnaryOp::Trunc
+                | UnaryOp::Sign => Tensor::zeros_like(grad_output)?,
+            };
+            return Ok(vec![Some(gx)]);
+        }
+
         let gx = match self.op {
             UnaryOp::Neg => grad_output.neg()?,
             UnaryOp::Exp => grad_output.mul(saved_ref(&saved)?)?,
@@ -86,8 +219,58 @@ impl GradNode for UnaryBackward {
                 let y = saved_ref(&saved)?;
                 grad_output.neg()?.mul(&y.square()?)?
             }
+            UnaryOp::Asin
+            | UnaryOp::Acos
+            | UnaryOp::Atan
+            | UnaryOp::Sinh
+            | UnaryOp::Cosh
+            | UnaryOp::Erf
+            | UnaryOp::Erfc
+            | UnaryOp::Expm1
+            | UnaryOp::Log1p => {
+                let x = saved_ref(&saved)?;
+                let gx_buf = Tensor::with_two_views(grad_output, x, |vg, vx| {
+                    fire_backend::run_unary_backward_hp(self.op, vg, vx)
+                })?;
+                Tensor::from_storage_buffer(gx_buf, x.shape().clone(), x.dtype())
+            }
+            UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::Round | UnaryOp::Trunc | UnaryOp::Sign => {
+                Tensor::zeros(
+                    grad_output.dims(),
+                    grad_output.dtype(),
+                    grad_output.device(),
+                )?
+            }
         };
         Ok(vec![Some(gx)])
+    }
+
+    fn release_variables(&self) {
+        self.state.release();
+    }
+}
+
+struct NanToNumBackward {
+    state: SavedSlot<(Tensor, SavedTensor)>,
+}
+
+impl GradNode for NanToNumBackward {
+    fn inputs(&self) -> Vec<Tensor> {
+        self.state
+            .with_ref(|(inp, _)| vec![inp.clone()])
+            .unwrap_or_default()
+    }
+
+    fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
+        let (_, saved_x) = self.state.get()?;
+        let x = saved_x.check_and_get()?;
+        let non_finite = x.isnan()?.logical_or(&x.isinf()?)?;
+        let zero = Tensor::zeros_like(grad_output)?;
+        Ok(vec![Some(Tensor::where_cond(
+            &non_finite,
+            &zero,
+            grad_output,
+        )?)])
     }
 
     fn release_variables(&self) {
@@ -109,8 +292,24 @@ impl GradNode for ClampBackward {
     }
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
-        let (_, saved_x) = self.state.get()?;
+        let (inp, saved_x) = self.state.get()?;
         let x = saved_x.check_and_get()?;
+        if is_grad_enabled() {
+            if self.min.is_some_and(f64::is_nan)
+                || self.max.is_some_and(f64::is_nan)
+                || matches!((self.min, self.max), (Some(lo), Some(hi)) if lo >= hi)
+            {
+                return Ok(vec![Some(Tensor::zeros_like(grad_output)?)]);
+            }
+            let mask = match (self.min, self.max) {
+                (Some(lo), Some(hi)) => inp.gt_scalar(lo)?.logical_and(&inp.lt_scalar(hi)?)?,
+                (Some(lo), None) => inp.gt_scalar(lo)?,
+                (None, Some(hi)) => inp.lt_scalar(hi)?,
+                (None, None) => unreachable!("clamp requires min or max"),
+            };
+            let zero = Tensor::zeros_like(grad_output)?;
+            return Ok(vec![Some(Tensor::where_cond(&mask, grad_output, &zero)?)]);
+        }
         let gx_buf = Tensor::with_two_views(grad_output, x, |vg, vx| {
             fire_backend::run_clamp_backward(vg, vx, self.min, self.max)
         })?;
@@ -150,17 +349,6 @@ fn pow_grad_base(x: f64, exp: f64, g: f64) -> f64 {
     }
 }
 
-#[inline]
-fn pow_grad_exp(a: f64, b: f64, g: f64) -> f64 {
-    if a == 0.0 && b >= 0.0 {
-        g * 0.0
-    } else if b == 0.0 {
-        g * a.ln()
-    } else {
-        g * pow_elem(a, b) * a.ln()
-    }
-}
-
 fn f64_vec_to_tensor(
     vals: &[f64],
     shape: &[usize],
@@ -169,7 +357,8 @@ fn f64_vec_to_tensor(
 ) -> FireResult<Tensor> {
     let mut bytes = Vec::with_capacity(vals.len() * dtype.byte_size());
     for &v in vals {
-        push_f64(&mut bytes, v, dtype);
+        let (pat, w) = encode_scalar(v, dtype);
+        bytes.extend_from_slice(&pat[..w]);
     }
     Tensor::from_bytes(&bytes, shape, dtype, device)
 }
@@ -187,7 +376,7 @@ impl GradNode for PowScalarBackward {
     }
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
-        let (_, saved_x) = self.state.get()?;
+        let (inp, saved_x) = self.state.get()?;
         let x = saved_x.check_and_get()?;
         if x.device() == Device::Meta || x.numel() == 0 {
             return Ok(vec![Some(Tensor::zeros(x.dims(), x.dtype(), x.device())?)]);
@@ -198,6 +387,11 @@ impl GradNode for PowScalarBackward {
         }
         if self.exp == 1.0 {
             return Ok(vec![Some(grad_output.clone())]);
+        }
+        if is_grad_enabled() {
+            let exp_t = scalar_const_f64_like(self.exp, &inp)?;
+            let deriv = inp.pow_scalar(self.exp - 1.0)?.mul(&exp_t)?;
+            return Ok(vec![Some(grad_output.mul(&deriv)?)]);
         }
         crate::record_host_fallback(x.device());
         let xs = x.to_f64_vec()?;
@@ -248,39 +442,56 @@ impl GradNode for PowTensorBackward {
                 .transpose()?;
             return Ok(vec![ga, gb]);
         }
-        crate::record_host_fallback(dev);
-        let a_vals = a.to_f64_vec()?;
-        let b_vals = b.to_f64_vec()?;
-        let g_vals = grad_output.to_f64_vec()?;
-        let numel = self.out_shape.numel();
-        let a_st = Strides::contiguous(a.shape()).expand(a.shape(), &self.out_shape)?;
-        let b_st = Strides::contiguous(b.shape()).expand(b.shape(), &self.out_shape)?;
+
         let out_dtype = grad_output.dtype();
+        let a_work = if a.dtype() == out_dtype {
+            a.clone()
+        } else {
+            a.to_dtype(out_dtype)?
+        };
+        let b_work = if b.dtype() == out_dtype {
+            b.clone()
+        } else {
+            b.to_dtype(out_dtype)?
+        };
+        let zero = scalar_const_f64_like(0.0, grad_output)?;
+        let one = scalar_const_f64_like(1.0, grad_output)?;
 
         let ga = if a_orig.requires_grad() {
-            let mut da = Vec::with_capacity(numel);
-            for (flat, &gv) in g_vals.iter().enumerate() {
-                let av = a_vals[a_st.offset_for_flat(&self.out_shape, 0, flat)];
-                let bv = b_vals[b_st.offset_for_flat(&self.out_shape, 0, flat)];
-                da.push(pow_grad_base(av, bv, gv));
-            }
-            let full = f64_vec_to_tensor(&da, self.out_shape.dims(), out_dtype, dev)?;
-            let reduced = reduce_grad_to_shape(&full, a_orig.shape())?;
-            Some(reduced.to_dtype(a_orig.dtype())?)
+            let b_is_zero = b_work.eq_scalar(0.0)?;
+            let b_minus_1 = b_work.sub(&one)?.masked_fill(&b_is_zero, 1.0)?;
+            let raw = grad_output
+                .mul(&b_work)?
+                .mul(&a_work.pow_tensor(&b_minus_1)?)?;
+            let g_zero = grad_output.mul(&zero)?;
+            let masked = Tensor::where_cond(&b_is_zero, &g_zero, &raw)?;
+            let reduced = reduce_grad_to_shape(&masked, a_orig.shape())?;
+            let cast = if reduced.dtype() == a_orig.dtype() {
+                reduced
+            } else {
+                reduced.to_dtype(a_orig.dtype())?
+            };
+            Some(cast)
         } else {
             None
         };
 
         let gb = if b_orig.requires_grad() {
-            let mut db = Vec::with_capacity(numel);
-            for (flat, &gv) in g_vals.iter().enumerate() {
-                let av = a_vals[a_st.offset_for_flat(&self.out_shape, 0, flat)];
-                let bv = b_vals[b_st.offset_for_flat(&self.out_shape, 0, flat)];
-                db.push(pow_grad_exp(av, bv, gv));
-            }
-            let full = f64_vec_to_tensor(&db, self.out_shape.dims(), out_dtype, dev)?;
-            let reduced = reduce_grad_to_shape(&full, b_orig.shape())?;
-            Some(reduced.to_dtype(b_orig.dtype())?)
+            let a_zero_b_nonneg = a_work
+                .eq_scalar(0.0)?
+                .logical_and(&b_work.ge_scalar(0.0)?)?;
+            let a_safe = a_work.masked_fill(&a_zero_b_nonneg, 1.0)?;
+            let y = a_work.pow_tensor(&b_work)?;
+            let raw = grad_output.mul(&y)?.mul(&a_safe.log()?)?;
+            let g_zero = grad_output.mul(&zero)?;
+            let masked = Tensor::where_cond(&a_zero_b_nonneg, &g_zero, &raw)?;
+            let reduced = reduce_grad_to_shape(&masked, b_orig.shape())?;
+            let cast = if reduced.dtype() == b_orig.dtype() {
+                reduced
+            } else {
+                reduced.to_dtype(b_orig.dtype())?
+            };
+            Some(cast)
         } else {
             None
         };
@@ -313,7 +524,12 @@ impl Tensor {
         }
 
         let saved = match op {
-            UnaryOp::Neg => None,
+            UnaryOp::Neg
+            | UnaryOp::Floor
+            | UnaryOp::Ceil
+            | UnaryOp::Round
+            | UnaryOp::Trunc
+            | UnaryOp::Sign => None,
             UnaryOp::Exp
             | UnaryOp::Sqrt
             | UnaryOp::Rsqrt
@@ -327,10 +543,20 @@ impl Tensor {
             | UnaryOp::Relu
             | UnaryOp::Sin
             | UnaryOp::Cos
-            | UnaryOp::Square => Some(SavedTensor::save(self)?),
+            | UnaryOp::Square
+            | UnaryOp::Asin
+            | UnaryOp::Acos
+            | UnaryOp::Atan
+            | UnaryOp::Sinh
+            | UnaryOp::Cosh
+            | UnaryOp::Erf
+            | UnaryOp::Erfc
+            | UnaryOp::Expm1
+            | UnaryOp::Log1p => Some(SavedTensor::save(self)?),
         };
         let node = UnaryBackward {
             op,
+            saved_input_version: self.storage_version(),
             state: SavedSlot::new((self.clone(), saved)),
         };
         Ok(raw_out.attach_grad_fn(Arc::new(node)))
@@ -409,6 +635,93 @@ impl Tensor {
     /// Elementwise reciprocal `1 / self`.
     pub fn reciprocal(&self) -> FireResult<Self> {
         self.unary_op(UnaryOp::Reciprocal, "reciprocal")
+    }
+
+    /// Elementwise inverse sine `asin(self)`.
+    pub fn asin(&self) -> FireResult<Self> {
+        self.unary_op(UnaryOp::Asin, "asin")
+    }
+
+    /// Elementwise inverse cosine `acos(self)`.
+    pub fn acos(&self) -> FireResult<Self> {
+        self.unary_op(UnaryOp::Acos, "acos")
+    }
+
+    /// Elementwise inverse tangent `atan(self)`.
+    pub fn atan(&self) -> FireResult<Self> {
+        self.unary_op(UnaryOp::Atan, "atan")
+    }
+
+    /// Elementwise hyperbolic sine `sinh(self)`.
+    pub fn sinh(&self) -> FireResult<Self> {
+        self.unary_op(UnaryOp::Sinh, "sinh")
+    }
+
+    /// Elementwise hyperbolic cosine `cosh(self)`.
+    pub fn cosh(&self) -> FireResult<Self> {
+        self.unary_op(UnaryOp::Cosh, "cosh")
+    }
+
+    /// Elementwise Gauss error function `erf(self)`.
+    pub fn erf(&self) -> FireResult<Self> {
+        self.unary_op(UnaryOp::Erf, "erf")
+    }
+
+    /// Elementwise complementary error function `erfc(self) = 1 - erf(self)`.
+    pub fn erfc(&self) -> FireResult<Self> {
+        self.unary_op(UnaryOp::Erfc, "erfc")
+    }
+
+    /// Elementwise `exp(self) - 1` accurate near zero.
+    pub fn expm1(&self) -> FireResult<Self> {
+        self.unary_op(UnaryOp::Expm1, "expm1")
+    }
+
+    /// Elementwise `ln(1 + self)` accurate near zero.
+    pub fn log1p(&self) -> FireResult<Self> {
+        self.unary_op(UnaryOp::Log1p, "log1p")
+    }
+
+    /// Elementwise floor `floor(self)` (zero autograd derivative).
+    pub fn floor(&self) -> FireResult<Self> {
+        self.unary_op(UnaryOp::Floor, "floor")
+    }
+
+    /// Elementwise ceiling `ceil(self)` (zero autograd derivative).
+    pub fn ceil(&self) -> FireResult<Self> {
+        self.unary_op(UnaryOp::Ceil, "ceil")
+    }
+
+    /// Elementwise IEEE round-half-to-even `round(self)` (zero autograd derivative).
+    pub fn round(&self) -> FireResult<Self> {
+        self.unary_op(UnaryOp::Round, "round")
+    }
+
+    /// Elementwise truncation toward zero `trunc(self)` (zero autograd derivative).
+    pub fn trunc(&self) -> FireResult<Self> {
+        self.unary_op(UnaryOp::Trunc, "trunc")
+    }
+
+    /// Elementwise sign `-1`, `0`, `+1` (propagating `NaN`, zero autograd derivative).
+    pub fn sign(&self) -> FireResult<Self> {
+        self.unary_op(UnaryOp::Sign, "sign")
+    }
+
+    /// Replaces `NaN`, `+Inf`, and `-Inf` values with `nan`, `posinf`, and `neginf` respectively,
+    /// matching `torch.nan_to_num`.
+    pub fn nan_to_num(&self, nan: f64, posinf: f64, neginf: f64) -> FireResult<Self> {
+        if !self.dtype().is_floating_point() {
+            return self.clone_tensor();
+        }
+        let out_buf = self.with_view(|vx| fire_backend::run_nan_to_num(vx, nan, posinf, neginf))?;
+        let raw_out = Self::from_storage_buffer(out_buf, self.shape().clone(), self.dtype());
+        if !is_grad_enabled() || !self.requires_grad() {
+            return Ok(raw_out);
+        }
+        let node = NanToNumBackward {
+            state: SavedSlot::new((self.clone(), SavedTensor::save(self)?)),
+        };
+        Ok(raw_out.attach_grad_fn(Arc::new(node)))
     }
 
     /// Elementwise clamping to `[min, max]` (at least one bound required), matching `torch.clamp`.
@@ -501,5 +814,266 @@ impl Tensor {
             out_shape,
         };
         Ok(raw_out.attach_grad_fn(Arc::new(node)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use fire_types::{Device, FireError, FireResult};
+
+    use crate::autograd::{grad_ext, no_grad};
+    use crate::tensor::Tensor;
+
+    fn assert_close(label: &str, got: &[f32], expected: &[f32], tol: f32) {
+        assert_eq!(got.len(), expected.len(), "{label}: len mismatch");
+        for (i, (&a, &b)) in got.iter().zip(expected).enumerate() {
+            assert!(
+                (a - b).abs() <= tol,
+                "{label}[{i}]: got {a}, expected {b} (diff={}, tol={tol})",
+                (a - b).abs()
+            );
+        }
+    }
+
+    #[test]
+    fn unary_create_graph_detects_input_mutation_version_mismatch() -> FireResult<()> {
+        let delta = Tensor::from_f32(&[0.5, 0.5], &[2], Device::Cpu)?;
+        for name in ["exp", "sqrt", "rsqrt", "tanh", "sigmoid", "reciprocal"] {
+            let x = Tensor::from_f32(&[0.8, 1.5], &[2], Device::Cpu)?.with_requires_grad(true);
+            let y = match name {
+                "exp" => x.exp()?,
+                "sqrt" => x.sqrt()?,
+                "rsqrt" => x.rsqrt()?,
+                "tanh" => x.tanh()?,
+                "sigmoid" => x.sigmoid()?,
+                "reciprocal" => x.reciprocal()?,
+                _ => unreachable!(),
+            };
+            let loss = y.sum_dims(&[], false)?;
+            no_grad(|| x.add_scaled_(&delta, 1.0))?;
+            let err = grad_ext(&[loss], &[x], None, false, true, false)
+                .expect_err("expected VersionMismatch on mutated input under create_graph=true");
+            assert!(
+                matches!(err, FireError::VersionMismatch(_)),
+                "{name}: expected VersionMismatch, got {err:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pow_tensor_backward_create_graph_hessian_and_zero_edges() -> FireResult<()> {
+        let a = Tensor::from_f32(&[2.0, 3.0], &[2], Device::Cpu)?.with_requires_grad(true);
+        let b = Tensor::from_f32(&[3.0, 2.0], &[2], Device::Cpu)?.with_requires_grad(true);
+        let y = a.pow_tensor(&b)?.sum_dims(&[], false)?;
+        let g1 = grad_ext(&[y], &[a.clone(), b.clone()], None, false, true, false)?;
+        let da = g1[0].as_ref().expect("da");
+        let db = g1[1].as_ref().expect("db");
+        assert!(da.requires_grad());
+        assert!(db.requires_grad());
+        assert_close("pow.da", &da.to_f32_vec()?, &[12.0, 6.0], 1e-4);
+        assert_close(
+            "pow.db",
+            &db.to_f32_vec()?,
+            &[8.0 * 2.0f32.ln(), 9.0 * 3.0f32.ln()],
+            1e-4,
+        );
+
+        let h_a = grad_ext(
+            &[da.sum_dims(&[], false)?],
+            &[a.clone(), b.clone()],
+            None,
+            false,
+            false,
+            false,
+        )?;
+        let d2a = h_a[0].as_ref().expect("d2a").to_f32_vec()?;
+        let d2ab = h_a[1].as_ref().expect("d2ab").to_f32_vec()?;
+        assert_close("pow.d2a", &d2a, &[12.0, 2.0], 1e-4);
+        assert_close(
+            "pow.d2ab",
+            &d2ab,
+            &[
+                4.0 * (1.0 + 3.0 * 2.0f32.ln()),
+                3.0 * (1.0 + 2.0 * 3.0f32.ln()),
+            ],
+            1e-4,
+        );
+
+        let h_b = grad_ext(
+            &[db.sum_dims(&[], false)?],
+            &[a, b],
+            None,
+            false,
+            false,
+            false,
+        )?;
+        let d2ba = h_b[0].as_ref().expect("d2ba").to_f32_vec()?;
+        let d2b = h_b[1].as_ref().expect("d2b").to_f32_vec()?;
+        assert_close("pow.d2ba", &d2ba, &d2ab, 1e-4);
+        assert_close(
+            "pow.d2b",
+            &d2b,
+            &[8.0 * 2.0f32.ln().powi(2), 9.0 * 3.0f32.ln().powi(2)],
+            1e-4,
+        );
+
+        // Edge cases: 0^0, 0^2, 2^0, 0^1 must produce finite zero / 1 gradients without NaN.
+        let ea =
+            Tensor::from_f32(&[0.0, 0.0, 2.0, 0.0], &[4], Device::Cpu)?.with_requires_grad(true);
+        let eb =
+            Tensor::from_f32(&[0.0, 2.0, 0.0, 1.0], &[4], Device::Cpu)?.with_requires_grad(true);
+        let ey = ea.pow_tensor(&eb)?.sum_dims(&[], false)?;
+        ey.backward()?;
+        assert_close(
+            "pow.edge.ga",
+            &ea.grad().expect("ga").to_f32_vec()?,
+            &[0.0, 0.0, 0.0, 1.0],
+            1e-5,
+        );
+        assert_close(
+            "pow.edge.gb",
+            &eb.grad().expect("gb").to_f32_vec()?,
+            &[0.0, 0.0, 2.0f32.ln(), 0.0],
+            1e-5,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn gelu_create_graph_guards_pos_and_neg_infinity() -> FireResult<()> {
+        let x = Tensor::from_f32(&[f32::INFINITY, f32::NEG_INFINITY, 0.0], &[3], Device::Cpu)?
+            .with_requires_grad(true);
+        let y = x.gelu()?.sum_dims(&[], false)?;
+        let g1 = grad_ext(&[y], &[x], None, false, true, false)?[0]
+            .clone()
+            .expect("g1")
+            .to_f32_vec()?;
+        assert!(
+            g1.iter().all(|v| v.is_finite()),
+            "unexpected NaN/Inf in gelu grad: {g1:?}"
+        );
+        assert_close("gelu.inf_grad", &g1, &[1.0, 0.0, 0.5], 1e-5);
+        Ok(())
+    }
+
+    #[test]
+    fn pow_tensor_second_order_at_zero_base_matches_pow_scalar() -> FireResult<()> {
+        // 1. a = 0.0, b = 2.0 => d(a^2)/da = 0.0, d^2(a^2)/da^2 = 2.0 (matching pow_scalar(2.0)).
+        let a = Tensor::from_f32(&[0.0], &[1], Device::Cpu)?.with_requires_grad(true);
+        let b = Tensor::from_f32(&[2.0], &[1], Device::Cpu)?.with_requires_grad(true);
+        let y_tensor = a.pow_tensor(&b)?.sum_dims(&[], false)?;
+        let g1_tensor = grad_ext(
+            &[y_tensor],
+            std::slice::from_ref(&a),
+            None,
+            false,
+            true,
+            false,
+        )?[0]
+            .clone()
+            .expect("g1_tensor");
+        assert_close("pow_tensor.0^2.g1", &g1_tensor.to_f32_vec()?, &[0.0], 1e-6);
+        let g2_tensor = grad_ext(
+            &[g1_tensor.sum_dims(&[], false)?],
+            &[a.clone(), b.clone()],
+            None,
+            false,
+            false,
+            false,
+        )?;
+        let g2_a = g2_tensor[0].as_ref().expect("g2_a").to_f32_vec()?;
+        let g2_ab = g2_tensor[1].as_ref().expect("g2_ab").to_f32_vec()?;
+        assert_close("pow_tensor.0^2.g2_a", &g2_a, &[2.0], 1e-5);
+        assert_close("pow_tensor.0^2.g2_ab", &g2_ab, &[0.0], 1e-5);
+
+        // Compare directly with pow_scalar(2.0) at a = 0.0.
+        let y_scalar = a.pow_scalar(2.0)?.sum_dims(&[], false)?;
+        let g1_scalar = grad_ext(
+            &[y_scalar],
+            std::slice::from_ref(&a),
+            None,
+            false,
+            true,
+            false,
+        )?[0]
+            .clone()
+            .expect("g1_scalar");
+        let g2_scalar = grad_ext(
+            &[g1_scalar.sum_dims(&[], false)?],
+            std::slice::from_ref(&a),
+            None,
+            false,
+            false,
+            false,
+        )?[0]
+            .clone()
+            .expect("g2_scalar")
+            .to_f32_vec()?;
+        assert_close("pow_scalar.0^2.g2", &g2_scalar, &g2_a, 1e-5);
+
+        // 2. b == 0.0 avoids 0^(-1) NaN and b == 1.0 mixed 2nd derivative stays finite (1.0).
+        let az = Tensor::from_f32(&[0.0, 0.0], &[2], Device::Cpu)?.with_requires_grad(true);
+        let bz = Tensor::from_f32(&[0.0, 1.0], &[2], Device::Cpu)?.with_requires_grad(true);
+        let yz = az.pow_tensor(&bz)?.sum_dims(&[], false)?;
+        let g1z = grad_ext(&[yz], std::slice::from_ref(&az), None, false, true, false)?[0]
+            .clone()
+            .expect("g1z");
+        assert_close(
+            "pow_tensor.0^(0,1).g1",
+            &g1z.to_f32_vec()?,
+            &[0.0, 1.0],
+            1e-5,
+        );
+        let g2z = grad_ext(
+            &[g1z.sum_dims(&[], false)?],
+            &[az, bz],
+            None,
+            false,
+            false,
+            false,
+        )?;
+        let g2z_a = g2z[0].as_ref().expect("g2z_a").to_f32_vec()?;
+        let g2z_b = g2z[1].as_ref().expect("g2z_b").to_f32_vec()?;
+        assert!(
+            g2z_a.iter().all(|v| v.is_finite()),
+            "non-finite g2z_a: {g2z_a:?}"
+        );
+        assert!(
+            g2z_b.iter().all(|v| v.is_finite()),
+            "non-finite g2z_b: {g2z_b:?}"
+        );
+        assert_close("pow_tensor.0^(0,1).g2_a", &g2z_a, &[0.0, 0.0], 1e-5);
+        assert_close("pow_tensor.0^(0,1).g2_b", &g2z_b, &[0.0, 1.0], 1e-5);
+
+        // 3. 3rd-order derivative of a^3 at a = 0.0 is 6.0.
+        let a3 = Tensor::from_f32(&[0.0], &[1], Device::Cpu)?.with_requires_grad(true);
+        let b3 = Tensor::from_f32(&[3.0], &[1], Device::Cpu)?;
+        let y3 = a3.pow_tensor(&b3)?.sum_dims(&[], false)?;
+        let d1 = grad_ext(&[y3], std::slice::from_ref(&a3), None, false, true, false)?[0]
+            .clone()
+            .expect("d1");
+        let d2 = grad_ext(
+            &[d1.sum_dims(&[], false)?],
+            std::slice::from_ref(&a3),
+            None,
+            false,
+            true,
+            false,
+        )?[0]
+            .clone()
+            .expect("d2");
+        let d3 = grad_ext(
+            &[d2.sum_dims(&[], false)?],
+            &[a3],
+            None,
+            false,
+            false,
+            false,
+        )?[0]
+            .clone()
+            .expect("d3");
+        assert_close("pow_tensor.0^3.g3", &d3.to_f32_vec()?, &[6.0], 1e-4);
+        Ok(())
     }
 }

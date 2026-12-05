@@ -51,10 +51,11 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install PyTorch CPU Oracle
+      - name: Install PyTorch CPU Oracle & NumPy
         run: |
           python -m pip install --upgrade pip
           pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install numpy
 
       - name: Rust fmt & clippy (-D warnings)
         run: |
@@ -74,7 +75,7 @@ jobs:
           PYTHONPATH: python
         run: python -m unittest discover -s python/tests -v
 
-      - name: Phase 8 frozen SHA-256 verify & Phase 10 live-compare (38 foundation + 34 Wave 1 + 57 full cases)
+      - name: Phase 8 frozen SHA-256 verify & Phase 10 live-compare (38 foundation + 34 Wave 1 + 57 full + 77 high-priority cases)
         run: |
           python scripts/traffic_diff.py self-test
           python scripts/pytorch_oracle_driver.py serve --port 18000 &
@@ -107,6 +108,13 @@ jobs:
             --ignore-fields timestamp,request_id,backend_meta \
             --report /tmp/verify-full.json
 
+          python scripts/traffic_diff.py verify \
+            --mode http \
+            --baseline .migration/high_priority/baseline.jsonl \
+            --base-url http://127.0.0.1:18080 \
+            --ignore-fields timestamp,request_id,backend_meta \
+            --report /tmp/verify-high-priority.json
+
           python scripts/traffic_diff.py live-compare \
             --cases .migration/foundation/real-traffic-cases.jsonl \
             --original-url http://127.0.0.1:18000 \
@@ -130,6 +138,14 @@ jobs:
             --ignore-fields timestamp,request_id,backend_meta \
             --concurrency 4 \
             --report /tmp/live-full.json
+
+          python scripts/traffic_diff.py live-compare \
+            --cases .migration/high_priority/real-traffic-cases.jsonl \
+            --original-url http://127.0.0.1:18000 \
+            --rust-url http://127.0.0.1:18080 \
+            --ignore-fields timestamp,request_id,backend_meta \
+            --concurrency 4 \
+            --report /tmp/live-high-priority.json
 
   windows-parity:
     name: Windows MSVC Rust + Python Parity
@@ -168,10 +184,11 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install PyTorch CPU Oracle
+      - name: Install PyTorch CPU Oracle & NumPy
         run: |
           python -m pip install --upgrade pip
           pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install numpy
 
       - name: Rust clippy (-D warnings)
         shell: pwsh
@@ -191,7 +208,7 @@ jobs:
           python -m unittest discover -s python/tests -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Phase 8 frozen SHA-256 verify & Phase 10 live-compare (38 foundation + 34 Wave 1 + 57 full cases)
+      - name: Phase 8 frozen SHA-256 verify & Phase 10 live-compare (38 foundation + 34 Wave 1 + 57 full + 77 high-priority cases)
         shell: pwsh
         run: |
           python scripts/traffic_diff.py self-test
@@ -226,6 +243,14 @@ jobs:
               --report "$env:RUNNER_TEMP\verify-full.json"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+            python scripts/traffic_diff.py verify `
+              --mode http `
+              --baseline .migration/high_priority/baseline.jsonl `
+              --base-url http://127.0.0.1:18080 `
+              --ignore-fields timestamp,request_id,backend_meta `
+              --report "$env:RUNNER_TEMP\verify-high-priority.json"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
             python scripts/traffic_diff.py live-compare `
               --cases .migration/foundation/real-traffic-cases.jsonl `
               --original-url http://127.0.0.1:18000 `
@@ -251,6 +276,15 @@ jobs:
               --ignore-fields timestamp,request_id,backend_meta `
               --concurrency 4 `
               --report "$env:RUNNER_TEMP\live-full.json"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            python scripts/traffic_diff.py live-compare `
+              --cases .migration/high_priority/real-traffic-cases.jsonl `
+              --original-url http://127.0.0.1:18000 `
+              --rust-url http://127.0.0.1:18080 `
+              --ignore-fields timestamp,request_id,backend_meta `
+              --concurrency 4 `
+              --report "$env:RUNNER_TEMP\live-high-priority.json"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             if ($pyProc -and -not $pyProc.HasExited) { Stop-Process -Id $pyProc.Id -Force -ErrorAction SilentlyContinue }

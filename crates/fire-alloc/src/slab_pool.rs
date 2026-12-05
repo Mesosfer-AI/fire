@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, Weak};
 use fire_types::{FireError, FireResult};
 
 use crate::aligned::{AlignedBuf, ALIGNMENT};
+use crate::external::ExternalCpuBuffer;
 use crate::stats::{MemoryStatsSnapshot, MemoryTracker};
 
 /// Maximum number of idle slabs retained per size bucket in the global pool.
@@ -182,9 +183,11 @@ impl CpuSlabPool {
         }
         self.tracker.record_alloc(bytes, hit);
         Ok(PooledCpuBuffer {
-            buf: Some(buf),
+            backing: CpuBufferBacking::Owned {
+                buf: Some(buf),
+                pool: Arc::clone(self),
+            },
             len: bytes,
-            pool: Arc::clone(self),
         })
     }
 
@@ -197,9 +200,11 @@ impl CpuSlabPool {
         }
         self.tracker.record_alloc(bytes, hit);
         Ok(PooledCpuBuffer {
-            buf: Some(buf),
+            backing: CpuBufferBacking::Owned {
+                buf: Some(buf),
+                pool: Arc::clone(self),
+            },
             len: bytes,
-            pool: Arc::clone(self),
         })
     }
 
@@ -360,17 +365,43 @@ impl fmt::Debug for CpuSlabPool {
     }
 }
 
-/// RAII handle to a 64-byte aligned CPU buffer checked out from a [`CpuSlabPool`].
+/// Backing storage variant inside [`PooledCpuBuffer`].
+enum CpuBufferBacking {
+    Owned {
+        buf: Option<AlignedBuf>,
+        pool: Arc<CpuSlabPool>,
+    },
+    External(ExternalCpuBuffer),
+}
+
+/// RAII handle to a CPU byte buffer either checked out from a [`CpuSlabPool`] or backed by a
+/// zero-copy [`ExternalCpuBuffer`] (e.g. DLPack / NumPy).
 ///
-/// Dropping this handle automatically returns the backing [`AlignedBuf`] to the thread-local
-/// cache (overflowing to the global pool when full).
+/// Dropping a pool-owned handle automatically returns its [`AlignedBuf`] to the thread-local
+/// cache (overflowing to the global pool when full). Dropping an externally owned handle invokes
+/// its custom deleter directly without touching any slab freelist or allocator telemetry.
 pub struct PooledCpuBuffer {
-    buf: Option<AlignedBuf>,
+    backing: CpuBufferBacking,
     len: usize,
-    pool: Arc<CpuSlabPool>,
 }
 
 impl PooledCpuBuffer {
+    /// Wraps an externally owned CPU buffer with zero copy and no slab-pool registration.
+    #[inline]
+    pub fn from_external(ext: ExternalCpuBuffer) -> Self {
+        let len = ext.len();
+        Self {
+            backing: CpuBufferBacking::External(ext),
+            len,
+        }
+    }
+
+    /// Returns `true` if this buffer is backed by an externally owned allocation.
+    #[inline]
+    pub fn is_external(&self) -> bool {
+        matches!(self.backing, CpuBufferBacking::External(_))
+    }
+
     /// Returns the logical byte length of this buffer.
     #[inline]
     pub fn len(&self) -> usize {
@@ -383,12 +414,37 @@ impl PooledCpuBuffer {
         self.len == 0
     }
 
+    /// Returns a raw immutable pointer to the start of the backing byte buffer.
+    #[inline]
+    pub fn as_ptr(&self) -> *const u8 {
+        match &self.backing {
+            CpuBufferBacking::Owned { buf: Some(buf), .. } => buf.as_slice().as_ptr(),
+            CpuBufferBacking::Owned { buf: None, .. } => {
+                std::ptr::NonNull::<u8>::dangling().as_ptr()
+            }
+            CpuBufferBacking::External(ext) => ext.as_ptr(),
+        }
+    }
+
+    /// Returns a raw mutable pointer to the start of the backing byte buffer.
+    #[inline]
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        match &mut self.backing {
+            CpuBufferBacking::Owned { buf: Some(buf), .. } => buf.as_mut_slice().as_mut_ptr(),
+            CpuBufferBacking::Owned { buf: None, .. } => {
+                std::ptr::NonNull::<u8>::dangling().as_ptr()
+            }
+            CpuBufferBacking::External(ext) => ext.as_mut_ptr(),
+        }
+    }
+
     /// Returns an immutable byte slice of length `self.len()`.
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
-        match &self.buf {
-            Some(buf) => &buf.as_slice()[..self.len],
-            None => &[],
+        match &self.backing {
+            CpuBufferBacking::Owned { buf: Some(buf), .. } => &buf.as_slice()[..self.len],
+            CpuBufferBacking::Owned { buf: None, .. } => &[],
+            CpuBufferBacking::External(ext) => &ext.as_slice()[..self.len],
         }
     }
 
@@ -396,16 +452,17 @@ impl PooledCpuBuffer {
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         let len = self.len;
-        match &mut self.buf {
-            Some(buf) => &mut buf.as_mut_slice()[..len],
-            None => &mut [],
+        match &mut self.backing {
+            CpuBufferBacking::Owned { buf: Some(buf), .. } => &mut buf.as_mut_slice()[..len],
+            CpuBufferBacking::Owned { buf: None, .. } => &mut [],
+            CpuBufferBacking::External(ext) => &mut ext.as_mut_slice()[..len],
         }
     }
 
-    /// Interprets the 64-byte aligned buffer as an immutable `&[f32]` slice.
+    /// Interprets the buffer as an immutable `&[f32]` slice.
     ///
     /// # Panics
-    /// Panics if `self.len()` is not a multiple of `4`.
+    /// Panics if `self.len()` is not a multiple of `4` or the base pointer is not 4-byte aligned.
     #[inline]
     pub fn as_f32_slice(&self) -> &[f32] {
         assert!(
@@ -417,19 +474,22 @@ impl PooledCpuBuffer {
             return &[];
         }
         let bytes = self.as_slice();
-        debug_assert_eq!(bytes.as_ptr() as usize % align_of::<f32>(), 0);
-        // SAFETY: Backing AlignedBuf is 64-byte aligned (multiple of align_of::<f32>() == 4),
-        // all bytes in 0..self.len are initialized, self.len is a multiple of 4, and every
-        // 4-byte pattern is a valid f32 value.
+        assert!(
+            (bytes.as_ptr() as usize).is_multiple_of(align_of::<f32>()),
+            "PooledCpuBuffer base pointer {:p} is not 4-byte aligned for f32 slice",
+            bytes.as_ptr()
+        );
+        // SAFETY: Alignment to align_of::<f32>() == 4 and length divisibility by 4 are asserted
+        // above, all bytes in 0..self.len are initialized, and every 4-byte pattern is a valid f32.
         unsafe {
             std::slice::from_raw_parts(bytes.as_ptr().cast::<f32>(), self.len / size_of::<f32>())
         }
     }
 
-    /// Interprets the 64-byte aligned buffer as a mutable `&mut [f32]` slice.
+    /// Interprets the buffer as a mutable `&mut [f32]` slice.
     ///
     /// # Panics
-    /// Panics if `self.len()` is not a multiple of `4`.
+    /// Panics if `self.len()` is not a multiple of `4` or the base pointer is not 4-byte aligned.
     #[inline]
     pub fn as_f32_mut_slice(&mut self) -> &mut [f32] {
         assert!(
@@ -442,18 +502,22 @@ impl PooledCpuBuffer {
         }
         let len = self.len;
         let bytes = self.as_mut_slice();
-        debug_assert_eq!(bytes.as_ptr() as usize % align_of::<f32>(), 0);
-        // SAFETY: Backing AlignedBuf is 64-byte aligned (multiple of 4), exclusively borrowed via
-        // &mut self, all bytes in 0..len are initialized, and len is a multiple of 4.
+        assert!(
+            (bytes.as_ptr() as usize).is_multiple_of(align_of::<f32>()),
+            "PooledCpuBuffer base pointer {:p} is not 4-byte aligned for f32 mut slice",
+            bytes.as_ptr()
+        );
+        // SAFETY: Alignment to 4 and length divisibility by 4 are asserted above, exclusively
+        // borrowed via &mut self, and all bytes in 0..len are initialized.
         unsafe {
             std::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast::<f32>(), len / size_of::<f32>())
         }
     }
 
-    /// Interprets the 64-byte aligned buffer as an immutable `&[i32]` slice.
+    /// Interprets the buffer as an immutable `&[i32]` slice.
     ///
     /// # Panics
-    /// Panics if `self.len()` is not a multiple of `4`.
+    /// Panics if `self.len()` is not a multiple of `4` or the base pointer is not 4-byte aligned.
     #[inline]
     pub fn as_i32_slice(&self) -> &[i32] {
         assert!(
@@ -465,19 +529,22 @@ impl PooledCpuBuffer {
             return &[];
         }
         let bytes = self.as_slice();
-        debug_assert_eq!(bytes.as_ptr() as usize % align_of::<i32>(), 0);
-        // SAFETY: Backing AlignedBuf is 64-byte aligned (multiple of align_of::<i32>() == 4),
-        // all bytes in 0..self.len are initialized, self.len is a multiple of 4, and every
-        // 4-byte pattern is a valid i32 value.
+        assert!(
+            (bytes.as_ptr() as usize).is_multiple_of(align_of::<i32>()),
+            "PooledCpuBuffer base pointer {:p} is not 4-byte aligned for i32 slice",
+            bytes.as_ptr()
+        );
+        // SAFETY: Alignment to align_of::<i32>() == 4 and length divisibility by 4 are asserted
+        // above, all bytes in 0..self.len are initialized, and every 4-byte pattern is a valid i32.
         unsafe {
             std::slice::from_raw_parts(bytes.as_ptr().cast::<i32>(), self.len / size_of::<i32>())
         }
     }
 
-    /// Interprets the 64-byte aligned buffer as a mutable `&mut [i32]` slice.
+    /// Interprets the buffer as a mutable `&mut [i32]` slice.
     ///
     /// # Panics
-    /// Panics if `self.len()` is not a multiple of `4`.
+    /// Panics if `self.len()` is not a multiple of `4` or the base pointer is not 4-byte aligned.
     #[inline]
     pub fn as_i32_mut_slice(&mut self) -> &mut [i32] {
         assert!(
@@ -490,9 +557,13 @@ impl PooledCpuBuffer {
         }
         let len = self.len;
         let bytes = self.as_mut_slice();
-        debug_assert_eq!(bytes.as_ptr() as usize % align_of::<i32>(), 0);
-        // SAFETY: Backing AlignedBuf is 64-byte aligned (multiple of 4), exclusively borrowed via
-        // &mut self, all bytes in 0..len are initialized, and len is a multiple of 4.
+        assert!(
+            (bytes.as_ptr() as usize).is_multiple_of(align_of::<i32>()),
+            "PooledCpuBuffer base pointer {:p} is not 4-byte aligned for i32 mut slice",
+            bytes.as_ptr()
+        );
+        // SAFETY: Alignment to 4 and length divisibility by 4 are asserted above, exclusively
+        // borrowed via &mut self, and all bytes in 0..len are initialized.
         unsafe {
             std::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast::<i32>(), len / size_of::<i32>())
         }
@@ -526,21 +597,32 @@ impl PooledCpuBuffer {
 
 impl Drop for PooledCpuBuffer {
     fn drop(&mut self) {
-        if let Some(buf) = self.buf.take() {
-            self.pool.recycle_slab(buf, self.len);
+        if let CpuBufferBacking::Owned { buf, pool } = &mut self.backing {
+            if let Some(buf) = buf.take() {
+                pool.recycle_slab(buf, self.len);
+            }
         }
+        // `CpuBufferBacking::External(ext)` is dropped automatically when `self.backing` drops,
+        // invoking its external deleter without touching any slab pool or telemetry.
     }
 }
 
 impl fmt::Debug for PooledCpuBuffer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PooledCpuBuffer")
-            .field("len", &self.len)
-            .field(
-                "capacity",
-                &self.buf.as_ref().map_or(0, AlignedBuf::capacity),
-            )
-            .finish()
+        match &self.backing {
+            CpuBufferBacking::Owned { buf, .. } => f
+                .debug_struct("PooledCpuBuffer")
+                .field("len", &self.len)
+                .field("capacity", &buf.as_ref().map_or(0, AlignedBuf::capacity))
+                .field("external", &false)
+                .finish(),
+            CpuBufferBacking::External(ext) => f
+                .debug_struct("PooledCpuBuffer")
+                .field("len", &self.len)
+                .field("ptr", &ext.as_ptr())
+                .field("external", &true)
+                .finish(),
+        }
     }
 }
 
@@ -768,5 +850,121 @@ mod tests {
         pool.empty_cache();
         assert_eq!(pool.stats().active_bytes, 0);
         assert_eq!(pool.stats().reserved_pooled_bytes, 0);
+    }
+
+    #[test]
+    fn external_buffer_zero_copy_pointer_identity_mutation_and_single_deleter() {
+        use std::sync::atomic::AtomicUsize;
+
+        unsafe extern "C" fn test_deleter(ctx: *mut core::ffi::c_void) {
+            let counter = unsafe { &*(ctx as *const AtomicUsize) };
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let pool = CpuSlabPool::new();
+        let before = pool.stats();
+
+        let mut host_data: Vec<f32> = vec![1.25, -2.5, 3.75, 4.0];
+        let raw_ptr = host_data.as_mut_ptr().cast::<u8>();
+        let byte_len = host_data.len() * size_of::<f32>();
+        let drop_count = AtomicUsize::new(0);
+        let ctx = (&drop_count as *const AtomicUsize) as *mut core::ffi::c_void;
+
+        {
+            // SAFETY: `host_data` and `drop_count` outlive `buf` and no aliased references exist
+            // while `buf` is borrowed.
+            let ext =
+                unsafe { ExternalCpuBuffer::from_raw(raw_ptr, byte_len, ctx, Some(test_deleter)) };
+            let mut buf = PooledCpuBuffer::from_external(ext);
+
+            assert!(buf.is_external());
+            assert_eq!(buf.len(), byte_len);
+            assert!(!buf.is_empty());
+
+            // Zero-copy pointer identity across raw pointer and slice views.
+            assert_eq!(buf.as_ptr(), raw_ptr as *const u8);
+            assert_eq!(buf.as_mut_ptr(), raw_ptr);
+            assert_eq!(buf.as_slice().as_ptr(), raw_ptr as *const u8);
+            assert_eq!(buf.as_mut_slice().as_mut_ptr(), raw_ptr);
+            assert_eq!(buf.as_f32_slice(), &[1.25, -2.5, 3.75, 4.0]);
+
+            // Mutation through PooledCpuBuffer is immediately visible in external backing.
+            buf.as_f32_mut_slice()[1] = 42.5;
+            buf.as_f32_mut_slice()[3] = -9.0;
+            assert_eq!(drop_count.load(Ordering::SeqCst), 0);
+        }
+
+        // Deleter invoked exactly once on drop, mutations preserved, and slab pool untouched.
+        assert_eq!(drop_count.load(Ordering::SeqCst), 1);
+        assert_eq!(host_data, vec![1.25, 42.5, 3.75, -9.0]);
+        assert_eq!(pool.stats(), before);
+
+        // Allocate from `pool` of the same size class to prove external buffer was NOT pushed
+        // into the TLS or global freelist.
+        let owned = pool.alloc_zeroed(byte_len).expect("pool alloc");
+        assert!(!owned.is_external());
+        assert_ne!(owned.as_ptr(), raw_ptr as *const u8);
+        assert_eq!(pool.stats().pool_hits, 0);
+        assert_eq!(pool.stats().active_bytes, byte_len);
+        drop(owned);
+        pool.empty_cache();
+    }
+
+    #[test]
+    fn owned_and_empty_external_raw_pointers() {
+        use std::sync::atomic::AtomicUsize;
+
+        unsafe extern "C" fn count_deleter(ctx: *mut core::ffi::c_void) {
+            let counter = unsafe { &*(ctx as *const AtomicUsize) };
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let pool = CpuSlabPool::new();
+        let mut owned = pool.alloc_from_bytes(&[7u8, 8, 9, 10]).expect("alloc");
+        assert!(!owned.is_external());
+        assert_eq!(owned.as_ptr(), owned.as_slice().as_ptr());
+        let mut_ptr = owned.as_mut_ptr();
+        assert_eq!(mut_ptr, owned.as_mut_slice().as_mut_ptr());
+        assert_eq!(mut_ptr as usize % ALIGNMENT, 0);
+        drop(owned);
+        pool.empty_cache();
+
+        let drop_count = AtomicUsize::new(0);
+        let ctx = (&drop_count as *const AtomicUsize) as *mut core::ffi::c_void;
+        {
+            // SAFETY: Zero-length external buffer never dereferences pointer; `drop_count` outlives it.
+            let ext = unsafe {
+                ExternalCpuBuffer::from_raw(core::ptr::null_mut(), 0, ctx, Some(count_deleter))
+            };
+            let mut empty = PooledCpuBuffer::from_external(ext);
+            assert!(empty.is_external());
+            assert!(empty.is_empty());
+            assert!(empty.as_ptr().is_null());
+            assert!(empty.as_mut_ptr().is_null());
+            assert!(empty.as_slice().is_empty());
+            assert!(empty.as_mut_slice().is_empty());
+            assert!(empty.as_f32_slice().is_empty());
+            assert!(empty.as_f32_mut_slice().is_empty());
+        }
+        assert_eq!(drop_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "not 4-byte aligned")]
+    fn external_buffer_unaligned_f32_slice_panics() {
+        let mut backing = [0u8; 8];
+        // Offset by 1 byte from a 4-byte aligned address (or find an odd address inside `backing`).
+        let base = backing.as_mut_ptr();
+        let unaligned_ptr = if (base as usize).is_multiple_of(align_of::<f32>()) {
+            // SAFETY: `backing` has 8 bytes so `base.add(1)` is valid for 4 bytes.
+            unsafe { base.add(1) }
+        } else {
+            base
+        };
+        // SAFETY: `unaligned_ptr` points to 4 valid initialized bytes inside `backing`.
+        let ext =
+            unsafe { ExternalCpuBuffer::from_raw(unaligned_ptr, 4, core::ptr::null_mut(), None) };
+        let buf = PooledCpuBuffer::from_external(ext);
+        let _ = buf.as_f32_slice();
     }
 }

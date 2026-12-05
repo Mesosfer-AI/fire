@@ -5,7 +5,9 @@ use std::sync::Arc;
 use fire_alloc::{CpuSlabPool, PooledCpuBuffer};
 use fire_types::{DType, FireError, FireResult, Shape};
 
-use crate::cpu::{ensure_float_dtype, read_f64_at, read_i32_at, require_cpu_buf, write_f64_at};
+use crate::cpu::{
+    ensure_float_dtype, read_f64_at, read_i32_at, require_cpu_buf, try_as_f32_slice, write_f64_at,
+};
 use crate::{CrossEntropyOpts, ReductionMode, SdpaOpts, TensorView};
 
 const CE_CHUNK_SIZE: usize = 256;
@@ -68,10 +70,8 @@ pub(crate) fn run_rms_norm(
     }
 
     let rows = numel / d;
-    let x_f32 =
-        (x.dtype == DType::F32 && x_buf.len().is_multiple_of(4)).then(|| x_buf.as_f32_slice());
-    let w_f32 =
-        (weight.dtype == DType::F32 && w_buf.len().is_multiple_of(4)).then(|| w_buf.as_f32_slice());
+    let x_f32 = try_as_f32_slice(x_buf, x.dtype);
+    let w_f32 = try_as_f32_slice(w_buf, weight.dtype);
 
     let mut weights = Vec::with_capacity(d);
     for j in 0..d {
@@ -137,12 +137,9 @@ pub(crate) fn run_layer_norm(
     }
 
     let rows = numel / d;
-    let x_f32 =
-        (x.dtype == DType::F32 && x_buf.len().is_multiple_of(4)).then(|| x_buf.as_f32_slice());
-    let w_f32 =
-        (weight.dtype == DType::F32 && w_buf.len().is_multiple_of(4)).then(|| w_buf.as_f32_slice());
-    let b_f32 =
-        (bias.dtype == DType::F32 && b_buf.len().is_multiple_of(4)).then(|| b_buf.as_f32_slice());
+    let x_f32 = try_as_f32_slice(x_buf, x.dtype);
+    let w_f32 = try_as_f32_slice(w_buf, weight.dtype);
+    let b_f32 = try_as_f32_slice(b_buf, bias.dtype);
 
     let mut weights = Vec::with_capacity(d);
     let mut biases = Vec::with_capacity(d);
@@ -256,8 +253,7 @@ pub(crate) fn run_cross_entropy(
     let (n, v) = validate_cross_entropy(&logits, &targets)?;
     let l_buf = require_cpu_buf(&logits)?;
     let t_buf = require_cpu_buf(&targets)?;
-    let l_f32 =
-        (logits.dtype == DType::F32 && l_buf.len().is_multiple_of(4)).then(|| l_buf.as_f32_slice());
+    let l_f32 = try_as_f32_slice(l_buf, logits.dtype);
 
     let mut total_loss = 0.0f64;
     for r in 0..n {
@@ -288,8 +284,7 @@ pub(crate) fn run_cross_entropy_backward(
     let (n, v) = validate_cross_entropy(&logits, &targets)?;
     let l_buf = require_cpu_buf(&logits)?;
     let t_buf = require_cpu_buf(&targets)?;
-    let l_f32 =
-        (logits.dtype == DType::F32 && l_buf.len().is_multiple_of(4)).then(|| l_buf.as_f32_slice());
+    let l_f32 = try_as_f32_slice(l_buf, logits.dtype);
 
     let mut out = pool.alloc_zeroed(n * v * logits.dtype.byte_size())?;
     let scale = (grad_loss as f64) / (n as f64);
@@ -452,8 +447,7 @@ pub(crate) fn run_embedding(
     }
 
     let ws = weight.strides.as_slice();
-    let w_f32 =
-        (weight.dtype == DType::F32 && w_buf.len().is_multiple_of(4)).then(|| w_buf.as_f32_slice());
+    let w_f32 = try_as_f32_slice(w_buf, weight.dtype);
 
     for flat in 0..n_indices {
         let i_pos = indices
@@ -557,11 +551,10 @@ pub(crate) fn run_int8_linear(
         return Ok((out_shape, out));
     }
 
-    let x_f32 =
-        (x.dtype == DType::F32 && x_buf.len().is_multiple_of(4)).then(|| x_buf.as_f32_slice());
+    let x_f32 = try_as_f32_slice(x_buf, x.dtype);
     let w_i8 = w_buf.as_i8_slice();
-    let s_f32 = s_buf.len().is_multiple_of(4).then(|| s_buf.as_f32_slice());
-    let b_f32 = b_buf.and_then(|bb| bb.len().is_multiple_of(4).then(|| bb.as_f32_slice()));
+    let s_f32 = try_as_f32_slice(s_buf, DType::F32);
+    let b_f32 = b_buf.and_then(|bb| try_as_f32_slice(bb, DType::F32));
     let ws = w_q.strides.as_slice();
 
     for row in 0..m {
@@ -682,8 +675,7 @@ pub(crate) fn run_rms_norm_opt(
     }
 
     let rows = numel / d;
-    let x_f32 =
-        (x.dtype == DType::F32 && x_buf.len().is_multiple_of(4)).then(|| x_buf.as_f32_slice());
+    let x_f32 = try_as_f32_slice(x_buf, x.dtype);
     let mut row_vals = vec![0.0f64; d];
 
     for r in 0..rows {
@@ -776,13 +768,9 @@ pub(crate) fn run_rms_norm_backward(
     }
 
     let rows = numel / d;
-    let go_f32 = (grad_out.dtype == DType::F32 && go_buf.len().is_multiple_of(4))
-        .then(|| go_buf.as_f32_slice());
-    let x_f32 =
-        (x.dtype == DType::F32 && x_buf.len().is_multiple_of(4)).then(|| x_buf.as_f32_slice());
-    let w_f32 = w_buf.and_then(|wb| {
-        (x.dtype == DType::F32 && wb.len().is_multiple_of(4)).then(|| wb.as_f32_slice())
-    });
+    let go_f32 = try_as_f32_slice(go_buf, grad_out.dtype);
+    let x_f32 = try_as_f32_slice(x_buf, x.dtype);
+    let w_f32 = w_buf.and_then(|wb| try_as_f32_slice(wb, x.dtype));
 
     let weights: Option<Vec<f64>> = match (weight.as_ref(), w_buf) {
         (Some(wv), Some(wb)) => {
@@ -898,12 +886,9 @@ pub(crate) fn run_layer_norm_backward(
     }
 
     let rows = numel / d;
-    let go_f32 = (grad_out.dtype == DType::F32 && go_buf.len().is_multiple_of(4))
-        .then(|| go_buf.as_f32_slice());
-    let x_f32 =
-        (x.dtype == DType::F32 && x_buf.len().is_multiple_of(4)).then(|| x_buf.as_f32_slice());
-    let w_f32 =
-        (weight.dtype == DType::F32 && w_buf.len().is_multiple_of(4)).then(|| w_buf.as_f32_slice());
+    let go_f32 = try_as_f32_slice(go_buf, grad_out.dtype);
+    let x_f32 = try_as_f32_slice(x_buf, x.dtype);
+    let w_f32 = try_as_f32_slice(w_buf, weight.dtype);
 
     let mut weights = Vec::with_capacity(d);
     for j in 0..d {
@@ -1017,8 +1002,7 @@ pub(crate) fn run_embedding_backward(
         return f64_vec_to_cpu_buf(pool, grad_out.dtype, &grad_w_acc);
     }
 
-    let go_f32 = (grad_out.dtype == DType::F32 && go_buf.len().is_multiple_of(4))
-        .then(|| go_buf.as_f32_slice());
+    let go_f32 = try_as_f32_slice(go_buf, grad_out.dtype);
 
     for flat in 0..n_indices {
         let i_pos = indices
@@ -1111,8 +1095,7 @@ pub(crate) fn run_cross_entropy_ext(
         return Ok((out_shape, out));
     }
 
-    let l_f32 =
-        (logits.dtype == DType::F32 && l_buf.len().is_multiple_of(4)).then(|| l_buf.as_f32_slice());
+    let l_f32 = try_as_f32_slice(l_buf, logits.dtype);
     let eps = f64::from(opts.label_smoothing);
     let mut total_loss = 0.0f64;
     let mut valid_count = 0usize;
@@ -1314,10 +1297,8 @@ pub(crate) fn run_cross_entropy_ext_backward_scaled(
         return Ok(out);
     }
 
-    let go_f32 = (grad_out.dtype == DType::F32 && go_buf.len().is_multiple_of(4))
-        .then(|| go_buf.as_f32_slice());
-    let l_f32 =
-        (logits.dtype == DType::F32 && l_buf.len().is_multiple_of(4)).then(|| l_buf.as_f32_slice());
+    let go_f32 = try_as_f32_slice(go_buf, grad_out.dtype);
+    let l_f32 = try_as_f32_slice(l_buf, logits.dtype);
 
     let go_scalar = match opts.reduction {
         ReductionMode::None => 0.0f64,
@@ -1482,12 +1463,9 @@ pub(crate) fn run_sdpa_ext(
     let qs = q.strides.as_slice();
     let ks = k.strides.as_slice();
     let vs = v.strides.as_slice();
-    let q_f32 =
-        (q.dtype == DType::F32 && q_buf.len().is_multiple_of(4)).then(|| q_buf.as_f32_slice());
-    let k_f32 =
-        (k.dtype == DType::F32 && k_buf.len().is_multiple_of(4)).then(|| k_buf.as_f32_slice());
-    let v_f32 =
-        (v.dtype == DType::F32 && v_buf.len().is_multiple_of(4)).then(|| v_buf.as_f32_slice());
+    let q_f32 = try_as_f32_slice(q_buf, q.dtype);
+    let k_f32 = try_as_f32_slice(k_buf, k.dtype);
+    let v_f32 = try_as_f32_slice(v_buf, v.dtype);
 
     let scale = opts
         .scale
@@ -1716,18 +1694,12 @@ pub(crate) fn run_sdpa_ext_backward(
     let os = out.strides.as_slice();
     let ls = lse.strides.as_slice();
 
-    let go_f32 = (grad_out.dtype == DType::F32 && go_buf.len().is_multiple_of(4))
-        .then(|| go_buf.as_f32_slice());
-    let q_f32 =
-        (q.dtype == DType::F32 && q_buf.len().is_multiple_of(4)).then(|| q_buf.as_f32_slice());
-    let k_f32 =
-        (k.dtype == DType::F32 && k_buf.len().is_multiple_of(4)).then(|| k_buf.as_f32_slice());
-    let v_f32 =
-        (v.dtype == DType::F32 && v_buf.len().is_multiple_of(4)).then(|| v_buf.as_f32_slice());
-    let o_f32 =
-        (out.dtype == DType::F32 && o_buf.len().is_multiple_of(4)).then(|| o_buf.as_f32_slice());
-    let lse_f32 = (lse.dtype == DType::F32 && lse_buf.len().is_multiple_of(4))
-        .then(|| lse_buf.as_f32_slice());
+    let go_f32 = try_as_f32_slice(go_buf, grad_out.dtype);
+    let q_f32 = try_as_f32_slice(q_buf, q.dtype);
+    let k_f32 = try_as_f32_slice(k_buf, k.dtype);
+    let v_f32 = try_as_f32_slice(v_buf, v.dtype);
+    let o_f32 = try_as_f32_slice(o_buf, out.dtype);
+    let lse_f32 = try_as_f32_slice(lse_buf, lse.dtype);
 
     let scale = opts
         .scale

@@ -257,6 +257,14 @@ impl Tensor {
                     .map(|&c| DType::bf16_bits_to_f32(u16::from_le_bytes(c)))
                     .collect())
             }
+            DType::F8E4M3Fn => {
+                let bytes = self.to_bytes()?;
+                Ok(bytes.into_iter().map(DType::f8e4m3fn_bits_to_f32).collect())
+            }
+            DType::F8E5M2 => {
+                let bytes = self.to_bytes()?;
+                Ok(bytes.into_iter().map(DType::f8e5m2_bits_to_f32).collect())
+            }
             other => Err(FireError::DTypeMismatch(format!(
                 "to_f32_vec() requires floating-point dtype, got {other}"
             ))),
@@ -267,7 +275,7 @@ impl Tensor {
     pub fn to_f64_vec(&self) -> FireResult<Vec<f64>> {
         match self.dtype() {
             DType::F64 => self.read_packed(StorageBuffer::copy_to_host_f64),
-            DType::F32 | DType::F16 | DType::BF16 => {
+            DType::F32 | DType::F16 | DType::BF16 | DType::F8E4M3Fn | DType::F8E5M2 => {
                 Ok(self.to_f32_vec()?.into_iter().map(f64::from).collect())
             }
             other => Err(FireError::DTypeMismatch(format!(
@@ -409,7 +417,12 @@ pub(crate) fn convert_raw_bytes(src: &[u8], from: DType, to: DType) -> FireResul
                 DType::I8 => i64::from(chunk[0] as i8),
                 DType::U8 => i64::from(chunk[0]),
                 DType::Bool => i64::from(chunk[0] != 0),
-                DType::F64 | DType::F32 | DType::F16 | DType::BF16 => unreachable!(),
+                DType::F64
+                | DType::F32
+                | DType::F16
+                | DType::BF16
+                | DType::F8E4M3Fn
+                | DType::F8E5M2 => unreachable!(),
             };
             match to {
                 DType::I64 => out.extend_from_slice(&v.to_le_bytes()),
@@ -417,7 +430,12 @@ pub(crate) fn convert_raw_bytes(src: &[u8], from: DType, to: DType) -> FireResul
                 DType::I8 => out.push((v as i8) as u8),
                 DType::U8 => out.push(v as u8),
                 DType::Bool => out.push(u8::from(v != 0)),
-                DType::F64 | DType::F32 | DType::F16 | DType::BF16 => unreachable!(),
+                DType::F64
+                | DType::F32
+                | DType::F16
+                | DType::BF16
+                | DType::F8E4M3Fn
+                | DType::F8E5M2 => unreachable!(),
             }
         }
         return Ok(out);
@@ -435,6 +453,8 @@ pub(crate) fn convert_raw_bytes(src: &[u8], from: DType, to: DType) -> FireResul
             DType::BF16 => f64::from(DType::bf16_bits_to_f32(u16::from_le_bytes([
                 chunk[0], chunk[1],
             ]))),
+            DType::F8E4M3Fn => f64::from(DType::f8e4m3fn_bits_to_f32(chunk[0])),
+            DType::F8E5M2 => f64::from(DType::f8e5m2_bits_to_f32(chunk[0])),
             DType::I64 => i64::from_le_bytes([
                 chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
             ]) as f64,
@@ -455,6 +475,8 @@ pub(crate) fn convert_raw_bytes(src: &[u8], from: DType, to: DType) -> FireResul
             DType::F32 => out.extend_from_slice(&(v as f32).to_le_bytes()),
             DType::F16 => out.extend_from_slice(&DType::f32_to_f16_bits(v as f32).to_le_bytes()),
             DType::BF16 => out.extend_from_slice(&DType::f32_to_bf16_bits(v as f32).to_le_bytes()),
+            DType::F8E4M3Fn => out.push(DType::f32_to_f8e4m3fn_bits(v as f32)),
+            DType::F8E5M2 => out.push(DType::f32_to_f8e5m2_bits(v as f32)),
             DType::I64 => out.extend_from_slice(&(v as i64).to_le_bytes()),
             DType::I32 => out.extend_from_slice(&(v as i32).to_le_bytes()),
             DType::I8 => out.push((v as i8) as u8),

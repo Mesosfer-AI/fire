@@ -1,15 +1,19 @@
 //! Differentiable tensor operations delegating kernel execution to `fire-backend`.
 
+pub mod adv_indexing;
 pub mod amp;
 mod binary;
 mod compare;
 pub mod conv;
+pub mod foreach;
+pub mod fp8_ops;
 pub mod gradcheck;
 mod indexing;
 mod linalg;
 mod loss_embed;
 mod norm;
 mod reduce;
+pub mod scan_einsum;
 mod sdpa;
 mod unary;
 
@@ -76,6 +80,14 @@ pub(crate) fn scalar_const(
         DType::BF16 => {
             let bytes = DType::f32_to_bf16_bits(val).to_le_bytes();
             Tensor::from_bytes(&bytes, shape, DType::BF16, device)
+        }
+        DType::F8E4M3Fn => {
+            let bytes = [DType::f32_to_f8e4m3fn_bits(val)];
+            Tensor::from_bytes(&bytes, shape, DType::F8E4M3Fn, device)
+        }
+        DType::F8E5M2 => {
+            let bytes = [DType::f32_to_f8e5m2_bits(val)];
+            Tensor::from_bytes(&bytes, shape, DType::F8E5M2, device)
         }
         other => Err(FireError::DTypeMismatch(format!(
             "scalar_const requires floating-point dtype, got {other}"

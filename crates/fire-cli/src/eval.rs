@@ -2,6 +2,8 @@
 
 #[path = "eval_full.rs"]
 mod eval_full;
+#[path = "eval_hp.rs"]
+mod eval_hp;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -802,6 +804,12 @@ fn run_op(op: &str, payload: &Value, device: Device) -> FireResult<(Value, f64)>
             Ok((eval_full::eval_optim_groups_muon_ops(payload, device)?, 0.0))
         }
         "amp_compile_data_ops" => eval_full::eval_amp_compile_data_ops(payload, device),
+        "hp_scan_transform_einsum_ops"
+        | "hp_math_set_ops"
+        | "hp_adv_indexing_ops"
+        | "hp_autograd_higher_hooks_ops"
+        | "hp_fp8_dlpack_meta_ops"
+        | "hp_foreach_dist_ops" => Ok((eval_hp::dispatch_hp_op(op, payload, device)?, 0.0)),
         other => Err(FireError::UnknownOp(format!("Unknown op: {other}"))),
     }
 }

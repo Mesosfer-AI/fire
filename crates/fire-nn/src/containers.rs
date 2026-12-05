@@ -6,7 +6,9 @@ use std::fmt;
 use fire_tensor::Tensor;
 use fire_types::{DType, Device, FireResult};
 
-use crate::module::{load_state_dict_into, LoadStateDictReport, Module};
+use crate::module::{
+    load_state_dict_into, run_with_hooks, LoadStateDictReport, Module, ModuleHooks, RemovableHandle,
+};
 
 /// Sequential pipeline container forwarding outputs from each child module to the next.
 ///
@@ -14,6 +16,7 @@ use crate::module::{load_state_dict_into, LoadStateDictReport, Module};
 pub struct Sequential {
     modules: Vec<Box<dyn Module + Send + Sync>>,
     training: bool,
+    hooks: ModuleHooks,
 }
 
 impl Sequential {
@@ -22,7 +25,39 @@ impl Sequential {
         Self {
             modules: Vec::new(),
             training: true,
+            hooks: ModuleHooks::new(),
         }
+    }
+
+    /// Returns a reference to this container's [`ModuleHooks`] registry.
+    #[inline]
+    pub fn hooks(&self) -> &ModuleHooks {
+        &self.hooks
+    }
+
+    /// Registers a forward pre-hook executed before `Sequential::forward`.
+    pub fn register_forward_pre_hook<F>(&self, hook: F) -> RemovableHandle
+    where
+        F: Fn(&Tensor) -> FireResult<Option<Tensor>> + Send + Sync + 'static,
+    {
+        self.hooks.register_forward_pre_hook(hook)
+    }
+
+    /// Registers a forward hook executed after `Sequential::forward` with `(input, output)`.
+    pub fn register_forward_hook<F>(&self, hook: F) -> RemovableHandle
+    where
+        F: Fn(&Tensor, &Tensor) -> FireResult<Option<Tensor>> + Send + Sync + 'static,
+    {
+        self.hooks.register_forward_hook(hook)
+    }
+
+    /// Registers a full backward hook transforming `grad_input` exiting this `Sequential`
+    /// while leaving parameter gradients inside child modules unscaled.
+    pub fn register_full_backward_hook<F>(&self, hook: F) -> RemovableHandle
+    where
+        F: Fn(&Tensor) -> FireResult<Option<Tensor>> + Send + Sync + 'static,
+    {
+        self.hooks.register_full_backward_hook(hook)
     }
 
     /// Appends a concrete module to the end of the pipeline.
@@ -69,17 +104,20 @@ impl fmt::Debug for Sequential {
         f.debug_struct("Sequential")
             .field("len", &self.modules.len())
             .field("training", &self.training)
+            .field("hooks", &self.hooks)
             .finish()
     }
 }
 
 impl Module for Sequential {
     fn forward(&self, x: &Tensor) -> FireResult<Tensor> {
-        let mut cur = x.clone();
-        for m in &self.modules {
-            cur = m.forward(&cur)?;
-        }
-        Ok(cur)
+        run_with_hooks(&self.hooks, x, |inp| {
+            let mut cur = inp.clone();
+            for m in &self.modules {
+                cur = m.forward(&cur)?;
+            }
+            Ok(cur)
+        })
     }
 
     fn parameters(&self) -> Vec<Tensor> {
@@ -463,5 +501,64 @@ impl fmt::Debug for ModuleDict {
             .field("keys", &keys)
             .field("training", &self.training)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use fire_tensor::Tensor;
+    use fire_types::{Device, FireResult};
+
+    use super::Sequential;
+    use crate::linear::Linear;
+    use crate::module::Module;
+
+    #[test]
+    fn sequential_hooks_forward_and_full_backward() -> FireResult<()> {
+        let w =
+            Tensor::from_f32(&[2.0, 0.0, 0.0, 3.0], &[2, 2], Device::Cpu)?.with_requires_grad(true);
+        let b = Tensor::from_f32(&[0.5, -0.5], &[2], Device::Cpu)?.with_requires_grad(true);
+        let lin = Linear::from_tensors(w.clone(), Some(b.clone()))?;
+
+        let mut seq = Sequential::new();
+        seq.push(lin);
+
+        let _h_pre = seq.register_forward_pre_hook(|inp| {
+            let s = Tensor::full(&[1], 0.5, inp.device())?;
+            Ok(Some(inp.mul(&s)?))
+        });
+        let _h_fwd = seq.register_forward_hook(|_inp, out| {
+            let off = Tensor::full(&[1], 1.0, out.device())?;
+            Ok(Some(out.add(&off)?))
+        });
+        let h_removed = seq.register_forward_hook(|_inp, out| {
+            let big = Tensor::full(&[1], 100.0, out.device())?;
+            Ok(Some(out.add(&big)?))
+        });
+        h_removed.remove();
+        let _h_bwd = seq.register_full_backward_hook(|grad_in| {
+            let s = Tensor::full(&[1], 4.0, grad_in.device())?;
+            Ok(Some(grad_in.mul(&s)?))
+        });
+
+        let x = Tensor::from_f32(&[2.0, 4.0], &[1, 2], Device::Cpu)?.with_requires_grad(true);
+        let out = seq.forward(&x)?;
+        // x_pre = [1.0, 2.0] -> lin = [2.5, 5.5] -> post_add(+1.0) = [3.5, 6.5]
+        let out_v = out.to_f32_vec()?;
+        assert!((out_v[0] - 3.5).abs() < 1e-5);
+        assert!((out_v[1] - 6.5).abs() < 1e-5);
+
+        out.sum_dims(&[], false)?.backward()?;
+        // grad_b = [1.0, 1.0] (unscaled)
+        let gb = b.grad().expect("grad_b").to_f32_vec()?;
+        assert!((gb[0] - 1.0).abs() < 1e-5 && (gb[1] - 1.0).abs() < 1e-5);
+        // grad_w = [[1.0, 2.0], [1.0, 2.0]] (unscaled)
+        let gw = w.grad().expect("grad_w").to_f32_vec()?;
+        assert!((gw[0] - 1.0).abs() < 1e-5 && (gw[1] - 2.0).abs() < 1e-5);
+        assert!((gw[2] - 1.0).abs() < 1e-5 && (gw[3] - 2.0).abs() < 1e-5);
+        // grad_module_in = [2.0, 3.0] -> bwd_hook(*4.0) = [8.0, 12.0] -> pre_hook(*0.5) = [4.0, 6.0]
+        let gx = x.grad().expect("grad_x").to_f32_vec()?;
+        assert!((gx[0] - 4.0).abs() < 1e-5 && (gx[1] - 6.0).abs() < 1e-5);
+        Ok(())
     }
 }

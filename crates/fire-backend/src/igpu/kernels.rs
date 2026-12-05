@@ -1,6 +1,8 @@
-//! Native OpenCL C kernel sources, portable F32/F16/BF16 conversion preamble, and dynamic fused shader codegen.
+//! Native OpenCL C kernel sources, portable F32/F16/BF16/FP8 conversion preamble, and dynamic fused shader codegen.
 
 use std::fmt::Write as _;
+
+use fire_types::{DType, FireError, FireResult};
 
 use crate::{BinaryOp, FusedStep, UnaryOp};
 
@@ -88,11 +90,85 @@ static inline ushort fire_f32_to_bf16(float v) {
     return (ushort)((bits + rounding) >> 16u);
 }
 
+static inline float f8e4m3fn_to_f32(uchar bits) {
+    uint sign = ((uint)(bits & (uchar)0x80u)) << 24u;
+    uint exp = (uint)((bits >> 3u) & (uchar)0x0Fu);
+    uint mant = (uint)(bits & (uchar)0x07u);
+    if (exp == 0x0Fu && mant == 0x07u) {
+        return as_float(sign | 0x7FF00000u);
+    }
+    if (exp == 0u) {
+        if (mant == 0u) {
+            return as_float(sign);
+        }
+        uint m = mant;
+        int e = -6;
+        while ((m & 0x08u) == 0u) {
+            m <<= 1u;
+            e -= 1;
+        }
+        m &= 0x07u;
+        return as_float(sign | (((uint)(e + 127)) << 23u) | (m << 20u));
+    }
+    return as_float(sign | ((exp + 120u) << 23u) | (mant << 20u));
+}
+
+static inline uchar f32_to_f8e4m3fn(float v) {
+    const uint fp8_max = 1087u << 20u;
+    const uint denorm_mask = 141u << 23u;
+    uint fbits = as_uint(v);
+    uint sign = (fbits & 0x80000000u) >> 24u;
+    uint abs_bits = fbits & 0x7FFFFFFFu;
+    uchar result = (uchar)0u;
+    if (abs_bits >= fp8_max) {
+        result = (abs_bits > 0x7F800000u) ? (uchar)0x7Fu : (uchar)0x7Eu;
+    } else if (abs_bits < (121u << 23u)) {
+        uint shifted = as_uint(as_float(abs_bits) + as_float(denorm_mask));
+        result = (shifted >= denorm_mask) ? (uchar)(shifted - denorm_mask) : (uchar)0u;
+    } else {
+        uint mant_odd = (abs_bits >> 20u) & 1u;
+        // 0xC4000000u == ((uint)(7 - 127)) << 23u
+        uint rounded = abs_bits + (0xC4000000u + 0x7FFFFu) + mant_odd;
+        uchar r = (uchar)(rounded >> 20u);
+        result = (r > (uchar)0x7Eu) ? (uchar)0x7Eu : r;
+    }
+    return (uchar)sign | result;
+}
+
+static inline float f8e5m2_to_f32(uchar bits) {
+    return fire_f16_to_f32((ushort)(((ushort)bits) << 8u));
+}
+
+static inline uchar f32_to_f8e5m2(float v) {
+    const uint fp8_max = 143u << 23u;
+    const uint denorm_mask = 134u << 23u;
+    uint fbits = as_uint(v);
+    uint sign = (fbits & 0x80000000u) >> 24u;
+    uint abs_bits = fbits & 0x7FFFFFFFu;
+    uchar result = (uchar)0u;
+    if (abs_bits >= fp8_max) {
+        result = (abs_bits > 0x7F800000u) ? (uchar)0x7Fu : (uchar)0x7Cu;
+    } else if (abs_bits < (113u << 23u)) {
+        uint shifted = as_uint(as_float(abs_bits) + as_float(denorm_mask));
+        result = (shifted >= denorm_mask) ? (uchar)(shifted - denorm_mask) : (uchar)0u;
+    } else {
+        uint mant_odd = (abs_bits >> 21u) & 1u;
+        // 0xC8000000u == ((uint)(15 - 127)) << 23u
+        uint rounded = abs_bits + (0xC8000000u + 0xFFFFFu) + mant_odd;
+        result = (uchar)(rounded >> 21u);
+    }
+    return (uchar)sign | result;
+}
+
 static inline float load_elem(const __global uchar* buf, ulong idx, int dtype_code) {
     if (dtype_code == 0) {
         return ((const __global float*)buf)[idx];
     } else if (dtype_code == 1) {
         return fire_f16_to_f32(((const __global ushort*)buf)[idx]);
+    } else if (dtype_code == 8) {
+        return f8e4m3fn_to_f32(buf[idx]);
+    } else if (dtype_code == 9) {
+        return f8e5m2_to_f32(buf[idx]);
     } else {
         return fire_bf16_to_f32(((const __global ushort*)buf)[idx]);
     }
@@ -103,6 +179,10 @@ static inline void store_elem(__global uchar* buf, ulong idx, int dtype_code, fl
         ((__global float*)buf)[idx] = val;
     } else if (dtype_code == 1) {
         ((__global ushort*)buf)[idx] = fire_f32_to_f16(val);
+    } else if (dtype_code == 8) {
+        buf[idx] = f32_to_f8e4m3fn(val);
+    } else if (dtype_code == 9) {
+        buf[idx] = f32_to_f8e5m2(val);
     } else {
         ((__global ushort*)buf)[idx] = fire_f32_to_bf16(val);
     }
@@ -139,6 +219,22 @@ pub(crate) use dtype_conv_header_str;
 /// `atomic_add_f32`, and I32/I64 index loading without requiring `cl_khr_fp16`.
 pub const DTYPE_CONV_HEADER: &str = dtype_conv_header_str!();
 
+/// Maps float or FP8 dtypes to the OpenCL `dtype_code` understood by `load_elem` / `store_elem`
+/// (`0=F32, 1=F16, 2=BF16, 8=F8E4M3Fn, 9=F8E5M2`).
+#[inline]
+pub(crate) fn float_or_fp8_dtype_code(dtype: DType) -> FireResult<i32> {
+    match dtype {
+        DType::F32 => Ok(0),
+        DType::F16 => Ok(1),
+        DType::BF16 => Ok(2),
+        DType::F8E4M3Fn => Ok(8),
+        DType::F8E5M2 => Ok(9),
+        other => Err(FireError::DTypeMismatch(format!(
+            "OpenCL iGPU float/FP8 kernel requires F32, F16, BF16, F8E4M3Fn, or F8E5M2, got {other}"
+        ))),
+    }
+}
+
 /// Maps [`UnaryOp`] to the opcode switched in [`UNARY_SRC`].
 #[inline]
 pub(crate) const fn unary_op_code(op: UnaryOp) -> u32 {
@@ -158,6 +254,20 @@ pub(crate) const fn unary_op_code(op: UnaryOp) -> u32 {
         UnaryOp::Cos => 12,
         UnaryOp::Square => 13,
         UnaryOp::Reciprocal => 14,
+        UnaryOp::Asin => 15,
+        UnaryOp::Acos => 16,
+        UnaryOp::Atan => 17,
+        UnaryOp::Sinh => 18,
+        UnaryOp::Cosh => 19,
+        UnaryOp::Erf => 20,
+        UnaryOp::Erfc => 21,
+        UnaryOp::Expm1 => 22,
+        UnaryOp::Log1p => 23,
+        UnaryOp::Floor => 24,
+        UnaryOp::Ceil => 25,
+        UnaryOp::Round => 26,
+        UnaryOp::Trunc => 27,
+        UnaryOp::Sign => 28,
     }
 }
 
@@ -275,7 +385,7 @@ __kernel void fill_float(
 "#
 );
 
-/// Converts a contiguous `F32` scratch accumulation buffer into `F32`/`F16`/`BF16`.
+/// Converts a contiguous `F32` scratch accumulation buffer into `F32`/`F16`/`BF16`/`F8E4M3Fn`/`F8E5M2`.
 pub(crate) const CAST_F32_TO_DTYPE_SRC: &str = concat!(
     dtype_conv_header_str!(),
     r#"
@@ -292,7 +402,7 @@ __kernel void cast_f32_to_dtype(
 "#
 );
 
-/// OpenCL C kernel implementing all 15 unary ops natively for `F32`, `F16`, and `BF16`.
+/// OpenCL C kernel implementing all 29 unary ops natively for `F32`, `F16`, and `BF16`.
 pub(crate) const UNARY_SRC: &str = concat!(
     dtype_conv_header_str!(),
     r#"
@@ -324,6 +434,20 @@ __kernel void unary_float(
         case 12u: res = cos(v); break;
         case 13u: res = v * v; break;
         case 14u: res = 1.0f / v; break;
+        case 15u: res = asin(v); break;
+        case 16u: res = acos(v); break;
+        case 17u: res = atan(v); break;
+        case 18u: res = sinh(v); break;
+        case 19u: res = cosh(v); break;
+        case 20u: res = erf(v); break;
+        case 21u: res = erfc(v); break;
+        case 22u: res = expm1(v); break;
+        case 23u: res = log1p(v); break;
+        case 24u: res = floor(v); break;
+        case 25u: res = ceil(v); break;
+        case 26u: res = rint(v); break;
+        case 27u: res = trunc(v); break;
+        case 28u: res = isnan(v) ? v : ((v > 0.0f) ? 1.0f : ((v < 0.0f) ? -1.0f : 0.0f)); break;
         default: break;
     }
     store_elem(out, (ulong)gid, dtype_code, res);
@@ -730,6 +854,22 @@ pub(crate) fn build_fused_opencl_source(steps: &[FusedStep], num_inputs: usize) 
                     UnaryOp::Cos => "    acc = cos(acc);\n",
                     UnaryOp::Square => "    acc = acc * acc;\n",
                     UnaryOp::Reciprocal => "    acc = 1.0f / acc;\n",
+                    UnaryOp::Asin => "    acc = asin(acc);\n",
+                    UnaryOp::Acos => "    acc = acos(acc);\n",
+                    UnaryOp::Atan => "    acc = atan(acc);\n",
+                    UnaryOp::Sinh => "    acc = sinh(acc);\n",
+                    UnaryOp::Cosh => "    acc = cosh(acc);\n",
+                    UnaryOp::Erf => "    acc = erf(acc);\n",
+                    UnaryOp::Erfc => "    acc = erfc(acc);\n",
+                    UnaryOp::Expm1 => "    acc = expm1(acc);\n",
+                    UnaryOp::Log1p => "    acc = log1p(acc);\n",
+                    UnaryOp::Floor => "    acc = floor(acc);\n",
+                    UnaryOp::Ceil => "    acc = ceil(acc);\n",
+                    UnaryOp::Round => "    acc = rint(acc);\n",
+                    UnaryOp::Trunc => "    acc = trunc(acc);\n",
+                    UnaryOp::Sign => {
+                        "    acc = isnan(acc) ? acc : ((acc > 0.0f) ? 1.0f : ((acc < 0.0f) ? -1.0f : 0.0f));\n"
+                    }
                 });
             }
             FusedStep::BinaryWithInput(op, idx) => {

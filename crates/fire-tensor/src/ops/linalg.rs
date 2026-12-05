@@ -352,3 +352,147 @@ impl Tensor {
         ))
     }
 }
+
+#[cfg(test)]
+mod create_graph_tests {
+    use fire_types::{Device, FireResult};
+
+    use crate::autograd::grad_ext;
+    use crate::tensor::Tensor;
+
+    fn assert_close(label: &str, got: &[f32], expected: &[f32], tol: f32) {
+        assert_eq!(got.len(), expected.len(), "{label}: len mismatch");
+        for (i, (&a, &b)) in got.iter().zip(expected).enumerate() {
+            assert!(
+                (a - b).abs() <= tol,
+                "{label}[{i}]: got {a}, expected {b} (diff={}, tol={tol})",
+                (a - b).abs()
+            );
+        }
+    }
+
+    #[test]
+    fn matmul_addmm_outer_second_order_create_graph() -> FireResult<()> {
+        // 1. 2D matmul w.r.t. BOTH `x` and `w`: verify mixed 2nd derivatives via finite diff.
+        let x_vals = [0.3f32, -0.5, 0.8, 0.2, 0.6, -0.4];
+        let w_vals = [0.5f32, -0.2, 0.4, 0.1, -0.7, 0.3];
+        let wg_vals = [0.2f32, -0.3, 0.5, 0.4, -0.1, 0.6];
+
+        let x = Tensor::from_f32(&x_vals, &[2, 3], Device::Cpu)?.with_requires_grad(true);
+        let w = Tensor::from_f32(&w_vals, &[3, 2], Device::Cpu)?.with_requires_grad(true);
+        let wg = Tensor::from_f32(&wg_vals, &[2, 3], Device::Cpu)?;
+
+        let proj = x.matmul(&w)?;
+        let y = proj.mul(&proj)?.sum_dims(&[], false)?;
+        let g1 = grad_ext(&[y], std::slice::from_ref(&x), None, false, true, false)?[0]
+            .clone()
+            .expect("g1");
+        assert!(g1.requires_grad());
+
+        let scalar_g1 = g1.mul(&wg)?.sum_dims(&[], false)?;
+        let g2_pair = grad_ext(&[scalar_g1], &[x, w], None, false, false, false)?;
+        let g2_x = g2_pair[0].as_ref().expect("g2_x").to_f32_vec()?;
+        let g2_w = g2_pair[1].as_ref().expect("g2_w").to_f32_vec()?;
+
+        let eps = 1e-3f32;
+        let eval_g1_dot_wg = |xv: &[f32], wv: &[f32]| -> FireResult<f32> {
+            let tx = Tensor::from_f32(xv, &[2, 3], Device::Cpu)?.with_requires_grad(true);
+            let tw = Tensor::from_f32(wv, &[3, 2], Device::Cpu)?;
+            let p = tx.matmul(&tw)?;
+            let l = p.mul(&p)?.sum_dims(&[], false)?;
+            let gx = grad_ext(&[l], &[tx], None, false, false, false)?[0]
+                .clone()
+                .expect("gx");
+            gx.mul(&wg)?.sum_dims(&[], false)?.item_f32()
+        };
+
+        let mut fd_x = vec![0.0f32; 6];
+        for i in 0..6 {
+            let mut xp = x_vals;
+            let mut xm = x_vals;
+            xp[i] += eps;
+            xm[i] -= eps;
+            fd_x[i] = (eval_g1_dot_wg(&xp, &w_vals)? - eval_g1_dot_wg(&xm, &w_vals)?) / (2.0 * eps);
+        }
+        let mut fd_w = vec![0.0f32; 6];
+        for i in 0..6 {
+            let mut wp = w_vals;
+            let mut wm = w_vals;
+            wp[i] += eps;
+            wm[i] -= eps;
+            fd_w[i] = (eval_g1_dot_wg(&x_vals, &wp)? - eval_g1_dot_wg(&x_vals, &wm)?) / (2.0 * eps);
+        }
+        assert_close("matmul.d2_dx2", &g2_x, &fd_x, 2e-3);
+        assert_close("matmul.d2_dxdw", &g2_w, &fd_w, 2e-3);
+
+        // 2. addmm 2nd-order derivative: y = (bias + 2.0 * (x @ w))^2.sum()
+        let bias = Tensor::from_f32(&[0.1, -0.2], &[2], Device::Cpu)?.with_requires_grad(true);
+        let xa = Tensor::from_f32(&x_vals, &[2, 3], Device::Cpu)?.with_requires_grad(true);
+        let wa = Tensor::from_f32(&w_vals, &[3, 2], Device::Cpu)?.with_requires_grad(true);
+        let out_a = bias.addmm(&xa, &wa, 1.5, 2.0)?;
+        let ya = out_a.mul(&out_a)?.sum_dims(&[], false)?;
+        let ga1 = grad_ext(&[ya], std::slice::from_ref(&xa), None, false, true, false)?[0]
+            .clone()
+            .expect("ga1");
+        let ga2 = grad_ext(
+            &[ga1.mul(&wg)?.sum_dims(&[], false)?],
+            &[bias, xa],
+            None,
+            false,
+            false,
+            false,
+        )?;
+        assert!(ga2[0].is_some());
+        assert!(ga2[1].is_some());
+
+        // 3. outer 2nd-order derivative: y = outer(u, v)^2.sum() = ||u||^2 * ||v||^2
+        // dy/du = 2 * ||v||^2 * u => d(sum(dy/du))/du = 2 * ||v||^2
+        let u = Tensor::from_f32(&[1.0, -2.0], &[2], Device::Cpu)?.with_requires_grad(true);
+        let v = Tensor::from_f32(&[3.0, 4.0], &[2], Device::Cpu)?.with_requires_grad(true); // ||v||^2 = 25
+        let ov = u.outer(&v)?;
+        let yo = ov.mul(&ov)?.sum_dims(&[], false)?;
+        let go1 = grad_ext(&[yo], std::slice::from_ref(&u), None, false, true, false)?[0]
+            .clone()
+            .expect("go1");
+        let go2 = grad_ext(
+            &[go1.sum_dims(&[], false)?],
+            &[u, v],
+            None,
+            false,
+            false,
+            false,
+        )?;
+        assert_close(
+            "outer.d2_du2",
+            &go2[0].as_ref().expect("du2").to_f32_vec()?,
+            &[50.0, 50.0],
+            1e-4,
+        );
+        // sum(dy/du) = 2 * ||v||^2 * (1 - 2) = -2 * ||v||^2 => d/dv = -4 * v = [-12, -16]
+        assert_close(
+            "outer.d2_dudv",
+            &go2[1].as_ref().expect("dudv").to_f32_vec()?,
+            &[-12.0, -16.0],
+            1e-4,
+        );
+
+        // 4. 1D-1D dot product and 3D batched matmul 2nd-order derivative
+        let d1 = Tensor::from_f32(&[2.0, -3.0, 4.0], &[3], Device::Cpu)?.with_requires_grad(true);
+        let dot = d1.matmul(&d1)?; // ||d1||^2, grad1 = 2*d1, grad2(sum(grad1)) = 2
+        let gd1 = grad_ext(&[dot], std::slice::from_ref(&d1), None, false, true, false)?[0]
+            .clone()
+            .expect("gd1");
+        let gd2 = grad_ext(
+            &[gd1.sum_dims(&[], false)?],
+            std::slice::from_ref(&d1),
+            None,
+            false,
+            false,
+            false,
+        )?[0]
+            .clone()
+            .expect("gd2");
+        assert_close("dot.g2", &gd2.to_f32_vec()?, &[2.0, 2.0, 2.0], 1e-5);
+        Ok(())
+    }
+}

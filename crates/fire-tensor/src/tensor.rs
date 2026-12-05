@@ -7,8 +7,8 @@ mod shape_ops;
 mod views;
 
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use fire_backend::{StorageBuffer, TensorView};
 use fire_types::{DType, Device, FireError, FireResult, Shape, Strides};
@@ -18,7 +18,24 @@ use crate::storage::Storage;
 
 static NEXT_TENSOR_ID: AtomicU64 = AtomicU64::new(1);
 
-struct TensorInner {
+struct LeafGradOwner {
+    inner: Weak<TensorInner>,
+}
+
+impl Drop for LeafGradOwner {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.upgrade() {
+            inner.grad_owner_alive.store(false, Ordering::Release);
+            let old = {
+                let mut guard = inner.grad.lock().unwrap_or_else(|e| e.into_inner());
+                guard.take()
+            };
+            drop(old);
+        }
+    }
+}
+
+pub(crate) struct TensorInner {
     id: u64,
     storage: Storage,
     shape: Shape,
@@ -28,8 +45,18 @@ struct TensorInner {
     is_inference: bool,
     dtype: DType,
     requires_grad: bool,
+    has_hooks: AtomicBool,
+    grad_owner_alive: AtomicBool,
     grad: Mutex<Option<Tensor>>,
     grad_fn: Option<Arc<dyn GradNode>>,
+}
+
+impl Drop for TensorInner {
+    fn drop(&mut self) {
+        if self.has_hooks.load(Ordering::Acquire) {
+            crate::hooks::unregister_tensor_hooks(self.id);
+        }
+    }
 }
 
 /// Cheaply cloneable (`Arc`-backed) n-dimensional tensor supporting zero-copy strided views
@@ -37,6 +64,20 @@ struct TensorInner {
 #[derive(Clone)]
 pub struct Tensor {
     inner: Arc<TensorInner>,
+    /// Held solely for its RAII `Drop` impl so dropping the last user handle to a leaf clears
+    /// `inner.grad` and breaks any `create_graph = true` reference cycle.
+    #[allow(dead_code)]
+    leaf_grad_owner: Option<Arc<LeafGradOwner>>,
+}
+
+#[cfg(test)]
+pub(crate) struct TensorWeakHandle(Weak<TensorInner>);
+
+#[cfg(test)]
+impl TensorWeakHandle {
+    pub(crate) fn strong_count(&self) -> usize {
+        self.0.strong_count()
+    }
 }
 
 impl Tensor {
@@ -141,26 +182,41 @@ impl Tensor {
         self.inner.is_inference
     }
 
+    /// Returns `true` if the backing storage is a read-only external buffer.
+    #[inline]
+    pub fn is_read_only(&self) -> bool {
+        self.inner.storage.is_read_only()
+    }
+
     /// Creates a new leaf tensor sharing the same `Storage` with `requires_grad` set to `req`
     /// (clamped to `false` for non-floating-point or inference tensors; use
     /// [`Self::with_requires_grad_checked`] when invalid requests should return `Err`).
     pub fn with_requires_grad(&self, req: bool) -> Self {
         let is_inf = self.inner.is_inference || crate::autograd::is_inference_mode();
         let effective_req = req && !is_inf && self.inner.dtype.is_floating_point();
+        let inner = Arc::new(TensorInner {
+            id: next_tensor_id(),
+            storage: self.inner.storage.clone(),
+            shape: self.inner.shape.clone(),
+            strides: self.inner.strides.clone(),
+            storage_offset: self.inner.storage_offset,
+            is_view: self.inner.is_view,
+            is_inference: is_inf,
+            dtype: self.inner.dtype,
+            requires_grad: effective_req,
+            has_hooks: AtomicBool::new(false),
+            grad_owner_alive: AtomicBool::new(true),
+            grad: Mutex::new(None),
+            grad_fn: None,
+        });
+        let leaf_grad_owner = effective_req.then(|| {
+            Arc::new(LeafGradOwner {
+                inner: Arc::downgrade(&inner),
+            })
+        });
         Self {
-            inner: Arc::new(TensorInner {
-                id: next_tensor_id(),
-                storage: self.inner.storage.clone(),
-                shape: self.inner.shape.clone(),
-                strides: self.inner.strides.clone(),
-                storage_offset: self.inner.storage_offset,
-                is_view: self.inner.is_view,
-                is_inference: is_inf,
-                dtype: self.inner.dtype,
-                requires_grad: effective_req,
-                grad: Mutex::new(None),
-                grad_fn: None,
-            }),
+            inner,
+            leaf_grad_owner,
         }
     }
 
@@ -360,12 +416,46 @@ impl Tensor {
         self.inner.grad_fn.clone()
     }
 
-    pub(crate) fn is_leaf(&self) -> bool {
-        self.inner.grad_fn.is_none()
+    #[inline]
+    pub(crate) fn mark_has_hooks(&self) {
+        self.inner.has_hooks.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn ensure_writable(&self) -> FireResult<()> {
+        self.inner.storage.ensure_writable()
+    }
+
+    /// Returns a handle to the same underlying tensor without participating in leaf `.grad`
+    /// lifetime ownership, preventing `Arc` cycles when `create_graph = true` stores a
+    /// differentiable `.grad` referencing this leaf.
+    #[inline]
+    pub(crate) fn strip_grad_owner(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            leaf_grad_owner: None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_grad_owner_alive(&self) -> bool {
+        self.inner.grad_owner_alive.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_weak_handle(&self) -> TensorWeakHandle {
+        TensorWeakHandle(Arc::downgrade(&self.inner))
     }
 
     pub(crate) fn is_dense_packed(&self) -> bool {
-        self.is_contiguous() && self.storage_offset() == 0 && self.storage_numel() == self.numel()
+        self.is_contiguous()
+            && self.storage_offset() == 0
+            && self
+                .inner
+                .shape
+                .numel()
+                .checked_mul(self.inner.dtype.byte_size())
+                == Some(self.inner.storage.byte_len())
     }
 
     pub(crate) fn from_buffer_with_grad(
@@ -387,9 +477,12 @@ impl Tensor {
                 is_inference: crate::autograd::is_inference_mode(),
                 dtype,
                 requires_grad,
+                has_hooks: AtomicBool::new(false),
+                grad_owner_alive: AtomicBool::new(true),
                 grad: Mutex::new(None),
                 grad_fn,
             }),
+            leaf_grad_owner: None,
         }
     }
 
@@ -412,9 +505,12 @@ impl Tensor {
                 is_inference: self.inner.is_inference || crate::autograd::is_inference_mode(),
                 dtype: self.inner.dtype,
                 requires_grad,
+                has_hooks: AtomicBool::new(false),
+                grad_owner_alive: AtomicBool::new(true),
                 grad: Mutex::new(None),
                 grad_fn,
             }),
+            leaf_grad_owner: None,
         }
     }
 
@@ -430,9 +526,12 @@ impl Tensor {
                 is_inference: self.inner.is_inference || crate::autograd::is_inference_mode(),
                 dtype: self.inner.dtype,
                 requires_grad: true,
+                has_hooks: AtomicBool::new(false),
+                grad_owner_alive: AtomicBool::new(true),
                 grad: Mutex::new(None),
                 grad_fn: Some(grad_fn),
             }),
+            leaf_grad_owner: None,
         }
     }
 }

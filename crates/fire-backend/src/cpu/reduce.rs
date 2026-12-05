@@ -5,7 +5,9 @@ use std::sync::Arc;
 use fire_alloc::{CpuSlabPool, PooledCpuBuffer};
 use fire_types::{DType, FireError, FireResult, Shape, Strides};
 
-use crate::cpu::{ensure_float_dtype, read_f64_at, require_cpu_buf, write_f64_at};
+use crate::cpu::{
+    ensure_float_dtype, read_f64_at, require_cpu_buf, try_as_f32_slice, write_f64_at,
+};
 use crate::{ReduceOp, TensorView};
 
 /// Validates `dim` and computes the output shape for a reduction along `dim`.
@@ -248,8 +250,7 @@ pub(crate) fn run_reduce(
     }
 
     let src_bytes = src_buf.as_slice();
-    let src_f32 =
-        (x.dtype == DType::F32 && src_buf.len().is_multiple_of(4)).then(|| src_buf.as_f32_slice());
+    let src_f32 = try_as_f32_slice(src_buf, x.dtype);
 
     for o in 0..outer {
         for i in 0..inner {
@@ -376,8 +377,7 @@ pub(crate) fn run_argmax(
     }
 
     let src_bytes = src_buf.as_slice();
-    let src_f32 =
-        (x.dtype == DType::F32 && src_buf.len().is_multiple_of(4)).then(|| src_buf.as_f32_slice());
+    let src_f32 = try_as_f32_slice(src_buf, x.dtype);
     let dst = out.as_i32_mut_slice();
 
     for o in 0..outer {
@@ -433,8 +433,7 @@ pub(crate) fn run_softmax(
     let dim_stride = x.strides.as_slice()[dim];
 
     let src_bytes = src_buf.as_slice();
-    let src_f32 =
-        (x.dtype == DType::F32 && src_buf.len().is_multiple_of(4)).then(|| src_buf.as_f32_slice());
+    let src_f32 = try_as_f32_slice(src_buf, x.dtype);
 
     for o in 0..outer {
         for i in 0..inner {
@@ -496,8 +495,7 @@ pub(crate) fn run_reduce_dims(
     }
 
     let src_bytes = src_buf.as_slice();
-    let src_f32 =
-        (x.dtype == DType::F32 && src_buf.len().is_multiple_of(4)).then(|| src_buf.as_f32_slice());
+    let src_f32 = try_as_f32_slice(src_buf, x.dtype);
 
     for out_idx in 0..out_numel {
         let base = plan.kept_base(x.offset, out_idx);
@@ -586,8 +584,7 @@ pub(crate) fn run_var_ext(
     }
 
     let src_bytes = src_buf.as_slice();
-    let src_f32 =
-        (x.dtype == DType::F32 && src_buf.len().is_multiple_of(4)).then(|| src_buf.as_f32_slice());
+    let src_f32 = try_as_f32_slice(src_buf, x.dtype);
 
     for out_idx in 0..out_numel {
         let val = if plan.reduce_count <= correction {
@@ -651,8 +648,7 @@ pub(crate) fn run_min_dim(
     }
 
     let src_bytes = src_buf.as_slice();
-    let src_f32 =
-        (x.dtype == DType::F32 && src_buf.len().is_multiple_of(4)).then(|| src_buf.as_f32_slice());
+    let src_f32 = try_as_f32_slice(src_buf, x.dtype);
 
     for o in 0..outer {
         for i in 0..inner {
@@ -718,8 +714,7 @@ pub(crate) fn run_max_dim(
     }
 
     let src_bytes = src_buf.as_slice();
-    let src_f32 =
-        (x.dtype == DType::F32 && src_buf.len().is_multiple_of(4)).then(|| src_buf.as_f32_slice());
+    let src_f32 = try_as_f32_slice(src_buf, x.dtype);
 
     for o in 0..outer {
         for i in 0..inner {
@@ -784,8 +779,7 @@ pub(crate) fn run_argmin(
     }
 
     let src_bytes = src_buf.as_slice();
-    let src_f32 =
-        (x.dtype == DType::F32 && src_buf.len().is_multiple_of(4)).then(|| src_buf.as_f32_slice());
+    let src_f32 = try_as_f32_slice(src_buf, x.dtype);
     let dst = out.as_i32_mut_slice();
 
     for o in 0..outer {
@@ -839,8 +833,7 @@ pub(crate) fn run_lp_norm(
     }
 
     let src_bytes = src_buf.as_slice();
-    let src_f32 =
-        (x.dtype == DType::F32 && src_buf.len().is_multiple_of(4)).then(|| src_buf.as_f32_slice());
+    let src_f32 = try_as_f32_slice(src_buf, x.dtype);
 
     for out_idx in 0..out_numel {
         let base = plan.kept_base(x.offset, out_idx);

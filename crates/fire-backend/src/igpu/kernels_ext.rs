@@ -2849,7 +2849,7 @@ __kernel void compare_any(
     }
 
     int res = 0;
-    if (dtype_code <= 2) {
+    if (dtype_code <= 2 || dtype_code >= 8) {
         float av = load_elem(a, a_pos, dtype_code);
         float bv = (has_b != 0u) ? load_elem(b, b_pos, dtype_code) : scalar_f32;
         if (op_code == 0u) res = (av == bv);
@@ -2947,7 +2947,7 @@ const LOGICAL_IGPU_SRC: &str = concat!(
     dtype_conv_header_str!(),
     r#"
 static inline int load_truthy_any(const __global uchar* buf, ulong idx, int dtype_code) {
-    if (dtype_code <= 2) {
+    if (dtype_code <= 2 || dtype_code >= 8) {
         return (load_elem(buf, idx, dtype_code) != 0.0f) ? 1 : 0;
     } else if (dtype_code == 3) {
         return (((const __global int*)buf)[idx] != 0) ? 1 : 0;
@@ -3015,6 +3015,8 @@ fn any_igpu_dtype_code(dtype: DType, op: &str) -> FireResult<i32> {
         DType::I8 => Ok(5),
         DType::U8 => Ok(6),
         DType::Bool => Ok(7),
+        DType::F8E4M3Fn => Ok(8),
+        DType::F8E5M2 => Ok(9),
         DType::F64 => Err(FireError::DTypeMismatch(format!(
             "{op} does not support F64 natively on iGPU"
         ))),
@@ -3027,6 +3029,8 @@ fn encode_scalar_raw_bits(dtype: DType, val: f64) -> u64 {
         DType::F32 => u64::from((val as f32).to_bits()),
         DType::F16 => u64::from(DType::f32_to_f16_bits(val as f32)),
         DType::BF16 => u64::from(DType::f32_to_bf16_bits(val as f32)),
+        DType::F8E4M3Fn => u64::from(DType::f32_to_f8e4m3fn_bits(val as f32)),
+        DType::F8E5M2 => u64::from(DType::f32_to_f8e5m2_bits(val as f32)),
         DType::F64 => val.to_bits(),
         DType::I32 => u64::from((val as i32) as u32),
         DType::I64 => (val as i64) as u64,
@@ -6118,6 +6122,11 @@ __kernel void strided_write_bytes(
         x: TensorView<'_>,
         dst_dtype: DType,
     ) -> FireResult<(IgpuBuffer, u64, bool)> {
+        if matches!(x.dtype, DType::F8E4M3Fn | DType::F8E5M2)
+            || matches!(dst_dtype, DType::F8E4M3Fn | DType::F8E5M2)
+        {
+            return self.run_cast_fp8(x, dst_dtype);
+        }
         let src_code = any_igpu_dtype_code(x.dtype, "cast")?;
         let dst_code = any_igpu_dtype_code(dst_dtype, "cast")?;
         let numel = x.shape.numel();

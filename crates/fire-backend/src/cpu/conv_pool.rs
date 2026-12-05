@@ -6,7 +6,9 @@ use std::sync::Arc;
 use fire_alloc::{CpuSlabPool, PooledCpuBuffer};
 use fire_types::{DType, FireError, FireResult, Shape, Strides};
 
-use crate::cpu::{ensure_float_dtype, read_f64_at, read_i32_at, require_cpu_buf, write_f64_at};
+use crate::cpu::{
+    ensure_float_dtype, read_f64_at, read_i32_at, require_cpu_buf, try_as_f32_slice, write_f64_at,
+};
 use crate::{Conv1dParams, Conv2dParams, Pool2dParams, TensorView};
 
 #[inline]
@@ -182,13 +184,9 @@ pub(crate) fn run_conv1d(
 
     let xs = x.strides.as_slice();
     let ws = w.strides.as_slice();
-    let x_f32 =
-        (x.dtype == DType::F32 && x_buf.len().is_multiple_of(4)).then(|| x_buf.as_f32_slice());
-    let w_f32 =
-        (w.dtype == DType::F32 && w_buf.len().is_multiple_of(4)).then(|| w_buf.as_f32_slice());
-    let b_f32 = b_buf.and_then(|bb| {
-        (x.dtype == DType::F32 && bb.len().is_multiple_of(4)).then(|| bb.as_f32_slice())
-    });
+    let x_f32 = try_as_f32_slice(x_buf, x.dtype);
+    let w_f32 = try_as_f32_slice(w_buf, w.dtype);
+    let b_f32 = b_buf.and_then(|bb| try_as_f32_slice(bb, x.dtype));
 
     let mut bias_vals = vec![0.0f64; c_out];
     if let (Some(bv), Some(bb)) = (bias.as_ref(), b_buf) {
@@ -301,12 +299,9 @@ pub(crate) fn run_conv1d_backward(
     let gos = grad_out.strides.as_slice();
     let xs = x.strides.as_slice();
     let ws = w.strides.as_slice();
-    let go_f32 = (grad_out.dtype == DType::F32 && go_buf.len().is_multiple_of(4))
-        .then(|| go_buf.as_f32_slice());
-    let x_f32 =
-        (x.dtype == DType::F32 && x_buf.len().is_multiple_of(4)).then(|| x_buf.as_f32_slice());
-    let w_f32 =
-        (w.dtype == DType::F32 && w_buf.len().is_multiple_of(4)).then(|| w_buf.as_f32_slice());
+    let go_f32 = try_as_f32_slice(go_buf, grad_out.dtype);
+    let x_f32 = try_as_f32_slice(x_buf, x.dtype);
+    let w_f32 = try_as_f32_slice(w_buf, w.dtype);
 
     for ni in 0..n {
         let go_n = grad_out.offset + ni * gos[0];
@@ -492,13 +487,9 @@ pub(crate) fn run_conv2d(
 
     let xs = x.strides.as_slice();
     let ws = w.strides.as_slice();
-    let x_f32 =
-        (x.dtype == DType::F32 && x_buf.len().is_multiple_of(4)).then(|| x_buf.as_f32_slice());
-    let w_f32 =
-        (w.dtype == DType::F32 && w_buf.len().is_multiple_of(4)).then(|| w_buf.as_f32_slice());
-    let b_f32 = b_buf.and_then(|bb| {
-        (x.dtype == DType::F32 && bb.len().is_multiple_of(4)).then(|| bb.as_f32_slice())
-    });
+    let x_f32 = try_as_f32_slice(x_buf, x.dtype);
+    let w_f32 = try_as_f32_slice(w_buf, w.dtype);
+    let b_f32 = b_buf.and_then(|bb| try_as_f32_slice(bb, x.dtype));
 
     let mut bias_vals = vec![0.0f64; c_out];
     if let (Some(bv), Some(bb)) = (bias.as_ref(), b_buf) {
@@ -638,12 +629,9 @@ pub(crate) fn run_conv2d_backward(
     let gos = grad_out.strides.as_slice();
     let xs = x.strides.as_slice();
     let ws = w.strides.as_slice();
-    let go_f32 = (grad_out.dtype == DType::F32 && go_buf.len().is_multiple_of(4))
-        .then(|| go_buf.as_f32_slice());
-    let x_f32 =
-        (x.dtype == DType::F32 && x_buf.len().is_multiple_of(4)).then(|| x_buf.as_f32_slice());
-    let w_f32 =
-        (w.dtype == DType::F32 && w_buf.len().is_multiple_of(4)).then(|| w_buf.as_f32_slice());
+    let go_f32 = try_as_f32_slice(go_buf, grad_out.dtype);
+    let x_f32 = try_as_f32_slice(x_buf, x.dtype);
+    let w_f32 = try_as_f32_slice(w_buf, w.dtype);
 
     for ni in 0..n {
         let go_n = grad_out.offset + ni * gos[0];
@@ -815,8 +803,7 @@ pub(crate) fn run_max_pool2d(
     let [ph, pw] = params.padding;
 
     let xs = x.strides.as_slice();
-    let x_f32 =
-        (x.dtype == DType::F32 && x_buf.len().is_multiple_of(4)).then(|| x_buf.as_f32_slice());
+    let x_f32 = try_as_f32_slice(x_buf, x.dtype);
 
     for ni in 0..n {
         let x_n = x.offset + ni * xs[0];
@@ -936,8 +923,7 @@ pub(crate) fn run_max_pool2d_backward(
 
     let gos = grad_out.strides.as_slice();
     let is = indices.strides.as_slice();
-    let go_f32 =
-        (dtype == DType::F32 && go_buf.len().is_multiple_of(4)).then(|| go_buf.as_f32_slice());
+    let go_f32 = try_as_f32_slice(go_buf, dtype);
 
     for ni in 0..n {
         let go_n = grad_out.offset + ni * gos[0];
@@ -993,8 +979,7 @@ pub(crate) fn run_avg_pool2d(
     let [ph, pw] = params.padding;
 
     let xs = x.strides.as_slice();
-    let x_f32 =
-        (x.dtype == DType::F32 && x_buf.len().is_multiple_of(4)).then(|| x_buf.as_f32_slice());
+    let x_f32 = try_as_f32_slice(x_buf, x.dtype);
 
     for ni in 0..n {
         let x_n = x.offset + ni * xs[0];
@@ -1089,8 +1074,7 @@ pub(crate) fn run_avg_pool2d_backward(
 
     let mut grad_in = vec![0.0f64; in_shape.numel()];
     let gos = grad_out.strides.as_slice();
-    let go_f32 = (grad_out.dtype == DType::F32 && go_buf.len().is_multiple_of(4))
-        .then(|| go_buf.as_f32_slice());
+    let go_f32 = try_as_f32_slice(go_buf, grad_out.dtype);
 
     for ni in 0..n {
         let go_n = grad_out.offset + ni * gos[0];

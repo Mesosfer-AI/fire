@@ -6,8 +6,8 @@ use fire_alloc::{CpuSlabPool, PooledCpuBuffer};
 use fire_types::{DType, FireError, FireResult, Shape, Strides};
 
 use crate::cpu::{
-    ensure_float_dtype, f32_slice_to_cpu_buf, read_f64_at, read_float_at, require_cpu_buf,
-    write_f64_at, write_float_at,
+    ensure_float_dtype, f32_slice_to_cpu_buf, is_aligned_4, read_f64_at, read_float_at,
+    require_cpu_buf, write_f64_at, write_float_at,
 };
 use crate::TensorView;
 
@@ -108,7 +108,7 @@ pub(crate) fn run_matmul(
     let la = MatrixLayout::from_view(&a);
     let lb = MatrixLayout::from_view(&b);
 
-    if a.dtype == DType::F32 && a_buf.len().is_multiple_of(4) && b_buf.len().is_multiple_of(4) {
+    if a.dtype == DType::F32 && is_aligned_4(a_buf) && is_aligned_4(b_buf) {
         let mut out = pool.alloc_zeroed(out_numel * DType::F32.byte_size())?;
         let a_s = a_buf.as_f32_slice();
         let b_s = b_buf.as_f32_slice();
@@ -540,7 +540,7 @@ pub(crate) fn run_matmul_nd(
     let k = plan.k;
     let n = plan.n;
 
-    if a.dtype == DType::F32 && a_buf.len().is_multiple_of(4) && b_buf.len().is_multiple_of(4) {
+    if a.dtype == DType::F32 && is_aligned_4(a_buf) && is_aligned_4(b_buf) {
         let a_slice = a_buf.as_f32_slice();
         let b_slice = b_buf.as_f32_slice();
         validate_nd_operand_bounds(
@@ -809,9 +809,9 @@ pub(crate) fn run_addmm(
     let lb = MatrixLayout::from_view(&mat2);
 
     if dtype == DType::F32
-        && m1_buf.len().is_multiple_of(4)
-        && m2_buf.len().is_multiple_of(4)
-        && (beta == 0.0 || bias_buf.len().is_multiple_of(4))
+        && is_aligned_4(m1_buf)
+        && is_aligned_4(m2_buf)
+        && (beta == 0.0 || is_aligned_4(bias_buf))
     {
         let a_s = m1_buf.as_f32_slice();
         let b_s = m2_buf.as_f32_slice();
@@ -957,7 +957,7 @@ pub(crate) fn run_outer(
     let sa = a.strides.as_slice()[0];
     let sb = b.strides.as_slice()[0];
 
-    if a.dtype == DType::F32 && a_buf.len().is_multiple_of(4) && b_buf.len().is_multiple_of(4) {
+    if a.dtype == DType::F32 && is_aligned_4(a_buf) && is_aligned_4(b_buf) {
         let a_s = a_buf.as_f32_slice();
         let b_s = b_buf.as_f32_slice();
         let dst = out.as_f32_mut_slice();

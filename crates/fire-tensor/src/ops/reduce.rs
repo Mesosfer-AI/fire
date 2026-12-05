@@ -204,6 +204,7 @@ impl GradNode for MinMaxDimBackward {
 
 struct SoftmaxBackward {
     state: SavedSlot<(Tensor, SavedTensor)>,
+    saved_input_version: usize,
     dim: usize,
     log: bool,
 }
@@ -216,12 +217,37 @@ impl GradNode for SoftmaxBackward {
     }
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
-        let (_, saved_y) = self.state.get()?;
-        let y = saved_y.check_and_get()?;
+        let (x, saved_y) = self.state.get()?;
+        let checked_y = saved_y.check_and_get()?;
+        if is_grad_enabled() {
+            let cur_ver = x.storage_version();
+            if cur_ver != self.saved_input_version {
+                return Err(FireError::VersionMismatch(format!(
+                    "Input tensor saved for {} higher-order backward was modified in place (saved version {}, current version {})",
+                    if self.log { "log_softmax" } else { "softmax" },
+                    self.saved_input_version,
+                    cur_ver
+                )));
+            }
+        }
         let grad_in = if self.log {
             let sum_g = grad_output.sum_dim(self.dim as isize, true)?;
-            grad_output.sub(&y.exp()?.mul(&sum_g)?)?
+            // Under `create_graph = true`, `saved_y` holds the detached pre-attachment output;
+            // recomputing `softmax(x)` keeps `exp(log_softmax(x))` connected to `x` for 2nd-order AD.
+            let probs = if is_grad_enabled() && x.requires_grad() {
+                x.softmax(self.dim as isize)?
+            } else {
+                checked_y.exp()?
+            };
+            grad_output.sub(&probs.mul(&sum_g)?)?
         } else {
+            let recomputed_y;
+            let y = if is_grad_enabled() && x.requires_grad() {
+                recomputed_y = x.softmax(self.dim as isize)?;
+                &recomputed_y
+            } else {
+                checked_y
+            };
             let dot = grad_output.mul(y)?.sum_dim(self.dim as isize, true)?;
             y.mul(&grad_output.sub(&dot)?)?
         };
@@ -324,7 +350,7 @@ impl GradNode for VectorNormBackward {
     }
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
-        let (_, saved_x, saved_norm) = self.state.get()?;
+        let (x_orig, saved_x, saved_norm) = self.state.get()?;
         let x = saved_x.check_and_get()?;
         let norm = saved_norm.check_and_get()?;
         if x.device() == Device::Meta || x.numel() == 0 {
@@ -340,7 +366,16 @@ impl GradNode for VectorNormBackward {
         }
 
         let g = reshape_to_keepdim(grad_output, x.shape(), &self.reduced_axes)?;
-        let n = reshape_to_keepdim(norm, x.shape(), &self.reduced_axes)?;
+        let n = if is_grad_enabled() && x_orig.requires_grad() && p != 1.0 && !p.is_infinite() {
+            let reduce_arg: Vec<isize> = if self.reduce_all {
+                Vec::new()
+            } else {
+                self.reduced_axes.iter().map(|&d| d as isize).collect()
+            };
+            x.vector_norm(p, &reduce_arg, true)?
+        } else {
+            reshape_to_keepdim(norm, x.shape(), &self.reduced_axes)?
+        };
 
         let dx = if p == 2.0 {
             let norm_is_zero = n.eq_scalar(0.0)?;
@@ -529,8 +564,10 @@ impl Tensor {
         if !is_grad_enabled() || !x.requires_grad() {
             return Ok(raw_out);
         }
+        let saved_input_version = x.storage_version();
         let node = SoftmaxBackward {
             state: SavedSlot::new((x, SavedTensor::save(&raw_out)?)),
+            saved_input_version,
             dim: d,
             log,
         };
@@ -668,5 +705,212 @@ impl Tensor {
             reduce_all,
         };
         Ok(raw_out.attach_grad_fn(Arc::new(node)))
+    }
+}
+
+#[cfg(test)]
+mod create_graph_tests {
+    use fire_types::{Device, FireResult};
+
+    use crate::autograd::grad_ext;
+    use crate::tensor::Tensor;
+
+    fn assert_close(label: &str, got: &[f32], expected: &[f32], tol: f32) {
+        assert_eq!(got.len(), expected.len(), "{label}: len mismatch");
+        for (i, (&a, &b)) in got.iter().zip(expected).enumerate() {
+            assert!(
+                (a - b).abs() <= tol,
+                "{label}[{i}]: got {a}, expected {b} (diff={}, tol={tol})",
+                (a - b).abs()
+            );
+        }
+    }
+
+    #[test]
+    fn reduce_sum_mean_var_softmax_second_order() -> FireResult<()> {
+        // 1. y = (sum_dim(x, 1))^2.sum(): dy/dx_ij = 2 * sum_k x_ik, d/dx_ij sum(dy/dx) = 2 * N_cols
+        let x = Tensor::from_f32(&[1.0, 2.0, 3.0, -1.0, 0.5, 1.5], &[2, 3], Device::Cpu)?
+            .with_requires_grad(true);
+        let s = x.sum_dim(1, false)?;
+        let y = s.mul(&s)?.sum_dims(&[], false)?;
+        let g1 = grad_ext(&[y], std::slice::from_ref(&x), None, false, true, false)?[0]
+            .clone()
+            .expect("g1");
+        assert!(g1.requires_grad());
+        let g2 = grad_ext(
+            &[g1.sum_dims(&[], false)?],
+            std::slice::from_ref(&x),
+            None,
+            false,
+            false,
+            false,
+        )?[0]
+            .clone()
+            .expect("g2");
+        assert_close("sum_dim.g2", &g2.to_f32_vec()?, &[6.0; 6], 1e-5);
+
+        // 2. mean_dims & mean_dim: y = (mean_dim(x, 1))^2.sum() => d/dx sum(dy/dx) = 2 / 3
+        let xm = Tensor::from_f32(&[1.0, 2.0, 3.0, -1.0, 0.5, 1.5], &[2, 3], Device::Cpu)?
+            .with_requires_grad(true);
+        let m = xm.mean_dim(1, false)?;
+        let ym = m.mul(&m)?.mean_dims(&[], false)?;
+        let gm1 = grad_ext(&[ym], std::slice::from_ref(&xm), None, false, true, false)?[0]
+            .clone()
+            .expect("gm1");
+        let gm2 = grad_ext(
+            &[gm1.sum_dims(&[], false)?],
+            std::slice::from_ref(&xm),
+            None,
+            false,
+            false,
+            false,
+        )?[0]
+            .clone()
+            .expect("gm2");
+        // ym = 0.5 * ((mean_0)^2 + (mean_1)^2) => dy/dx_ij = (1/3)*mean_i => sum(g1) = sum(mean_i)
+        // => d(sum(g1))/dx_ij = 1/3
+        assert_close("mean_dim.g2", &gm2.to_f32_vec()?, &[1.0 / 3.0; 6], 1e-5);
+
+        // 3. Softmax & log_softmax 2nd-order check against central finite differences
+        let xs_vals = [0.4f32, -0.7, 1.2];
+        let wg_vals = [0.3f32, -0.5, 0.8];
+        let xs = Tensor::from_f32(&xs_vals, &[3], Device::Cpu)?.with_requires_grad(true);
+        let wg = Tensor::from_f32(&wg_vals, &[3], Device::Cpu)?;
+        let sm = xs.softmax(0)?;
+        let ys = sm.mul(&sm)?.sum_dims(&[], false)?;
+        let gs1 = grad_ext(&[ys], std::slice::from_ref(&xs), None, false, true, false)?[0]
+            .clone()
+            .expect("gs1");
+        let gs2 = grad_ext(
+            &[gs1.mul(&wg)?.sum_dims(&[], false)?],
+            std::slice::from_ref(&xs),
+            None,
+            false,
+            false,
+            false,
+        )?[0]
+            .clone()
+            .expect("gs2")
+            .to_f32_vec()?;
+
+        let eps = 1e-3f32;
+        let mut fd = vec![0.0f32; 3];
+        for i in 0..3 {
+            let mut xp = xs_vals;
+            let mut xm_v = xs_vals;
+            xp[i] += eps;
+            xm_v[i] -= eps;
+            let eval_g1 = |vals: &[f32]| -> FireResult<f32> {
+                let t = Tensor::from_f32(vals, &[3], Device::Cpu)?.with_requires_grad(true);
+                let p = t.softmax(0)?;
+                let l = p.mul(&p)?.sum_dims(&[], false)?;
+                let g = grad_ext(&[l], &[t], None, false, false, false)?[0]
+                    .clone()
+                    .expect("g");
+                g.mul(&wg)?.sum_dims(&[], false)?.item_f32()
+            };
+            fd[i] = (eval_g1(&xp)? - eval_g1(&xm_v)?) / (2.0 * eps);
+        }
+        assert_close("softmax.g2_vs_fd", &gs2, &fd, 2e-3);
+
+        // 3b. log_softmax 2nd-order check against central finite differences
+        let xl = Tensor::from_f32(&xs_vals, &[3], Device::Cpu)?.with_requires_grad(true);
+        let lsm = xl.log_softmax(0)?;
+        let yl = lsm.mul(&lsm)?.sum_dims(&[], false)?;
+        let gl1 = grad_ext(&[yl], std::slice::from_ref(&xl), None, false, true, false)?[0]
+            .clone()
+            .expect("gl1");
+        let gl2 = grad_ext(
+            &[gl1.mul(&wg)?.sum_dims(&[], false)?],
+            std::slice::from_ref(&xl),
+            None,
+            false,
+            false,
+            false,
+        )?[0]
+            .clone()
+            .expect("gl2")
+            .to_f32_vec()?;
+
+        let mut fd_lsm = vec![0.0f32; 3];
+        for i in 0..3 {
+            let mut xp = xs_vals;
+            let mut xm_v = xs_vals;
+            xp[i] += eps;
+            xm_v[i] -= eps;
+            let eval_g1 = |vals: &[f32]| -> FireResult<f32> {
+                let t = Tensor::from_f32(vals, &[3], Device::Cpu)?.with_requires_grad(true);
+                let p = t.log_softmax(0)?;
+                let l = p.mul(&p)?.sum_dims(&[], false)?;
+                let g = grad_ext(&[l], &[t], None, false, false, false)?[0]
+                    .clone()
+                    .expect("g");
+                g.mul(&wg)?.sum_dims(&[], false)?.item_f32()
+            };
+            fd_lsm[i] = (eval_g1(&xp)? - eval_g1(&xm_v)?) / (2.0 * eps);
+        }
+        assert_close("log_softmax.g2_vs_fd", &gl2, &fd_lsm, 2e-3);
+
+        // 4. L2 vector_norm 2nd-order check against central finite differences
+        let xn_vals = [1.2f32, -0.8, 0.5];
+        let xn = Tensor::from_f32(&xn_vals, &[3], Device::Cpu)?.with_requires_grad(true);
+        let yn = xn.vector_norm(2.0, &[], false)?;
+        let gn1 = grad_ext(&[yn], std::slice::from_ref(&xn), None, false, true, false)?[0]
+            .clone()
+            .expect("gn1");
+        let gn2 = grad_ext(
+            &[gn1.mul(&wg)?.sum_dims(&[], false)?],
+            std::slice::from_ref(&xn),
+            None,
+            false,
+            false,
+            false,
+        )?[0]
+            .clone()
+            .expect("gn2")
+            .to_f32_vec()?;
+
+        let mut fd_norm = vec![0.0f32; 3];
+        for i in 0..3 {
+            let mut xp = xn_vals;
+            let mut xm_v = xn_vals;
+            xp[i] += eps;
+            xm_v[i] -= eps;
+            let eval_g1 = |vals: &[f32]| -> FireResult<f32> {
+                let t = Tensor::from_f32(vals, &[3], Device::Cpu)?.with_requires_grad(true);
+                let l = t.vector_norm(2.0, &[], false)?;
+                let g = grad_ext(&[l], &[t], None, false, false, false)?[0]
+                    .clone()
+                    .expect("g");
+                g.mul(&wg)?.sum_dims(&[], false)?.item_f32()
+            };
+            fd_norm[i] = (eval_g1(&xp)? - eval_g1(&xm_v)?) / (2.0 * eps);
+        }
+        assert_close("vector_norm.g2_vs_fd", &gn2, &fd_norm, 2e-3);
+        Ok(())
+    }
+
+    #[test]
+    fn softmax_and_log_softmax_create_graph_detect_input_mutation() -> FireResult<()> {
+        use fire_types::FireError;
+
+        use crate::autograd::no_grad;
+
+        let delta = Tensor::from_f32(&[0.1, 0.2, 0.3], &[3], Device::Cpu)?;
+        for is_log in [false, true] {
+            let x =
+                Tensor::from_f32(&[0.5, -0.3, 1.1], &[3], Device::Cpu)?.with_requires_grad(true);
+            let y = if is_log {
+                x.log_softmax(0)?
+            } else {
+                x.softmax(0)?
+            };
+            let loss = y.mul(&y)?.sum_dims(&[], false)?;
+            no_grad(|| x.add_scaled_(&delta, 1.0))?;
+            let err = grad_ext(&[loss], &[x], None, false, true, false)
+                .expect_err("expected VersionMismatch on mutated softmax input");
+            assert!(matches!(err, FireError::VersionMismatch(_)));
+        }
+        Ok(())
     }
 }

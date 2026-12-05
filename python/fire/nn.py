@@ -5,7 +5,8 @@ from __future__ import annotations
 import math
 from typing import Any, Iterable, Iterator, Mapping
 
-from . import _ffi, memory, ops
+from . import _ffi, autograd_fn, memory, ops
+from .autograd_fn import RemovableHandle
 from .tensor import Generator, Tensor, ones, rand, randn, tensor, zeros
 
 
@@ -14,19 +15,16 @@ class Module:
 
     _training: bool = True
 
-    def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        return self.forward(*args, **kwargs)
-
-    def forward(self, *args: Any, **kwargs: Any) -> Any:
-        raise NotImplementedError
+    def __call__(self, *args: Any, **kwargs: Any) -> Any: return autograd_fn.call_module_with_hooks(self, args, kwargs)
+    def forward(self, *args: Any, **kwargs: Any) -> Any: raise NotImplementedError
+    def register_forward_pre_hook(self, hook: Any, *, with_kwargs: bool = False) -> RemovableHandle: return autograd_fn.register_module_hook(self, "_forward_pre_hooks", hook, with_kwargs=with_kwargs)
+    def register_forward_hook(self, hook: Any, *, with_kwargs: bool = False) -> RemovableHandle: return autograd_fn.register_module_hook(self, "_forward_hooks", hook, with_kwargs=with_kwargs)
+    def register_full_backward_hook(self, hook: Any) -> RemovableHandle: return autograd_fn.register_module_hook(self, "_full_backward_hooks", hook)
 
     @property
-    def training(self) -> bool:
-        return bool(getattr(self, "_training", True))
-
+    def training(self) -> bool: return bool(getattr(self, "_training", True))
     @training.setter
-    def training(self, mode: bool) -> None:
-        self._training = bool(mode)
+    def training(self, mode: bool) -> None: self._training = bool(mode)
 
     def __setattr__(self, name: str, value: Any) -> None:
         object.__setattr__(self, name, value)
@@ -45,11 +43,8 @@ class Module:
         elif params is not None:
             params.discard(name)
 
-    def _buffer_names(self) -> set[str]:
-        return set(getattr(self, "_buffers_set", ()))
-
-    def _registered_param_names(self) -> set[str]:
-        return set(getattr(self, "_param_names", ()))
+    def _buffer_names(self) -> set[str]: return set(getattr(self, "_buffers_set", ()))
+    def _registered_param_names(self) -> set[str]: return set(getattr(self, "_param_names", ()))
 
     def register_parameter(self, name: str, value: Tensor | None) -> None:
         bufs = self.__dict__.get("_buffers_set")
@@ -286,17 +281,12 @@ class Int8Linear(Module):
 
     __slots__ = ("_handle",)
 
-    def __init__(self, handle: int) -> None:
-        self._handle = _ffi.check_handle(handle)
-
+    def __init__(self, handle: int) -> None: self._handle = _ffi.check_handle(handle)
     @classmethod
-    def from_linear(cls, linear: Linear) -> Int8Linear:
-        return cls.quantize(linear.weight, linear.bias)
-
+    def from_linear(cls, linear: Linear) -> Int8Linear: return cls.quantize(linear.weight, linear.bias)
     @classmethod
     def quantize(cls, weight: Tensor, bias: Tensor | None = None) -> Int8Linear:
-        bh = 0 if bias is None else bias.handle
-        return cls(_ffi.get_lib().fire_int8_linear_quantize(weight.handle, bh))
+        return cls(_ffi.get_lib().fire_int8_linear_quantize(weight.handle, 0 if bias is None else bias.handle))
 
     def __del__(self) -> None:
         h = getattr(self, "_handle", 0)
@@ -427,8 +417,16 @@ from .nn_layers import (  # noqa: E402
     GroupNorm, KVCache, RotaryEmbedding, TransformerBlock,
 )
 
+def __getattr__(name: str) -> Any:
+    if name in ("Float8Linear", "Float8LinearConfig", "convert_to_float8_training"):
+        from . import fp8
+        return getattr(fp8, name)
+    raise AttributeError(f"module '{__name__}' has no attribute '{name}'")
+
+
 __all__ = [
-    "Module", "Sequential", "ModuleList", "ModuleDict", "Linear", "Int8Linear",
+    "RemovableHandle", "Module", "Sequential", "ModuleList", "ModuleDict", "Linear", "Int8Linear",
+    "Float8Linear", "Float8LinearConfig", "convert_to_float8_training",
     "RMSNorm", "LayerNorm", "Embedding", "Dropout", "MLP",
     "Conv1d", "Conv2d", "BatchNorm2d", "GroupNorm", "RotaryEmbedding", "KVCache",
     "CausalSelfAttention", "TransformerBlock", "GPTConfig", "GPT",
