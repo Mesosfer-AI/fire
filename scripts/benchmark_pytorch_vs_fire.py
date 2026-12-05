@@ -462,13 +462,29 @@ def worker_dispatch(case_name: str) -> dict[str, Any]:
 
 
 def measure_pytorch_cpp_builds(pytorch_src_dir: Path, jobs: int) -> dict[str, Any]:
-    """Measure clean & incremental minimal CPU-only PyTorch C++ build from source."""
+    """Measure clean & incremental minimal CPU-only PyTorch C++ libtorch build from source."""
+    build_script = pytorch_src_dir / "tools" / "build_libtorch.py"
+    if not build_script.exists():
+        raise FileNotFoundError(f"Expected PyTorch libtorch build script not found: {build_script}")
+
+    pytorch_build_root = pytorch_src_dir.parent / "pytorch-libtorch-build"
+    if pytorch_build_root.exists():
+        shutil.rmtree(pytorch_build_root)
+    pytorch_build_root.mkdir(parents=True, exist_ok=True)
+
     env = os.environ.copy()
     env.update(
         {
+            "CMAKE_BUILD_TYPE": "Release",
+            "CMAKE_GENERATOR": "Ninja",
+            "CMAKE_POLICY_VERSION_MINIMUM": "3.5",
+            "BUILD_SHARED_LIBS": "ON",
+            "BUILD_PYTHON": "OFF",
             "BUILD_TEST": "0",
+            "BUILD_BINARY": "0",
             "USE_CUDA": "0",
             "USE_ROCM": "0",
+            "USE_XPU": "0",
             "USE_DISTRIBUTED": "0",
             "USE_MKLDNN": "0",
             "USE_NNPACK": "0",
@@ -478,62 +494,54 @@ def measure_pytorch_cpp_builds(pytorch_src_dir: Path, jobs: int) -> dict[str, An
             "USE_FBGEMM": "0",
             "USE_KINETO": "0",
             "USE_ITT": "0",
-            "BUILD_CAFFE2": "0",
-            "BUILD_CAFFE2_OPS": "0",
             "CCACHE_DISABLE": "1",
             "SCCACHE_DISABLE": "1",
             "MAX_JOBS": str(jobs),
         }
     )
+    if shutil.which("clang") and shutil.which("clang++"):
+        env.setdefault("CC", "clang")
+        env.setdefault("CXX", "clang++")
     if shutil.which("ld.lld"):
         env["USE_LD_LLD"] = "1"
         env["LDFLAGS"] = (env.get("LDFLAGS", "") + " -fuse-ld=lld").strip()
 
-    subprocess.run(
-        [sys.executable, "setup.py", "clean"],
-        cwd=str(pytorch_src_dir),
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-
-    build_cmd = [sys.executable, "setup.py", "build_ext", "--inplace"]
-    t0 = time.perf_counter()
-    clean_proc = subprocess.run(
-        build_cmd, cwd=str(pytorch_src_dir), env=env, capture_output=True, text=True, check=False
-    )
-    clean_s = time.perf_counter() - t0
-    if clean_proc.returncode != 0:
-        tail = "\n".join(clean_proc.stderr.splitlines()[-40:])
-        raise RuntimeError(f"PyTorch C++ clean build failed (rc={clean_proc.returncode}):\n{tail}")
-
+    build_cmd = [sys.executable, str(build_script)]
     target_cpp = pytorch_src_dir / "aten" / "src" / "ATen" / "native" / "Linear.cpp"
     if not target_cpp.exists():
         raise FileNotFoundError(f"Expected PyTorch C++ source file not found: {target_cpp}")
     original_cpp = target_cpp.read_text(encoding="utf-8")
     inc_times: list[float] = []
+
     try:
+        print("   -> Building PyTorch C++ libtorch (clean Release)...", flush=True)
+        t0 = time.perf_counter()
+        clean_proc = subprocess.run(build_cmd, cwd=str(pytorch_build_root), env=env, check=False)
+        clean_s = time.perf_counter() - t0
+        if clean_proc.returncode != 0:
+            raise RuntimeError(f"PyTorch C++ clean libtorch build failed (rc={clean_proc.returncode})")
+
         for i in range(REPS_INC_BUILD):
+            print(f"   -> Building PyTorch C++ libtorch (incremental {i + 1}/{REPS_INC_BUILD})...", flush=True)
             target_cpp.write_text(original_cpp + f"\n// bench_touch_{i}\n", encoding="utf-8", newline="\n")
             ts = time.perf_counter()
-            inc_proc = subprocess.run(
-                build_cmd, cwd=str(pytorch_src_dir), env=env, capture_output=True, text=True, check=False
-            )
+            inc_proc = subprocess.run(build_cmd, cwd=str(pytorch_build_root), env=env, check=False)
             dt = time.perf_counter() - ts
             if inc_proc.returncode != 0:
-                tail = "\n".join(inc_proc.stderr.splitlines()[-40:])
-                raise RuntimeError(f"PyTorch C++ incremental build failed:\n{tail}")
+                raise RuntimeError(
+                    f"PyTorch C++ incremental libtorch build failed on rep {i + 1} (rc={inc_proc.returncode})"
+                )
             inc_times.append(dt)
     finally:
         target_cpp.write_text(original_cpp, encoding="utf-8", newline="\n")
+        shutil.rmtree(pytorch_build_root, ignore_errors=True)
 
     return {
-        "scope": "PyTorch C++ CPU-only minimal (BUILD_TEST=0 USE_CUDA=0 USE_DISTRIBUTED=0 USE_MKLDNN=0)",
-        "clean_command": "MAX_JOBS=<jobs> CCACHE_DISABLE=1 python setup.py build_ext --inplace",
+        "scope": "PyTorch C++ libtorch CPU-only minimal (BUILD_PYTHON=OFF BUILD_TEST=0 USE_CUDA=0 USE_DISTRIBUTED=0 USE_MKLDNN=0)",
+        "clean_command": "MAX_JOBS=<jobs> CCACHE_DISABLE=1 python tools/build_libtorch.py",
         "clean_reps": 1,
         "clean_median_s": round(clean_s, 3),
-        "incremental_command": "python setup.py build_ext --inplace (after editing aten/src/ATen/native/Linear.cpp)",
+        "incremental_command": "python tools/build_libtorch.py (after editing aten/src/ATen/native/Linear.cpp)",
         "incremental_reps": REPS_INC_BUILD,
         "incremental_runs_s": [round(x, 3) for x in inc_times],
         "incremental_median_s": round(statistics.median(inc_times), 3),
