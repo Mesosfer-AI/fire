@@ -4,10 +4,13 @@
 //! root magnitudes `sqrt(v)` as unsigned per-block `u8` + `f32` scale across 64-element blocks,
 //! dequantizing each block into stack registers for exact FP32 AdamW updates before re-quantizing.
 
+use std::collections::BTreeMap;
+
 use fire_tensor::Tensor;
 use fire_types::{DType, Device, FireError, FireResult};
 
 use crate::adamw::AdamWConfig;
+use crate::param_group::OptimizerStateDict;
 
 /// Number of scalar elements sharing one FP32 quantization scale per moment buffer.
 pub const BLOCK_SIZE: usize = 64;
@@ -215,5 +218,181 @@ impl AdamW8bit {
     #[inline]
     pub fn lr(&self) -> f32 {
         self.cfg.lr
+    }
+
+    /// Exports quantized 8-bit moment buffers, per-block scales, and hyperparameters as an
+    /// [`OptimizerStateDict`].
+    pub fn state_dict(&self) -> OptimizerStateDict {
+        let mut tensors = BTreeMap::new();
+        let mut scalars = BTreeMap::new();
+        let mut max_step = 0usize;
+
+        scalars.insert("lr".into(), f64::from(self.cfg.lr));
+        scalars.insert("beta1".into(), f64::from(self.cfg.beta1));
+        scalars.insert("beta2".into(), f64::from(self.cfg.beta2));
+        scalars.insert("eps".into(), f64::from(self.cfg.eps));
+        scalars.insert("weight_decay".into(), f64::from(self.cfg.weight_decay));
+
+        for (i, st) in self.states.iter().enumerate() {
+            max_step = max_step.max(st.step as usize);
+            scalars.insert(format!("p{i}.step"), st.step as f64);
+
+            if let Ok(t) = Tensor::from_i8(&st.m_q, &[st.m_q.len()], Device::Cpu) {
+                tensors.insert(format!("p{i}.m_q"), t);
+            }
+            if let Ok(t) = Tensor::from_f32(&st.m_scales, &[st.m_scales.len()], Device::Cpu) {
+                tensors.insert(format!("p{i}.m_scales"), t);
+            }
+            if let Ok(t) = Tensor::from_bytes(&st.v_q, &[st.v_q.len()], DType::U8, Device::Cpu) {
+                tensors.insert(format!("p{i}.v_q"), t);
+            }
+            if let Ok(t) = Tensor::from_f32(&st.v_scales, &[st.v_scales.len()], Device::Cpu) {
+                tensors.insert(format!("p{i}.v_scales"), t);
+            }
+        }
+
+        OptimizerStateDict {
+            step: max_step,
+            tensors,
+            scalars,
+        }
+    }
+
+    /// Restores quantized 8-bit moment buffers, per-block scales, and hyperparameters from `state`.
+    pub fn load_state_dict(&mut self, state: &OptimizerStateDict) -> FireResult<()> {
+        let mut next_cfg = self.cfg;
+        if let Some(&v) = state.scalars.get("lr") {
+            if !v.is_finite() || v < 0.0 {
+                return Err(FireError::InvalidArgument(format!(
+                    "AdamW8bit load_state_dict invalid lr: {v}"
+                )));
+            }
+            next_cfg.lr = v as f32;
+        }
+        if let Some(&v) = state.scalars.get("beta1") {
+            if !v.is_finite() || !(0.0..1.0).contains(&v) {
+                return Err(FireError::InvalidArgument(format!(
+                    "AdamW8bit load_state_dict invalid beta1: {v}"
+                )));
+            }
+            next_cfg.beta1 = v as f32;
+        }
+        if let Some(&v) = state.scalars.get("beta2") {
+            if !v.is_finite() || !(0.0..1.0).contains(&v) {
+                return Err(FireError::InvalidArgument(format!(
+                    "AdamW8bit load_state_dict invalid beta2: {v}"
+                )));
+            }
+            next_cfg.beta2 = v as f32;
+        }
+        if let Some(&v) = state.scalars.get("eps") {
+            if !v.is_finite() || v < 0.0 {
+                return Err(FireError::InvalidArgument(format!(
+                    "AdamW8bit load_state_dict invalid eps: {v}"
+                )));
+            }
+            next_cfg.eps = v as f32;
+        }
+        if let Some(&v) = state.scalars.get("weight_decay") {
+            if !v.is_finite() || v < 0.0 {
+                return Err(FireError::InvalidArgument(format!(
+                    "AdamW8bit load_state_dict invalid weight_decay: {v}"
+                )));
+            }
+            next_cfg.weight_decay = v as f32;
+        }
+
+        let mut next_states = Vec::with_capacity(self.params.len());
+        for (i, param) in self.params.iter().enumerate() {
+            let expected_n = if param.device() == Device::Meta {
+                0
+            } else {
+                param.numel()
+            };
+            let expected_blocks = expected_n.div_ceil(BLOCK_SIZE);
+            let mut slot = QuantParamState::new(expected_n);
+
+            if let Some(&s) = state.scalars.get(&format!("p{i}.step")) {
+                if !s.is_finite() || s < 0.0 {
+                    return Err(FireError::InvalidArgument(format!(
+                        "AdamW8bit load_state_dict invalid step {s} for p{i}"
+                    )));
+                }
+                slot.step = s.round() as u64;
+            } else {
+                slot.step = state.step as u64;
+            }
+
+            if let Some(t) = state.tensors.get(&format!("p{i}.m_q")) {
+                if t.dtype() != DType::I8 {
+                    return Err(FireError::DTypeMismatch(format!(
+                        "AdamW8bit load_state_dict p{i}.m_q expects I8, got {}",
+                        t.dtype()
+                    )));
+                }
+                let vals = t.to_i8_vec()?;
+                if vals.len() != expected_n {
+                    return Err(FireError::ShapeMismatch(format!(
+                        "AdamW8bit load_state_dict p{i}.m_q expected {expected_n} elements, got {}",
+                        vals.len()
+                    )));
+                }
+                slot.m_q = vals;
+            }
+            if let Some(t) = state.tensors.get(&format!("p{i}.m_scales")) {
+                if t.dtype() != DType::F32 {
+                    return Err(FireError::DTypeMismatch(format!(
+                        "AdamW8bit load_state_dict p{i}.m_scales expects F32, got {}",
+                        t.dtype()
+                    )));
+                }
+                let vals = t.to_f32_vec()?;
+                if vals.len() != expected_blocks {
+                    return Err(FireError::ShapeMismatch(format!(
+                        "AdamW8bit load_state_dict p{i}.m_scales expected {expected_blocks} blocks, got {}",
+                        vals.len()
+                    )));
+                }
+                slot.m_scales = vals;
+            }
+            if let Some(t) = state.tensors.get(&format!("p{i}.v_q")) {
+                if t.dtype() != DType::U8 {
+                    return Err(FireError::DTypeMismatch(format!(
+                        "AdamW8bit load_state_dict p{i}.v_q expects U8, got {}",
+                        t.dtype()
+                    )));
+                }
+                let vals = t.to_bytes()?;
+                if vals.len() != expected_n {
+                    return Err(FireError::ShapeMismatch(format!(
+                        "AdamW8bit load_state_dict p{i}.v_q expected {expected_n} elements, got {}",
+                        vals.len()
+                    )));
+                }
+                slot.v_q = vals;
+            }
+            if let Some(t) = state.tensors.get(&format!("p{i}.v_scales")) {
+                if t.dtype() != DType::F32 {
+                    return Err(FireError::DTypeMismatch(format!(
+                        "AdamW8bit load_state_dict p{i}.v_scales expects F32, got {}",
+                        t.dtype()
+                    )));
+                }
+                let vals = t.to_f32_vec()?;
+                if vals.len() != expected_blocks {
+                    return Err(FireError::ShapeMismatch(format!(
+                        "AdamW8bit load_state_dict p{i}.v_scales expected {expected_blocks} blocks, got {}",
+                        vals.len()
+                    )));
+                }
+                slot.v_scales = vals;
+            }
+
+            next_states.push(slot);
+        }
+
+        self.cfg = next_cfg;
+        self.states = next_states;
+        Ok(())
     }
 }

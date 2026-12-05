@@ -8,13 +8,25 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use fire_compile::{CompiledGraph, GraphBuilder};
-use fire_nn::Int8Linear;
-use fire_optim::{AdamW, AdamW8bit, Sgd};
-use fire_tensor::Tensor;
+use fire_compile::{CompiledGraph, CompiledTrainingGraph, GraphBuilder};
+use fire_data::TokenBatchLoader;
+use fire_nn::{Int8Linear, KVCache};
+use fire_optim::{AdamW, AdamW8bit, Muon, Sgd};
+use fire_tensor::{GradScaler, Tensor};
 use fire_types::{DType, Device, FireError, FireResult, Generator};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) struct GradScalerEntry {
+    pub scaler: GradScaler,
+    pub found_inf: bool,
+}
+
+pub(crate) struct JointGraphEntry {
+    pub graph: CompiledTrainingGraph,
+    pub requested_slots: Vec<usize>,
+    pub device: Device,
+}
 
 struct Registry {
     tensors: Mutex<HashMap<u64, Tensor>>,
@@ -24,7 +36,12 @@ struct Registry {
     adamw: Mutex<HashMap<u64, AdamW>>,
     adamw8bit: Mutex<HashMap<u64, AdamW8bit>>,
     sgd: Mutex<HashMap<u64, Sgd>>,
+    muon: Mutex<HashMap<u64, Muon>>,
     generators: Mutex<HashMap<u64, Generator>>,
+    grad_scalers: Mutex<HashMap<u64, GradScalerEntry>>,
+    kv_caches: Mutex<HashMap<u64, KVCache>>,
+    data_loaders: Mutex<HashMap<u64, TokenBatchLoader>>,
+    joint_graphs: Mutex<HashMap<u64, JointGraphEntry>>,
 }
 
 static REGISTRY: OnceLock<Registry> = OnceLock::new();
@@ -38,7 +55,12 @@ fn registry() -> &'static Registry {
         adamw: Mutex::new(HashMap::new()),
         adamw8bit: Mutex::new(HashMap::new()),
         sgd: Mutex::new(HashMap::new()),
+        muon: Mutex::new(HashMap::new()),
         generators: Mutex::new(HashMap::new()),
+        grad_scalers: Mutex::new(HashMap::new()),
+        kv_caches: Mutex::new(HashMap::new()),
+        data_loaders: Mutex::new(HashMap::new()),
+        joint_graphs: Mutex::new(HashMap::new()),
     })
 }
 
@@ -549,6 +571,184 @@ pub(crate) fn remove_generator(id: u64) -> FireResult<()> {
             .generators
             .lock()
             .map_err(|_| lock_err("generator"))?
+            .remove(&id);
+    }
+    Ok(())
+}
+
+pub(crate) fn insert_muon(opt: Muon) -> FireResult<u64> {
+    let id = next_handle();
+    registry()
+        .muon
+        .lock()
+        .map_err(|_| lock_err("muon"))?
+        .insert(id, opt);
+    Ok(id)
+}
+
+pub(crate) fn with_muon_mut<F, R>(id: u64, f: F) -> FireResult<R>
+where
+    F: FnOnce(&mut Muon) -> FireResult<R>,
+{
+    let mut map = registry().muon.lock().map_err(|_| lock_err("muon"))?;
+    let opt = map
+        .get_mut(&id)
+        .ok_or_else(|| FireError::InvalidArgument(format!("Unknown Muon handle {id}")))?;
+    f(opt)
+}
+
+pub(crate) fn remove_muon(id: u64) -> FireResult<()> {
+    if id != 0 {
+        registry()
+            .muon
+            .lock()
+            .map_err(|_| lock_err("muon"))?
+            .remove(&id);
+    }
+    Ok(())
+}
+
+pub(crate) fn insert_grad_scaler(s: GradScaler) -> FireResult<u64> {
+    let id = next_handle();
+    registry()
+        .grad_scalers
+        .lock()
+        .map_err(|_| lock_err("grad_scaler"))?
+        .insert(
+            id,
+            GradScalerEntry {
+                scaler: s,
+                found_inf: false,
+            },
+        );
+    Ok(id)
+}
+
+pub(crate) fn with_grad_scaler_mut<F, R>(id: u64, f: F) -> FireResult<R>
+where
+    F: FnOnce(&mut GradScalerEntry) -> FireResult<R>,
+{
+    let mut map = registry()
+        .grad_scalers
+        .lock()
+        .map_err(|_| lock_err("grad_scaler"))?;
+    let s = map
+        .get_mut(&id)
+        .ok_or_else(|| FireError::InvalidArgument(format!("Unknown GradScaler handle {id}")))?;
+    f(s)
+}
+
+pub(crate) fn remove_grad_scaler(id: u64) -> FireResult<()> {
+    if id != 0 {
+        registry()
+            .grad_scalers
+            .lock()
+            .map_err(|_| lock_err("grad_scaler"))?
+            .remove(&id);
+    }
+    Ok(())
+}
+
+pub(crate) fn insert_kv_cache(c: KVCache) -> FireResult<u64> {
+    let id = next_handle();
+    registry()
+        .kv_caches
+        .lock()
+        .map_err(|_| lock_err("kv_cache"))?
+        .insert(id, c);
+    Ok(id)
+}
+
+pub(crate) fn with_kv_cache_mut<F, R>(id: u64, f: F) -> FireResult<R>
+where
+    F: FnOnce(&mut KVCache) -> FireResult<R>,
+{
+    let mut map = registry()
+        .kv_caches
+        .lock()
+        .map_err(|_| lock_err("kv_cache"))?;
+    let c = map
+        .get_mut(&id)
+        .ok_or_else(|| FireError::InvalidArgument(format!("Unknown KVCache handle {id}")))?;
+    f(c)
+}
+
+pub(crate) fn remove_kv_cache(id: u64) -> FireResult<()> {
+    if id != 0 {
+        registry()
+            .kv_caches
+            .lock()
+            .map_err(|_| lock_err("kv_cache"))?
+            .remove(&id);
+    }
+    Ok(())
+}
+
+pub(crate) fn insert_data_loader(loader: TokenBatchLoader) -> FireResult<u64> {
+    let id = next_handle();
+    registry()
+        .data_loaders
+        .lock()
+        .map_err(|_| lock_err("data_loader"))?
+        .insert(id, loader);
+    Ok(id)
+}
+
+pub(crate) fn with_data_loader_mut<F, R>(id: u64, f: F) -> FireResult<R>
+where
+    F: FnOnce(&mut TokenBatchLoader) -> FireResult<R>,
+{
+    let mut map = registry()
+        .data_loaders
+        .lock()
+        .map_err(|_| lock_err("data_loader"))?;
+    let loader = map
+        .get_mut(&id)
+        .ok_or_else(|| FireError::InvalidArgument(format!("Unknown DataLoader handle {id}")))?;
+    f(loader)
+}
+
+pub(crate) fn remove_data_loader(id: u64) -> FireResult<()> {
+    if id != 0 {
+        registry()
+            .data_loaders
+            .lock()
+            .map_err(|_| lock_err("data_loader"))?
+            .remove(&id);
+    }
+    Ok(())
+}
+
+pub(crate) fn insert_joint_graph(entry: JointGraphEntry) -> FireResult<u64> {
+    let id = next_handle();
+    registry()
+        .joint_graphs
+        .lock()
+        .map_err(|_| lock_err("joint_graph"))?
+        .insert(id, entry);
+    Ok(id)
+}
+
+pub(crate) fn with_joint_graph<F, R>(id: u64, f: F) -> FireResult<R>
+where
+    F: FnOnce(&JointGraphEntry) -> FireResult<R>,
+{
+    let map = registry()
+        .joint_graphs
+        .lock()
+        .map_err(|_| lock_err("joint_graph"))?;
+    let entry = map.get(&id).ok_or_else(|| {
+        FireError::InvalidArgument(format!("Unknown CompiledTrainingGraph handle {id}"))
+    })?;
+    f(entry)
+}
+
+pub(crate) fn remove_joint_graph(id: u64) -> FireResult<()> {
+    if id != 0 {
+        registry()
+            .joint_graphs
+            .lock()
+            .map_err(|_| lock_err("joint_graph"))?
             .remove(&id);
     }
     Ok(())

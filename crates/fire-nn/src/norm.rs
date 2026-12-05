@@ -3,17 +3,21 @@
 use fire_tensor::Tensor;
 use fire_types::{DType, Device, FireError, FireResult};
 
-use crate::module::Module;
+use crate::module::{convert_tensor, Module};
 
 /// Root Mean Square Layer Normalization (`y = x * rsqrt(mean(x^2, -1) + eps) * weight`).
+///
+/// Supports both learnable affine scaling (`weight: Some(...)`) and parameterless
+/// RMS normalization (`weight: None`, e.g. for QK-Norm or parameterless pre-norm).
 #[derive(Debug, Clone)]
 pub struct RMSNorm {
-    weight: Tensor,
+    weight: Option<Tensor>,
+    dim: usize,
     eps: f32,
 }
 
 impl RMSNorm {
-    /// Creates an `RMSNorm` layer over trailing dimension `dim` with weight initialized to ones.
+    /// Creates a weighted `RMSNorm` layer over trailing dimension `dim` with weight initialized to ones.
     pub fn new(dim: usize, eps: f32, device: Device) -> FireResult<Self> {
         if dim == 0 {
             return Err(FireError::InvalidArgument(
@@ -26,10 +30,33 @@ impl RMSNorm {
             )));
         }
         let weight = Tensor::ones(&[dim], DType::F32, device)?.with_requires_grad(true);
-        Ok(Self { weight, eps })
+        Ok(Self {
+            weight: Some(weight),
+            dim,
+            eps,
+        })
     }
 
-    /// Constructs an `RMSNorm` layer from an existing 1D `weight [dim]` tensor.
+    /// Creates a parameterless `RMSNorm` layer over trailing dimension `dim` (`weight = None`).
+    pub fn new_unweighted(dim: usize, eps: f32) -> FireResult<Self> {
+        if dim == 0 {
+            return Err(FireError::InvalidArgument(
+                "RMSNorm dim must be > 0".to_string(),
+            ));
+        }
+        if !eps.is_finite() || eps < 0.0 {
+            return Err(FireError::InvalidArgument(format!(
+                "RMSNorm eps must be finite and >= 0, got {eps}"
+            )));
+        }
+        Ok(Self {
+            weight: None,
+            dim,
+            eps,
+        })
+    }
+
+    /// Constructs a weighted `RMSNorm` layer from an existing 1D `weight [dim]` tensor.
     pub fn from_weight(weight: Tensor, eps: f32) -> FireResult<Self> {
         if weight.rank() != 1 || weight.dims()[0] == 0 {
             return Err(FireError::ShapeMismatch(format!(
@@ -42,12 +69,24 @@ impl RMSNorm {
                 "RMSNorm eps must be finite and >= 0, got {eps}"
             )));
         }
-        Ok(Self { weight, eps })
+        let dim = weight.dims()[0];
+        Ok(Self {
+            weight: Some(weight),
+            dim,
+            eps,
+        })
     }
 
+    /// Returns a reference to the optional `[dim]` scale weight tensor.
     #[inline]
-    pub fn weight(&self) -> &Tensor {
-        &self.weight
+    pub fn weight(&self) -> Option<&Tensor> {
+        self.weight.as_ref()
+    }
+
+    /// Normalized trailing feature dimension.
+    #[inline]
+    pub fn dim(&self) -> usize {
+        self.dim
     }
 
     #[inline]
@@ -55,29 +94,43 @@ impl RMSNorm {
         self.eps
     }
 
-    /// Moves parameters to `dev`, preserving `requires_grad`.
+    /// Moves parameters (if weighted) to `dev`, preserving `requires_grad`.
     pub fn to_device(&self, dev: Device) -> FireResult<Self> {
-        let weight = self
-            .weight
-            .to_device(dev)?
-            .with_requires_grad(self.weight.requires_grad());
+        let weight = match &self.weight {
+            Some(w) => Some(convert_tensor(w, Some(dev), None, true)?),
+            None => None,
+        };
         Ok(Self {
             weight,
+            dim: self.dim,
             eps: self.eps,
         })
     }
 
     /// Applies RMSNorm across the last dimension of `x`.
     pub fn forward(&self, x: &Tensor) -> FireResult<Tensor> {
-        x.rms_norm(&self.weight, self.eps)
+        if x.rank() == 0 || x.dims()[x.rank() - 1] != self.dim {
+            return Err(FireError::ShapeMismatch(format!(
+                "RMSNorm expected trailing dim {}, got shape {}",
+                self.dim,
+                x.shape()
+            )));
+        }
+        x.rms_norm_opt(self.weight.as_ref(), self.eps)
     }
 
     pub fn parameters(&self) -> Vec<Tensor> {
-        vec![self.weight.clone()]
+        match &self.weight {
+            Some(w) => vec![w.clone()],
+            None => Vec::new(),
+        }
     }
 
     pub fn named_parameters(&self) -> Vec<(String, Tensor)> {
-        vec![("weight".to_string(), self.weight.clone())]
+        match &self.weight {
+            Some(w) => vec![("weight".to_string(), w.clone())],
+            None => Vec::new(),
+        }
     }
 }
 
@@ -92,6 +145,13 @@ impl Module for RMSNorm {
 
     fn named_parameters(&self) -> Vec<(String, Tensor)> {
         RMSNorm::named_parameters(self)
+    }
+
+    fn to_device_dtype(&mut self, device: Option<Device>, dtype: Option<DType>) -> FireResult<()> {
+        if let Some(ref w) = self.weight {
+            self.weight = Some(convert_tensor(w, device, dtype, true)?);
+        }
+        Ok(())
     }
 }
 
@@ -121,6 +181,11 @@ impl LayerNorm {
         let weight = Tensor::ones(&[dim], DType::F32, device)?.with_requires_grad(true);
         let bias = Tensor::zeros(&[dim], DType::F32, device)?.with_requires_grad(true);
         Ok(Self { weight, bias, eps })
+    }
+
+    /// Constructs a `LayerNorm` layer from existing 1D `weight [dim]` and `bias [dim]` tensors.
+    pub fn from_weights(weight: Tensor, bias: Tensor, eps: f32) -> FireResult<Self> {
+        Self::from_tensors(weight, bias, eps)
     }
 
     /// Constructs a `LayerNorm` layer from existing 1D `weight [dim]` and `bias [dim]` tensors.
@@ -169,14 +234,8 @@ impl LayerNorm {
 
     /// Moves weight and bias to `dev`, preserving `requires_grad`.
     pub fn to_device(&self, dev: Device) -> FireResult<Self> {
-        let weight = self
-            .weight
-            .to_device(dev)?
-            .with_requires_grad(self.weight.requires_grad());
-        let bias = self
-            .bias
-            .to_device(dev)?
-            .with_requires_grad(self.bias.requires_grad());
+        let weight = convert_tensor(&self.weight, Some(dev), None, true)?;
+        let bias = convert_tensor(&self.bias, Some(dev), None, true)?;
         Ok(Self {
             weight,
             bias,
@@ -212,5 +271,11 @@ impl Module for LayerNorm {
 
     fn named_parameters(&self) -> Vec<(String, Tensor)> {
         LayerNorm::named_parameters(self)
+    }
+
+    fn to_device_dtype(&mut self, device: Option<Device>, dtype: Option<DType>) -> FireResult<()> {
+        self.weight = convert_tensor(&self.weight, device, dtype, true)?;
+        self.bias = convert_tensor(&self.bias, device, dtype, true)?;
+        Ok(())
     }
 }

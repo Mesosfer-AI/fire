@@ -4,26 +4,27 @@
 use std::sync::Arc;
 
 use fire_backend::StorageBuffer;
-use fire_types::{Device, FireError, FireResult, Shape};
+use fire_types::{DType, Device, FireError, FireResult, Shape};
 
-use crate::autograd::{is_grad_enabled, GradNode};
+use crate::autograd::{is_grad_enabled, GradNode, SavedSlot};
 use crate::tensor::{checked_byte_len, Tensor};
 
 struct CatBackward {
-    inputs: Vec<Tensor>,
+    inputs: SavedSlot<Vec<Tensor>>,
     dim: usize,
     sizes: Vec<usize>,
 }
 
 impl GradNode for CatBackward {
     fn inputs(&self) -> Vec<Tensor> {
-        self.inputs.clone()
+        self.inputs.with_ref(Clone::clone).unwrap_or_default()
     }
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
-        let mut grads = Vec::with_capacity(self.inputs.len());
+        let inputs = self.inputs.get()?;
+        let mut grads = Vec::with_capacity(inputs.len());
         let mut offset = 0usize;
-        for (inp, &len) in self.inputs.iter().zip(&self.sizes) {
+        for (inp, &len) in inputs.iter().zip(&self.sizes) {
             if inp.requires_grad() {
                 grads.push(Some(grad_output.narrow(self.dim as isize, offset, len)?));
             } else {
@@ -33,42 +34,55 @@ impl GradNode for CatBackward {
         }
         Ok(grads)
     }
+
+    fn release_variables(&self) {
+        self.inputs.release();
+    }
 }
 
 struct RepeatInterleaveBackward {
-    input: Tensor,
+    input: SavedSlot<Tensor>,
+    input_shape: Shape,
     dim: usize,
     repeats: usize,
 }
 
 impl GradNode for RepeatInterleaveBackward {
     fn inputs(&self) -> Vec<Tensor> {
-        vec![self.input.clone()]
+        self.input.with_ref(|t| vec![t.clone()]).unwrap_or_default()
     }
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
-        if self.repeats == 0 || self.input.numel() == 0 {
-            let z = Tensor::zeros(self.input.dims(), grad_output.dtype(), grad_output.device())?;
+        if self.repeats == 0 || self.input_shape.numel() == 0 {
+            let z = Tensor::zeros(
+                self.input_shape.dims(),
+                grad_output.dtype(),
+                grad_output.device(),
+            )?;
             return Ok(vec![Some(z)]);
         }
-        let mut reshaped_dims = self.input.dims().to_vec();
+        let mut reshaped_dims = self.input_shape.dims().to_vec();
         reshaped_dims.insert(self.dim + 1, self.repeats);
         let grad_in = grad_output
             .reshape(&reshaped_dims)?
             .sum_dim((self.dim + 1) as isize, false)?;
         Ok(vec![Some(grad_in)])
     }
+
+    fn release_variables(&self) {
+        self.input.release();
+    }
 }
 
 struct TriuTrilBackward {
-    input: Tensor,
+    input: SavedSlot<Tensor>,
     diagonal: isize,
     is_upper: bool,
 }
 
 impl GradNode for TriuTrilBackward {
     fn inputs(&self) -> Vec<Tensor> {
-        vec![self.input.clone()]
+        self.input.with_ref(|t| vec![t.clone()]).unwrap_or_default()
     }
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
@@ -78,6 +92,10 @@ impl GradNode for TriuTrilBackward {
             grad_output.tril(self.diagonal)?
         };
         Ok(vec![Some(grad_in)])
+    }
+
+    fn release_variables(&self) {
+        self.input.release();
     }
 }
 
@@ -90,13 +108,48 @@ impl Tensor {
             ));
         };
         let device = first.device();
-        let dtype = first.dtype();
         let rank = first.rank();
         if rank == 0 {
             return Err(FireError::InvalidArgument(
                 "cat() cannot concatenate 0-dim tensors".into(),
             ));
         }
+
+        // Under active AMP autocast, promote mixed floating-point inputs to the widest dtype
+        // (matching PyTorch `autocast_mode.cpp` promote policy for `cat`).
+        let promoted_storage: Vec<Tensor> = if crate::ops::amp::is_autocast_enabled()
+            && tensors.iter().all(|t| t.dtype().is_floating_point())
+            && tensors.iter().any(|t| t.dtype() != first.dtype())
+        {
+            let target_dt = tensors
+                .iter()
+                .fold(first.dtype(), |acc, t| DType::promote(acc, t.dtype()));
+            let mut cast_vec = Vec::with_capacity(tensors.len());
+            for &t in tensors {
+                if t.device() != device {
+                    return Err(FireError::DeviceMismatch(format!(
+                        "cat(): device mismatch ({device} vs {})",
+                        t.device()
+                    )));
+                }
+                if t.dtype() == target_dt {
+                    cast_vec.push(t.clone());
+                } else {
+                    cast_vec.push(t.to_dtype(target_dt)?);
+                }
+            }
+            cast_vec
+        } else {
+            Vec::new()
+        };
+        let active_refs: Vec<&Tensor> = if promoted_storage.is_empty() {
+            tensors.to_vec()
+        } else {
+            promoted_storage.iter().collect()
+        };
+        let tensors = active_refs.as_slice();
+        let first = tensors[0];
+        let dtype = first.dtype();
         let d = first.shape().resolve_dim(dim)?;
         let ref_dims = first.dims();
 
@@ -145,30 +198,9 @@ impl Tensor {
         } else if out_shape.numel() == 0 {
             StorageBuffer::alloc_zeroed(device, 0)?
         } else {
-            crate::record_host_fallback(device);
-            let elem_size = dtype.byte_size();
-            let outer: usize = out_shape.dims()[..d].iter().copied().product();
-            let inner: usize = out_shape.dims()[d + 1..].iter().copied().product();
-            let inner_bytes = inner * elem_size;
-            let out_outer_stride = axis_total * inner_bytes;
-            let mut dst = vec![0u8; total_bytes];
-            let mut axis_offset = 0usize;
-
-            for (&t, &t_axis) in tensors.iter().zip(&sizes) {
-                if t_axis > 0 {
-                    let src = t.to_bytes()?;
-                    let block_bytes = t_axis * inner_bytes;
-                    let dst_base = axis_offset * inner_bytes;
-                    for o in 0..outer {
-                        let s_off = o * block_bytes;
-                        let d_off = o * out_outer_stride + dst_base;
-                        dst[d_off..d_off + block_bytes]
-                            .copy_from_slice(&src[s_off..s_off + block_bytes]);
-                    }
-                }
-                axis_offset += t_axis;
-            }
-            StorageBuffer::from_bytes(device, &dst)?
+            let (_shape, buf) =
+                Tensor::with_views(tensors, |views| fire_backend::run_cat(views, d))?;
+            buf
         };
 
         let grad_fn: Option<Arc<dyn GradNode>> = if is_grad_enabled()
@@ -176,7 +208,7 @@ impl Tensor {
             && tensors.iter().any(|t| t.requires_grad())
         {
             Some(Arc::new(CatBackward {
-                inputs: tensors.iter().copied().cloned().collect(),
+                inputs: SavedSlot::new(tensors.iter().copied().cloned().collect()),
                 dim: d,
                 sizes,
             }))
@@ -289,7 +321,8 @@ impl Tensor {
         let grad_fn: Option<Arc<dyn GradNode>> =
             if is_grad_enabled() && self.requires_grad() && dtype.is_floating_point() {
                 Some(Arc::new(RepeatInterleaveBackward {
-                    input: self.clone(),
+                    input: SavedSlot::new(self.clone()),
+                    input_shape: self.shape().clone(),
                     dim: d,
                     repeats,
                 }))
@@ -356,7 +389,7 @@ impl Tensor {
         let grad_fn: Option<Arc<dyn GradNode>> =
             if is_grad_enabled() && self.requires_grad() && dtype.is_floating_point() {
                 Some(Arc::new(TriuTrilBackward {
-                    input: self.clone(),
+                    input: SavedSlot::new(self.clone()),
                     diagonal,
                     is_upper,
                 }))

@@ -1,4 +1,4 @@
-//! CPU axis reductions (`sum`, `mean`, Welford `var`, `max`, `argmax`) and `softmax`/`log_softmax`.
+//! CPU axis reductions (`sum`, `mean`, Welford `var`, `max`, `min`, `argmax`, `argmin`, `lp_norm`) and `softmax`/`log_softmax`.
 
 use std::sync::Arc;
 
@@ -27,6 +27,161 @@ pub(crate) fn reduce_output_shape(shape: &Shape, dim: usize, keepdim: bool) -> F
         }
     }
     Ok(Shape::from(out_dims))
+}
+
+/// Validates multi-axis reduction dimensions and computes the output shape.
+///
+/// `dims.is_empty()` reduces globally across all axes. Rejects out-of-range or duplicate dims.
+pub(crate) fn reduce_dims_output_shape(
+    shape: &Shape,
+    dims: &[usize],
+    keepdim: bool,
+) -> FireResult<Shape> {
+    let rank = shape.rank();
+    let mut reduced = vec![false; rank];
+    if dims.is_empty() {
+        reduced.fill(true);
+    } else {
+        for &d in dims {
+            if d >= rank {
+                return Err(FireError::InvalidArgument(format!(
+                    "Reduction dimension {d} out of range for shape {shape}"
+                )));
+            }
+            if reduced[d] {
+                return Err(FireError::InvalidArgument(format!(
+                    "Duplicate reduction dimension {d} for shape {shape}"
+                )));
+            }
+            reduced[d] = true;
+        }
+    }
+
+    let mut out_dims = Vec::with_capacity(rank);
+    for (i, &sz) in shape.dims().iter().enumerate() {
+        if reduced[i] {
+            if keepdim {
+                out_dims.push(1);
+            }
+        } else {
+            out_dims.push(sz);
+        }
+    }
+    Ok(Shape::from(out_dims))
+}
+
+/// Computes the number of reduced elements across `dims` (`dims.is_empty()` reduces all axes).
+///
+/// Caller must validate `dims` first via [`reduce_dims_output_shape`].
+pub(crate) fn reduce_dims_count(shape: &Shape, dims: &[usize]) -> usize {
+    if dims.is_empty() {
+        shape.numel()
+    } else {
+        dims.iter()
+            .fold(1usize, |acc, &d| acc.saturating_mul(shape.dims()[d]))
+    }
+}
+
+struct MultiAxisPlan {
+    out_shape: Shape,
+    kept_dims: Vec<usize>,
+    kept_strides: Vec<usize>,
+    red_dims: Vec<usize>,
+    red_strides: Vec<usize>,
+    reduce_count: usize,
+}
+
+impl MultiAxisPlan {
+    fn build(shape: &Shape, strides: &Strides, dims: &[usize], keepdim: bool) -> FireResult<Self> {
+        let out_shape = reduce_dims_output_shape(shape, dims, keepdim)?;
+        let rank = shape.rank();
+        let mut reduced = vec![false; rank];
+        if dims.is_empty() {
+            reduced.fill(true);
+        } else {
+            for &d in dims {
+                reduced[d] = true;
+            }
+        }
+
+        let s_dims = shape.dims();
+        let s_strides = strides.as_slice();
+        let mut kept_dims = Vec::with_capacity(rank);
+        let mut kept_strides = Vec::with_capacity(rank);
+        let mut red_dims = Vec::with_capacity(rank);
+        let mut red_strides = Vec::with_capacity(rank);
+        let mut reduce_count = 1usize;
+
+        for axis in 0..rank {
+            if reduced[axis] {
+                red_dims.push(s_dims[axis]);
+                red_strides.push(s_strides[axis]);
+                reduce_count = reduce_count.saturating_mul(s_dims[axis]);
+            } else {
+                kept_dims.push(s_dims[axis]);
+                kept_strides.push(s_strides[axis]);
+            }
+        }
+
+        Ok(Self {
+            out_shape,
+            kept_dims,
+            kept_strides,
+            red_dims,
+            red_strides,
+            reduce_count,
+        })
+    }
+
+    #[inline]
+    fn kept_base(&self, storage_offset: usize, mut out_idx: usize) -> usize {
+        let mut pos = storage_offset;
+        for d in (0..self.kept_dims.len()).rev() {
+            let sz = self.kept_dims[d];
+            if sz > 0 {
+                let coord = out_idx % sz;
+                out_idx /= sz;
+                pos += coord * self.kept_strides[d];
+            }
+        }
+        pos
+    }
+
+    fn for_each_reduced(
+        &self,
+        base: usize,
+        mut f: impl FnMut(usize) -> FireResult<()>,
+    ) -> FireResult<()> {
+        if self.reduce_count == 0 {
+            return Ok(());
+        }
+        if self.red_dims.is_empty() {
+            return f(base);
+        }
+        if self.red_dims.len() == 1 {
+            let stride = self.red_strides[0];
+            for k in 0..self.red_dims[0] {
+                f(base + k * stride)?;
+            }
+            return Ok(());
+        }
+        let nd = self.red_dims.len();
+        let mut coords = vec![0usize; nd];
+        let mut offset = base;
+        for _ in 0..self.reduce_count {
+            f(offset)?;
+            for d in (0..nd).rev() {
+                if coords[d] + 1 < self.red_dims[d] {
+                    coords[d] += 1;
+                    offset += self.red_strides[d];
+                    break;
+                }
+                offset -= coords[d] * self.red_strides[d];
+                coords[d] = 0;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Computes the physical element base offset for slice `(o, k=0, i)` along reduction axis `dim`.
@@ -93,11 +248,8 @@ pub(crate) fn run_reduce(
     }
 
     let src_bytes = src_buf.as_slice();
-    let src_f32 = if x.dtype == DType::F32 {
-        Some(src_buf.as_f32_slice())
-    } else {
-        None
-    };
+    let src_f32 =
+        (x.dtype == DType::F32 && src_buf.len().is_multiple_of(4)).then(|| src_buf.as_f32_slice());
 
     for o in 0..outer {
         for i in 0..inner {
@@ -224,11 +376,8 @@ pub(crate) fn run_argmax(
     }
 
     let src_bytes = src_buf.as_slice();
-    let src_f32 = if x.dtype == DType::F32 {
-        Some(src_buf.as_f32_slice())
-    } else {
-        None
-    };
+    let src_f32 =
+        (x.dtype == DType::F32 && src_buf.len().is_multiple_of(4)).then(|| src_buf.as_f32_slice());
     let dst = out.as_i32_mut_slice();
 
     for o in 0..outer {
@@ -236,11 +385,17 @@ pub(crate) fn run_argmax(
             let base = slice_base_offset(x.shape, x.strides, x.offset, dim, o, i);
             let mut best_idx = 0usize;
             let mut best_val = read_elem_f64(src_f32, src_bytes, x.dtype, base)?;
-            for k in 1..reduce_len {
-                let v = read_elem_f64(src_f32, src_bytes, x.dtype, base + k * dim_stride)?;
-                if v > best_val {
-                    best_val = v;
-                    best_idx = k;
+            if !best_val.is_nan() {
+                for k in 1..reduce_len {
+                    let v = read_elem_f64(src_f32, src_bytes, x.dtype, base + k * dim_stride)?;
+                    if v.is_nan() {
+                        best_idx = k;
+                        break;
+                    }
+                    if v > best_val {
+                        best_val = v;
+                        best_idx = k;
+                    }
                 }
             }
             dst[o * inner + i] = best_idx as i32;
@@ -278,11 +433,8 @@ pub(crate) fn run_softmax(
     let dim_stride = x.strides.as_slice()[dim];
 
     let src_bytes = src_buf.as_slice();
-    let src_f32 = if x.dtype == DType::F32 {
-        Some(src_buf.as_f32_slice())
-    } else {
-        None
-    };
+    let src_f32 =
+        (x.dtype == DType::F32 && src_buf.len().is_multiple_of(4)).then(|| src_buf.as_f32_slice());
 
     for o in 0..outer {
         for i in 0..inner {
@@ -319,4 +471,445 @@ pub(crate) fn run_softmax(
     }
 
     Ok(out)
+}
+
+/// Executes multi-axis or global reduction (`dims.is_empty()` reduces all axes).
+pub(crate) fn run_reduce_dims(
+    pool: &Arc<CpuSlabPool>,
+    op: ReduceOp,
+    x: TensorView<'_>,
+    dims: &[usize],
+    keepdim: bool,
+) -> FireResult<(Shape, PooledCpuBuffer)> {
+    ensure_float_dtype(x.dtype, "reduce_dims")?;
+    let plan = MultiAxisPlan::build(x.shape, x.strides, dims, keepdim)?;
+    if plan.reduce_count == 0 && matches!(op, ReduceOp::Max) {
+        return Err(FireError::InvalidArgument(
+            "Cannot compute max over an empty dimension".into(),
+        ));
+    }
+    let src_buf = require_cpu_buf(&x)?;
+    let out_numel = plan.out_shape.numel();
+    let mut out = pool.alloc_zeroed(out_numel * x.dtype.byte_size())?;
+    if out_numel == 0 {
+        return Ok((plan.out_shape, out));
+    }
+
+    let src_bytes = src_buf.as_slice();
+    let src_f32 =
+        (x.dtype == DType::F32 && src_buf.len().is_multiple_of(4)).then(|| src_buf.as_f32_slice());
+
+    for out_idx in 0..out_numel {
+        let base = plan.kept_base(x.offset, out_idx);
+        let val = match op {
+            ReduceOp::Sum => {
+                let mut sum = 0.0f64;
+                plan.for_each_reduced(base, |pos| {
+                    sum += read_elem_f64(src_f32, src_bytes, x.dtype, pos)?;
+                    Ok(())
+                })?;
+                sum
+            }
+            ReduceOp::Mean => {
+                if plan.reduce_count == 0 {
+                    f64::NAN
+                } else {
+                    let mut sum = 0.0f64;
+                    plan.for_each_reduced(base, |pos| {
+                        sum += read_elem_f64(src_f32, src_bytes, x.dtype, pos)?;
+                        Ok(())
+                    })?;
+                    sum / plan.reduce_count as f64
+                }
+            }
+            ReduceOp::Var => {
+                if plan.reduce_count == 0 {
+                    f64::NAN
+                } else {
+                    let mut count = 0.0f64;
+                    let mut mean = 0.0f64;
+                    let mut m2 = 0.0f64;
+                    plan.for_each_reduced(base, |pos| {
+                        let v = read_elem_f64(src_f32, src_bytes, x.dtype, pos)?;
+                        count += 1.0;
+                        let delta = v - mean;
+                        mean += delta / count;
+                        let delta2 = v - mean;
+                        m2 += delta * delta2;
+                        Ok(())
+                    })?;
+                    m2 / count
+                }
+            }
+            ReduceOp::Max => {
+                let mut has_val = false;
+                let mut best = f64::NEG_INFINITY;
+                plan.for_each_reduced(base, |pos| {
+                    let v = read_elem_f64(src_f32, src_bytes, x.dtype, pos)?;
+                    if !has_val {
+                        best = v;
+                        has_val = true;
+                    } else if v.is_nan() || (!best.is_nan() && v > best) {
+                        best = v;
+                    }
+                    Ok(())
+                })?;
+                best
+            }
+        };
+
+        if x.dtype == DType::F32 {
+            out.as_f32_mut_slice()[out_idx] = val as f32;
+        } else {
+            write_f64_at(out.as_mut_slice(), x.dtype, out_idx, val)?;
+        }
+    }
+
+    Ok((plan.out_shape, out))
+}
+
+/// Computes Welford multi-axis or global variance with Bessel `correction` matching `torch.var`.
+pub(crate) fn run_var_ext(
+    pool: &Arc<CpuSlabPool>,
+    x: TensorView<'_>,
+    dims: &[usize],
+    correction: usize,
+    keepdim: bool,
+) -> FireResult<(Shape, PooledCpuBuffer)> {
+    ensure_float_dtype(x.dtype, "var_ext")?;
+    let plan = MultiAxisPlan::build(x.shape, x.strides, dims, keepdim)?;
+    let src_buf = require_cpu_buf(&x)?;
+    let out_numel = plan.out_shape.numel();
+    let mut out = pool.alloc_zeroed(out_numel * x.dtype.byte_size())?;
+    if out_numel == 0 {
+        return Ok((plan.out_shape, out));
+    }
+
+    let src_bytes = src_buf.as_slice();
+    let src_f32 =
+        (x.dtype == DType::F32 && src_buf.len().is_multiple_of(4)).then(|| src_buf.as_f32_slice());
+
+    for out_idx in 0..out_numel {
+        let val = if plan.reduce_count <= correction {
+            f64::NAN
+        } else {
+            let base = plan.kept_base(x.offset, out_idx);
+            let mut count = 0.0f64;
+            let mut mean = 0.0f64;
+            let mut m2 = 0.0f64;
+            plan.for_each_reduced(base, |pos| {
+                let v = read_elem_f64(src_f32, src_bytes, x.dtype, pos)?;
+                count += 1.0;
+                let delta = v - mean;
+                mean += delta / count;
+                let delta2 = v - mean;
+                m2 += delta * delta2;
+                Ok(())
+            })?;
+            m2 / (plan.reduce_count - correction) as f64
+        };
+
+        if x.dtype == DType::F32 {
+            out.as_f32_mut_slice()[out_idx] = val as f32;
+        } else {
+            write_f64_at(out.as_mut_slice(), x.dtype, out_idx, val)?;
+        }
+    }
+
+    Ok((plan.out_shape, out))
+}
+
+/// Computes `min(dim)` returning `(shape, values, i32_indices)` with first-occurrence tie-break
+/// and NaN propagation matching PyTorch `Tensor.min(dim)`.
+pub(crate) fn run_min_dim(
+    pool: &Arc<CpuSlabPool>,
+    x: TensorView<'_>,
+    dim: usize,
+    keepdim: bool,
+) -> FireResult<(Shape, PooledCpuBuffer, PooledCpuBuffer)> {
+    ensure_float_dtype(x.dtype, "min_dim")?;
+    let out_shape = reduce_output_shape(x.shape, dim, keepdim)?;
+    let src_buf = require_cpu_buf(&x)?;
+
+    let dims = x.shape.dims();
+    let outer: usize = dims[..dim].iter().product();
+    let reduce_len = dims[dim];
+    let inner: usize = dims[dim + 1..].iter().product();
+    let dim_stride = x.strides.as_slice()[dim];
+
+    if reduce_len == 0 {
+        return Err(FireError::InvalidArgument(
+            "Cannot compute min over an empty dimension".into(),
+        ));
+    }
+
+    let out_numel = out_shape.numel();
+    let mut vals = pool.alloc_zeroed(out_numel * x.dtype.byte_size())?;
+    let mut idxs = pool.alloc_zeroed(out_numel * DType::I32.byte_size())?;
+    if out_numel == 0 {
+        return Ok((out_shape, vals, idxs));
+    }
+
+    let src_bytes = src_buf.as_slice();
+    let src_f32 =
+        (x.dtype == DType::F32 && src_buf.len().is_multiple_of(4)).then(|| src_buf.as_f32_slice());
+
+    for o in 0..outer {
+        for i in 0..inner {
+            let base = slice_base_offset(x.shape, x.strides, x.offset, dim, o, i);
+            let mut best_idx = 0usize;
+            let mut best_val = read_elem_f64(src_f32, src_bytes, x.dtype, base)?;
+            if !best_val.is_nan() {
+                for k in 1..reduce_len {
+                    let v = read_elem_f64(src_f32, src_bytes, x.dtype, base + k * dim_stride)?;
+                    if v.is_nan() {
+                        best_val = v;
+                        best_idx = k;
+                        break;
+                    }
+                    if v < best_val {
+                        best_val = v;
+                        best_idx = k;
+                    }
+                }
+            }
+            let out_idx = o * inner + i;
+            if x.dtype == DType::F32 {
+                vals.as_f32_mut_slice()[out_idx] = best_val as f32;
+            } else {
+                write_f64_at(vals.as_mut_slice(), x.dtype, out_idx, best_val)?;
+            }
+            idxs.as_i32_mut_slice()[out_idx] = best_idx as i32;
+        }
+    }
+
+    Ok((out_shape, vals, idxs))
+}
+
+/// Computes `max(dim)` returning `(shape, values, i32_indices)` with first-occurrence tie-break
+/// and NaN propagation matching PyTorch `Tensor.max(dim)`.
+pub(crate) fn run_max_dim(
+    pool: &Arc<CpuSlabPool>,
+    x: TensorView<'_>,
+    dim: usize,
+    keepdim: bool,
+) -> FireResult<(Shape, PooledCpuBuffer, PooledCpuBuffer)> {
+    ensure_float_dtype(x.dtype, "max_dim")?;
+    let out_shape = reduce_output_shape(x.shape, dim, keepdim)?;
+    let src_buf = require_cpu_buf(&x)?;
+
+    let dims = x.shape.dims();
+    let outer: usize = dims[..dim].iter().product();
+    let reduce_len = dims[dim];
+    let inner: usize = dims[dim + 1..].iter().product();
+    let dim_stride = x.strides.as_slice()[dim];
+
+    if reduce_len == 0 {
+        return Err(FireError::InvalidArgument(
+            "Cannot compute max over an empty dimension".into(),
+        ));
+    }
+
+    let out_numel = out_shape.numel();
+    let mut vals = pool.alloc_zeroed(out_numel * x.dtype.byte_size())?;
+    let mut idxs = pool.alloc_zeroed(out_numel * DType::I32.byte_size())?;
+    if out_numel == 0 {
+        return Ok((out_shape, vals, idxs));
+    }
+
+    let src_bytes = src_buf.as_slice();
+    let src_f32 =
+        (x.dtype == DType::F32 && src_buf.len().is_multiple_of(4)).then(|| src_buf.as_f32_slice());
+
+    for o in 0..outer {
+        for i in 0..inner {
+            let base = slice_base_offset(x.shape, x.strides, x.offset, dim, o, i);
+            let mut best_idx = 0usize;
+            let mut best_val = read_elem_f64(src_f32, src_bytes, x.dtype, base)?;
+            if !best_val.is_nan() {
+                for k in 1..reduce_len {
+                    let v = read_elem_f64(src_f32, src_bytes, x.dtype, base + k * dim_stride)?;
+                    if v.is_nan() {
+                        best_val = v;
+                        best_idx = k;
+                        break;
+                    }
+                    if v > best_val {
+                        best_val = v;
+                        best_idx = k;
+                    }
+                }
+            }
+            let out_idx = o * inner + i;
+            if x.dtype == DType::F32 {
+                vals.as_f32_mut_slice()[out_idx] = best_val as f32;
+            } else {
+                write_f64_at(vals.as_mut_slice(), x.dtype, out_idx, best_val)?;
+            }
+            idxs.as_i32_mut_slice()[out_idx] = best_idx as i32;
+        }
+    }
+
+    Ok((out_shape, vals, idxs))
+}
+
+/// Computes `argmin` along `dim`, producing a compact `DType::I32` index buffer with
+/// first-occurrence tie-break and NaN propagation matching PyTorch `torch.argmin`.
+pub(crate) fn run_argmin(
+    pool: &Arc<CpuSlabPool>,
+    x: TensorView<'_>,
+    dim: usize,
+    keepdim: bool,
+) -> FireResult<(Shape, PooledCpuBuffer)> {
+    ensure_float_dtype(x.dtype, "argmin")?;
+    let out_shape = reduce_output_shape(x.shape, dim, keepdim)?;
+    let src_buf = require_cpu_buf(&x)?;
+
+    let dims = x.shape.dims();
+    let outer: usize = dims[..dim].iter().product();
+    let reduce_len = dims[dim];
+    let inner: usize = dims[dim + 1..].iter().product();
+    let dim_stride = x.strides.as_slice()[dim];
+
+    if reduce_len == 0 {
+        return Err(FireError::InvalidArgument(
+            "Cannot compute argmin over an empty dimension".into(),
+        ));
+    }
+
+    let out_numel = out_shape.numel();
+    let mut out = pool.alloc_zeroed(out_numel * DType::I32.byte_size())?;
+    if out_numel == 0 {
+        return Ok((out_shape, out));
+    }
+
+    let src_bytes = src_buf.as_slice();
+    let src_f32 =
+        (x.dtype == DType::F32 && src_buf.len().is_multiple_of(4)).then(|| src_buf.as_f32_slice());
+    let dst = out.as_i32_mut_slice();
+
+    for o in 0..outer {
+        for i in 0..inner {
+            let base = slice_base_offset(x.shape, x.strides, x.offset, dim, o, i);
+            let mut best_idx = 0usize;
+            let mut best_val = read_elem_f64(src_f32, src_bytes, x.dtype, base)?;
+            if !best_val.is_nan() {
+                for k in 1..reduce_len {
+                    let v = read_elem_f64(src_f32, src_bytes, x.dtype, base + k * dim_stride)?;
+                    if v.is_nan() {
+                        best_idx = k;
+                        break;
+                    }
+                    if v < best_val {
+                        best_val = v;
+                        best_idx = k;
+                    }
+                }
+            }
+            dst[o * inner + i] = best_idx as i32;
+        }
+    }
+
+    Ok((out_shape, out))
+}
+
+/// Computes multi-axis or global Lp vector norm matching `torch.linalg.vector_norm`.
+///
+/// Supports `ord` = `2.0`, `1.0`, `0.0`, `f64::INFINITY`, `f64::NEG_INFINITY`, and general finite `p`.
+pub(crate) fn run_lp_norm(
+    pool: &Arc<CpuSlabPool>,
+    x: TensorView<'_>,
+    ord: f64,
+    dims: &[usize],
+    keepdim: bool,
+) -> FireResult<(Shape, PooledCpuBuffer)> {
+    ensure_float_dtype(x.dtype, "lp_norm")?;
+    let plan = MultiAxisPlan::build(x.shape, x.strides, dims, keepdim)?;
+    if plan.reduce_count == 0 && (ord < 0.0 || ord == f64::INFINITY) {
+        return Err(FireError::InvalidArgument(format!(
+            "linalg.vector_norm cannot compute the {ord} norm over an empty dimension"
+        )));
+    }
+
+    let src_buf = require_cpu_buf(&x)?;
+    let out_numel = plan.out_shape.numel();
+    let mut out = pool.alloc_zeroed(out_numel * x.dtype.byte_size())?;
+    if out_numel == 0 {
+        return Ok((plan.out_shape, out));
+    }
+
+    let src_bytes = src_buf.as_slice();
+    let src_f32 =
+        (x.dtype == DType::F32 && src_buf.len().is_multiple_of(4)).then(|| src_buf.as_f32_slice());
+
+    for out_idx in 0..out_numel {
+        let base = plan.kept_base(x.offset, out_idx);
+        let val = if plan.reduce_count == 0 {
+            0.0f64
+        } else if ord == 2.0 {
+            let mut acc = 0.0f64;
+            plan.for_each_reduced(base, |pos| {
+                let v = read_elem_f64(src_f32, src_bytes, x.dtype, pos)?;
+                acc += v * v;
+                Ok(())
+            })?;
+            acc.sqrt()
+        } else if ord == 1.0 {
+            let mut acc = 0.0f64;
+            plan.for_each_reduced(base, |pos| {
+                let v = read_elem_f64(src_f32, src_bytes, x.dtype, pos)?;
+                acc += v.abs();
+                Ok(())
+            })?;
+            acc
+        } else if ord == 0.0 {
+            let mut acc = 0.0f64;
+            plan.for_each_reduced(base, |pos| {
+                let v = read_elem_f64(src_f32, src_bytes, x.dtype, pos)?;
+                if v != 0.0 {
+                    acc += 1.0;
+                }
+                Ok(())
+            })?;
+            acc
+        } else if ord == f64::INFINITY {
+            let mut acc = 0.0f64;
+            plan.for_each_reduced(base, |pos| {
+                let a = read_elem_f64(src_f32, src_bytes, x.dtype, pos)?.abs();
+                if a.is_nan() || (!acc.is_nan() && a > acc) {
+                    acc = a;
+                }
+                Ok(())
+            })?;
+            acc
+        } else if ord == f64::NEG_INFINITY {
+            let mut acc = f64::INFINITY;
+            plan.for_each_reduced(base, |pos| {
+                let a = read_elem_f64(src_f32, src_bytes, x.dtype, pos)?.abs();
+                if a.is_nan() || (!acc.is_nan() && a < acc) {
+                    acc = a;
+                }
+                Ok(())
+            })?;
+            acc
+        } else if ord.is_nan() {
+            f64::NAN
+        } else {
+            let mut acc = 0.0f64;
+            plan.for_each_reduced(base, |pos| {
+                let v = read_elem_f64(src_f32, src_bytes, x.dtype, pos)?;
+                acc += v.abs().powf(ord);
+                Ok(())
+            })?;
+            acc.powf(1.0 / ord)
+        };
+
+        if x.dtype == DType::F32 {
+            out.as_f32_mut_slice()[out_idx] = val as f32;
+        } else {
+            write_f64_at(out.as_mut_slice(), x.dtype, out_idx, val)?;
+        }
+    }
+
+    Ok((plan.out_shape, out))
 }

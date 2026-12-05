@@ -1,13 +1,20 @@
 #![forbid(unsafe_code)]
-//! Memory-efficient optimizers (`AdamW`, blockwise 8-bit `AdamW8bit`, `Sgd`),
-//! learning rate schedulers, and gradient norm clipping.
+//! Device-resident memory-efficient optimizers (`AdamW`, `AdamW8bit`, `Sgd`, `Muon`),
+//! parameter groups, learning rate schedulers, and gradient clipping.
 
 pub mod adamw;
 pub mod adamw_8bit;
+pub mod muon;
+pub mod param_group;
 pub mod scheduler;
 pub mod sgd;
 
 pub use adamw::{AdamW, AdamWConfig};
 pub use adamw_8bit::{AdamW8bit, BLOCK_SIZE};
-pub use scheduler::{clip_grad_norm, WarmupCosineScheduler};
+pub use muon::{AdjustLrFn, Muon, MuonConfig};
+pub use param_group::{OptimizerStateDict, ParamGroup};
+pub use scheduler::{
+    clip_grad_norm, clip_grad_norm_, clip_grad_value_, CosineAnnealingLR, LinearLR, StepLR,
+    WarmupCosineScheduler,
+};
 pub use sgd::Sgd;

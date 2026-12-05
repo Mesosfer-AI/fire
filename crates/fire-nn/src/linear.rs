@@ -3,7 +3,7 @@
 use fire_tensor::Tensor;
 use fire_types::{DType, Device, FireError, FireResult, Generator};
 
-use crate::module::Module;
+use crate::module::{convert_tensor, Module};
 
 /// Linear (fully connected) projection layer with weight `[out_features, in_features]`
 /// and optional bias `[out_features]`.
@@ -58,6 +58,11 @@ impl Linear {
             in_features: in_f,
             out_features: out_f,
         })
+    }
+
+    /// Constructs a `Linear` layer from pre-existing `weight [out_f, in_f]` and optional `bias [out_f]`.
+    pub fn from_weights(weight: Tensor, bias: Option<Tensor>) -> FireResult<Self> {
+        Self::from_tensors(weight, bias)
     }
 
     /// Constructs a `Linear` layer from pre-existing `weight [out_f, in_f]` and optional `bias [out_f]`.
@@ -127,12 +132,9 @@ impl Linear {
 
     /// Moves all parameters to `dev`, preserving `requires_grad` flags.
     pub fn to_device(&self, dev: Device) -> FireResult<Self> {
-        let weight = self
-            .weight
-            .to_device(dev)?
-            .with_requires_grad(self.weight.requires_grad());
+        let weight = convert_tensor(&self.weight, Some(dev), None, true)?;
         let bias = match &self.bias {
-            Some(b) => Some(b.to_device(dev)?.with_requires_grad(b.requires_grad())),
+            Some(b) => Some(convert_tensor(b, Some(dev), None, true)?),
             None => None,
         };
         Ok(Self {
@@ -169,11 +171,23 @@ impl Linear {
             )));
         }
 
+        let add_bias = |y: Tensor, b: &Tensor| -> FireResult<Tensor> {
+            if fire_tensor::is_autocast_enabled()
+                && b.dtype() == DType::F32
+                && matches!(y.dtype(), DType::BF16 | DType::F16)
+            {
+                let b_cast = b.to_dtype(y.dtype())?;
+                y.add(&b_cast)
+            } else {
+                y.add(b)
+            }
+        };
+
         let wt = self.weight.t()?;
         if x.rank() == 2 {
             let y = x.matmul(&wt)?;
             return match &self.bias {
-                Some(b) => y.add(b),
+                Some(b) => add_bias(y, b),
                 None => Ok(y),
             };
         }
@@ -183,7 +197,7 @@ impl Linear {
         let x2d = x.reshape(&[rows, self.in_features])?;
         let mut y2d = x2d.matmul(&wt)?;
         if let Some(ref b) = self.bias {
-            y2d = y2d.add(b)?;
+            y2d = add_bias(y2d, b)?;
         }
         let mut out_dims = Vec::with_capacity(x.rank());
         out_dims.extend_from_slice(leading);
@@ -223,5 +237,13 @@ impl Module for Linear {
 
     fn named_parameters(&self) -> Vec<(String, Tensor)> {
         Linear::named_parameters(self)
+    }
+
+    fn to_device_dtype(&mut self, device: Option<Device>, dtype: Option<DType>) -> FireResult<()> {
+        self.weight = convert_tensor(&self.weight, device, dtype, true)?;
+        if let Some(ref b) = self.bias {
+            self.bias = Some(convert_tensor(b, device, dtype, true)?);
+        }
+        Ok(())
     }
 }

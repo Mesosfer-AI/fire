@@ -8,6 +8,7 @@ members = [
     "crates/fire-compile",
     "crates/fire-nn",
     "crates/fire-optim",
+    "crates/fire-data",
     "crates/fire",
     "crates/fire-ffi",
     "crates/fire-cli",
@@ -30,6 +31,7 @@ fire-tensor = { path = "crates/fire-tensor", version = "0.1.0" }
 fire-compile = { path = "crates/fire-compile", version = "0.1.0" }
 fire-nn = { path = "crates/fire-nn", version = "0.1.0" }
 fire-optim = { path = "crates/fire-optim", version = "0.1.0" }
+fire-data = { path = "crates/fire-data", version = "0.1.0" }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

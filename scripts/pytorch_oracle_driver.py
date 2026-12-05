@@ -616,6 +616,8 @@ def _eval_compare_ops(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+from pytorch_oracle_full_ops import build_full_handlers
+
 HANDLERS = {
     "view_meta": _eval_view_meta,
     "elementwise": _eval_elementwise,
@@ -632,6 +634,7 @@ HANDLERS = {
     "shape_ops": _eval_shape_ops,
     "indexing_ops": _eval_indexing_ops,
     "compare_ops": _eval_compare_ops,
+    **build_full_handlers(make_tensor, canon_f32, canon_tensor, _validate_dim, ContractError),
 }
 
 

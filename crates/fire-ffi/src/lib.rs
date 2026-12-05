@@ -4,7 +4,9 @@
 //! surface structured error diagnostics via `fire_last_error` / `fire_last_error_code`.
 
 pub mod compile_api;
+pub mod data_amp_api;
 pub mod handles;
 pub mod indexing_api;
+pub mod nn_optim_api;
 pub mod ops_api;
 pub mod tensor_api;

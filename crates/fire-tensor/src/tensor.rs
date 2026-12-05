@@ -25,6 +25,7 @@ struct TensorInner {
     strides: Strides,
     storage_offset: usize,
     is_view: bool,
+    is_inference: bool,
     dtype: DType,
     requires_grad: bool,
     grad: Mutex<Option<Tensor>>,
@@ -134,8 +135,18 @@ impl Tensor {
         self.inner.requires_grad
     }
 
-    /// Creates a new leaf tensor sharing the same `Storage` with `requires_grad` set to `req`.
+    /// Returns `true` if this tensor was created inside `inference_mode()`.
+    #[inline]
+    pub fn is_inference(&self) -> bool {
+        self.inner.is_inference
+    }
+
+    /// Creates a new leaf tensor sharing the same `Storage` with `requires_grad` set to `req`
+    /// (clamped to `false` for non-floating-point or inference tensors; use
+    /// [`Self::with_requires_grad_checked`] when invalid requests should return `Err`).
     pub fn with_requires_grad(&self, req: bool) -> Self {
+        let is_inf = self.inner.is_inference || crate::autograd::is_inference_mode();
+        let effective_req = req && !is_inf && self.inner.dtype.is_floating_point();
         Self {
             inner: Arc::new(TensorInner {
                 id: next_tensor_id(),
@@ -144,8 +155,9 @@ impl Tensor {
                 strides: self.inner.strides.clone(),
                 storage_offset: self.inner.storage_offset,
                 is_view: self.inner.is_view,
+                is_inference: is_inf,
                 dtype: self.inner.dtype,
-                requires_grad: req,
+                requires_grad: effective_req,
                 grad: Mutex::new(None),
                 grad_fn: None,
             }),
@@ -153,12 +165,19 @@ impl Tensor {
     }
 
     /// Creates a new leaf tensor sharing the same `Storage` with `requires_grad` set to `req`,
-    /// rejecting `req == true` for non-floating-point tensors.
+    /// rejecting `req == true` for inference tensors or non-floating-point tensors.
     pub fn with_requires_grad_checked(&self, req: bool) -> FireResult<Self> {
-        if req && !self.dtype().is_floating_point() {
-            return Err(FireError::DTypeMismatch(
-                "Only floating-point tensors can require gradients".into(),
-            ));
+        if req {
+            if self.is_inference() {
+                return Err(FireError::InvalidArgument(
+                    "Cannot set requires_grad=true on an inference tensor; call clone_tensor() outside inference_mode first".into(),
+                ));
+            }
+            if !self.dtype().is_floating_point() {
+                return Err(FireError::DTypeMismatch(
+                    "Only floating-point tensors can require gradients".into(),
+                ));
+            }
         }
         Ok(self.with_requires_grad(req))
     }
@@ -193,21 +212,26 @@ impl Tensor {
         self.inner.storage.with_buffer(|buf| f(self.make_view(buf)))
     }
 
-    /// Borrows two tensors as `TensorView`s while acquiring only one read lock if they alias.
+    /// Borrows two tensors as `TensorView`s in ascending `storage_id` order while acquiring only
+    /// one read lock if they alias (eliminating writer-preferring AB-BA deadlocks).
     pub(crate) fn with_two_views<F, R>(a: &Tensor, b: &Tensor, f: F) -> FireResult<R>
     where
         F: for<'a> FnOnce(TensorView<'a>, TensorView<'a>) -> FireResult<R>,
     {
-        if a.storage_id() == b.storage_id() {
+        let (sa, sb) = (a.storage_id(), b.storage_id());
+        if sa == sb {
             a.inner
                 .storage
                 .with_buffer(|buf| f(a.make_view(buf), b.make_view(buf)))
-        } else {
+        } else if sa < sb {
             a.with_view(|va| b.with_view(|vb| f(va, vb)))
+        } else {
+            b.with_view(|vb| a.with_view(|va| f(va, vb)))
         }
     }
 
-    /// Borrows three tensors as `TensorView`s without acquiring duplicate locks on aliased storage.
+    /// Borrows three tensors as `TensorView`s in ascending `storage_id` order without acquiring
+    /// duplicate locks on aliased storage (eliminating writer-preferring AB-BA deadlocks).
     pub(crate) fn with_three_views<F, R>(a: &Tensor, b: &Tensor, c: &Tensor, f: F) -> FireResult<R>
     where
         F: for<'a> FnOnce(TensorView<'a>, TensorView<'a>, TensorView<'a>) -> FireResult<R>,
@@ -218,22 +242,104 @@ impl Tensor {
                 .storage
                 .with_buffer(|buf| f(a.make_view(buf), b.make_view(buf), c.make_view(buf)))
         } else if sa == sb {
-            a.inner
-                .storage
-                .with_buffer(|ba| c.with_view(|vc| f(a.make_view(ba), b.make_view(ba), vc)))
+            if sa < sc {
+                a.inner
+                    .storage
+                    .with_buffer(|ba| c.with_view(|vc| f(a.make_view(ba), b.make_view(ba), vc)))
+            } else {
+                c.with_view(|vc| {
+                    a.inner
+                        .storage
+                        .with_buffer(|ba| f(a.make_view(ba), b.make_view(ba), vc))
+                })
+            }
         } else if sa == sc {
-            a.inner
-                .storage
-                .with_buffer(|ba| b.with_view(|vb| f(a.make_view(ba), vb, c.make_view(ba))))
+            if sa < sb {
+                a.inner
+                    .storage
+                    .with_buffer(|ba| b.with_view(|vb| f(a.make_view(ba), vb, c.make_view(ba))))
+            } else {
+                b.with_view(|vb| {
+                    a.inner
+                        .storage
+                        .with_buffer(|ba| f(a.make_view(ba), vb, c.make_view(ba)))
+                })
+            }
         } else if sb == sc {
-            a.with_view(|va| {
+            if sa < sb {
+                a.with_view(|va| {
+                    b.inner
+                        .storage
+                        .with_buffer(|bb| f(va, b.make_view(bb), c.make_view(bb)))
+                })
+            } else {
                 b.inner
                     .storage
-                    .with_buffer(|bb| f(va, b.make_view(bb), c.make_view(bb)))
-            })
-        } else {
+                    .with_buffer(|bb| a.with_view(|va| f(va, b.make_view(bb), c.make_view(bb))))
+            }
+        } else if sa < sb && sb < sc {
             a.with_view(|va| b.with_view(|vb| c.with_view(|vc| f(va, vb, vc))))
+        } else if sa < sc && sc < sb {
+            a.with_view(|va| c.with_view(|vc| b.with_view(|vb| f(va, vb, vc))))
+        } else if sb < sa && sa < sc {
+            b.with_view(|vb| a.with_view(|va| c.with_view(|vc| f(va, vb, vc))))
+        } else if sb < sc && sc < sa {
+            b.with_view(|vb| c.with_view(|vc| a.with_view(|va| f(va, vb, vc))))
+        } else if sc < sa && sa < sb {
+            c.with_view(|vc| a.with_view(|va| b.with_view(|vb| f(va, vb, vc))))
+        } else {
+            c.with_view(|vc| b.with_view(|vb| a.with_view(|va| f(va, vb, vc))))
         }
+    }
+
+    /// Borrows an arbitrary slice of tensors as `TensorView`s in ascending `storage_id` lock order,
+    /// acquiring each unique backing storage lock at most once (deadlock-free for aliased views).
+    pub(crate) fn with_views<F, R>(tensors: &[&Tensor], f: F) -> FireResult<R>
+    where
+        F: FnOnce(&[TensorView<'_>]) -> FireResult<R>,
+    {
+        let mut unique: Vec<&Tensor> = Vec::with_capacity(tensors.len());
+        for &t in tensors {
+            if !unique.iter().any(|u| u.storage_id() == t.storage_id()) {
+                unique.push(t);
+            }
+        }
+        unique.sort_by_key(|t| t.storage_id());
+
+        fn recurse<F, R>(
+            tensors: &[&Tensor],
+            unique: &[&Tensor],
+            locked: &[(u64, &StorageBuffer)],
+            f: F,
+        ) -> FireResult<R>
+        where
+            F: FnOnce(&[TensorView<'_>]) -> FireResult<R>,
+        {
+            let Some((first, rest)) = unique.split_first() else {
+                let mut views = Vec::with_capacity(tensors.len());
+                for &t in tensors {
+                    let sid = t.storage_id();
+                    let buf = locked
+                        .iter()
+                        .find(|(id, _)| *id == sid)
+                        .map(|(_, b)| *b)
+                        .ok_or_else(|| {
+                            FireError::BackendError("Missing locked storage in with_views".into())
+                        })?;
+                    views.push(t.make_view(buf));
+                }
+                return f(&views);
+            };
+            let sid = first.storage_id();
+            first.inner.storage.with_buffer(|buf| {
+                let mut next = Vec::with_capacity(locked.len() + 1);
+                next.extend_from_slice(locked);
+                next.push((sid, buf));
+                recurse(tensors, rest, &next, f)
+            })
+        }
+
+        recurse(tensors, &unique, &[], f)
     }
 
     pub(crate) fn make_view<'a>(&'a self, buf: &'a StorageBuffer) -> TensorView<'a> {
@@ -278,33 +384,11 @@ impl Tensor {
                 strides,
                 storage_offset: 0,
                 is_view: false,
+                is_inference: crate::autograd::is_inference_mode(),
                 dtype,
                 requires_grad,
                 grad: Mutex::new(None),
                 grad_fn,
-            }),
-        }
-    }
-
-    pub(crate) fn from_buffer_leaf(
-        buf: StorageBuffer,
-        shape: Shape,
-        dtype: DType,
-        requires_grad: bool,
-    ) -> Self {
-        let strides = Strides::contiguous(&shape);
-        Self {
-            inner: Arc::new(TensorInner {
-                id: next_tensor_id(),
-                storage: Storage::from_buffer(buf),
-                shape,
-                strides,
-                storage_offset: 0,
-                is_view: false,
-                dtype,
-                requires_grad,
-                grad: Mutex::new(None),
-                grad_fn: None,
             }),
         }
     }
@@ -325,6 +409,7 @@ impl Tensor {
                 strides,
                 storage_offset,
                 is_view: true,
+                is_inference: self.inner.is_inference || crate::autograd::is_inference_mode(),
                 dtype: self.inner.dtype,
                 requires_grad,
                 grad: Mutex::new(None),
@@ -342,6 +427,7 @@ impl Tensor {
                 strides: self.inner.strides.clone(),
                 storage_offset: self.inner.storage_offset,
                 is_view: self.inner.is_view,
+                is_inference: self.inner.is_inference || crate::autograd::is_inference_mode(),
                 dtype: self.inner.dtype,
                 requires_grad: true,
                 grad: Mutex::new(None),
@@ -361,6 +447,7 @@ impl fmt::Debug for Tensor {
             .field("dtype", &self.inner.dtype)
             .field("device", &self.device())
             .field("is_view", &self.inner.is_view)
+            .field("is_inference", &self.inner.is_inference)
             .field("requires_grad", &self.inner.requires_grad)
             .finish()
     }

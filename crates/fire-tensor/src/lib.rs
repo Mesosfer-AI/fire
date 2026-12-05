@@ -11,9 +11,16 @@ pub mod tensor;
 #[cfg(test)]
 mod tests;
 
-pub use autograd::{is_grad_enabled, no_grad, NoGradGuard};
-pub use checkpoint::checkpoint;
+pub use autograd::{
+    grad, inference_mode, is_grad_enabled, is_inference_mode, no_grad, InferenceModeGuard,
+    NoGradGuard,
+};
+pub use checkpoint::{checkpoint, checkpoint_multi};
 pub use fire_types::Generator;
+pub use ops::amp::{
+    autocast, autocast_dtype, is_autocast_enabled, AutocastGuard, GradScaler, GradScalerConfig,
+};
+pub use ops::gradcheck::{gradcheck, GradcheckConfig};
 pub use ops::CompareOp;
 pub use storage::Storage;
 pub use tensor::Tensor;

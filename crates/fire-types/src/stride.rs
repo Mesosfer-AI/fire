@@ -30,7 +30,7 @@ impl Strides {
         let mut acc = 1usize;
         for i in (0..dims.len()).rev() {
             strides[i] = acc;
-            acc = acc.saturating_mul(dims[i]);
+            acc = acc.saturating_mul(dims[i].max(1));
         }
         Self { strides }
     }
@@ -138,5 +138,16 @@ impl Strides {
             }
         }
         pos
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contiguous_strides_preserve_outer_stride_across_zero_dim() {
+        let shape = Shape::new(&[2, 0, 3]);
+        assert_eq!(Strides::contiguous(&shape).as_slice(), &[3, 3, 1]);
     }
 }

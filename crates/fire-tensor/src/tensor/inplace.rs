@@ -47,6 +47,51 @@ impl Tensor {
             return Ok(());
         }
 
+        // Native zero-fallback on-device strided AXPY (with f32 accumulation for F16/BF16).
+        if self.device() == Device::Igpu
+            && matches!(self.dtype(), DType::F32 | DType::F16 | DType::BF16)
+            && self.rank() <= 8
+        {
+            let rhs = if self.storage_id() == aligned_other.storage_id() {
+                crate::autograd::no_grad(|| aligned_other.clone_tensor())?
+            } else {
+                aligned_other
+            };
+            let rhs_id = rhs.storage_id();
+            let dst_id = self.storage_id();
+            if rhs_id < dst_id {
+                rhs.with_view(|vrhs| {
+                    self.storage().with_buffer_mut(|dst_buf| {
+                        fire_backend::run_axpy_strided_igpu(
+                            dst_buf,
+                            self.shape(),
+                            self.strides(),
+                            self.storage_offset(),
+                            self.dtype(),
+                            vrhs,
+                            alpha,
+                        )
+                    })
+                })?;
+            } else {
+                self.storage().with_buffer_mut(|dst_buf| {
+                    rhs.with_view(|vrhs| {
+                        fire_backend::run_axpy_strided_igpu(
+                            dst_buf,
+                            self.shape(),
+                            self.strides(),
+                            self.storage_offset(),
+                            self.dtype(),
+                            vrhs,
+                            alpha,
+                        )
+                    })
+                })?;
+            }
+            self.storage().bump_version();
+            return Ok(());
+        }
+
         // Read RHS before acquiring write lock on `self` to avoid self-aliasing lock deadlock.
         crate::record_host_fallback(self.device());
         let dtype = self.dtype();
@@ -215,12 +260,36 @@ impl Tensor {
 
     /// Fills all elements of this tensor (including strided views and any dtype) with `val` in place.
     pub fn fill_(&self, val: f64) -> FireResult<()> {
+        if self.device() == Device::Meta || self.numel() == 0 {
+            self.storage().bump_version();
+            return Ok(());
+        }
+        if self.device() == Device::Igpu && self.dtype() != DType::F64 && self.rank() <= 8 {
+            self.storage().with_buffer_mut(|dst_buf| {
+                fire_backend::run_fill_strided_igpu(
+                    dst_buf,
+                    self.shape(),
+                    self.strides(),
+                    self.storage_offset(),
+                    self.dtype(),
+                    val,
+                )
+            })?;
+            self.storage().bump_version();
+            return Ok(());
+        }
         let (pat, width) = encode_scalar(val, self.dtype());
         self.fill_pattern_(pat, width)
     }
 
     /// Fills all elements of this tensor with an exact 64-bit integer `val` in place.
     pub fn fill_i64_(&self, val: i64) -> FireResult<()> {
+        if self.device() == Device::Igpu
+            && !matches!(self.dtype(), DType::F64 | DType::I64)
+            && self.rank() <= 8
+        {
+            return self.fill_(val as f64);
+        }
         let (pat, width) = encode_scalar_i64(val, self.dtype());
         self.fill_pattern_(pat, width)
     }
@@ -251,6 +320,78 @@ impl Tensor {
         if self.numel() == 0 {
             self.storage().bump_version();
             return Ok(());
+        }
+
+        // Zero-host-fallback device-to-device copy when on the same device & dtype.
+        if self.device() == aligned_src.device() && self.dtype() == aligned_src.dtype() {
+            if self.is_dense_packed() {
+                let src_dense = if aligned_src.is_dense_packed() {
+                    if self.storage_id() == aligned_src.storage_id() {
+                        self.storage().bump_version();
+                        return Ok(());
+                    }
+                    aligned_src.clone()
+                } else {
+                    aligned_src.contiguous()?
+                };
+                if self.storage_id() != src_dense.storage_id() {
+                    let src_id = src_dense.storage_id();
+                    let dst_id = self.storage_id();
+                    if src_id < dst_id {
+                        src_dense.storage().with_buffer(|src_buf| {
+                            self.storage()
+                                .with_buffer_mut(|dst_buf| dst_buf.copy_from_device(src_buf))
+                        })?;
+                    } else {
+                        self.storage().with_buffer_mut(|dst_buf| {
+                            src_dense
+                                .storage()
+                                .with_buffer(|src_buf| dst_buf.copy_from_device(src_buf))
+                        })?;
+                    }
+                    self.storage().bump_version();
+                    return Ok(());
+                }
+            } else if self.device() == Device::Igpu && self.rank() <= 8 {
+                let src_dense = if aligned_src.is_dense_packed()
+                    && self.storage_id() != aligned_src.storage_id()
+                {
+                    aligned_src.clone()
+                } else {
+                    crate::autograd::no_grad(|| aligned_src.clone_tensor())?
+                };
+                let src_id = src_dense.storage_id();
+                let dst_id = self.storage_id();
+                if src_id < dst_id {
+                    src_dense.storage().with_buffer(|src_buf| {
+                        self.storage().with_buffer_mut(|dst_buf| {
+                            fire_backend::run_copy_into_strided_igpu(
+                                dst_buf,
+                                self.shape(),
+                                self.strides(),
+                                self.storage_offset(),
+                                self.dtype(),
+                                src_buf,
+                            )
+                        })
+                    })?;
+                } else {
+                    self.storage().with_buffer_mut(|dst_buf| {
+                        src_dense.storage().with_buffer(|src_buf| {
+                            fire_backend::run_copy_into_strided_igpu(
+                                dst_buf,
+                                self.shape(),
+                                self.strides(),
+                                self.storage_offset(),
+                                self.dtype(),
+                                src_buf,
+                            )
+                        })
+                    })?;
+                }
+                self.storage().bump_version();
+                return Ok(());
+            }
         }
 
         // Read `src` completely before acquiring the write lock on `self` to stay deadlock-free

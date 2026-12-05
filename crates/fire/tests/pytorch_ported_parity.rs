@@ -561,7 +561,8 @@ fn ported_invalid_inputs_and_untested_discrete_gpu_errors() {
     let rocm_err = Tensor::zeros(&[2, 2], DType::F32, Device::Rocm(0)).unwrap_err();
     assert_eq!(rocm_err.error_code(), "BACKEND_UNAVAILABLE");
 
-    // Regression test (Phase 11): upper-crate host fallback on Device::Igpu MUST increment cpu_fallback_ops.
+    // Regression test (Wave 4): AdamW::step is now 100% device-resident on Device::Igpu
+    // (0 host fallbacks), while explicit host-fallback ops (e.g. F64 cast) still record telemetry.
     if igpu_is_available() {
         let _guard = TELEMETRY_TEST_LOCK
             .lock()
@@ -576,8 +577,15 @@ fn ported_invalid_inputs_and_untested_discrete_gpu_errors() {
         opt.step().unwrap();
         let st = execution_stats();
         assert!(
-            st.cpu_fallback_ops >= 1,
-            "Host-CPU optimizer step on Device::Igpu must record cpu_fallback_ops, got {st:?}"
+            st.igpu_ops > 0 && st.cpu_fallback_ops == 0,
+            "Device-resident AdamW::step on Device::Igpu must run natively with 0 CPU fallbacks, got {st:?}"
+        );
+        // Verify host-CPU fallback telemetry is still recorded when an upper-crate fallback runs.
+        let _ = p.to_dtype(DType::F64).unwrap();
+        let st_fb = execution_stats();
+        assert!(
+            st_fb.cpu_fallback_ops >= 1,
+            "Host-CPU fallback op on Device::Igpu must record cpu_fallback_ops, got {st_fb:?}"
         );
     }
 }

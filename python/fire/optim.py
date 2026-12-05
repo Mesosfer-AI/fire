@@ -1,52 +1,130 @@
-"""Native Rust optimizers (`AdamW`, `AdamW8bit`, and `SGD`) exposed over FFI."""
+"""Native Rust optimizers (`AdamW`, `AdamW8bit`, `SGD`, `Muon`), clipping, and LR schedulers."""
 
 from __future__ import annotations
 
-from typing import Iterable
+from ctypes import byref, c_double
+import math
+from typing import Any, Iterable, Sequence
 
 from . import _ffi
 from .tensor import Tensor
 
 
-class AdamW:
-    """Decoupled FP32 AdamW optimizer matching PyTorch's `torch.optim.AdamW` update math."""
+def _normalize_param_groups(
+    params: Iterable[Tensor] | Sequence[dict[str, Any]],
+    defaults: dict[str, Any],
+) -> list[dict[str, Any]]:
+    items = list(params)
+    if not items:
+        return [{**defaults, "params": []}]
+    if isinstance(items[0], dict):
+        groups: list[dict[str, Any]] = []
+        for raw in items:
+            if not isinstance(raw, dict) or "params" not in raw:
+                raise _ffi.FireError("Each param group must be a dict containing 'params'", code="INVALID_ARGUMENT")
+            g = dict(defaults)
+            g.update(raw)
+            g["params"] = list(raw["params"])
+            groups.append(g)
+        return groups
+    return [{**defaults, "params": items}]
 
-    __slots__ = ("_handle", "_params")
+
+class _GroupedOptimizer:
+    """Shared base managing per-group native optimizer handles and parameter lifetimes."""
+
+    _free_fn: str = ""
+    _step_fn: str = ""
+    _zero_fn: str = ""
+    _set_lr_fn: str = ""
+
+    def __init__(self, groups: list[dict[str, Any]], handles: list[int]) -> None:
+        self._param_groups = groups
+        self._handles = handles
+        self._handle = handles[0] if handles else 0
+        self._params = [p for g in groups for p in g["params"]]
+
+    def __del__(self) -> None:
+        handles = getattr(self, "_handles", None)
+        if handles:
+            self._handles = []
+            self._handle = 0
+            try:
+                fn = getattr(_ffi.get_lib(), self._free_fn)
+                for h in handles:
+                    if h:
+                        fn(h)
+            except Exception:
+                pass
+
+    @property
+    def param_groups(self) -> list[dict[str, Any]]:
+        return self._param_groups
+
+    @property
+    def params(self) -> list[Tensor]:
+        return list(self._params)
+
+    @property
+    def lr(self) -> float:
+        return float(self._param_groups[0]["lr"]) if self._param_groups else 0.0
+
+    def set_lr(self, lr: float, group_idx: int | None = None) -> None:
+        val = float(lr)
+        fn = getattr(_ffi.get_lib(), self._set_lr_fn)
+        indices = range(len(self._handles)) if group_idx is None else [int(group_idx)]
+        for i in indices:
+            self._param_groups[i]["lr"] = val
+            _ffi.check_status(fn(self._handles[i], val))
+
+    def step(self) -> None:
+        fn = getattr(_ffi.get_lib(), self._step_fn)
+        for h in self._handles:
+            _ffi.check_status(fn(h))
+
+    def zero_grad(self) -> None:
+        fn = getattr(_ffi.get_lib(), self._zero_fn)
+        for h in self._handles:
+            _ffi.check_status(fn(h))
+
+
+class AdamW(_GroupedOptimizer):
+    """Decoupled AdamW optimizer with parameter-group support matching `torch.optim.AdamW`."""
+
+    _free_fn = "fire_adamw_free"
+    _step_fn = "fire_adamw_step"
+    _zero_fn = "fire_adamw_zero_grad"
+    _set_lr_fn = "fire_adamw_set_lr"
 
     def __init__(
         self,
-        params: Iterable[Tensor],
+        params: Iterable[Tensor] | Sequence[dict[str, Any]],
         lr: float = 1e-3,
         betas: tuple[float, float] = (0.9, 0.999),
         eps: float = 1e-8,
         weight_decay: float = 0.01,
     ) -> None:
-        self._params = list(params)
-        arr, count = _ffi.handle_array([p.handle for p in self._params])
-        self._handle = _ffi.check_handle(
-            _ffi.get_lib().fire_adamw_new(
-                arr, count, float(lr), float(betas[0]), float(betas[1]), float(eps), float(weight_decay)
-            )
-        )
-
-    def __del__(self) -> None:
-        h = getattr(self, "_handle", 0)
-        if h:
-            self._handle = 0
-            try:
+        defaults = {"lr": float(lr), "betas": (float(betas[0]), float(betas[1])), "eps": float(eps), "weight_decay": float(weight_decay)}
+        groups = _normalize_param_groups(params, defaults)
+        handles: list[int] = []
+        try:
+            for g in groups:
+                arr, count = _ffi.handle_array([p.handle for p in g["params"]])
+                b1, b2 = g["betas"]
+                h = _ffi.check_handle(
+                    _ffi.get_lib().fire_adamw_new(arr, count, float(g["lr"]), float(b1), float(b2), float(g["eps"]), float(g["weight_decay"]))
+                )
+                handles.append(h)
+        except Exception:
+            for h in handles:
                 _ffi.get_lib().fire_adamw_free(h)
-            except Exception:
-                pass
-
-    def step(self) -> None:
-        _ffi.check_status(_ffi.get_lib().fire_adamw_step(self._handle))
-
-    def zero_grad(self) -> None:
-        _ffi.check_status(_ffi.get_lib().fire_adamw_zero_grad(self._handle))
+            raise
+        super().__init__(groups, handles)
 
     @property
     def state_bytes(self) -> int:
-        return _ffi.check_nonneg(_ffi.get_lib().fire_adamw_state_bytes(self._handle))
+        lib = _ffi.get_lib()
+        return sum(_ffi.check_nonneg(lib.fire_adamw_state_bytes(h)) for h in self._handles)
 
 
 class AdamW8bit:
@@ -90,35 +168,190 @@ class AdamW8bit:
         return _ffi.check_nonneg(_ffi.get_lib().fire_adamw8bit_state_bytes(self._handle))
 
 
-class SGD:
-    """Stochastic Gradient Descent with optional momentum and weight decay."""
+class SGD(_GroupedOptimizer):
+    """Stochastic Gradient Descent with momentum, Nesterov acceleration, weight decay, and param groups."""
 
-    __slots__ = ("_handle", "_params")
+    _free_fn = "fire_sgd_free"
+    _step_fn = "fire_sgd_step"
+    _zero_fn = "fire_sgd_zero_grad"
+    _set_lr_fn = "fire_sgd_set_lr"
 
     def __init__(
         self,
-        params: Iterable[Tensor],
+        params: Iterable[Tensor] | Sequence[dict[str, Any]],
         lr: float = 1e-2,
         momentum: float = 0.0,
         weight_decay: float = 0.0,
+        nesterov: bool = False,
     ) -> None:
-        self._params = list(params)
-        arr, count = _ffi.handle_array([p.handle for p in self._params])
-        self._handle = _ffi.check_handle(
-            _ffi.get_lib().fire_sgd_new(arr, count, float(lr), float(momentum), float(weight_decay))
-        )
-
-    def __del__(self) -> None:
-        h = getattr(self, "_handle", 0)
-        if h:
-            self._handle = 0
-            try:
+        defaults = {"lr": float(lr), "momentum": float(momentum), "weight_decay": float(weight_decay), "nesterov": bool(nesterov)}
+        groups = _normalize_param_groups(params, defaults)
+        handles: list[int] = []
+        try:
+            for g in groups:
+                arr, count = _ffi.handle_array([p.handle for p in g["params"]])
+                h = _ffi.check_handle(
+                    _ffi.get_lib().fire_sgd_new_ext(
+                        arr, count, float(g["lr"]), float(g["momentum"]), float(g["weight_decay"]), int(bool(g["nesterov"]))
+                    )
+                )
+                handles.append(h)
+        except Exception:
+            for h in handles:
                 _ffi.get_lib().fire_sgd_free(h)
-            except Exception:
-                pass
+            raise
+        super().__init__(groups, handles)
+
+
+class Muon(_GroupedOptimizer):
+    """Momentum Orthogonalized by Newton-Schulz (Muon) optimizer matching `torch.optim.Muon`."""
+
+    _free_fn = "fire_muon_free"
+    _step_fn = "fire_muon_step"
+    _zero_fn = "fire_muon_zero_grad"
+    _set_lr_fn = "fire_muon_set_lr"
+
+    def __init__(
+        self,
+        params: Iterable[Tensor] | Sequence[dict[str, Any]],
+        lr: float = 0.02,
+        weight_decay: float = 0.1,
+        momentum: float = 0.95,
+        nesterov: bool = True,
+        ns_steps: int = 5,
+        eps: float = 1e-7,
+        adjust_lr_fn: str = "original",
+    ) -> None:
+        adj_key = str(adjust_lr_fn).strip().lower()
+        if adj_key not in _ffi.ADJUST_LR_TO_CODE:
+            raise _ffi.FireError(f"Unknown Muon adjust_lr_fn '{adjust_lr_fn}'", code="INVALID_ARGUMENT")
+        defaults = {
+            "lr": float(lr), "weight_decay": float(weight_decay), "momentum": float(momentum),
+            "nesterov": bool(nesterov), "ns_steps": int(ns_steps), "eps": float(eps), "adjust_lr_fn": adj_key,
+        }
+        groups = _normalize_param_groups(params, defaults)
+        handles: list[int] = []
+        try:
+            for g in groups:
+                code = _ffi.ADJUST_LR_TO_CODE.get(str(g["adjust_lr_fn"]).strip().lower())
+                if code is None:
+                    raise _ffi.FireError(f"Unknown Muon adjust_lr_fn '{g['adjust_lr_fn']}'", code="INVALID_ARGUMENT")
+                arr, count = _ffi.handle_array([p.handle for p in g["params"]])
+                h = _ffi.check_handle(
+                    _ffi.get_lib().fire_muon_new(
+                        arr, count, float(g["lr"]), float(g["weight_decay"]), float(g["momentum"]),
+                        int(bool(g["nesterov"])), int(g["ns_steps"]), float(g["eps"]), code,
+                    )
+                )
+                handles.append(h)
+        except Exception:
+            for h in handles:
+                _ffi.get_lib().fire_muon_free(h)
+            raise
+        super().__init__(groups, handles)
+
+
+def clip_grad_norm_(parameters: Iterable[Tensor], max_norm: float, norm_type: float | str = 2.0) -> float:
+    """Clips global gradient norm in-place across `parameters`, returning pre-clip total norm."""
+    params = list(parameters)
+    nt = float("inf") if isinstance(norm_type, str) and norm_type.strip().lower() == "inf" else float(norm_type)
+    arr, count = _ffi.handle_array([p.handle for p in params])
+    out_norm = c_double(0.0)
+    _ffi.check_status(_ffi.get_lib().fire_clip_grad_norm_ext(arr, count, float(max_norm), nt, byref(out_norm)))
+    return float(out_norm.value)
+
+
+def clip_grad_value_(parameters: Iterable[Tensor], clip_value: float) -> None:
+    """Clips gradients elementwise to `[-clip_value, +clip_value]` in-place."""
+    params = list(parameters)
+    arr, count = _ffi.handle_array([p.handle for p in params])
+    _ffi.check_status(_ffi.get_lib().fire_clip_grad_value(arr, count, float(clip_value)))
+
+
+class _LRScheduler:
+    """Base learning rate scheduler matching PyTorch's `step()` / `get_last_lr()` protocol."""
+
+    def __init__(self, optimizer: _GroupedOptimizer) -> None:
+        self.optimizer = optimizer
+        self.base_lrs = [float(g["lr"]) for g in optimizer.param_groups]
+        self.last_epoch = 0
+        self._last_lr = list(self.base_lrs)
+
+    def get_lr(self) -> list[float]:
+        raise NotImplementedError
+
+    def get_last_lr(self) -> list[float]:
+        return list(self._last_lr)
 
     def step(self) -> None:
-        _ffi.check_status(_ffi.get_lib().fire_sgd_step(self._handle))
+        self.last_epoch += 1
+        lrs = self.get_lr()
+        for idx, lr in enumerate(lrs):
+            self.optimizer.set_lr(lr, group_idx=idx)
+        self._last_lr = list(lrs)
 
-    def zero_grad(self) -> None:
-        _ffi.check_status(_ffi.get_lib().fire_sgd_zero_grad(self._handle))
+
+class LinearLR(_LRScheduler):
+    """Linearly interpolates learning rate factor from `start_factor` to `end_factor` over `total_iters`."""
+
+    def __init__(
+        self,
+        optimizer: _GroupedOptimizer,
+        start_factor: float = 1.0 / 3.0,
+        end_factor: float = 1.0,
+        total_iters: int = 5,
+    ) -> None:
+        if total_iters < 1:
+            raise _ffi.FireError("LinearLR total_iters must be >= 1", code="INVALID_ARGUMENT")
+        self.start_factor = float(start_factor)
+        self.end_factor = float(end_factor)
+        self.total_iters = int(total_iters)
+        super().__init__(optimizer)
+        init_lrs = [base * self.start_factor for base in self.base_lrs]
+        for idx, lr in enumerate(init_lrs):
+            self.optimizer.set_lr(lr, group_idx=idx)
+        self._last_lr = init_lrs
+
+    def get_lr(self) -> list[float]:
+        t = min(self.last_epoch, self.total_iters)
+        factor = self.start_factor + (self.end_factor - self.start_factor) * (t / self.total_iters)
+        return [base * factor for base in self.base_lrs]
+
+
+class CosineAnnealingLR(_LRScheduler):
+    """Cosine annealing LR decay down to `eta_min` over `T_max` steps."""
+
+    def __init__(self, optimizer: _GroupedOptimizer, T_max: int, eta_min: float = 0.0) -> None:
+        if T_max < 1:
+            raise _ffi.FireError("CosineAnnealingLR T_max must be >= 1", code="INVALID_ARGUMENT")
+        self.T_max = int(T_max)
+        self.eta_min = float(eta_min)
+        super().__init__(optimizer)
+
+    def get_lr(self) -> list[float]:
+        progress = self.last_epoch / self.T_max
+        cos_term = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return [self.eta_min + (base - self.eta_min) * cos_term for base in self.base_lrs]
+
+
+class StepLR(_LRScheduler):
+    """Decays learning rate by `gamma` every `step_size` steps."""
+
+    def __init__(self, optimizer: _GroupedOptimizer, step_size: int, gamma: float = 0.1) -> None:
+        if step_size < 1:
+            raise _ffi.FireError("StepLR step_size must be >= 1", code="INVALID_ARGUMENT")
+        self.step_size = int(step_size)
+        self.gamma = float(gamma)
+        super().__init__(optimizer)
+
+    def get_lr(self) -> list[float]:
+        power = self.last_epoch // self.step_size
+        factor = self.gamma ** power
+        return [base * factor for base in self.base_lrs]
+
+
+__all__ = [
+    "AdamW", "AdamW8bit", "SGD", "Muon",
+    "clip_grad_norm_", "clip_grad_value_",
+    "LinearLR", "CosineAnnealingLR", "StepLR",
+]

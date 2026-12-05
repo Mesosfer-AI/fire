@@ -7,23 +7,8 @@ from typing import Any, Sequence
 
 from . import _ffi, _indexing, factories
 from .factories import (
-    Generator,
-    arange,
-    bernoulli,
-    empty,
-    from_bytes,
-    from_torch,
-    full,
-    full_like,
-    linspace,
-    ones,
-    ones_like,
-    rand,
-    randint,
-    randn,
-    tensor,
-    zeros,
-    zeros_like,
+    Generator, arange, bernoulli, empty, from_bytes, from_torch, full, full_like,
+    linspace, ones, ones_like, rand, randint, randn, tensor, zeros, zeros_like,
 )
 
 
@@ -67,12 +52,9 @@ class Tensor:
                 pass
 
     @property
-    def handle(self) -> int:
-        return self._handle
-
+    def handle(self) -> int: return self._handle
     @property
-    def ndim(self) -> int:
-        return _ffi.check_nonneg(_ffi.get_lib().fire_tensor_rank(self._handle))
+    def ndim(self) -> int: return _ffi.check_nonneg(_ffi.get_lib().fire_tensor_rank(self._handle))
 
     @property
     def shape(self) -> tuple[int, ...]:
@@ -123,11 +105,9 @@ class Tensor:
         _ffi.check_status(_ffi.get_lib().fire_tensor_set_requires_grad(self._handle, int(bool(req))))
         return self
 
-    def detach(self) -> Tensor:
-        return Tensor._from_handle(_ffi.get_lib().fire_tensor_detach(self._handle))
-
-    def clone(self) -> Tensor:
-        return Tensor._from_handle(_ffi.get_lib().fire_tensor_clone(self._handle))
+    def detach(self) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_tensor_detach(self._handle))
+    def clone(self) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_tensor_clone(self._handle))
+    def contiguous(self) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_tensor_contiguous(self._handle))
 
     def to(
         self,
@@ -138,9 +118,6 @@ class Tensor:
     ) -> Tensor:
         return factories.tensor_to_impl(self, device_or_dtype, device=device, dtype=dtype)
 
-    def contiguous(self) -> Tensor:
-        return Tensor._from_handle(_ffi.get_lib().fire_tensor_contiguous(self._handle))
-
     def view(self, *shape: Any) -> Tensor:
         arr, rank = _ffi.signed_shape_array(_normalize_shape_args(shape))
         return Tensor._from_handle(_ffi.get_lib().fire_tensor_view_signed(self._handle, arr, rank))
@@ -149,19 +126,14 @@ class Tensor:
         arr, rank = _ffi.signed_shape_array(_normalize_shape_args(shape))
         return Tensor._from_handle(_ffi.get_lib().fire_tensor_reshape_signed(self._handle, arr, rank))
 
-    def unsqueeze(self, dim: int) -> Tensor:
-        return Tensor._from_handle(_ffi.get_lib().fire_tensor_unsqueeze(self._handle, int(dim)))
+    def unsqueeze(self, dim: int) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_tensor_unsqueeze(self._handle, int(dim)))
+    def flatten(self, start_dim: int = 0, end_dim: int = -1) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_tensor_flatten(self._handle, int(start_dim), int(end_dim)))
+    def select(self, dim: int, index: int) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_tensor_select(self._handle, int(dim), int(index)))
+    def transpose(self, dim0: int, dim1: int) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_tensor_transpose(self._handle, int(dim0), int(dim1)))
 
     def squeeze(self, dim: int | None = None) -> Tensor:
-        if dim is None:
-            return Tensor._from_handle(_ffi.get_lib().fire_tensor_squeeze(self._handle))
-        return Tensor._from_handle(_ffi.get_lib().fire_tensor_squeeze_dim(self._handle, int(dim)))
-
-    def flatten(self, start_dim: int = 0, end_dim: int = -1) -> Tensor:
-        return Tensor._from_handle(_ffi.get_lib().fire_tensor_flatten(self._handle, int(start_dim), int(end_dim)))
-
-    def select(self, dim: int, index: int) -> Tensor:
-        return Tensor._from_handle(_ffi.get_lib().fire_tensor_select(self._handle, int(dim), int(index)))
+        lib = _ffi.get_lib()
+        return Tensor._from_handle(lib.fire_tensor_squeeze(self._handle) if dim is None else lib.fire_tensor_squeeze_dim(self._handle, int(dim)))
 
     def slice(self, dim: int, start: int | None = None, end: int | None = None, step: int = 1) -> Tensor:
         st = int(step)
@@ -172,9 +144,6 @@ class Tensor:
         return Tensor._from_handle(
             _ffi.get_lib().fire_tensor_slice(self._handle, int(dim), has_start, s_val, has_end, e_val, st)
         )
-
-    def transpose(self, dim0: int, dim1: int) -> Tensor:
-        return Tensor._from_handle(_ffi.get_lib().fire_tensor_transpose(self._handle, int(dim0), int(dim1)))
 
     def permute(self, *dims: Any) -> Tensor:
         rank = self.ndim
@@ -202,11 +171,8 @@ class Tensor:
         arr, rank = _ffi.signed_shape_array(_normalize_shape_args(shape))
         return Tensor._from_handle(_ffi.get_lib().fire_tensor_expand_signed(self._handle, arr, rank))
 
-    def chunk(self, chunks: int, dim: int = 0) -> tuple[Tensor, ...]:
-        return _indexing.tensor_chunk(self, chunks, dim=dim)
-
-    def split(self, split_size: int | Sequence[int], dim: int = 0) -> tuple[Tensor, ...]:
-        return _indexing.tensor_split(self, split_size, dim=dim)
+    def chunk(self, chunks: int, dim: int = 0) -> tuple[Tensor, ...]: return _indexing.tensor_chunk(self, chunks, dim=dim)
+    def split(self, split_size: int | Sequence[int], dim: int = 0) -> tuple[Tensor, ...]: return _indexing.tensor_split(self, split_size, dim=dim)
 
     def repeat_interleave(self, repeats: int, dim: int = 0) -> Tensor:
         r = int(repeats)
@@ -214,11 +180,8 @@ class Tensor:
             raise _ffi.FireError(f"repeats must be non-negative, got {r}", code="INVALID_ARGUMENT")
         return Tensor._from_handle(_ffi.get_lib().fire_op_repeat_interleave(self._handle, r, int(dim)))
 
-    def triu(self, diagonal: int = 0) -> Tensor:
-        return Tensor._from_handle(_ffi.get_lib().fire_op_triu(self._handle, int(diagonal)))
-
-    def tril(self, diagonal: int = 0) -> Tensor:
-        return Tensor._from_handle(_ffi.get_lib().fire_op_tril(self._handle, int(diagonal)))
+    def triu(self, diagonal: int = 0) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_op_triu(self._handle, int(diagonal)))
+    def tril(self, diagonal: int = 0) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_op_tril(self._handle, int(diagonal)))
 
     def masked_fill(self, mask: Tensor, value: float | int | bool) -> Tensor:
         if _ffi.is_exact_int(value) and self.dtype in _ffi.INT_DTYPES:
@@ -232,17 +195,10 @@ class Tensor:
             _ffi.check_status(_ffi.get_lib().fire_op_masked_fill_inplace(self._handle, mask._handle, float(value)))
         return self
 
-    def masked_select(self, mask: Tensor) -> Tensor:
-        return Tensor._from_handle(_ffi.get_lib().fire_op_masked_select(self._handle, mask._handle))
-
-    def index_select(self, dim: int, index: Tensor) -> Tensor:
-        return Tensor._from_handle(_ffi.get_lib().fire_op_index_select(self._handle, int(dim), index._handle))
-
-    def gather(self, dim: int, index: Tensor) -> Tensor:
-        return Tensor._from_handle(_ffi.get_lib().fire_op_gather(self._handle, int(dim), index._handle))
-
-    def scatter_add(self, dim: int, index: Tensor, src: Tensor) -> Tensor:
-        return Tensor._from_handle(_ffi.get_lib().fire_op_scatter_add(self._handle, int(dim), index._handle, src._handle))
+    def masked_select(self, mask: Tensor) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_op_masked_select(self._handle, mask._handle))
+    def index_select(self, dim: int, index: Tensor) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_op_index_select(self._handle, int(dim), index._handle))
+    def gather(self, dim: int, index: Tensor) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_op_gather(self._handle, int(dim), index._handle))
+    def scatter_add(self, dim: int, index: Tensor, src: Tensor) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_op_scatter_add(self._handle, int(dim), index._handle, src._handle))
 
     def topk(self, k: int, dim: int = -1, largest: bool = True, sorted: bool = True) -> tuple[Tensor, Tensor]:
         kv = int(k)
@@ -256,13 +212,67 @@ class Tensor:
 
     def sort(self, dim: int = -1, descending: bool = False) -> tuple[Tensor, Tensor]:
         idx_h = c_uint64(0)
-        val_h = _ffi.check_handle(
-            _ffi.get_lib().fire_op_sort(self._handle, int(dim), int(bool(descending)), byref(idx_h))
-        )
+        val_h = _ffi.check_handle(_ffi.get_lib().fire_op_sort(self._handle, int(dim), int(bool(descending)), byref(idx_h)))
         return (Tensor(val_h), Tensor(int(idx_h.value)))
 
     def argsort(self, dim: int = -1, descending: bool = False) -> Tensor:
         return Tensor._from_handle(_ffi.get_lib().fire_op_argsort(self._handle, int(dim), int(bool(descending))))
+
+    # Extended math, linalg, reductions, and padding methods
+    def sin(self) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_sin(self._handle))
+    def cos(self) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_cos(self._handle))
+    def square(self) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_square(self._handle))
+    def reciprocal(self) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_reciprocal(self._handle))
+    def exp(self) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_op_unary(2, self._handle))
+    def log(self) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_op_unary(3, self._handle))
+    def sqrt(self) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_op_unary(4, self._handle))
+    def rsqrt(self) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_op_unary(5, self._handle))
+    def silu(self) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_op_unary(6, self._handle))
+    def gelu(self) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_op_unary(7, self._handle))
+    def relu(self) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_op_unary(8, self._handle))
+    def tanh(self) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_op_unary(9, self._handle))
+    def sigmoid(self) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_op_unary(10, self._handle))
+    def outer(self, other: Tensor) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_outer(self._handle, other._handle))
+    def matmul(self, other: Tensor) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_op_matmul(self._handle, other._handle))
+
+    def clamp(self, min: float | None = None, max: float | None = None) -> Tensor:
+        has_lo, lo = (0, 0.0) if min is None else (1, float(min))
+        has_hi, hi = (0, 0.0) if max is None else (1, float(max))
+        return Tensor._from_handle(_ffi.get_lib().fire_clamp(self._handle, has_lo, lo, has_hi, hi))
+
+    def addmm(self, mat1: Tensor, mat2: Tensor, *, beta: float = 1.0, alpha: float = 1.0) -> Tensor:
+        return Tensor._from_handle(_ffi.get_lib().fire_addmm(self._handle, mat1._handle, mat2._handle, float(beta), float(alpha)))
+
+    def sum(self, dim: int | Sequence[int] | None = None, keepdim: bool = False) -> Tensor:
+        from . import ops
+        return ops.sum(self, dim=dim, keepdim=keepdim)
+
+    def mean(self, dim: int | Sequence[int] | None = None, keepdim: bool = False) -> Tensor:
+        from . import ops
+        return ops.mean(self, dim=dim, keepdim=keepdim)
+
+    def var(self, dim: int | Sequence[int] | None = None, *, correction: int | None = None, keepdim: bool = False, unbiased: bool | None = None) -> Tensor:
+        from . import ops
+        return ops.var(self, dim=dim, correction=correction, keepdim=keepdim, unbiased=unbiased)
+
+    def max(self, dim: int = -1, keepdim: bool = False) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_op_reduce(3, self._handle, int(dim), int(bool(keepdim))))
+    def argmax(self, dim: int = -1, keepdim: bool = False) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_op_argmax(self._handle, int(dim), int(bool(keepdim))))
+    def argmin(self, dim: int = -1, keepdim: bool = False) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_argmin(self._handle, int(dim), int(bool(keepdim))))
+    def softmax(self, dim: int = -1) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_op_softmax(self._handle, int(dim), 0))
+    def log_softmax(self, dim: int = -1) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_op_softmax(self._handle, int(dim), 1))
+
+    def min(self, dim: int, keepdim: bool = False) -> tuple[Tensor, Tensor]:
+        idx_h = c_uint64(0)
+        val_h = _ffi.check_handle(_ffi.get_lib().fire_min_dim(self._handle, int(dim), int(bool(keepdim)), byref(idx_h)))
+        return (Tensor(val_h), Tensor(int(idx_h.value)))
+
+    def vector_norm(self, ord: float | str = 2.0, dim: int | Sequence[int] | None = None, keepdim: bool = False) -> Tensor:
+        from . import ops
+        return ops.vector_norm(self, ord=ord, dim=dim, keepdim=keepdim)
+
+    def pad(self, pad: Sequence[int], value: float = 0.0) -> Tensor:
+        arr, n = _ffi.signed_shape_array(list(pad))
+        return Tensor._from_handle(_ffi.get_lib().fire_pad(self._handle, arr, n, float(value)))
 
     def add_(self, other: Tensor, alpha: float = 1.0) -> Tensor:
         _ffi.check_status(_ffi.get_lib().fire_tensor_add_scaled_inplace(self._handle, other._handle, float(alpha)))
@@ -284,21 +294,18 @@ class Tensor:
         return self
 
     def uniform_(self, low: float = 0.0, high: float = 1.0, generator: Generator | None = None) -> Tensor:
-        gh = 0 if generator is None else generator.handle
-        _ffi.check_status(_ffi.get_lib().fire_tensor_uniform_inplace(self._handle, float(low), float(high), gh))
+        _ffi.check_status(_ffi.get_lib().fire_tensor_uniform_inplace(self._handle, float(low), float(high), 0 if generator is None else generator.handle))
         return self
 
     def normal_(self, mean: float = 0.0, std: float = 1.0, generator: Generator | None = None) -> Tensor:
-        gh = 0 if generator is None else generator.handle
-        _ffi.check_status(_ffi.get_lib().fire_tensor_normal_inplace(self._handle, float(mean), float(std), gh))
+        _ffi.check_status(_ffi.get_lib().fire_tensor_normal_inplace(self._handle, float(mean), float(std), 0 if generator is None else generator.handle))
         return self
 
     def multinomial(self, num_samples: int, replacement: bool = False, generator: Generator | None = None) -> Tensor:
         ns = int(num_samples)
         if ns < 0:
             raise _ffi.FireError(f"multinomial num_samples must be non-negative, got {ns}", code="INVALID_ARGUMENT")
-        gh = 0 if generator is None else generator.handle
-        return Tensor._from_handle(_ffi.get_lib().fire_tensor_multinomial(self._handle, ns, int(bool(replacement)), gh))
+        return Tensor._from_handle(_ffi.get_lib().fire_tensor_multinomial(self._handle, ns, int(bool(replacement)), 0 if generator is None else generator.handle))
 
     def isnan(self) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_op_isnan(self._handle))
     def isinf(self) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_op_isinf(self._handle))
@@ -307,17 +314,16 @@ class Tensor:
     def logical_or(self, other: Tensor) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_op_logical_or(self._handle, other._handle))
 
     def any(self, dim: int | None = None, keepdim: bool = False) -> Tensor:
-        if dim is None:
-            return Tensor._from_handle(_ffi.get_lib().fire_op_any_all_tensor(self._handle, 0))
-        return Tensor._from_handle(_ffi.get_lib().fire_op_any_all_dim(self._handle, int(dim), int(bool(keepdim)), 0))
+        lib = _ffi.get_lib()
+        return Tensor._from_handle(lib.fire_op_any_all_tensor(self._handle, 0) if dim is None else lib.fire_op_any_all_dim(self._handle, int(dim), int(bool(keepdim)), 0))
 
     def all(self, dim: int | None = None, keepdim: bool = False) -> Tensor:
-        if dim is None:
-            return Tensor._from_handle(_ffi.get_lib().fire_op_any_all_tensor(self._handle, 1))
-        return Tensor._from_handle(_ffi.get_lib().fire_op_any_all_dim(self._handle, int(dim), int(bool(keepdim)), 1))
+        lib = _ffi.get_lib()
+        return Tensor._from_handle(lib.fire_op_any_all_tensor(self._handle, 1) if dim is None else lib.fire_op_any_all_dim(self._handle, int(dim), int(bool(keepdim)), 1))
 
-    def backward(self) -> None:
-        _ffi.check_status(_ffi.get_lib().fire_tensor_backward(self._handle))
+    def backward(self, *, retain_graph: bool = False) -> None:
+        lib = _ffi.get_lib()
+        _ffi.check_status(lib.fire_backward_ext(self._handle, 1) if retain_graph else lib.fire_tensor_backward(self._handle))
 
     @property
     def grad(self) -> Tensor | None:
@@ -333,9 +339,7 @@ class Tensor:
     def grad(self, value: Tensor | None) -> None:
         _ffi.check_status(_ffi.get_lib().fire_tensor_set_grad(self._handle, 0 if value is None else value._handle))
 
-    def zero_grad(self) -> None:
-        _ffi.check_status(_ffi.get_lib().fire_tensor_zero_grad(self._handle))
-
+    def zero_grad(self) -> None: _ffi.check_status(_ffi.get_lib().fire_tensor_zero_grad(self._handle))
     def to_bytes(self) -> bytes: return factories.tensor_to_bytes(self)
     def tolist(self) -> Any: return factories.unflatten(factories.tensor_flat_values(self), self.shape)
     def to_torch(self) -> Any: return factories.to_torch_impl(self)

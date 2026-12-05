@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use fire_types::{DType, Device, FireError, FireResult, Shape, Strides};
 
-use crate::autograd::{is_grad_enabled, no_grad, reduce_grad_to_shape, GradNode, SavedTensor};
+use crate::autograd::{
+    is_grad_enabled, no_grad, reduce_grad_to_shape, GradNode, SavedSlot, SavedTensor,
+};
 use crate::ops::compare::{decode_bytes_to_f64, decode_bytes_to_i64, push_f64};
 use crate::ops::{validate_same_device, validate_same_dtype};
 use crate::tensor::factories::{encode_scalar, encode_scalar_i64};
@@ -192,23 +194,30 @@ fn scatter_add_bytes(
 }
 
 #[inline]
-fn attach_if_grad<G: GradNode + 'static>(out: Tensor, req: bool, f: impl FnOnce() -> G) -> Tensor {
+fn attach_if_grad<G: GradNode + 'static>(
+    out: Tensor,
+    req: bool,
+    f: impl FnOnce() -> FireResult<G>,
+) -> FireResult<Tensor> {
     if is_grad_enabled() && out.dtype().is_floating_point() && req {
-        out.attach_grad_fn(Arc::new(f()))
+        Ok(out.attach_grad_fn(Arc::new(f()?)))
     } else {
-        out
+        Ok(out)
     }
 }
 
-struct WhereBackward(Tensor, Tensor, SavedTensor);
+struct WhereBackward(SavedSlot<(Tensor, Tensor, SavedTensor)>);
 
 impl GradNode for WhereBackward {
     fn inputs(&self) -> Vec<Tensor> {
-        vec![self.0.clone(), self.1.clone()]
+        self.0
+            .with_ref(|(x, y, _)| vec![x.clone(), y.clone()])
+            .unwrap_or_default()
     }
 
     fn backward(&self, g: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
-        let c = self.2.check_and_get()?;
+        let (x, y, saved_c) = self.0.get()?;
+        let c = saved_c.check_and_get()?;
         let z = Tensor::zeros(g.dims(), g.dtype(), g.device())?;
         let grad = |t: &Tensor, a, b| -> FireResult<Option<Tensor>> {
             Ok(if t.requires_grad() {
@@ -220,92 +229,121 @@ impl GradNode for WhereBackward {
                 None
             })
         };
-        Ok(vec![grad(&self.0, g, &z)?, grad(&self.1, &z, g)?])
+        Ok(vec![grad(&x, g, &z)?, grad(&y, &z, g)?])
+    }
+
+    fn release_variables(&self) {
+        self.0.release();
     }
 }
 
-struct MaskedFillBackward(Tensor, SavedTensor);
+struct MaskedFillBackward(SavedSlot<(Tensor, SavedTensor)>);
 
 impl GradNode for MaskedFillBackward {
     fn inputs(&self) -> Vec<Tensor> {
-        vec![self.0.clone()]
+        self.0
+            .with_ref(|(x, _)| vec![x.clone()])
+            .unwrap_or_default()
     }
 
     fn backward(&self, g: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
-        let mask = self.1.check_and_get()?;
+        let (x, saved_mask) = self.0.get()?;
+        let mask = saved_mask.check_and_get()?;
         let zeroed = g.masked_fill(mask, 0.0)?;
-        Ok(vec![Some(reduce_grad_to_shape(&zeroed, self.0.shape())?)])
+        Ok(vec![Some(reduce_grad_to_shape(&zeroed, x.shape())?)])
+    }
+
+    fn release_variables(&self) {
+        self.0.release();
     }
 }
 
-struct MaskedSelectBackward(Tensor, SavedTensor, Shape);
+struct MaskedSelectBackward(SavedSlot<(Tensor, SavedTensor)>, Shape);
 
 impl GradNode for MaskedSelectBackward {
     fn inputs(&self) -> Vec<Tensor> {
-        vec![self.0.clone()]
+        self.0
+            .with_ref(|(x, _)| vec![x.clone()])
+            .unwrap_or_default()
     }
 
     fn backward(&self, g: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
-        let mask = self.1.check_and_get()?;
+        let (x, saved_mask) = self.0.get()?;
+        let mask = saved_mask.check_and_get()?;
         let (dt, dev) = (g.dtype(), g.device());
-        if self.2.numel() == 0 {
-            return Ok(vec![Some(Tensor::zeros(self.0.dims(), dt, dev)?)]);
+        if self.1.numel() == 0 {
+            return Ok(vec![Some(Tensor::zeros(x.dims(), dt, dev)?)]);
         }
         crate::record_host_fallback(dev);
         let (cv, gb, es) = (mask.to_bool_vec()?, g.to_bytes()?, dt.byte_size());
-        let m_st = Strides::contiguous(mask.shape()).expand(mask.shape(), &self.2)?;
-        let mut buf = vec![0u8; checked_byte_len(self.2.numel(), dt)?];
+        let m_st = Strides::contiguous(mask.shape()).expand(mask.shape(), &self.1)?;
+        let mut buf = vec![0u8; checked_byte_len(self.1.numel(), dt)?];
         let mut g_idx = 0usize;
-        for flat in 0..self.2.numel() {
-            if cv[m_st.offset_for_flat(&self.2, 0, flat)] {
+        for flat in 0..self.1.numel() {
+            if cv[m_st.offset_for_flat(&self.1, 0, flat)] {
                 let (s, d) = (g_idx * es, flat * es);
                 buf[d..d + es].copy_from_slice(&gb[s..s + es]);
                 g_idx += 1;
             }
         }
-        let scattered = Tensor::from_bytes(&buf, self.2.dims(), dt, dev)?;
-        Ok(vec![Some(reduce_grad_to_shape(
-            &scattered,
-            self.0.shape(),
-        )?)])
+        let scattered = Tensor::from_bytes(&buf, self.1.dims(), dt, dev)?;
+        Ok(vec![Some(reduce_grad_to_shape(&scattered, x.shape())?)])
+    }
+
+    fn release_variables(&self) {
+        self.0.release();
     }
 }
 
 /// Shared backward node for `index_select`, `gather`, `topk`, and `sort`.
-struct ScatterValuesBackward(Tensor, usize, SavedTensor);
+struct ScatterValuesBackward(SavedSlot<(Tensor, SavedTensor)>, usize);
 
 impl GradNode for ScatterValuesBackward {
     fn inputs(&self) -> Vec<Tensor> {
-        vec![self.0.clone()]
+        self.0
+            .with_ref(|(x, _)| vec![x.clone()])
+            .unwrap_or_default()
     }
 
     fn backward(&self, g: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
-        let idx = self.2.check_and_get()?;
-        let z = Tensor::zeros(self.0.dims(), self.0.dtype(), self.0.device())?;
+        let (x, saved_idx) = self.0.get()?;
+        let idx = saved_idx.check_and_get()?;
+        let z = Tensor::zeros(x.dims(), x.dtype(), x.device())?;
         Ok(vec![Some(z.scatter_add(self.1 as isize, idx, g)?)])
+    }
+
+    fn release_variables(&self) {
+        self.0.release();
     }
 }
 
-struct ScatterAddBackward(Tensor, Tensor, usize, SavedTensor);
+struct ScatterAddBackward(SavedSlot<(Tensor, Tensor, SavedTensor)>, usize);
 
 impl GradNode for ScatterAddBackward {
     fn inputs(&self) -> Vec<Tensor> {
-        vec![self.0.clone(), self.1.clone()]
+        self.0
+            .with_ref(|(dst, src, _)| vec![dst.clone(), src.clone()])
+            .unwrap_or_default()
     }
 
     fn backward(&self, g: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
-        let g_self = self.0.requires_grad().then(|| g.clone());
-        let g_src = if self.1.requires_grad() {
-            let gath = g.gather(self.2 as isize, self.3.check_and_get()?)?;
-            Some(if gath.shape() == self.1.shape() {
+        let (dst, src, saved_idx) = self.0.get()?;
+        let g_self = dst.requires_grad().then(|| g.clone());
+        let g_src = if src.requires_grad() {
+            let gath = g.gather(self.1 as isize, saved_idx.check_and_get()?)?;
+            Some(if gath.shape() == src.shape() {
                 gath
             } else {
-                pad_prefix_zeros(&gath, self.1.shape())?
+                pad_prefix_zeros(&gath, src.shape())?
             })
         } else {
             None
         };
         Ok(vec![g_self, g_src])
+    }
+
+    fn release_variables(&self) {
+        self.0.release();
     }
 }
 
@@ -323,6 +361,17 @@ impl Tensor {
         let out_shape = Shape::broadcast(cond.shape(), &Shape::broadcast(x.shape(), y.shape())?)?;
         let raw = if cond.device() == Device::Meta || out_shape.numel() == 0 {
             Tensor::zeros(out_shape.dims(), x.dtype(), cond.device())?
+        } else if cond.device() == Device::Igpu
+            && out_shape.rank() <= 8
+            && matches!(
+                x.dtype(),
+                DType::F32 | DType::F16 | DType::BF16 | DType::Bool
+            )
+        {
+            let buf = Tensor::with_three_views(cond, x, y, |vc, vx, vy| {
+                fire_backend::run_where_igpu(vc, vx, vy, &out_shape)
+            })?;
+            Tensor::from_storage_buffer(buf, out_shape, x.dtype())
         } else {
             crate::record_host_fallback(cond.device());
             let (cv, xb, yb) = (cond.to_bool_vec()?, x.to_bytes()?, y.to_bytes()?);
@@ -339,11 +388,13 @@ impl Tensor {
             }
             Tensor::from_bytes(&out, out_shape.dims(), x.dtype(), cond.device())?
         };
-        Ok(attach_if_grad(
-            raw,
-            x.requires_grad() || y.requires_grad(),
-            || WhereBackward(x.clone(), y.clone(), SavedTensor::save(cond)),
-        ))
+        attach_if_grad(raw, x.requires_grad() || y.requires_grad(), || {
+            Ok(WhereBackward(SavedSlot::new((
+                x.clone(),
+                y.clone(),
+                SavedTensor::save(cond)?,
+            ))))
+        })
     }
 
     fn masked_fill_bytes(&self, mask: &Tensor, fill: &[u8]) -> FireResult<Tensor> {
@@ -357,9 +408,12 @@ impl Tensor {
         let _ = Shape::broadcast(self.shape(), mask.shape())?;
         let fill_t = Tensor::from_bytes(fill, &[], self.dtype(), self.device())?;
         let raw = no_grad(|| Tensor::where_cond(mask, &fill_t, self))?;
-        Ok(attach_if_grad(raw, self.requires_grad(), || {
-            MaskedFillBackward(self.clone(), SavedTensor::save(mask))
-        }))
+        attach_if_grad(raw, self.requires_grad(), || {
+            Ok(MaskedFillBackward(SavedSlot::new((
+                self.clone(),
+                SavedTensor::save(mask)?,
+            ))))
+        })
     }
 
     fn masked_fill_inplace_bytes(&self, mask: &Tensor, fill: &[u8]) -> FireResult<()> {
@@ -459,9 +513,12 @@ impl Tensor {
             }
             Tensor::from_bytes(&out, &[count], self.dtype(), self.device())?
         };
-        Ok(attach_if_grad(raw, self.requires_grad(), || {
-            MaskedSelectBackward(self.clone(), SavedTensor::save(mask), out_shape)
-        }))
+        attach_if_grad(raw, self.requires_grad(), || {
+            Ok(MaskedSelectBackward(
+                SavedSlot::new((self.clone(), SavedTensor::save(mask)?)),
+                out_shape,
+            ))
+        })
     }
 
     /// Selects slices along `dim` using 1-D integer indices `index` (`I32` or `I64`).
@@ -520,9 +577,12 @@ impl Tensor {
                 Tensor::from_bytes(&out, idims, self.dtype(), self.device())?
             }
         };
-        Ok(attach_if_grad(raw, self.requires_grad(), || {
-            ScatterValuesBackward(self.clone(), d, SavedTensor::save(index))
-        }))
+        attach_if_grad(raw, self.requires_grad(), || {
+            Ok(ScatterValuesBackward(
+                SavedSlot::new((self.clone(), SavedTensor::save(index)?)),
+                d,
+            ))
+        })
     }
 
     /// Out-of-place scatter-add accumulating `src` into a copy of `self` along `dim` via `index`.
@@ -582,11 +642,12 @@ impl Tensor {
                 Tensor::from_bytes(&out, self.dims(), dt, self.device())?
             }
         };
-        Ok(attach_if_grad(
-            raw,
-            self.requires_grad() || src.requires_grad(),
-            || ScatterAddBackward(self.clone(), src.clone(), d, SavedTensor::save(index)),
-        ))
+        attach_if_grad(raw, self.requires_grad() || src.requires_grad(), || {
+            Ok(ScatterAddBackward(
+                SavedSlot::new((self.clone(), src.clone(), SavedTensor::save(index)?)),
+                d,
+            ))
+        })
     }
 
     fn topk_indices(&self, k: usize, d: usize, largest: bool) -> FireResult<Tensor> {

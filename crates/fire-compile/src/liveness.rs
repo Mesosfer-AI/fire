@@ -1,4 +1,7 @@
-//! Linear-scan static liveness analysis and buffer slot memory planner.
+//! Linear-scan static liveness analysis and buffer slot memory planner
+//! for single-output, multi-output, and joint forward+backward graphs.
+
+use fire_types::{DType, Shape};
 
 use crate::ir::{IrGraph, ValueId};
 
@@ -39,8 +42,83 @@ pub struct MemoryPlan {
     pub slot_sizes: Vec<usize>,
 }
 
-/// Runs linear-scan liveness analysis on `graph` and assigns non-overlapping intermediates
-/// to reusable buffer slots matching their byte size class.
+/// Descriptor of one live tensor buffer interval across a joint forward+backward schedule.
+#[derive(Debug, Clone)]
+pub(crate) struct JointInterval {
+    pub birth_idx: usize,
+    pub last_use_idx: usize,
+    pub shape: Shape,
+    pub dtype: DType,
+}
+
+impl JointInterval {
+    #[inline]
+    fn byte_size(&self) -> usize {
+        self.shape.numel().saturating_mul(self.dtype.byte_size())
+    }
+}
+
+/// Metadata tracked per statically allocated slot during linear-scan reuse assignment.
+struct SlotMeta {
+    shape: Shape,
+    dtype: DType,
+    byte_size: usize,
+    free_after: usize,
+}
+
+/// Picks the best reusable slot for `(shape, dtype, byte_size)` born at `birth`.
+///
+/// Prioritizes an exact `(shape, dtype)` match first (zero internal fragmentation),
+/// then falls back to the tightest free slot whose byte capacity fits within `[byte_size, 2 * byte_size]`.
+fn assign_slot(
+    slots: &mut Vec<SlotMeta>,
+    birth: usize,
+    end: usize,
+    shape: &Shape,
+    dtype: DType,
+    byte_size: usize,
+) -> BufferSlotId {
+    let mut exact_match: Option<BufferSlotId> = None;
+    let mut best_fit: Option<BufferSlotId> = None;
+    let mut best_fit_size = usize::MAX;
+    let max_acceptable = byte_size.saturating_mul(2);
+
+    for (slot_id, meta) in slots.iter().enumerate() {
+        // Strictly `free_after < birth` because step `birth` reads inputs while writing its output.
+        if meta.free_after >= birth {
+            continue;
+        }
+        if meta.dtype == dtype && meta.shape == *shape {
+            exact_match = Some(slot_id);
+            break;
+        }
+        if meta.byte_size >= byte_size
+            && meta.byte_size <= max_acceptable
+            && meta.byte_size < best_fit_size
+        {
+            best_fit = Some(slot_id);
+            best_fit_size = meta.byte_size;
+        }
+    }
+
+    if let Some(slot_id) = exact_match.or(best_fit) {
+        slots[slot_id].free_after = end;
+        slot_id
+    } else {
+        let slot_id = slots.len();
+        slots.push(SlotMeta {
+            shape: shape.clone(),
+            dtype,
+            byte_size,
+            free_after: end,
+        });
+        slot_id
+    }
+}
+
+/// Runs linear-scan liveness analysis on `graph` (supporting single or multiple outputs) and
+/// assigns non-overlapping intermediates to reusable buffer slots matching `(shape, dtype)` or
+/// tight byte size class.
 pub fn plan_memory(graph: &IrGraph) -> MemoryPlan {
     let n = graph.nodes.len();
     let mut last_use = vec![0usize; n];
@@ -57,16 +135,18 @@ pub fn plan_memory(graph: &IrGraph) -> MemoryPlan {
         });
     }
 
-    if graph.output < n {
-        // Keep the graph output alive past the final step so the caller receives it.
-        last_use[graph.output] = n;
+    let mut is_output = vec![false; n];
+    for &out_id in graph.outputs() {
+        if out_id < n {
+            is_output[out_id] = true;
+            // Keep all graph outputs alive past the final step so the caller receives them.
+            last_use[out_id] = n;
+        }
     }
 
     let mut release_after_step = vec![Vec::new(); n];
     let mut value_to_slot = vec![None; n];
-    let mut slot_sizes: Vec<usize> = Vec::new();
-    // Tracks the `last_use_idx` of the most recent value occupying each buffer slot.
-    let mut slot_free_after: Vec<usize> = Vec::new();
+    let mut slots: Vec<SlotMeta> = Vec::new();
     let mut intervals = Vec::new();
     let mut unplanned_bytes = 0usize;
 
@@ -79,38 +159,7 @@ pub fn plan_memory(graph: &IrGraph) -> MemoryPlan {
         let byte_size = node.byte_size();
         unplanned_bytes = unplanned_bytes.saturating_add(byte_size);
 
-        // Select the tightest non-overlapping free slot whose size class fits `byte_size`
-        // without exceeding 2x waste. A slot used through `free_after` is free at `birth`
-        // strictly when `free_after < birth` (step `birth` reads inputs while writing output).
-        let mut chosen_slot: Option<BufferSlotId> = None;
-        let mut chosen_size = usize::MAX;
-        let max_acceptable = byte_size.saturating_mul(2);
-
-        for (slot_id, (&slot_bytes, &free_after)) in
-            slot_sizes.iter().zip(slot_free_after.iter()).enumerate()
-        {
-            if free_after < birth
-                && slot_bytes >= byte_size
-                && slot_bytes <= max_acceptable
-                && slot_bytes < chosen_size
-            {
-                chosen_slot = Some(slot_id);
-                chosen_size = slot_bytes;
-            }
-        }
-
-        let slot = match chosen_slot {
-            Some(slot_id) => {
-                slot_free_after[slot_id] = end;
-                slot_id
-            }
-            None => {
-                let slot_id = slot_sizes.len();
-                slot_sizes.push(byte_size);
-                slot_free_after.push(end);
-                slot_id
-            }
-        };
+        let slot = assign_slot(&mut slots, birth, end, &node.shape, node.dtype, byte_size);
 
         value_to_slot[birth] = Some(slot);
         intervals.push(ValueLiveness {
@@ -121,11 +170,12 @@ pub fn plan_memory(graph: &IrGraph) -> MemoryPlan {
             slot,
         });
 
-        if birth != graph.output && end < n {
+        if !is_output[birth] && end < n {
             release_after_step[end].push(birth);
         }
     }
 
+    let slot_sizes: Vec<usize> = slots.iter().map(|s| s.byte_size).collect();
     let planned_peak_bytes: usize = slot_sizes.iter().copied().sum();
     let bytes_saved_pct = if unplanned_bytes > 0 {
         let saved = unplanned_bytes.saturating_sub(planned_peak_bytes);
@@ -148,5 +198,126 @@ pub fn plan_memory(graph: &IrGraph) -> MemoryPlan {
         release_after_step,
         value_to_slot,
         slot_sizes,
+    }
+}
+
+/// Computes joint forward+backward memory plan statistics for `fwd_graph` given the forward
+/// values retained across the backward boundary (`saved_ids`) and the count of lowered backward
+/// steps (`bwd_nodes`).
+///
+/// Unsaved forward intermediates expire at their forward `last_use` step so their buffer slots
+/// are reused by later forward ops and backward gradient buffers.
+pub fn plan_joint_memory(
+    fwd_graph: &IrGraph,
+    saved_ids: &[ValueId],
+    bwd_nodes: usize,
+) -> MemoryPlanStats {
+    let fwd_n = fwd_graph.nodes.len();
+    let total_steps = fwd_n.saturating_add(bwd_nodes);
+
+    let mut last_use = vec![0usize; fwd_n];
+    for node in &fwd_graph.nodes {
+        last_use[node.id] = node.id;
+    }
+    for node in &fwd_graph.nodes {
+        let step = node.id;
+        node.for_each_operand(|dep| {
+            if dep < fwd_n && step > last_use[dep] {
+                last_use[dep] = step;
+            }
+        });
+    }
+
+    let bwd_end = if bwd_nodes > 0 {
+        total_steps - 1
+    } else {
+        fwd_n
+    };
+    for &saved_id in saved_ids {
+        if saved_id < fwd_n && bwd_end > last_use[saved_id] {
+            last_use[saved_id] = bwd_end;
+        }
+    }
+    for &out_id in fwd_graph.outputs() {
+        if out_id < fwd_n {
+            last_use[out_id] = total_steps;
+        }
+    }
+
+    let mut joint_intervals = Vec::with_capacity(fwd_n + bwd_nodes);
+    let mut non_input_nodes = Vec::new();
+    for node in &fwd_graph.nodes {
+        if node.is_input() {
+            continue;
+        }
+        non_input_nodes.push(node);
+        joint_intervals.push(JointInterval {
+            birth_idx: node.id,
+            last_use_idx: last_use[node.id],
+            shape: node.shape.clone(),
+            dtype: node.dtype,
+        });
+    }
+
+    // Model backward gradient allocations in reverse topological order reusing freed forward slots.
+    if bwd_nodes > 0 && !non_input_nodes.is_empty() {
+        for j in 0..bwd_nodes {
+            let src_idx = non_input_nodes
+                .len()
+                .saturating_sub(1 + (j % non_input_nodes.len()));
+            let src = non_input_nodes[src_idx];
+            let birth = fwd_n + j;
+            let end = if j + 1 < bwd_nodes {
+                birth + 1
+            } else {
+                total_steps
+            };
+            joint_intervals.push(JointInterval {
+                birth_idx: birth,
+                last_use_idx: end,
+                shape: src.shape.clone(),
+                dtype: src.dtype,
+            });
+        }
+    }
+
+    plan_joint_intervals(&joint_intervals)
+}
+
+/// Linear-scan slot allocator over an arbitrary list of joint forward+backward tensor intervals.
+pub(crate) fn plan_joint_intervals(intervals: &[JointInterval]) -> MemoryPlanStats {
+    let mut sorted: Vec<&JointInterval> = intervals.iter().collect();
+    sorted.sort_by_key(|iv| (iv.birth_idx, iv.last_use_idx));
+
+    let mut slots: Vec<SlotMeta> = Vec::new();
+    let mut unplanned_bytes = 0usize;
+
+    for iv in &sorted {
+        let byte_size = iv.byte_size();
+        unplanned_bytes = unplanned_bytes.saturating_add(byte_size);
+        let _ = assign_slot(
+            &mut slots,
+            iv.birth_idx,
+            iv.last_use_idx,
+            &iv.shape,
+            iv.dtype,
+            byte_size,
+        );
+    }
+
+    let planned_peak_bytes: usize = slots.iter().map(|s| s.byte_size).sum();
+    let bytes_saved_pct = if unplanned_bytes > 0 {
+        let saved = unplanned_bytes.saturating_sub(planned_peak_bytes);
+        (saved as f64 / unplanned_bytes as f64) * 100.0
+    } else {
+        0.0
+    };
+
+    MemoryPlanStats {
+        num_ssa_intermediates: sorted.len(),
+        num_allocated_slots: slots.len(),
+        unplanned_bytes,
+        planned_peak_bytes,
+        bytes_saved_pct,
     }
 }

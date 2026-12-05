@@ -1,16 +1,18 @@
-"""Neural network layers built on Fire tensors and native quantized inference kernels."""
+"""Neural network layers, module lifecycle, containers, and quantized linear kernels."""
 
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import Any, Iterable, Iterator, Mapping
 
-from . import _ffi, ops
-from .tensor import Tensor, ones, randn, tensor, zeros
+from . import _ffi, memory, ops
+from .tensor import Generator, Tensor, ones, rand, randn, tensor, zeros
 
 
 class Module:
-    """Base class for composable Fire neural network layers."""
+    """Base class for composable Fire neural network layers with PyTorch-like lifecycle."""
+
+    _training: bool = True
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         return self.forward(*args, **kwargs)
@@ -18,63 +20,265 @@ class Module:
     def forward(self, *args: Any, **kwargs: Any) -> Any:
         raise NotImplementedError
 
+    @property
+    def training(self) -> bool:
+        return bool(getattr(self, "_training", True))
+
+    @training.setter
+    def training(self, mode: bool) -> None:
+        self._training = bool(mode)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        object.__setattr__(self, name, value)
+        if name.startswith("_") or not hasattr(self, "__dict__"):
+            return
+        bufs = self.__dict__.get("_buffers_set")
+        if bufs is not None and name in bufs:
+            return
+        params = self.__dict__.get("_param_names")
+        if isinstance(value, Tensor):
+            if value.requires_grad:
+                if params is None:
+                    params = set()
+                    object.__setattr__(self, "_param_names", params)
+                params.add(name)
+        elif params is not None:
+            params.discard(name)
+
+    def _buffer_names(self) -> set[str]:
+        return set(getattr(self, "_buffers_set", ()))
+
+    def _registered_param_names(self) -> set[str]:
+        return set(getattr(self, "_param_names", ()))
+
+    def register_parameter(self, name: str, value: Tensor | None) -> None:
+        bufs = self.__dict__.get("_buffers_set")
+        if bufs is not None:
+            bufs.discard(name)
+        params = self.__dict__.get("_param_names")
+        if params is None:
+            params = set()
+            object.__setattr__(self, "_param_names", params)
+        if value is None:
+            params.discard(name)
+        else:
+            params.add(name)
+        object.__setattr__(self, name, value)
+
+    def register_buffer(self, name: str, value: Tensor | None) -> None:
+        params = self.__dict__.get("_param_names")
+        if params is not None:
+            params.discard(name)
+        bufs = self.__dict__.get("_buffers_set")
+        if bufs is None:
+            bufs = set()
+            object.__setattr__(self, "_buffers_set", bufs)
+        bufs.add(name)
+        object.__setattr__(self, name, value)
+
+    def _iter_children(self) -> Iterator[tuple[str, Module]]:
+        for name, value in getattr(self, "__dict__", {}).items():
+            if not name.startswith("_") and isinstance(value, Module):
+                yield (name, value)
+
+    def train(self, mode: bool = True) -> Module:
+        self._training = bool(mode)
+        for _, child in self._iter_children():
+            child.train(mode)
+        return self
+
+    def eval(self) -> Module: return self.train(False)
+
     def named_parameters(self, prefix: str = "") -> list[tuple[str, Tensor]]:
+        buf_names = self._buffer_names()
+        param_names = self._registered_param_names()
         params: list[tuple[str, Tensor]] = []
-        for name, value in self.__dict__.items():
+        for name, value in getattr(self, "__dict__", {}).items():
+            if name.startswith("_") or name in buf_names:
+                continue
             full = f"{prefix}.{name}" if prefix else name
-            if isinstance(value, Tensor) and value.requires_grad:
+            if isinstance(value, Tensor) and (name in param_names or value.requires_grad):
                 params.append((full, value))
             elif isinstance(value, Module):
                 params.extend(value.named_parameters(prefix=full))
         return params
 
-    def parameters(self) -> list[Tensor]:
-        return [p for _, p in self.named_parameters()]
+    def parameters(self) -> list[Tensor]: return [p for _, p in self.named_parameters()]
+
+    def named_buffers(self, prefix: str = "") -> list[tuple[str, Tensor]]:
+        buf_names = self._buffer_names()
+        bufs: list[tuple[str, Tensor]] = []
+        for name, value in getattr(self, "__dict__", {}).items():
+            if name.startswith("_"):
+                continue
+            full = f"{prefix}.{name}" if prefix else name
+            if name in buf_names and isinstance(value, Tensor):
+                bufs.append((full, value))
+            elif isinstance(value, Module):
+                bufs.extend(value.named_buffers(prefix=full))
+        return bufs
+
+    def buffers(self) -> list[Tensor]: return [b for _, b in self.named_buffers()]
+
+    def state_dict(self) -> dict[str, Tensor]:
+        state: dict[str, Tensor] = {name: param for name, param in self.named_parameters()}
+        for name, buf in self.named_buffers():
+            state[name] = buf
+        return state
+
+    def load_state_dict(self, state: Mapping[str, Tensor], strict: bool = True) -> dict[str, list[str]]:
+        current = self.state_dict()
+        missing = [k for k in current if k not in state]
+        unexpected = [k for k in state if k not in current]
+        if strict and (missing or unexpected):
+            raise _ffi.FireError(
+                f"load_state_dict(strict=True) failed: missing={missing}, unexpected={unexpected}",
+                code="INVALID_ARGUMENT",
+            )
+        for key, dst in current.items():
+            if key in state:
+                src = state[key]
+                if dst.shape != src.shape:
+                    raise _ffi.FireError(
+                        f"load_state_dict shape mismatch for '{key}': expected {dst.shape}, got {src.shape}",
+                        code="SHAPE_MISMATCH",
+                    )
+                if src.device == "meta" and dst.device != "meta":
+                    raise _ffi.FireError(
+                        f"load_state_dict cannot copy Meta tensor '{key}' into {dst.device} parameter",
+                        code="INVALID_ARGUMENT",
+                    )
+        with memory.no_grad():
+            for key, dst in current.items():
+                if key in state:
+                    dst.copy_(state[key])
+        return {"missing_keys": missing, "unexpected_keys": unexpected}
+
+    def zero_grad(self) -> None:
+        for p in self.parameters():
+            p.zero_grad()
+
+    def to(self, device_or_dtype: str | None = None, *, device: str | None = None, dtype: str | None = None) -> Module:
+        buf_names = self._buffer_names()
+        with memory.no_grad():
+            for name, value in list(getattr(self, "__dict__", {}).items()):
+                if not name.startswith("_") and isinstance(value, Tensor):
+                    req = value.requires_grad and name not in buf_names
+                    moved = value.detach().to(device_or_dtype, device=device, dtype=dtype)
+                    setattr(self, name, moved.requires_grad_(True) if req else moved)
+            for _, child in self._iter_children():
+                child.to(device_or_dtype, device=device, dtype=dtype)
+        return self
+
+
+class _IndexedContainer(Module):
+    """Shared base for `Sequential` and `ModuleList`."""
+
+    def __init__(self, modules: Iterable[Module] = ()) -> None:
+        self._modules_list: list[Module] = list(modules)
+
+    def _iter_children(self) -> Iterator[tuple[str, Module]]:
+        for idx, mod in enumerate(self._modules_list):
+            yield (str(idx), mod)
+
+    def append(self, module: Module) -> Any:
+        self._modules_list.append(module)
+        return self
+
+    def __len__(self) -> int: return len(self._modules_list)
+    def __getitem__(self, idx: int) -> Module: return self._modules_list[idx]
+    def __iter__(self) -> Iterator[Module]: return iter(self._modules_list)
+
+    def named_parameters(self, prefix: str = "") -> list[tuple[str, Tensor]]:
+        out: list[tuple[str, Tensor]] = []
+        for idx, mod in enumerate(self._modules_list):
+            out.extend(mod.named_parameters(prefix=f"{prefix}.{idx}" if prefix else str(idx)))
+        return out
+
+    def named_buffers(self, prefix: str = "") -> list[tuple[str, Tensor]]:
+        out: list[tuple[str, Tensor]] = []
+        for idx, mod in enumerate(self._modules_list):
+            out.extend(mod.named_buffers(prefix=f"{prefix}.{idx}" if prefix else str(idx)))
+        return out
+
+
+class Sequential(_IndexedContainer):
+    """Ordered container chaining modules sequentially: `out = m_n(...m_1(x))`."""
+
+    def __init__(self, *modules: Module) -> None:
+        super().__init__(modules)
+
+    def forward(self, x: Tensor) -> Tensor:
+        cur = x
+        for mod in self._modules_list:
+            cur = mod(cur)
+        return cur
+
+
+class ModuleList(_IndexedContainer):
+    """Indexed list container registering child modules for parameter and lifecycle discovery."""
+
+    def extend(self, modules: Iterable[Module]) -> ModuleList:
+        self._modules_list.extend(modules)
+        return self
+
+
+class ModuleDict(Module):
+    """Named mapping container registering child modules for parameter and lifecycle discovery."""
+
+    def __init__(self, modules: Mapping[str, Module] | None = None) -> None:
+        self._modules_map: dict[str, Module] = dict(modules) if modules is not None else {}
+
+    def _iter_children(self) -> Iterator[tuple[str, Module]]:
+        return iter(self._modules_map.items())
+
+    def __len__(self) -> int: return len(self._modules_map)
+    def __getitem__(self, key: str) -> Module: return self._modules_map[key]
+    def __setitem__(self, key: str, mod: Module) -> None: self._modules_map[key] = mod
+    def __iter__(self) -> Iterator[str]: return iter(self._modules_map)
+    def keys(self) -> Any: return self._modules_map.keys()
+    def values(self) -> Any: return self._modules_map.values()
+    def items(self) -> Any: return self._modules_map.items()
+
+    def named_parameters(self, prefix: str = "") -> list[tuple[str, Tensor]]:
+        out: list[tuple[str, Tensor]] = []
+        for key, mod in self._modules_map.items():
+            p = f"{prefix}.{key}" if prefix else key
+            out.extend(mod.named_parameters(prefix=p))
+        return out
+
+    def named_buffers(self, prefix: str = "") -> list[tuple[str, Tensor]]:
+        out: list[tuple[str, Tensor]] = []
+        for key, mod in self._modules_map.items():
+            p = f"{prefix}.{key}" if prefix else key
+            out.extend(mod.named_buffers(prefix=p))
+        return out
 
 
 class Linear(Module):
     """Affine transformation `y = x @ weight.T + bias`."""
 
-    def __init__(
-        self,
-        in_features: int,
-        out_features: int,
-        bias: bool = True,
-        *,
-        seed: int = 0,
-        device: str = "cpu",
-    ) -> None:
+    def __init__(self, in_features: int, out_features: int, bias: bool = True, *, seed: int = 0, device: str = "cpu") -> None:
         scale = 1.0 / math.sqrt(max(1, in_features))
         w = randn([out_features, in_features], seed=seed, device=device) * tensor([scale], device=device)
         self.weight = w.detach().requires_grad_(True)
-        self.bias: Tensor | None = (
-            zeros([out_features], device=device, requires_grad=True) if bias else None
-        )
+        self.bias: Tensor | None = zeros([out_features], device=device, requires_grad=True) if bias else None
 
     @classmethod
     def from_tensors(cls, weight: Tensor, bias: Tensor | None = None) -> Linear:
         obj = cls.__new__(cls)
-        obj.weight = weight
-        obj.bias = bias
+        obj.register_parameter("weight", weight)
+        obj.register_parameter("bias", bias)
         return obj
 
     def forward(self, x: Tensor) -> Tensor:
         shape = x.shape
         if len(shape) < 2:
-            raise ValueError(f"Linear expects input rank >= 2, got shape {shape}")
-        in_f = shape[-1]
-        out_f = self.weight.shape[0]
-        if len(shape) == 2:
-            out = x @ self.weight.transpose(0, 1)
-        else:
-            batch_rows = 1
-            for d in shape[:-1]:
-                batch_rows *= d
-            flat_out = x.reshape([batch_rows, in_f]) @ self.weight.transpose(0, 1)
-            out = flat_out.reshape(list(shape[:-1]) + [out_f])
-        if self.bias is not None:
-            out = out + self.bias
-        return out
+            raise _ffi.FireError(f"Linear expects input rank >= 2, got shape {shape}", code="SHAPE_MISMATCH")
+        out = x @ self.weight.transpose(0, 1)
+        if self.bias is None: return out
+        b = self.bias.to(dtype=out.dtype) if (_ffi.get_lib().fire_autocast_is_enabled() == 1 and self.bias.dtype == "f32" and out.dtype in ("bf16", "f16")) else self.bias
+        return out + b
 
 
 class Int8Linear(Module):
@@ -112,21 +316,20 @@ class Int8Linear(Module):
 
 
 class RMSNorm(Module):
-    """Root Mean Square Layer Normalization over the trailing feature dimension."""
+    """Root Mean Square Layer Normalization with optional affine scale weight."""
 
-    def __init__(self, dim: int, eps: float = 1e-5, *, device: str = "cpu") -> None:
-        self.weight = ones([dim], device=device, requires_grad=True)
+    def __init__(self, dim: int | None = None, eps: float = 1e-5, *, elementwise_affine: bool = True, device: str = "cpu") -> None:
         self.eps = float(eps)
+        self.weight: Tensor | None = ones([dim], device=device, requires_grad=True) if (elementwise_affine and dim is not None) else None
 
     @classmethod
-    def from_weight(cls, weight: Tensor, eps: float = 1e-5) -> RMSNorm:
+    def from_weight(cls, weight: Tensor | None, eps: float = 1e-5) -> RMSNorm:
         obj = cls.__new__(cls)
-        obj.weight = weight
+        obj.register_parameter("weight", weight)
         obj.eps = float(eps)
         return obj
 
-    def forward(self, x: Tensor) -> Tensor:
-        return ops.rms_norm(x, self.weight, eps=self.eps)
+    def forward(self, x: Tensor) -> Tensor: return ops.rms_norm(x, self.weight, eps=self.eps)
 
 
 class LayerNorm(Module):
@@ -140,33 +343,93 @@ class LayerNorm(Module):
     @classmethod
     def from_tensors(cls, weight: Tensor, bias: Tensor, eps: float = 1e-5) -> LayerNorm:
         obj = cls.__new__(cls)
-        obj.weight = weight
-        obj.bias = bias
+        obj.register_parameter("weight", weight)
+        obj.register_parameter("bias", bias)
         obj.eps = float(eps)
         return obj
 
-    def forward(self, x: Tensor) -> Tensor:
-        return ops.layer_norm(x, self.weight, self.bias, eps=self.eps)
+    def forward(self, x: Tensor) -> Tensor: return ops.layer_norm(x, self.weight, self.bias, eps=self.eps)
 
 
 class Embedding(Module):
     """Token embedding lookup table backed by compact `I32` indexing."""
 
-    def __init__(
-        self,
-        num_embeddings: int,
-        embedding_dim: int,
-        *,
-        seed: int = 0,
-        device: str = "cpu",
-    ) -> None:
+    def __init__(self, num_embeddings: int, embedding_dim: int, *, seed: int = 0, device: str = "cpu") -> None:
         self.weight = randn([num_embeddings, embedding_dim], seed=seed, device=device, requires_grad=True)
 
     @classmethod
     def from_weight(cls, weight: Tensor) -> Embedding:
         obj = cls.__new__(cls)
-        obj.weight = weight
+        obj.register_parameter("weight", weight)
         return obj
 
-    def forward(self, indices: Tensor) -> Tensor:
-        return ops.embedding(self.weight, indices)
+    def forward(self, indices: Tensor) -> Tensor: return ops.embedding(self.weight, indices)
+
+
+class Dropout(Module):
+    """Inverted dropout matching `torch.nn.Dropout`."""
+
+    def __init__(self, p: float = 0.5, *, seed: int = 0) -> None:
+        if not math.isfinite(p) or p < 0.0 or p > 1.0:
+            raise ValueError(f"Dropout probability must be finite and in [0, 1], got {p}")
+        self.p = float(p)
+        self._gen = Generator(seed)
+
+    def forward(self, x: Tensor) -> Tensor:
+        if not self.training or self.p == 0.0:
+            return x
+        if self.p == 1.0:
+            return x * 0.0
+        with memory.no_grad():
+            keep = rand(x.shape, device=x.device, generator=self._gen) >= self.p
+            mask = keep.to(dtype=x.dtype) * (1.0 / (1.0 - self.p))
+        return x * mask
+
+
+class MLP(Module):
+    """Feed-forward MLP supporting `swiglu`, `geglu`, `relu_squared`, and `gelu`."""
+
+    def __init__(self, in_dim: int, hidden_dim: int, *, activation: str = "swiglu", bias: bool = False, seed: int = 0, device: str = "cpu") -> None:
+        act = activation.strip().lower()
+        if act not in ("swiglu", "geglu", "relu_squared", "gelu"):
+            raise _ffi.FireError(f"Unknown MLP activation '{activation}'", code="INVALID_ARGUMENT")
+        self.activation = act
+        self.gate_proj: Linear | None = Linear(in_dim, hidden_dim, bias=bias, seed=seed, device=device) if act in ("swiglu", "geglu") else None
+        self.up_proj = Linear(in_dim, hidden_dim, bias=bias, seed=seed + 1, device=device)
+        self.down_proj = Linear(hidden_dim, in_dim, bias=bias, seed=seed + 2, device=device)
+
+    @classmethod
+    def from_swiglu_weights(cls, w_gate: Tensor, w_up: Tensor, w_down: Tensor) -> MLP:
+        obj = cls.__new__(cls)
+        obj.activation = "swiglu"
+        obj.gate_proj = Linear.from_tensors(w_gate, None)
+        obj.up_proj = Linear.from_tensors(w_up, None)
+        obj.down_proj = Linear.from_tensors(w_down, None)
+        return obj
+
+    def forward(self, x: Tensor) -> Tensor:
+        if self.activation == "swiglu":
+            assert self.gate_proj is not None
+            h = ops.silu(self.gate_proj(x)) * self.up_proj(x)
+        elif self.activation == "geglu":
+            assert self.gate_proj is not None
+            h = ops.gelu(self.gate_proj(x)) * self.up_proj(x)
+        elif self.activation == "relu_squared":
+            r = ops.relu(self.up_proj(x))
+            h = r * r
+        else:
+            h = ops.gelu(self.up_proj(x))
+        return self.down_proj(h)
+
+
+from .nn_layers import (  # noqa: E402
+    BatchNorm2d, CausalSelfAttention, Conv1d, Conv2d, GPT, GPTConfig,
+    GroupNorm, KVCache, RotaryEmbedding, TransformerBlock,
+)
+
+__all__ = [
+    "Module", "Sequential", "ModuleList", "ModuleDict", "Linear", "Int8Linear",
+    "RMSNorm", "LayerNorm", "Embedding", "Dropout", "MLP",
+    "Conv1d", "Conv2d", "BatchNorm2d", "GroupNorm", "RotaryEmbedding", "KVCache",
+    "CausalSelfAttention", "TransformerBlock", "GPTConfig", "GPT",
+]

@@ -1,17 +1,17 @@
 #![forbid(unsafe_code)]
-//! Fast SSA graph compiler, pointwise operator fusion, and linear-scan static memory planner.
-//!
-//! `fire-compile` traces tensor computations into a lightweight topological SSA IR (`IrGraph`),
-//! fuses consecutive same-shape pointwise ops into single `IrOp::FusedChain` kernels to eliminate
-//! intermediate allocations and memory round-trips, computes exact buffer liveness intervals,
-//! and precompiles/dispatches fused kernels through `fire-backend`.
+//! Fast SSA graph compiler, operator/epilogue fusion, symbolic shape tracing,
+//! linear-scan static memory planner, and joint forward-backward AOT Autograd compiler.
 
+pub mod aot_autograd;
 pub mod executor;
 pub mod fusion;
 pub mod ir;
 pub mod liveness;
+pub mod trace;
 
+pub use aot_autograd::{compile_training_graph, CompiledTrainingGraph, TrainingStepReport};
 pub use executor::{CompileReport, CompiledGraph};
 pub use fusion::optimize_graph;
-pub use ir::{GraphBuilder, IrGraph, IrNode, IrOp, ValueId};
+pub use ir::{GraphBuilder, IrGraph, IrNode, IrOp, SymDim, ValueId};
 pub use liveness::{plan_memory, BufferSlotId, MemoryPlan, MemoryPlanStats, ValueLiveness};
+pub use trace::{trace_fn, TracedTensor, Tracer};

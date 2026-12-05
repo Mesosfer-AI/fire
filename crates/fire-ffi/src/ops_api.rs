@@ -1,21 +1,39 @@
 //! C-ABI differentiable tensor ops, INT8 quantized linear, optimizers, and Safetensors I/O.
 
+use std::cell::RefCell;
 use std::os::raw::c_char;
 use std::path::Path;
 
-use fire_backend::{run_binary, BinaryOp};
+use fire_backend::{
+    cuda_device_count, cuda_is_available, CrossEntropyOpts, ReductionMode, SdpaOpts,
+};
 use fire_nn::safetensors::{load_safetensors, save_safetensors};
 use fire_nn::{Int8Linear, Linear};
 use fire_optim::{AdamW, AdamW8bit, AdamWConfig, Sgd};
-use fire_tensor::Tensor;
-use fire_types::{FireError, Shape};
+use fire_tensor::{is_inference_mode, InferenceModeGuard, Tensor};
+use fire_types::FireError;
 
 use crate::handles::{
-    catch_cstring, catch_handle, catch_i64, catch_status, decode_device, get_tensor, insert_adamw,
-    insert_adamw8bit, insert_int8_linear, insert_sgd, insert_tensor, read_cstr, read_slice,
-    remove_adamw, remove_adamw8bit, remove_int8_linear, remove_sgd, remove_tensor,
-    with_adamw8bit_mut, with_adamw_mut, with_int8_linear, with_sgd_mut,
+    catch_cstring, catch_handle, catch_i32, catch_i64, catch_status, decode_device, get_tensor,
+    insert_adamw, insert_adamw8bit, insert_int8_linear, insert_sgd, insert_tensor, read_cstr,
+    read_slice, remove_adamw, remove_adamw8bit, remove_int8_linear, remove_sgd, remove_tensor,
+    with_adamw8bit_mut, with_adamw_mut, with_int8_linear, with_sgd_mut, write_slice,
 };
+
+thread_local! {
+    static INFERENCE_GUARDS: RefCell<Vec<InferenceModeGuard>> = const { RefCell::new(Vec::new()) };
+}
+
+fn decode_reduction_mode(code: i32) -> Result<ReductionMode, FireError> {
+    match code {
+        0 => Ok(ReductionMode::None),
+        1 => Ok(ReductionMode::Mean),
+        2 => Ok(ReductionMode::Sum),
+        _ => Err(FireError::InvalidArgument(format!(
+            "Unknown reduction mode code {code} (expected 0=none, 1=mean, 2=sum)"
+        ))),
+    }
+}
 
 /// Executes a differentiable unary tensor operation.
 ///
@@ -36,6 +54,10 @@ pub extern "C" fn fire_op_unary(op_code: i32, x: u64) -> u64 {
             8 => t.relu()?,
             9 => t.tanh()?,
             10 => t.sigmoid()?,
+            11 => t.sin()?,
+            12 => t.cos()?,
+            13 => t.square()?,
+            14 => t.reciprocal()?,
             _ => {
                 return Err(FireError::InvalidArgument(format!(
                     "Unknown unary op code {op_code}"
@@ -59,22 +81,8 @@ pub extern "C" fn fire_op_binary(op_code: i32, a: u64, b: u64) -> u64 {
             1 => ta.sub(&tb)?,
             2 => ta.mul(&tb)?,
             3 => ta.div(&tb)?,
-            4 | 5 => {
-                let bop = if op_code == 4 {
-                    BinaryOp::Maximum
-                } else {
-                    BinaryOp::Minimum
-                };
-                let out_shape = Shape::broadcast(ta.shape(), tb.shape())?;
-                let tb_safe = if ta.storage_id() == tb.storage_id() {
-                    Tensor::from_bytes(&tb.to_bytes()?, tb.dims(), tb.dtype(), tb.device())?
-                } else {
-                    tb
-                };
-                let buf =
-                    ta.with_view(|va| tb_safe.with_view(|vb| run_binary(bop, va, vb, &out_shape)))?;
-                Tensor::from_storage_buffer(buf, out_shape, ta.dtype())
-            }
+            4 => ta.maximum(&tb)?,
+            5 => ta.minimum(&tb)?,
             _ => {
                 return Err(FireError::InvalidArgument(format!(
                     "Unknown binary op code {op_code}"
@@ -447,5 +455,463 @@ pub unsafe extern "C" fn fire_safetensors_load_json(
         }
         serde_json::to_string(&serde_json::Value::Object(obj))
             .map_err(|e| FireError::BackendError(format!("Failed to serialize tensor map: {e}")))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Extended Math, Linalg, Multi-Reduce, Conv/Pool/Pad, Loss/Norm, SDPA & Mode
+// ---------------------------------------------------------------------------
+
+/// Computes elementwise `sin(x)`.
+#[no_mangle]
+pub extern "C" fn fire_sin(x: u64) -> u64 {
+    catch_handle(|| insert_tensor(get_tensor(x)?.sin()?))
+}
+
+/// Computes elementwise `cos(x)`.
+#[no_mangle]
+pub extern "C" fn fire_cos(x: u64) -> u64 {
+    catch_handle(|| insert_tensor(get_tensor(x)?.cos()?))
+}
+
+/// Computes elementwise `x * x`.
+#[no_mangle]
+pub extern "C" fn fire_square(x: u64) -> u64 {
+    catch_handle(|| insert_tensor(get_tensor(x)?.square()?))
+}
+
+/// Computes elementwise `1 / x`.
+#[no_mangle]
+pub extern "C" fn fire_reciprocal(x: u64) -> u64 {
+    catch_handle(|| insert_tensor(get_tensor(x)?.reciprocal()?))
+}
+
+/// Clamps tensor elements into `[min, max]` with optional lower/upper bounds.
+#[no_mangle]
+pub extern "C" fn fire_clamp(
+    x: u64,
+    has_min: i32,
+    min_val: f64,
+    has_max: i32,
+    max_val: f64,
+) -> u64 {
+    catch_handle(|| {
+        let lo = if has_min != 0 { Some(min_val) } else { None };
+        let hi = if has_max != 0 { Some(max_val) } else { None };
+        insert_tensor(get_tensor(x)?.clamp(lo, hi)?)
+    })
+}
+
+/// Computes `beta * bias + alpha * (mat1 @ mat2)`.
+#[no_mangle]
+pub extern "C" fn fire_addmm(bias: u64, mat1: u64, mat2: u64, beta: f64, alpha: f64) -> u64 {
+    catch_handle(|| {
+        let tb = get_tensor(bias)?;
+        let m1 = get_tensor(mat1)?;
+        let m2 = get_tensor(mat2)?;
+        insert_tensor(tb.addmm(&m1, &m2, beta, alpha)?)
+    })
+}
+
+/// Computes 1D outer product `outer(a, b) -> [M, N]`.
+#[no_mangle]
+pub extern "C" fn fire_outer(a: u64, b: u64) -> u64 {
+    catch_handle(|| {
+        let ta = get_tensor(a)?;
+        let tb = get_tensor(b)?;
+        insert_tensor(ta.outer(&tb)?)
+    })
+}
+
+/// Reduces tensor by sum across `dims[0..num_dims]` (empty `dims` reduces all axes).
+///
+/// # Safety
+/// `dims` must be valid for reads of `num_dims` elements when `num_dims > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn fire_sum_dims(
+    x: u64,
+    dims: *const isize,
+    num_dims: usize,
+    keepdim: i32,
+) -> u64 {
+    catch_handle(|| {
+        let ds = read_slice(dims, num_dims, "dims")?;
+        insert_tensor(get_tensor(x)?.sum_dims(ds, keepdim != 0)?)
+    })
+}
+
+/// Reduces tensor by mean across `dims[0..num_dims]` (empty `dims` reduces all axes).
+///
+/// # Safety
+/// `dims` must be valid for reads of `num_dims` elements when `num_dims > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn fire_mean_dims(
+    x: u64,
+    dims: *const isize,
+    num_dims: usize,
+    keepdim: i32,
+) -> u64 {
+    catch_handle(|| {
+        let ds = read_slice(dims, num_dims, "dims")?;
+        insert_tensor(get_tensor(x)?.mean_dims(ds, keepdim != 0)?)
+    })
+}
+
+/// Computes variance across `dims[0..num_dims]` with Bessel `correction`.
+///
+/// # Safety
+/// `dims` must be valid for reads of `num_dims` elements when `num_dims > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn fire_var_ext(
+    x: u64,
+    dims: *const isize,
+    num_dims: usize,
+    correction: usize,
+    keepdim: i32,
+) -> u64 {
+    catch_handle(|| {
+        let ds = read_slice(dims, num_dims, "dims")?;
+        insert_tensor(get_tensor(x)?.var_ext(ds, correction, keepdim != 0)?)
+    })
+}
+
+/// Computes `(values, indices) = x.min(dim, keepdim)`, writing the index handle into `out_indices`.
+///
+/// # Safety
+/// `out_indices` must be null or a valid writable pointer to a `u64`.
+#[no_mangle]
+pub unsafe extern "C" fn fire_min_dim(
+    x: u64,
+    dim: isize,
+    keepdim: i32,
+    out_indices: *mut u64,
+) -> u64 {
+    catch_handle(|| {
+        let (vals, idxs) = get_tensor(x)?.min_dim(dim, keepdim != 0)?;
+        let val_h = insert_tensor(vals)?;
+        if !out_indices.is_null() {
+            let slot = write_slice(out_indices, 1, "out_indices")?;
+            match insert_tensor(idxs) {
+                Ok(idx_h) => slot[0] = idx_h,
+                Err(err) => {
+                    let _ = remove_tensor(val_h);
+                    return Err(err);
+                }
+            }
+        }
+        Ok(val_h)
+    })
+}
+
+/// Computes `argmin` along `dim`, returning an `I32` index tensor.
+#[no_mangle]
+pub extern "C" fn fire_argmin(x: u64, dim: isize, keepdim: i32) -> u64 {
+    catch_handle(|| insert_tensor(get_tensor(x)?.argmin(dim, keepdim != 0)?))
+}
+
+/// Computes Lp / Inf vector norm across `dims[0..num_dims]` (empty `dims` reduces all axes).
+///
+/// # Safety
+/// `dims` must be valid for reads of `num_dims` elements when `num_dims > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn fire_vector_norm(
+    x: u64,
+    ord: f64,
+    dims: *const isize,
+    num_dims: usize,
+    keepdim: i32,
+) -> u64 {
+    catch_handle(|| {
+        let ds = read_slice(dims, num_dims, "dims")?;
+        insert_tensor(get_tensor(x)?.vector_norm(ord, ds, keepdim != 0)?)
+    })
+}
+
+/// Computes 1D convolution (`bias == 0` for no bias).
+#[no_mangle]
+pub extern "C" fn fire_conv1d(
+    x: u64,
+    weight: u64,
+    bias: u64,
+    stride: usize,
+    padding: usize,
+    dilation: usize,
+    groups: usize,
+) -> u64 {
+    catch_handle(|| {
+        let tx = get_tensor(x)?;
+        let tw = get_tensor(weight)?;
+        let tb = if bias == 0 {
+            None
+        } else {
+            Some(get_tensor(bias)?)
+        };
+        insert_tensor(tx.conv1d(&tw, tb.as_ref(), stride, padding, dilation, groups)?)
+    })
+}
+
+/// Computes 2D convolution (`bias == 0` for no bias).
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn fire_conv2d(
+    x: u64,
+    weight: u64,
+    bias: u64,
+    stride_h: usize,
+    stride_w: usize,
+    pad_h: usize,
+    pad_w: usize,
+    dil_h: usize,
+    dil_w: usize,
+    groups: usize,
+) -> u64 {
+    catch_handle(|| {
+        let tx = get_tensor(x)?;
+        let tw = get_tensor(weight)?;
+        let tb = if bias == 0 {
+            None
+        } else {
+            Some(get_tensor(bias)?)
+        };
+        insert_tensor(tx.conv2d(
+            &tw,
+            tb.as_ref(),
+            [stride_h, stride_w],
+            [pad_h, pad_w],
+            [dil_h, dil_w],
+            groups,
+        )?)
+    })
+}
+
+/// Computes 2D max pooling, optionally writing the argmax index tensor handle to `out_indices`.
+///
+/// # Safety
+/// `out_indices` must be null or a valid writable pointer to a `u64`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn fire_max_pool2d(
+    x: u64,
+    kh: usize,
+    kw: usize,
+    sh: usize,
+    sw: usize,
+    ph: usize,
+    pw: usize,
+    out_indices: *mut u64,
+) -> u64 {
+    catch_handle(|| {
+        let (vals, idxs) = get_tensor(x)?.max_pool2d([kh, kw], [sh, sw], [ph, pw])?;
+        let val_h = insert_tensor(vals)?;
+        if !out_indices.is_null() {
+            let slot = write_slice(out_indices, 1, "out_indices")?;
+            match insert_tensor(idxs) {
+                Ok(idx_h) => slot[0] = idx_h,
+                Err(err) => {
+                    let _ = remove_tensor(val_h);
+                    return Err(err);
+                }
+            }
+        }
+        Ok(val_h)
+    })
+}
+
+/// Computes 2D average pooling.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn fire_avg_pool2d(
+    x: u64,
+    kh: usize,
+    kw: usize,
+    sh: usize,
+    sw: usize,
+    ph: usize,
+    pw: usize,
+    count_include_pad: i32,
+) -> u64 {
+    catch_handle(|| {
+        insert_tensor(get_tensor(x)?.avg_pool2d(
+            [kh, kw],
+            [sh, sw],
+            [ph, pw],
+            count_include_pad != 0,
+        )?)
+    })
+}
+
+/// Pads `x` using PyTorch last-dim-first constant padding `pad[0..pad_len]` with fill `value`.
+///
+/// # Safety
+/// `pad` must be valid for reads of `pad_len` elements when `pad_len > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn fire_pad(x: u64, pad: *const isize, pad_len: usize, value: f64) -> u64 {
+    catch_handle(|| {
+        let ps = read_slice(pad, pad_len, "pad")?;
+        insert_tensor(get_tensor(x)?.pad(ps, value)?)
+    })
+}
+
+/// Computes RMS normalization over the trailing dimension with optional `weight` (`0` = parameterless).
+#[no_mangle]
+pub extern "C" fn fire_rms_norm_opt(x: u64, weight: u64, eps: f32) -> u64 {
+    catch_handle(|| {
+        let tx = get_tensor(x)?;
+        let tw = if weight == 0 {
+            None
+        } else {
+            Some(get_tensor(weight)?)
+        };
+        insert_tensor(tx.rms_norm_opt(tw.as_ref(), eps)?)
+    })
+}
+
+/// Computes scaled dot-product attention with GQA, sliding-window, and custom scale support.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn fire_sdpa_ext(
+    q: u64,
+    k: u64,
+    v: u64,
+    is_causal: i32,
+    enable_gqa: i32,
+    has_window: i32,
+    window_size: usize,
+    has_scale: i32,
+    scale: f32,
+) -> u64 {
+    catch_handle(|| {
+        let tq = get_tensor(q)?;
+        let tk = get_tensor(k)?;
+        let tv = get_tensor(v)?;
+        let opts = SdpaOpts {
+            is_causal: is_causal != 0,
+            enable_gqa: enable_gqa != 0,
+            window_size: if has_window != 0 {
+                Some(window_size)
+            } else {
+                None
+            },
+            scale: if has_scale != 0 { Some(scale) } else { None },
+        };
+        insert_tensor(tq.sdpa_ext(&tk, &tv, opts)?)
+    })
+}
+
+/// Computes extended cross-entropy (`reduction`: `0=none, 1=mean, 2=sum`).
+#[no_mangle]
+pub extern "C" fn fire_cross_entropy_ext(
+    logits: u64,
+    targets: u64,
+    ignore_index: i64,
+    reduction: i32,
+    label_smoothing: f32,
+) -> u64 {
+    catch_handle(|| {
+        let tl = get_tensor(logits)?;
+        let tt = get_tensor(targets)?;
+        let opts = CrossEntropyOpts {
+            ignore_index,
+            reduction: decode_reduction_mode(reduction)?,
+            label_smoothing,
+        };
+        insert_tensor(tl.cross_entropy_ext(&tt, opts)?)
+    })
+}
+
+/// Computes chunked fused linear + cross-entropy (`bias == 0` for no bias).
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn fire_fused_linear_cross_entropy(
+    x: u64,
+    weight: u64,
+    bias: u64,
+    targets: u64,
+    ignore_index: i64,
+    reduction: i32,
+    label_smoothing: f32,
+    chunk_size: usize,
+) -> u64 {
+    catch_handle(|| {
+        let tx = get_tensor(x)?;
+        let tw = get_tensor(weight)?;
+        let tb = if bias == 0 {
+            None
+        } else {
+            Some(get_tensor(bias)?)
+        };
+        let tt = get_tensor(targets)?;
+        let opts = CrossEntropyOpts {
+            ignore_index,
+            reduction: decode_reduction_mode(reduction)?,
+            label_smoothing,
+        };
+        insert_tensor(tx.fused_linear_cross_entropy(&tw, tb.as_ref(), &tt, opts, chunk_size)?)
+    })
+}
+
+/// Runs reverse-mode automatic differentiation with optional `retain_graph`.
+#[no_mangle]
+pub extern "C" fn fire_backward_ext(handle: u64, retain_graph: i32) -> i32 {
+    catch_status(|| get_tensor(handle)?.backward_ext(retain_graph != 0))
+}
+
+/// Enters an inference-mode scope on the current thread (nestable with `fire_inference_mode_exit`).
+#[no_mangle]
+pub extern "C" fn fire_inference_mode_enter() -> i32 {
+    catch_status(|| {
+        INFERENCE_GUARDS.with(|stack| stack.borrow_mut().push(InferenceModeGuard::new()));
+        Ok(())
+    })
+}
+
+/// Exits the innermost inference-mode scope on the current thread.
+#[no_mangle]
+pub extern "C" fn fire_inference_mode_exit() -> i32 {
+    catch_status(|| {
+        INFERENCE_GUARDS.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+        Ok(())
+    })
+}
+
+/// Returns `1` if inference mode is currently active on this thread, `0` otherwise.
+#[no_mangle]
+pub extern "C" fn fire_is_inference_mode() -> i32 {
+    catch_i32(|| Ok(i32::from(is_inference_mode())))
+}
+
+/// Returns `1` if a live CUDA driver and at least one CUDA device are available, `0` otherwise.
+#[no_mangle]
+pub extern "C" fn fire_cuda_is_available() -> i32 {
+    catch_i32(|| Ok(i32::from(cuda_is_available())))
+}
+
+/// Returns the number of discovered CUDA devices (`0` if CUDA is unavailable).
+#[no_mangle]
+pub extern "C" fn fire_cuda_device_count() -> i64 {
+    catch_i64(|| Ok(cuda_device_count() as i64))
+}
+
+/// Updates the learning rate of an `AdamW` optimizer handle.
+#[no_mangle]
+pub extern "C" fn fire_adamw_set_lr(handle: u64, lr: f32) -> i32 {
+    catch_status(|| {
+        with_adamw_mut(handle, |opt| {
+            opt.set_lr(lr);
+            Ok(())
+        })
+    })
+}
+
+/// Updates the learning rate of an `Sgd` optimizer handle.
+#[no_mangle]
+pub extern "C" fn fire_sgd_set_lr(handle: u64, lr: f32) -> i32 {
+    catch_status(|| {
+        with_sgd_mut(handle, |opt| {
+            opt.set_lr(lr);
+            Ok(())
+        })
     })
 }

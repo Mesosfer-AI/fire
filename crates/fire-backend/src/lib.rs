@@ -1,8 +1,12 @@
 //! Pluggable CPU, Intel/portable OpenCL 3.0 iGPU, and zero-byte Meta compute backends for Fire.
 
 pub mod cpu;
+pub mod cuda;
+mod dispatch_ext;
 pub mod igpu;
 pub mod meta;
+
+pub use dispatch_ext::*;
 
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -29,6 +33,10 @@ pub enum UnaryOp {
     Relu,
     Tanh,
     Sigmoid,
+    Sin,
+    Cos,
+    Square,
+    Reciprocal,
 }
 
 /// Elementwise broadcast binary operation codes.
@@ -218,7 +226,7 @@ pub fn device_name(device: Device) -> String {
             None => String::from("igpu (unavailable)"),
         },
         Device::Meta => String::from("Meta (0-byte dry-run)"),
-        Device::Cuda(i) => format!("cuda:{i} (unavailable)"),
+        Device::Cuda(i) => cuda::cuda_device_name(i),
         Device::Rocm(i) => format!("rocm:{i} (unavailable)"),
     }
 }
@@ -467,6 +475,30 @@ impl StorageBuffer {
             Self::Meta { .. } => Ok(()),
         }
     }
+
+    /// Copies bytes directly from another `StorageBuffer` on the same device (zero host copy on iGPU).
+    pub fn copy_from_device(&mut self, src: &StorageBuffer) -> FireResult<()> {
+        if self.byte_len() != src.byte_len() {
+            return Err(FireError::ShapeMismatch(format!(
+                "copy_from_device byte mismatch: dst {} vs src {}",
+                self.byte_len(),
+                src.byte_len()
+            )));
+        }
+        match (self, src) {
+            (Self::Cpu(dst), Self::Cpu(s)) => {
+                dst.as_mut_slice().copy_from_slice(s.as_slice());
+                Ok(())
+            }
+            (Self::Igpu(dst), Self::Igpu(s)) => require_igpu()?.copy_buffer(s, dst),
+            (Self::Meta { .. }, Self::Meta { .. }) => Ok(()),
+            (d, s) => Err(FireError::DeviceMismatch(format!(
+                "copy_from_device device mismatch: {} vs {}",
+                d.device(),
+                s.device()
+            ))),
+        }
+    }
 }
 
 /// Lightweight borrowed descriptor of a tensor view passed into backend kernels.
@@ -564,7 +596,7 @@ pub fn run_unary(op: UnaryOp, x: TensorView<'_>) -> FireResult<StorageBuffer> {
         }
         Device::Igpu => {
             let ctx = require_igpu()?;
-            if x.dtype == DType::F32 && (x.is_contiguous() || x.shape.rank() <= 6) {
+            if is_igpu_native_float(x.dtype) {
                 let (out, cu, hit) = ctx.run_unary(op, x)?;
                 record_igpu_op(cu, hit);
                 return Ok(StorageBuffer::Igpu(out));
@@ -605,7 +637,7 @@ pub fn run_binary(
         }
         Device::Igpu => {
             let ctx = require_igpu()?;
-            if a.dtype == DType::F32 && out_shape.rank() <= 6 {
+            if is_igpu_native_float(a.dtype) {
                 let (out, cu, hit) = ctx.run_binary(op, a, b, out_shape)?;
                 record_igpu_op(cu, hit);
                 return Ok(StorageBuffer::Igpu(out));
@@ -648,7 +680,7 @@ pub fn run_reduce(
         }
         Device::Igpu => {
             let ctx = require_igpu()?;
-            if x.dtype == DType::F32 && (x.is_contiguous() || x.shape.rank() <= 6) {
+            if is_igpu_native_float(x.dtype) {
                 let (shape, out, cu, hit) = ctx.run_reduce(op, x, dim, keepdim)?;
                 record_igpu_op(cu, hit);
                 return Ok((shape, StorageBuffer::Igpu(out)));
@@ -690,7 +722,7 @@ pub fn run_argmax(
         }
         Device::Igpu => {
             let ctx = require_igpu()?;
-            if x.dtype == DType::F32 && (x.is_contiguous() || x.shape.rank() <= 6) {
+            if is_igpu_native_float(x.dtype) {
                 let (shape, out, cu, hit) = ctx.run_argmax(x, dim, keepdim)?;
                 record_igpu_op(cu, hit);
                 return Ok((shape, StorageBuffer::Igpu(out)));
@@ -734,7 +766,7 @@ pub fn run_softmax(x: TensorView<'_>, dim: usize, log: bool) -> FireResult<Stora
         }
         Device::Igpu => {
             let ctx = require_igpu()?;
-            if x.dtype == DType::F32 && (x.is_contiguous() || x.shape.rank() <= 6) {
+            if is_igpu_native_float(x.dtype) {
                 let (out, cu, hit) = ctx.run_softmax(x, dim, log)?;
                 record_igpu_op(cu, hit);
                 return Ok(StorageBuffer::Igpu(out));
@@ -770,7 +802,7 @@ pub fn run_matmul(a: TensorView<'_>, b: TensorView<'_>) -> FireResult<(Shape, St
         }
         Device::Igpu => {
             let ctx = require_igpu()?;
-            if a.dtype == DType::F32 {
+            if is_igpu_native_float(a.dtype) {
                 let (shape, out, cu, hit) = ctx.run_matmul(a, b)?;
                 record_igpu_op(cu, hit);
                 return Ok((shape, StorageBuffer::Igpu(out)));
@@ -815,7 +847,7 @@ pub fn run_rms_norm(
         }
         Device::Igpu => {
             let ctx = require_igpu()?;
-            if x.dtype == DType::F32 && (x.is_contiguous() || x.shape.rank() <= 6) {
+            if is_igpu_native_float(x.dtype) {
                 let (out, cu, hit) = ctx.run_rms_norm(x, weight, eps)?;
                 record_igpu_op(cu, hit);
                 return Ok(StorageBuffer::Igpu(out));
@@ -873,7 +905,12 @@ pub fn run_layer_norm(
             Ok(StorageBuffer::Cpu(out))
         }
         Device::Igpu => {
-            let _ = require_igpu()?;
+            let ctx = require_igpu()?;
+            if is_igpu_native_float(x.dtype) {
+                let (out, cu, hit) = ctx.run_layer_norm(x, weight, bias, eps)?;
+                record_igpu_op(cu, hit);
+                return Ok(StorageBuffer::Igpu(out));
+            }
             let hx = host_copy_buffer(x)?;
             let hw = host_copy_buffer(weight)?;
             let hb = host_copy_buffer(bias)?;
@@ -916,7 +953,12 @@ pub fn run_cross_entropy(logits: TensorView<'_>, targets: TensorView<'_>) -> Fir
             Ok(loss)
         }
         Device::Igpu => {
-            let _ = require_igpu()?;
+            let ctx = require_igpu()?;
+            if is_igpu_native_float(logits.dtype) {
+                let (loss, cu, hit) = ctx.run_cross_entropy(logits, targets)?;
+                record_igpu_op(cu, hit);
+                return Ok(loss);
+            }
             let hl = host_copy_buffer(logits)?;
             let ht = host_copy_buffer(targets)?;
             let loss =
@@ -948,7 +990,12 @@ pub fn run_cross_entropy_backward(
             Ok(StorageBuffer::Cpu(out))
         }
         Device::Igpu => {
-            let _ = require_igpu()?;
+            let ctx = require_igpu()?;
+            if is_igpu_native_float(logits.dtype) {
+                let (out, cu, hit) = ctx.run_cross_entropy_backward(logits, targets, grad_loss)?;
+                record_igpu_op(cu, hit);
+                return Ok(StorageBuffer::Igpu(out));
+            }
             let hl = host_copy_buffer(logits)?;
             let ht = host_copy_buffer(targets)?;
             let cpu_out = cpu::fused::run_cross_entropy_backward(
@@ -985,7 +1032,12 @@ pub fn run_sdpa(
             Ok(StorageBuffer::Cpu(out))
         }
         Device::Igpu => {
-            let _ = require_igpu()?;
+            let ctx = require_igpu()?;
+            if is_igpu_native_float(q.dtype) {
+                let (out, cu, hit) = ctx.run_sdpa(q, k, v, is_causal)?;
+                record_igpu_op(cu, hit);
+                return Ok(StorageBuffer::Igpu(out));
+            }
             let hq = host_copy_buffer(q)?;
             let hk = host_copy_buffer(k)?;
             let hv = host_copy_buffer(v)?;
@@ -1021,7 +1073,12 @@ pub fn run_embedding(
             Ok((shape, StorageBuffer::Cpu(out)))
         }
         Device::Igpu => {
-            let _ = require_igpu()?;
+            let ctx = require_igpu()?;
+            if is_igpu_native_float(weight.dtype) {
+                let (shape, out, cu, hit) = ctx.run_embedding(weight, indices)?;
+                record_igpu_op(cu, hit);
+                return Ok((shape, StorageBuffer::Igpu(out)));
+            }
             let hw = host_copy_buffer(weight)?;
             let hi = host_copy_buffer(indices)?;
             let (shape, cpu_out) = cpu::fused::run_embedding(
@@ -1063,15 +1120,7 @@ pub fn run_int8_linear(
         }
         Device::Igpu => {
             let ctx = require_igpu()?;
-            let bias_ok = bias.is_none_or(|b| b.is_contiguous());
-            if x.dtype == DType::F32
-                && x.numel() > 0
-                && w_q.numel() > 0
-                && (x.is_contiguous() || x.shape.rank() <= 6)
-                && w_q.is_contiguous()
-                && scales.is_contiguous()
-                && bias_ok
-            {
+            if is_igpu_native_float(x.dtype) {
                 let (shape, out, cu, hit) = ctx.run_int8_linear(x, w_q, scales, bias)?;
                 record_igpu_op(cu, hit);
                 return Ok((shape, StorageBuffer::Igpu(out)));
@@ -1155,8 +1204,8 @@ pub fn run_fused_pointwise(
         }
         Device::Igpu => {
             let ctx = require_igpu()?;
-            let all_f32 = inputs.iter().all(|v| v.dtype == DType::F32);
-            if all_f32 && out_shape.rank() <= 6 {
+            let all_native = inputs.iter().all(|v| is_igpu_native_float(v.dtype));
+            if all_native {
                 let (out, cu, hit) = ctx.run_fused_pointwise(steps, inputs, out_shape)?;
                 record_igpu_op(cu, hit);
                 return Ok((StorageBuffer::Igpu(out), cu, hit));

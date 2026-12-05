@@ -4,7 +4,7 @@ use fire_tensor::Tensor;
 use fire_types::{DType, Device, FireError, FireResult};
 
 use crate::linear::Linear;
-use crate::module::Module;
+use crate::module::{convert_tensor, Module};
 
 /// Weight-only Int8 quantized linear layer storing `[out_f, in_f]` `I8` weights and
 /// per-channel `[out_f]` `F32` scales (~4x weight memory reduction vs FP32).
@@ -69,10 +69,10 @@ impl Int8Linear {
         })
     }
 
-    /// Total weight storage in bytes (`w_q.numel() + scales.numel() * 4`).
+    /// Total weight storage in bytes (`w_q.numel() + scales.numel() * scales.dtype().byte_size()`).
     #[inline]
     pub fn weight_bytes(&self) -> usize {
-        self.w_q.numel() + self.scales.numel() * DType::F32.byte_size()
+        self.w_q.numel() + self.scales.numel() * self.scales.dtype().byte_size()
     }
 
     /// Returns the quantized `I8` weight tensor `[out_features, in_features]`.
@@ -118,13 +118,15 @@ impl Int8Linear {
                 self.w_q.device()
             )));
         }
-        if x.dtype() != DType::F32 {
+        if x.dtype() != self.scales.dtype() {
             return Err(FireError::DTypeMismatch(format!(
-                "Int8Linear expects F32 activations, got {}",
+                "Int8Linear expects {} activations, got {}",
+                self.scales.dtype(),
                 x.dtype()
             )));
         }
 
+        let out_dtype = x.dtype();
         let leading = &x.dims()[..x.rank() - 1];
         let rows: usize = leading.iter().copied().product();
         let x2d = if x.rank() == 2 {
@@ -133,9 +135,25 @@ impl Int8Linear {
             x.reshape(&[rows, self.in_features])?.contiguous()?
         };
 
-        let (out_shape, out_buf) = x2d.with_view(|xv| {
+        let x2d_f32 = if x2d.dtype() == DType::F32 {
+            x2d
+        } else {
+            x2d.to_dtype(DType::F32)?
+        };
+        let scales_f32 = if self.scales.dtype() == DType::F32 {
+            self.scales.clone()
+        } else {
+            self.scales.to_dtype(DType::F32)?
+        };
+        let bias_f32 = match &self.bias {
+            Some(b) if b.dtype() == DType::F32 => Some(b.clone()),
+            Some(b) => Some(b.to_dtype(DType::F32)?),
+            None => None,
+        };
+
+        let (out_shape, out_buf) = x2d_f32.with_view(|xv| {
             self.w_q.with_view(|wv| {
-                self.scales.with_view(|sv| match &self.bias {
+                scales_f32.with_view(|sv| match &bias_f32 {
                     Some(b) => {
                         b.with_view(|bv| fire_backend::run_int8_linear(xv, wv, sv, Some(bv)))
                     }
@@ -144,7 +162,12 @@ impl Int8Linear {
             })
         })?;
 
-        let y2d = Tensor::from_storage_buffer(out_buf, out_shape, DType::F32);
+        let y2d_f32 = Tensor::from_storage_buffer(out_buf, out_shape, DType::F32);
+        let y2d = if out_dtype == DType::F32 {
+            y2d_f32
+        } else {
+            y2d_f32.to_dtype(out_dtype)?
+        };
         if x.rank() == 2 {
             Ok(y2d)
         } else {
@@ -157,10 +180,10 @@ impl Int8Linear {
 
     /// Moves quantized weights, scales, and optional bias to `dev`.
     pub fn to_device(&self, dev: Device) -> FireResult<Self> {
-        let w_q = self.w_q.to_device(dev)?;
-        let scales = self.scales.to_device(dev)?;
+        let w_q = convert_tensor(&self.w_q, Some(dev), None, false)?;
+        let scales = convert_tensor(&self.scales, Some(dev), None, false)?;
         let bias = match &self.bias {
-            Some(b) => Some(b.to_device(dev)?),
+            Some(b) => Some(convert_tensor(b, Some(dev), None, true)?),
             None => None,
         };
         Ok(Self {
@@ -190,5 +213,28 @@ impl Module for Int8Linear {
             Some(b) => vec![("bias".to_string(), b.clone())],
             None => Vec::new(),
         }
+    }
+
+    fn to_device_dtype(&mut self, device: Option<Device>, dtype: Option<DType>) -> FireResult<()> {
+        if let Some(dt) = dtype {
+            if !dt.is_floating_point() {
+                return Err(FireError::DTypeMismatch(format!(
+                    "Int8Linear::to_device_dtype requires floating-point dtype, got {dt}"
+                )));
+            }
+        }
+        let mut next = if let Some(dev) = device {
+            self.to_device(dev)?
+        } else {
+            self.clone()
+        };
+        if let Some(dt) = dtype {
+            next.scales = convert_tensor(&next.scales, None, Some(dt), false)?;
+            if let Some(ref b) = next.bias {
+                next.bias = Some(convert_tensor(b, None, Some(dt), true)?);
+            }
+        }
+        *self = next;
+        Ok(())
     }
 }

@@ -15,6 +15,7 @@ dependencies = [
  "fire-alloc",
  "fire-backend",
  "fire-compile",
+ "fire-data",
  "fire-nn",
  "fire-optim",
  "fire-tensor",
@@ -44,6 +45,7 @@ version = "0.1.0"
 dependencies = [
  "fire-backend",
  "fire-compile",
+ "fire-data",
  "fire-nn",
  "fire-optim",
  "fire-tensor",
@@ -61,12 +63,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "fire-data"
+version = "0.1.0"
+dependencies = [
+ "fire-tensor",
+ "fire-types",
+]
+
+[[package]]
 name = "fire-ffi"
 version = "0.1.0"
 dependencies = [
  "fire-alloc",
  "fire-backend",
  "fire-compile",
+ "fire-data",
  "fire-nn",
  "fire-optim",
  "fire-tensor",

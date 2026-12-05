@@ -3,7 +3,7 @@
 use fire_tensor::Tensor;
 use fire_types::{DType, Device, FireError, FireResult, Generator};
 
-use crate::module::Module;
+use crate::module::{convert_tensor, Module};
 
 /// Lookup table mapping integer token IDs (`DType::I32`) to dense vectors of size `dim`.
 #[derive(Debug, Clone)]
@@ -79,10 +79,7 @@ impl Embedding {
 
     /// Moves the embedding table to `dev`, preserving `requires_grad`.
     pub fn to_device(&self, dev: Device) -> FireResult<Self> {
-        let weight = self
-            .weight
-            .to_device(dev)?
-            .with_requires_grad(self.weight.requires_grad());
+        let weight = convert_tensor(&self.weight, Some(dev), None, true)?;
         Ok(Self {
             weight,
             vocab_size: self.vocab_size,
@@ -128,5 +125,10 @@ impl Module for Embedding {
 
     fn named_parameters(&self) -> Vec<(String, Tensor)> {
         Embedding::named_parameters(self)
+    }
+
+    fn to_device_dtype(&mut self, device: Option<Device>, dtype: Option<DType>) -> FireResult<()> {
+        self.weight = convert_tensor(&self.weight, device, dtype, true)?;
+        Ok(())
     }
 }

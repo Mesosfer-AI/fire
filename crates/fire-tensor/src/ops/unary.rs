@@ -1,89 +1,128 @@
 //! Differentiable unary elementwise ops (`neg`, `abs`, `exp`, `log`, `sqrt`, `rsqrt`,
-//! `silu`, `gelu`, `relu`, `tanh`, `sigmoid`, `pow_scalar`, `pow_tensor`).
+//! `silu`, `gelu`, `relu`, `tanh`, `sigmoid`, `sin`, `cos`, `square`, `reciprocal`,
+//! `clamp`, `pow_scalar`, `pow_tensor`).
 
 use std::sync::Arc;
 
 use fire_backend::UnaryOp;
 use fire_types::{DType, Device, FireError, FireResult, Shape, Strides};
 
-use crate::autograd::{is_grad_enabled, reduce_grad_to_shape, GradNode, SavedTensor};
+use crate::autograd::{is_grad_enabled, reduce_grad_to_shape, GradNode, SavedSlot, SavedTensor};
 use crate::ops::compare::push_f64;
-use crate::ops::{erf_f64, scalar_const_like, validate_float_dtype, validate_same_device};
+use crate::ops::{scalar_const_like, validate_float_dtype, validate_same_device};
 use crate::tensor::Tensor;
 
 struct UnaryBackward {
     op: UnaryOp,
-    input: Tensor,
-    /// Saved input (`Abs`, `Log`, `Silu`, `Gelu`, `Relu`) or output (`Exp`, `Sqrt`, `Rsqrt`, `Tanh`, `Sigmoid`).
-    saved: Option<SavedTensor>,
+    /// Saved `(input, saved_tensor)` where `saved_tensor` is:
+    /// - `None` for `Neg`
+    /// - output (`y`) for `Exp`, `Sqrt`, `Rsqrt`, `Tanh`, `Sigmoid`, `Reciprocal`
+    /// - input (`x`) for `Abs`, `Log`, `Silu`, `Gelu`, `Relu`, `Sin`, `Cos`, `Square`
+    state: SavedSlot<(Tensor, Option<SavedTensor>)>,
 }
 
 impl GradNode for UnaryBackward {
     fn inputs(&self) -> Vec<Tensor> {
-        vec![self.input.clone()]
+        self.state
+            .with_ref(|(inp, _)| vec![inp.clone()])
+            .unwrap_or_default()
     }
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
+        let (_, saved) = self.state.get()?;
         let gx = match self.op {
             UnaryOp::Neg => grad_output.neg()?,
-            UnaryOp::Exp => grad_output.mul(saved_ref(&self.saved)?)?,
-            UnaryOp::Log => grad_output.div(saved_ref(&self.saved)?)?,
+            UnaryOp::Exp => grad_output.mul(saved_ref(&saved)?)?,
+            UnaryOp::Log => grad_output.div(saved_ref(&saved)?)?,
             UnaryOp::Sqrt => {
-                let y = saved_ref(&self.saved)?;
+                let y = saved_ref(&saved)?;
                 let two = scalar_const_like(2.0, y)?;
                 grad_output.div(&y.mul(&two)?)?
             }
             UnaryOp::Rsqrt => {
-                let y = saved_ref(&self.saved)?;
+                let y = saved_ref(&saved)?;
                 let neg_half = scalar_const_like(-0.5, y)?;
                 let y3 = y.mul(y)?.mul(y)?;
                 grad_output.mul(&y3)?.mul(&neg_half)?
             }
             UnaryOp::Tanh => {
-                let y = saved_ref(&self.saved)?;
+                let y = saved_ref(&saved)?;
                 let one = scalar_const_like(1.0, y)?;
                 grad_output.mul(&one.sub(&y.mul(y)?)?)?
             }
             UnaryOp::Sigmoid => {
-                let y = saved_ref(&self.saved)?;
+                let y = saved_ref(&saved)?;
                 let one = scalar_const_like(1.0, y)?;
                 grad_output.mul(y)?.mul(&one.sub(y)?)?
             }
             UnaryOp::Silu => {
-                let x = saved_ref(&self.saved)?;
+                let x = saved_ref(&saved)?;
                 let s = x.sigmoid()?;
                 let one = scalar_const_like(1.0, x)?;
                 let deriv = s.mul(&one.add(&x.mul(&one.sub(&s)?)?)?)?;
                 grad_output.mul(&deriv)?
             }
-            UnaryOp::Relu => {
-                let x = saved_ref(&self.saved)?;
-                host_elementwise_grad(x, grad_output, |xv, gv| if xv > 0.0 { gv } else { 0.0 })?
+            UnaryOp::Relu | UnaryOp::Abs | UnaryOp::Gelu => {
+                let x = saved_ref(&saved)?;
+                let gx_buf = Tensor::with_two_views(grad_output, x, |vg, vx| {
+                    fire_backend::run_unary_backward(self.op, vg, vx)
+                })?;
+                Tensor::from_storage_buffer(gx_buf, x.shape().clone(), x.dtype())
             }
-            UnaryOp::Abs => {
-                let x = saved_ref(&self.saved)?;
-                host_elementwise_grad(x, grad_output, |xv, gv| {
-                    if xv > 0.0 {
-                        gv
-                    } else if xv < 0.0 {
-                        -gv
-                    } else {
-                        0.0
-                    }
-                })?
+            UnaryOp::Sin => {
+                let x = saved_ref(&saved)?;
+                grad_output.mul(&x.cos()?)?
             }
-            UnaryOp::Gelu => {
-                let x = saved_ref(&self.saved)?;
-                const INV_SQRT_2: f64 = std::f64::consts::FRAC_1_SQRT_2;
-                const INV_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
-                host_elementwise_grad(x, grad_output, |xv, gv| {
-                    let cdf = 0.5 * (1.0 + erf_f64(xv * INV_SQRT_2));
-                    let pdf = INV_SQRT_2PI * (-0.5 * xv * xv).exp();
-                    gv * (cdf + xv * pdf)
-                })?
+            UnaryOp::Cos => {
+                let x = saved_ref(&saved)?;
+                grad_output.mul(&x.sin()?.neg()?)?
+            }
+            UnaryOp::Square => {
+                let x = saved_ref(&saved)?;
+                let two = scalar_const_like(2.0, x)?;
+                grad_output.mul(&x.mul(&two)?)?
+            }
+            UnaryOp::Reciprocal => {
+                let y = saved_ref(&saved)?;
+                grad_output.neg()?.mul(&y.square()?)?
             }
         };
         Ok(vec![Some(gx)])
+    }
+
+    fn release_variables(&self) {
+        self.state.release();
+    }
+}
+
+struct ClampBackward {
+    state: SavedSlot<(Tensor, SavedTensor)>,
+    min: Option<f64>,
+    max: Option<f64>,
+}
+
+impl GradNode for ClampBackward {
+    fn inputs(&self) -> Vec<Tensor> {
+        self.state
+            .with_ref(|(inp, _)| vec![inp.clone()])
+            .unwrap_or_default()
+    }
+
+    fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
+        let (_, saved_x) = self.state.get()?;
+        let x = saved_x.check_and_get()?;
+        let gx_buf = Tensor::with_two_views(grad_output, x, |vg, vx| {
+            fire_backend::run_clamp_backward(vg, vx, self.min, self.max)
+        })?;
+        Ok(vec![Some(Tensor::from_storage_buffer(
+            gx_buf,
+            x.shape().clone(),
+            x.dtype(),
+        ))])
+    }
+
+    fn release_variables(&self) {
+        self.state.release();
     }
 }
 
@@ -101,11 +140,11 @@ fn pow_elem(x: f64, p: f64) -> f64 {
 #[inline]
 fn pow_grad_base(x: f64, exp: f64, g: f64) -> f64 {
     if exp == 0.0 {
-        0.0
+        g * 0.0
     } else if exp == 1.0 {
         g
     } else if x == 0.0 && exp > 1.0 {
-        0.0
+        g * 0.0
     } else {
         g * exp * pow_elem(x, exp - 1.0)
     }
@@ -114,7 +153,7 @@ fn pow_grad_base(x: f64, exp: f64, g: f64) -> f64 {
 #[inline]
 fn pow_grad_exp(a: f64, b: f64, g: f64) -> f64 {
     if a == 0.0 && b >= 0.0 {
-        0.0
+        g * 0.0
     } else if b == 0.0 {
         g * a.ln()
     } else {
@@ -136,20 +175,26 @@ fn f64_vec_to_tensor(
 }
 
 struct PowScalarBackward {
-    input: Tensor,
-    saved_x: SavedTensor,
+    state: SavedSlot<(Tensor, SavedTensor)>,
     exp: f64,
 }
 
 impl GradNode for PowScalarBackward {
     fn inputs(&self) -> Vec<Tensor> {
-        vec![self.input.clone()]
+        self.state
+            .with_ref(|(inp, _)| vec![inp.clone()])
+            .unwrap_or_default()
     }
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
-        let x = self.saved_x.check_and_get()?;
-        if x.device() == Device::Meta || x.numel() == 0 || self.exp == 0.0 {
+        let (_, saved_x) = self.state.get()?;
+        let x = saved_x.check_and_get()?;
+        if x.device() == Device::Meta || x.numel() == 0 {
             return Ok(vec![Some(Tensor::zeros(x.dims(), x.dtype(), x.device())?)]);
+        }
+        if self.exp == 0.0 {
+            let zero = scalar_const_like(0.0, grad_output)?;
+            return Ok(vec![Some(grad_output.mul(&zero)?)]);
         }
         if self.exp == 1.0 {
             return Ok(vec![Some(grad_output.clone())]);
@@ -169,35 +214,37 @@ impl GradNode for PowScalarBackward {
             x.device(),
         )?)])
     }
+
+    fn release_variables(&self) {
+        self.state.release();
+    }
 }
 
 struct PowTensorBackward {
-    a: Tensor,
-    b: Tensor,
-    saved_a: SavedTensor,
-    saved_b: SavedTensor,
+    state: SavedSlot<(Tensor, Tensor, SavedTensor, SavedTensor)>,
     out_shape: Shape,
 }
 
 impl GradNode for PowTensorBackward {
     fn inputs(&self) -> Vec<Tensor> {
-        vec![self.a.clone(), self.b.clone()]
+        self.state
+            .with_ref(|(a, b, _, _)| vec![a.clone(), b.clone()])
+            .unwrap_or_default()
     }
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
-        let a = self.saved_a.check_and_get()?;
-        let b = self.saved_b.check_and_get()?;
+        let (a_orig, b_orig, saved_a, saved_b) = self.state.get()?;
+        let a = saved_a.check_and_get()?;
+        let b = saved_b.check_and_get()?;
         let dev = grad_output.device();
         if dev == Device::Meta || self.out_shape.numel() == 0 {
-            let ga = self
-                .a
+            let ga = a_orig
                 .requires_grad()
-                .then(|| Tensor::zeros(self.a.dims(), self.a.dtype(), dev))
+                .then(|| Tensor::zeros(a_orig.dims(), a_orig.dtype(), dev))
                 .transpose()?;
-            let gb = self
-                .b
+            let gb = b_orig
                 .requires_grad()
-                .then(|| Tensor::zeros(self.b.dims(), self.b.dtype(), dev))
+                .then(|| Tensor::zeros(b_orig.dims(), b_orig.dtype(), dev))
                 .transpose()?;
             return Ok(vec![ga, gb]);
         }
@@ -210,7 +257,7 @@ impl GradNode for PowTensorBackward {
         let b_st = Strides::contiguous(b.shape()).expand(b.shape(), &self.out_shape)?;
         let out_dtype = grad_output.dtype();
 
-        let ga = if self.a.requires_grad() {
+        let ga = if a_orig.requires_grad() {
             let mut da = Vec::with_capacity(numel);
             for (flat, &gv) in g_vals.iter().enumerate() {
                 let av = a_vals[a_st.offset_for_flat(&self.out_shape, 0, flat)];
@@ -218,13 +265,13 @@ impl GradNode for PowTensorBackward {
                 da.push(pow_grad_base(av, bv, gv));
             }
             let full = f64_vec_to_tensor(&da, self.out_shape.dims(), out_dtype, dev)?;
-            let reduced = reduce_grad_to_shape(&full, self.a.shape())?;
-            Some(reduced.to_dtype(self.a.dtype())?)
+            let reduced = reduce_grad_to_shape(&full, a_orig.shape())?;
+            Some(reduced.to_dtype(a_orig.dtype())?)
         } else {
             None
         };
 
-        let gb = if self.b.requires_grad() {
+        let gb = if b_orig.requires_grad() {
             let mut db = Vec::with_capacity(numel);
             for (flat, &gv) in g_vals.iter().enumerate() {
                 let av = a_vals[a_st.offset_for_flat(&self.out_shape, 0, flat)];
@@ -232,13 +279,17 @@ impl GradNode for PowTensorBackward {
                 db.push(pow_grad_exp(av, bv, gv));
             }
             let full = f64_vec_to_tensor(&db, self.out_shape.dims(), out_dtype, dev)?;
-            let reduced = reduce_grad_to_shape(&full, self.b.shape())?;
-            Some(reduced.to_dtype(self.b.dtype())?)
+            let reduced = reduce_grad_to_shape(&full, b_orig.shape())?;
+            Some(reduced.to_dtype(b_orig.dtype())?)
         } else {
             None
         };
 
         Ok(vec![ga, gb])
+    }
+
+    fn release_variables(&self) {
+        self.state.release();
     }
 }
 
@@ -249,20 +300,6 @@ fn saved_ref(saved: &Option<SavedTensor>) -> FireResult<&Tensor> {
             "Missing saved tensor in UnaryBackward".into(),
         )),
     }
-}
-
-fn host_elementwise_grad<F>(x: &Tensor, grad_output: &Tensor, f: F) -> FireResult<Tensor>
-where
-    F: Fn(f64, f64) -> f64,
-{
-    if x.device() == Device::Meta {
-        return Tensor::zeros(x.dims(), x.dtype(), Device::Meta);
-    }
-    crate::record_host_fallback(x.device());
-    let xs = x.to_f64_vec()?;
-    let gs = grad_output.to_f64_vec()?;
-    let out_vals: Vec<f64> = xs.iter().zip(&gs).map(|(&xv, &gv)| f(xv, gv)).collect();
-    f64_vec_to_tensor(&out_vals, x.dims(), x.dtype(), x.device())
 }
 
 impl Tensor {
@@ -277,17 +314,24 @@ impl Tensor {
 
         let saved = match op {
             UnaryOp::Neg => None,
-            UnaryOp::Exp | UnaryOp::Sqrt | UnaryOp::Rsqrt | UnaryOp::Tanh | UnaryOp::Sigmoid => {
-                Some(SavedTensor::save(&raw_out))
-            }
-            UnaryOp::Abs | UnaryOp::Log | UnaryOp::Silu | UnaryOp::Gelu | UnaryOp::Relu => {
-                Some(SavedTensor::save(self))
-            }
+            UnaryOp::Exp
+            | UnaryOp::Sqrt
+            | UnaryOp::Rsqrt
+            | UnaryOp::Tanh
+            | UnaryOp::Sigmoid
+            | UnaryOp::Reciprocal => Some(SavedTensor::save(&raw_out)?),
+            UnaryOp::Abs
+            | UnaryOp::Log
+            | UnaryOp::Silu
+            | UnaryOp::Gelu
+            | UnaryOp::Relu
+            | UnaryOp::Sin
+            | UnaryOp::Cos
+            | UnaryOp::Square => Some(SavedTensor::save(self)?),
         };
         let node = UnaryBackward {
             op,
-            input: self.clone(),
-            saved,
+            state: SavedSlot::new((self.clone(), saved)),
         };
         Ok(raw_out.attach_grad_fn(Arc::new(node)))
     }
@@ -347,6 +391,47 @@ impl Tensor {
         self.unary_op(UnaryOp::Sigmoid, "sigmoid")
     }
 
+    /// Elementwise sine `sin(self)`.
+    pub fn sin(&self) -> FireResult<Self> {
+        self.unary_op(UnaryOp::Sin, "sin")
+    }
+
+    /// Elementwise cosine `cos(self)`.
+    pub fn cos(&self) -> FireResult<Self> {
+        self.unary_op(UnaryOp::Cos, "cos")
+    }
+
+    /// Elementwise square `self * self`.
+    pub fn square(&self) -> FireResult<Self> {
+        self.unary_op(UnaryOp::Square, "square")
+    }
+
+    /// Elementwise reciprocal `1 / self`.
+    pub fn reciprocal(&self) -> FireResult<Self> {
+        self.unary_op(UnaryOp::Reciprocal, "reciprocal")
+    }
+
+    /// Elementwise clamping to `[min, max]` (at least one bound required), matching `torch.clamp`.
+    pub fn clamp(&self, min: Option<f64>, max: Option<f64>) -> FireResult<Self> {
+        validate_float_dtype("clamp", self)?;
+        if min.is_none() && max.is_none() {
+            return Err(FireError::InvalidArgument(
+                "clamp requires at least one of min or max".into(),
+            ));
+        }
+        let out_buf = self.with_view(|vx| fire_backend::run_clamp(vx, min, max))?;
+        let raw_out = Self::from_storage_buffer(out_buf, self.shape().clone(), self.dtype());
+        if !is_grad_enabled() || !self.requires_grad() {
+            return Ok(raw_out);
+        }
+        let node = ClampBackward {
+            state: SavedSlot::new((self.clone(), SavedTensor::save(self)?)),
+            min,
+            max,
+        };
+        Ok(raw_out.attach_grad_fn(Arc::new(node)))
+    }
+
     /// Elementwise scalar power `self ** exp` with exact integer-exponent and autograd support.
     pub fn pow_scalar(&self, exp: f64) -> FireResult<Self> {
         validate_float_dtype("pow", self)?;
@@ -365,8 +450,7 @@ impl Tensor {
             return Ok(raw_out);
         }
         let node = PowScalarBackward {
-            input: self.clone(),
-            saved_x: SavedTensor::save(self),
+            state: SavedSlot::new((self.clone(), SavedTensor::save(self)?)),
             exp,
         };
         Ok(raw_out.attach_grad_fn(Arc::new(node)))
@@ -408,10 +492,12 @@ impl Tensor {
             return Ok(raw_out);
         }
         let node = PowTensorBackward {
-            a: self.clone(),
-            b: exp.clone(),
-            saved_a: SavedTensor::save(self),
-            saved_b: SavedTensor::save(exp),
+            state: SavedSlot::new((
+                self.clone(),
+                exp.clone(),
+                SavedTensor::save(self)?,
+                SavedTensor::save(exp)?,
+            )),
             out_shape,
         };
         Ok(raw_out.attach_grad_fn(Arc::new(node)))

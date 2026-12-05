@@ -74,7 +74,7 @@ jobs:
           PYTHONPATH: python
         run: python -m unittest discover -s python/tests -v
 
-      - name: Phase 8 frozen SHA-256 verify & live-compare (38 foundation + 34 Wave 1 cases)
+      - name: Phase 8 frozen SHA-256 verify & Phase 10 live-compare (38 foundation + 34 Wave 1 + 57 full cases)
         run: |
           python scripts/traffic_diff.py self-test
           python scripts/pytorch_oracle_driver.py serve --port 18000 &
@@ -98,7 +98,14 @@ jobs:
             --baseline .migration/foundation/baseline.jsonl \
             --base-url http://127.0.0.1:18080 \
             --ignore-fields timestamp,request_id,backend_meta \
-            --report .migration/foundation/verify-report.json
+            --report /tmp/verify-foundation.json
+
+          python scripts/traffic_diff.py verify \
+            --mode http \
+            --baseline .migration/full/baseline.jsonl \
+            --base-url http://127.0.0.1:18080 \
+            --ignore-fields timestamp,request_id,backend_meta \
+            --report /tmp/verify-full.json
 
           python scripts/traffic_diff.py live-compare \
             --cases .migration/foundation/real-traffic-cases.jsonl \
@@ -106,7 +113,7 @@ jobs:
             --rust-url http://127.0.0.1:18080 \
             --ignore-fields timestamp,request_id,backend_meta \
             --concurrency 4 \
-            --report .migration/foundation/live-compare-report.json
+            --report /tmp/live-foundation.json
 
           python scripts/traffic_diff.py live-compare \
             --cases .migration/wave1/wave1-cases.jsonl \
@@ -114,7 +121,15 @@ jobs:
             --rust-url http://127.0.0.1:18080 \
             --ignore-fields timestamp,request_id,backend_meta \
             --concurrency 4 \
-            --report .migration/wave1/live-compare-report.json
+            --report /tmp/live-wave1.json
+
+          python scripts/traffic_diff.py live-compare \
+            --cases .migration/full/real-traffic-cases.jsonl \
+            --original-url http://127.0.0.1:18000 \
+            --rust-url http://127.0.0.1:18080 \
+            --ignore-fields timestamp,request_id,backend_meta \
+            --concurrency 4 \
+            --report /tmp/live-full.json
 
   windows-parity:
     name: Windows MSVC Rust + Python Parity
@@ -175,3 +190,69 @@ jobs:
           $env:PYTHONPATH = "python"
           python -m unittest discover -s python/tests -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Phase 8 frozen SHA-256 verify & Phase 10 live-compare (38 foundation + 34 Wave 1 + 57 full cases)
+        shell: pwsh
+        run: |
+          python scripts/traffic_diff.py self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $pyProc = Start-Process -FilePath "python" -ArgumentList "scripts/pytorch_oracle_driver.py","serve","--port","18000" -PassThru -WindowStyle Hidden
+          $rsProc = Start-Process -FilePath ".\target\release\fire-cli.exe" -ArgumentList "serve","--addr","127.0.0.1:18080" -PassThru -WindowStyle Hidden
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 30; $i++) {
+              try {
+                $r1 = Invoke-WebRequest -Uri "http://127.0.0.1:18000/health" -UseBasicParsing -TimeoutSec 2
+                $r2 = Invoke-WebRequest -Uri "http://127.0.0.1:18080/health" -UseBasicParsing -TimeoutSec 2
+                if ($r1.StatusCode -eq 200 -and $r2.StatusCode -eq 200) { $ready = $true; break }
+              } catch {}
+              Start-Sleep -Seconds 1
+            }
+            if (-not $ready) { throw "Oracle or Rust HTTP server failed to start" }
+
+            python scripts/traffic_diff.py verify `
+              --mode http `
+              --baseline .migration/foundation/baseline.jsonl `
+              --base-url http://127.0.0.1:18080 `
+              --ignore-fields timestamp,request_id,backend_meta `
+              --report "$env:RUNNER_TEMP\verify-foundation.json"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            python scripts/traffic_diff.py verify `
+              --mode http `
+              --baseline .migration/full/baseline.jsonl `
+              --base-url http://127.0.0.1:18080 `
+              --ignore-fields timestamp,request_id,backend_meta `
+              --report "$env:RUNNER_TEMP\verify-full.json"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            python scripts/traffic_diff.py live-compare `
+              --cases .migration/foundation/real-traffic-cases.jsonl `
+              --original-url http://127.0.0.1:18000 `
+              --rust-url http://127.0.0.1:18080 `
+              --ignore-fields timestamp,request_id,backend_meta `
+              --concurrency 4 `
+              --report "$env:RUNNER_TEMP\live-foundation.json"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            python scripts/traffic_diff.py live-compare `
+              --cases .migration/wave1/wave1-cases.jsonl `
+              --original-url http://127.0.0.1:18000 `
+              --rust-url http://127.0.0.1:18080 `
+              --ignore-fields timestamp,request_id,backend_meta `
+              --concurrency 4 `
+              --report "$env:RUNNER_TEMP\live-wave1.json"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            python scripts/traffic_diff.py live-compare `
+              --cases .migration/full/real-traffic-cases.jsonl `
+              --original-url http://127.0.0.1:18000 `
+              --rust-url http://127.0.0.1:18080 `
+              --ignore-fields timestamp,request_id,backend_meta `
+              --concurrency 4 `
+              --report "$env:RUNNER_TEMP\live-full.json"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            if ($pyProc -and -not $pyProc.HasExited) { Stop-Process -Id $pyProc.Id -Force -ErrorAction SilentlyContinue }
+            if ($rsProc -and -not $rsProc.HasExited) { Stop-Process -Id $rsProc.Id -Force -ErrorAction SilentlyContinue }
+          }

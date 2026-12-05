@@ -4,17 +4,8 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import (
-    CDLL,
-    POINTER,
-    c_char_p,
-    c_double,
-    c_float,
-    c_int32,
-    c_int64,
-    c_size_t,
-    c_ssize_t,
-    c_uint64,
-    c_void_p,
+    CDLL, POINTER, c_char_p, c_double, c_float, c_int32, c_int64,
+    c_size_t, c_ssize_t, c_uint64, c_void_p,
 )
 import json
 import os
@@ -33,63 +24,22 @@ class FireError(RuntimeError):
 
 
 DEVICE_TO_CODE: dict[str, int] = {
-    "cpu": 0,
-    "igpu": 1,
-    "gpu": 1,
-    "opencl": 1,
-    "meta": 2,
-    "cuda": 3,
-    "cuda:0": 3,
-    "rocm": 4,
-    "rocm:0": 4,
+    "cpu": 0, "igpu": 1, "gpu": 1, "opencl": 1,
+    "meta": 2, "cuda": 3, "cuda:0": 3, "rocm": 4, "rocm:0": 4,
 }
 CODE_TO_DEVICE: dict[int, str] = {0: "cpu", 1: "igpu", 2: "meta", 3: "cuda:0", 4: "rocm:0"}
 
 DTYPE_TO_CODE: dict[str, int] = {
-    "f32": 0,
-    "float32": 0,
-    "float": 0,
-    "f16": 1,
-    "float16": 1,
-    "half": 1,
-    "bf16": 2,
-    "bfloat16": 2,
-    "i32": 3,
-    "int32": 3,
-    "int": 3,
-    "i8": 4,
-    "int8": 4,
-    "u8": 5,
-    "uint8": 5,
-    "bool": 6,
-    "i64": 7,
-    "int64": 7,
-    "long": 7,
-    "f64": 8,
-    "float64": 8,
-    "double": 8,
+    "f32": 0, "float32": 0, "float": 0, "f16": 1, "float16": 1, "half": 1,
+    "bf16": 2, "bfloat16": 2, "i32": 3, "int32": 3, "int": 3,
+    "i8": 4, "int8": 4, "u8": 5, "uint8": 5, "bool": 6,
+    "i64": 7, "int64": 7, "long": 7, "f64": 8, "float64": 8, "double": 8,
 }
 CODE_TO_DTYPE: dict[int, str] = {
-    0: "f32",
-    1: "f16",
-    2: "bf16",
-    3: "i32",
-    4: "i8",
-    5: "u8",
-    6: "bool",
-    7: "i64",
-    8: "f64",
+    0: "f32", 1: "f16", 2: "bf16", 3: "i32", 4: "i8", 5: "u8", 6: "bool", 7: "i64", 8: "f64",
 }
 DTYPE_BYTE_SIZE: dict[str, int] = {
-    "f32": 4,
-    "f16": 2,
-    "bf16": 2,
-    "i32": 4,
-    "i8": 1,
-    "u8": 1,
-    "bool": 1,
-    "i64": 8,
-    "f64": 8,
+    "f32": 4, "f16": 2, "bf16": 2, "i32": 4, "i8": 1, "u8": 1, "bool": 1, "i64": 8, "f64": 8,
 }
 INT_DTYPES: frozenset[str] = frozenset({"i64", "i32", "i8", "u8"})
 _I64_MIN: int = -(1 << 63)
@@ -102,44 +52,18 @@ _MAX_SSIZE_T: int = (1 << (ctypes.sizeof(c_ssize_t) * 8 - 1)) - 1
 def is_exact_int(val: Any) -> bool:
     """Returns True when `val` is a non-bool Python `int` representable as signed `i64`."""
     return isinstance(val, int) and not isinstance(val, bool) and _I64_MIN <= val <= _I64_MAX
-COMPARE_OP_CODES: dict[str, int] = {
-    "eq": 0,
-    "ne": 1,
-    "lt": 2,
-    "le": 3,
-    "gt": 4,
-    "ge": 5,
-}
 
+
+COMPARE_OP_CODES: dict[str, int] = {"eq": 0, "ne": 1, "lt": 2, "le": 3, "gt": 4, "ge": 5}
 UNARY_OP_CODES: dict[str, int] = {
-    "neg": 0,
-    "abs": 1,
-    "exp": 2,
-    "log": 3,
-    "sqrt": 4,
-    "rsqrt": 5,
-    "silu": 6,
-    "gelu": 7,
-    "relu": 8,
-    "tanh": 9,
-    "sigmoid": 10,
+    "neg": 0, "abs": 1, "exp": 2, "log": 3, "sqrt": 4, "rsqrt": 5,
+    "silu": 6, "gelu": 7, "relu": 8, "tanh": 9, "sigmoid": 10,
+    "sin": 11, "cos": 12, "square": 13, "reciprocal": 14,
 }
-
-BINARY_OP_CODES: dict[str, int] = {
-    "add": 0,
-    "sub": 1,
-    "mul": 2,
-    "div": 3,
-    "maximum": 4,
-    "minimum": 5,
-}
-
-REDUCE_OP_CODES: dict[str, int] = {
-    "sum": 0,
-    "mean": 1,
-    "var": 2,
-    "max": 3,
-}
+BINARY_OP_CODES: dict[str, int] = {"add": 0, "sub": 1, "mul": 2, "div": 3, "maximum": 4, "minimum": 5}
+REDUCE_OP_CODES: dict[str, int] = {"sum": 0, "mean": 1, "var": 2, "max": 3}
+REDUCTION_TO_CODE: dict[str, int] = {"none": 0, "mean": 1, "sum": 2}
+ADJUST_LR_TO_CODE: dict[str, int] = {"original": 0, "match_rms_adamw": 1, "spectral_unclamped": 2}
 
 
 def parse_device(device: str) -> int:
@@ -154,6 +78,13 @@ def parse_dtype(dtype: str) -> int:
     if key not in DTYPE_TO_CODE:
         raise FireError(f"Unknown dtype '{dtype}'", code="DTYPE_MISMATCH")
     return DTYPE_TO_CODE[key]
+
+
+def parse_reduction(reduction: str) -> int:
+    key = reduction.strip().lower()
+    if key not in REDUCTION_TO_CODE:
+        raise FireError(f"Invalid reduction '{reduction}'", code="INVALID_ARGUMENT")
+    return REDUCTION_TO_CODE[key]
 
 
 def _default_lib_name() -> str:
@@ -172,178 +103,199 @@ def _candidate_lib_paths() -> list[Path]:
     env_override = os.environ.get("FIRE_FFI_LIB")
     if env_override:
         candidates.append(Path(env_override))
-    candidates.extend(
-        [
-            here / lib_name,
-            repo_root / "target" / "release" / lib_name,
-            repo_root / "target" / "debug" / lib_name,
-        ]
-    )
+    candidates.extend([
+        here / lib_name,
+        repo_root / "target" / "release" / lib_name,
+        repo_root / "target" / "debug" / lib_name,
+    ])
     return candidates
 
 
 def _configure_signatures(lib: CDLL) -> CDLL:
+    U, I, I64, Z, S = c_uint64, c_int32, c_int64, c_size_t, c_ssize_t
+    F, D, P, CP = c_float, c_double, c_void_p, c_char_p
+    PU, PZ, PS, PF, PD, PI, PCP = (
+        POINTER(U), POINTER(Z), POINTER(S), POINTER(F), POINTER(D), POINTER(I), POINTER(CP),
+    )
+
+    def reg(names: Sequence[str], argtypes: list[Any], restype: Any) -> None:
+        for name in names:
+            fn = getattr(lib, name)
+            fn.argtypes = argtypes
+            fn.restype = restype
+
+    reg(["fire_last_error", "fire_last_error_code"], [], CP)
+    reg([
+        "fire_is_grad_enabled", "fire_igpu_is_available", "fire_clear_kernel_cache",
+        "fire_reset_execution_stats", "fire_inference_mode_enter", "fire_inference_mode_exit",
+        "fire_is_inference_mode", "fire_cuda_is_available", "fire_autocast_exit", "fire_autocast_is_enabled",
+    ], [], I)
+    reg(["fire_cuda_device_count"], [], I64)
+    reg(["fire_graph_new"], [], U)
+    reg(["fire_execution_stats_json"], [], P)
+    reg(["fire_string_free"], [P], None)
+    reg([
+        "fire_tensor_clone", "fire_tensor_detach", "fire_tensor_contiguous", "fire_tensor_squeeze",
+        "fire_tensor_grad", "fire_op_isnan", "fire_op_isinf", "fire_op_logical_not",
+        "fire_generator_new", "fire_generator_initial_seed", "fire_generator_get_state",
+        "fire_sin", "fire_cos", "fire_square", "fire_reciprocal",
+    ], [U], U)
+    reg([
+        "fire_tensor_free", "fire_tensor_is_view", "fire_tensor_is_contiguous", "fire_tensor_dtype",
+        "fire_tensor_device", "fire_tensor_requires_grad", "fire_tensor_backward", "fire_tensor_zero_grad",
+        "fire_tensor_zero_inplace", "fire_generator_free", "fire_int8_linear_free",
+        "fire_adamw_step", "fire_adamw_zero_grad", "fire_adamw_free",
+        "fire_adamw8bit_step", "fire_adamw8bit_zero_grad", "fire_adamw8bit_free",
+        "fire_sgd_step", "fire_sgd_zero_grad", "fire_sgd_free",
+        "fire_muon_step", "fire_muon_zero_grad", "fire_muon_free",
+        "fire_kv_cache_reset", "fire_kv_cache_free",
+        "fire_grad_scaler_update", "fire_grad_scaler_found_inf", "fire_grad_scaler_free",
+        "fire_token_loader_reset", "fire_token_loader_free",
+        "fire_graph_free", "fire_compiled_free", "fire_joint_graph_free",
+    ], [U], I)
+    reg([
+        "fire_tensor_rank", "fire_tensor_storage_offset", "fire_tensor_storage_numel",
+        "fire_tensor_storage_version", "fire_tensor_numel",
+        "fire_int8_linear_weight_bytes", "fire_adamw_state_bytes", "fire_adamw8bit_state_bytes",
+        "fire_kv_cache_seq_len", "fire_token_loader_num_batches",
+    ], [U], I64)
+    reg(["fire_tensor_storage_id"], [U], U)
+    reg(["fire_compiled_report_json", "fire_joint_graph_report_json"], [U], P)
+    reg(["fire_set_grad_enabled", "fire_reset_peak_memory", "fire_empty_cache", "fire_synchronize"], [I], I)
+    reg(["fire_device_name_json", "fire_memory_stats_json"], [I], P)
+    reg([
+        "fire_op_matmul", "fire_op_cross_entropy", "fire_op_embedding",
+        "fire_op_logical_and", "fire_op_logical_or", "fire_op_masked_select",
+        "fire_op_pow_tensor", "fire_int8_linear_quantize", "fire_int8_linear_forward",
+        "fire_outer", "fire_grad_scaler_scale",
+    ], [U, U], U)
+    reg(["fire_tensor_set_grad", "fire_tensor_copy_inplace", "fire_generator_manual_seed", "fire_generator_set_state"], [U, U], I)
+    reg(["fire_tensor_to_device", "fire_tensor_to_dtype", "fire_op_any_all_tensor"], [U, I], U)
+    reg(["fire_tensor_set_requires_grad", "fire_op_any_all", "fire_backward_ext"], [U, I], I)
+    reg(["fire_tensor_unsqueeze", "fire_tensor_squeeze_dim", "fire_op_triu", "fire_op_tril"], [U, S], U)
+    reg(["fire_adamw_set_lr", "fire_sgd_set_lr", "fire_muon_set_lr"], [U, F], I)
+
     specs: list[tuple[str, list[Any], Any]] = [
-        ("fire_last_error", [], c_char_p),
-        ("fire_last_error_code", [], c_char_p),
-        ("fire_tensor_from_f32", [POINTER(c_float), c_size_t, POINTER(c_size_t), c_size_t, c_int32], c_uint64),
-        ("fire_tensor_from_i32", [POINTER(c_int32), c_size_t, POINTER(c_size_t), c_size_t, c_int32], c_uint64),
-        ("fire_tensor_from_bytes", [c_void_p, c_size_t, POINTER(c_size_t), c_size_t, c_int32, c_int32], c_uint64),
-        ("fire_tensor_zeros", [POINTER(c_size_t), c_size_t, c_int32, c_int32], c_uint64),
-        ("fire_tensor_ones", [POINTER(c_size_t), c_size_t, c_int32, c_int32], c_uint64),
-        ("fire_tensor_randn", [POINTER(c_size_t), c_size_t, c_uint64, c_int32], c_uint64),
-        ("fire_tensor_free", [c_uint64], c_int32),
-        ("fire_tensor_clone", [c_uint64], c_uint64),
-        ("fire_tensor_rank", [c_uint64], c_int64),
-        ("fire_tensor_shape", [c_uint64, POINTER(c_size_t), c_size_t], c_int64),
-        ("fire_tensor_strides", [c_uint64, POINTER(c_size_t), c_size_t], c_int64),
-        ("fire_tensor_storage_offset", [c_uint64], c_int64),
-        ("fire_tensor_storage_id", [c_uint64], c_uint64),
-        ("fire_tensor_storage_numel", [c_uint64], c_int64),
-        ("fire_tensor_storage_version", [c_uint64], c_int64),
-        ("fire_tensor_is_view", [c_uint64], c_int32),
-        ("fire_tensor_is_contiguous", [c_uint64], c_int32),
-        ("fire_tensor_dtype", [c_uint64], c_int32),
-        ("fire_tensor_device", [c_uint64], c_int32),
-        ("fire_tensor_numel", [c_uint64], c_int64),
-        ("fire_tensor_requires_grad", [c_uint64], c_int32),
-        ("fire_tensor_set_requires_grad", [c_uint64, c_int32], c_int32),
-        ("fire_tensor_detach", [c_uint64], c_uint64),
-        ("fire_tensor_to_device", [c_uint64, c_int32], c_uint64),
-        ("fire_tensor_to_dtype", [c_uint64, c_int32], c_uint64),
-        ("fire_tensor_contiguous", [c_uint64], c_uint64),
-        ("fire_tensor_copy_to_f32", [c_uint64, POINTER(c_float), c_size_t], c_int64),
-        ("fire_tensor_copy_to_i32", [c_uint64, POINTER(c_int32), c_size_t], c_int64),
-        ("fire_tensor_copy_to_bytes", [c_uint64, c_void_p, c_size_t], c_int64),
-        ("fire_tensor_view", [c_uint64, POINTER(c_size_t), c_size_t], c_uint64),
-        ("fire_tensor_reshape", [c_uint64, POINTER(c_size_t), c_size_t], c_uint64),
-        ("fire_tensor_view_signed", [c_uint64, POINTER(c_ssize_t), c_size_t], c_uint64),
-        ("fire_tensor_reshape_signed", [c_uint64, POINTER(c_ssize_t), c_size_t], c_uint64),
-        ("fire_tensor_unsqueeze", [c_uint64, c_ssize_t], c_uint64),
-        ("fire_tensor_squeeze", [c_uint64], c_uint64),
-        ("fire_tensor_squeeze_dim", [c_uint64, c_ssize_t], c_uint64),
-        ("fire_tensor_flatten", [c_uint64, c_ssize_t, c_ssize_t], c_uint64),
-        ("fire_tensor_select", [c_uint64, c_ssize_t, c_ssize_t], c_uint64),
-        ("fire_tensor_slice", [c_uint64, c_ssize_t, c_int32, c_ssize_t, c_int32, c_ssize_t, c_size_t], c_uint64),
-        ("fire_tensor_permute", [c_uint64, POINTER(c_size_t), c_size_t], c_uint64),
-        ("fire_tensor_transpose", [c_uint64, c_ssize_t, c_ssize_t], c_uint64),
-        ("fire_tensor_narrow", [c_uint64, c_ssize_t, c_size_t, c_size_t], c_uint64),
-        ("fire_tensor_expand", [c_uint64, POINTER(c_size_t), c_size_t], c_uint64),
-        ("fire_tensor_narrow_signed", [c_uint64, c_ssize_t, c_ssize_t, c_size_t], c_uint64),
-        ("fire_tensor_expand_signed", [c_uint64, POINTER(c_ssize_t), c_size_t], c_uint64),
-        ("fire_tensor_add_scaled_inplace", [c_uint64, c_uint64, c_float], c_int32),
-        ("fire_tensor_backward", [c_uint64], c_int32),
-        ("fire_tensor_grad", [c_uint64], c_uint64),
-        ("fire_tensor_set_grad", [c_uint64, c_uint64], c_int32),
-        ("fire_tensor_zero_grad", [c_uint64], c_int32),
-        ("fire_set_grad_enabled", [c_int32], c_int32),
-        ("fire_is_grad_enabled", [], c_int32),
-        ("fire_op_unary", [c_int32, c_uint64], c_uint64),
-        ("fire_op_binary", [c_int32, c_uint64, c_uint64], c_uint64),
-        ("fire_op_reduce", [c_int32, c_uint64, c_ssize_t, c_int32], c_uint64),
-        ("fire_op_argmax", [c_uint64, c_ssize_t, c_int32], c_uint64),
-        ("fire_op_softmax", [c_uint64, c_ssize_t, c_int32], c_uint64),
-        ("fire_op_matmul", [c_uint64, c_uint64], c_uint64),
-        ("fire_op_rms_norm", [c_uint64, c_uint64, c_float], c_uint64),
-        ("fire_op_layer_norm", [c_uint64, c_uint64, c_uint64, c_float], c_uint64),
-        ("fire_op_cross_entropy", [c_uint64, c_uint64], c_uint64),
-        ("fire_op_sdpa", [c_uint64, c_uint64, c_uint64, c_int32], c_uint64),
-        ("fire_op_embedding", [c_uint64, c_uint64], c_uint64),
-        ("fire_generator_new", [c_uint64], c_uint64),
-        ("fire_generator_free", [c_uint64], c_int32),
-        ("fire_generator_manual_seed", [c_uint64, c_uint64], c_int32),
-        ("fire_generator_initial_seed", [c_uint64], c_uint64),
-        ("fire_generator_get_state", [c_uint64], c_uint64),
-        ("fire_generator_set_state", [c_uint64, c_uint64], c_int32),
-        ("fire_tensor_empty", [POINTER(c_size_t), c_size_t, c_int32, c_int32], c_uint64),
-        ("fire_tensor_full_dtype", [POINTER(c_size_t), c_size_t, c_double, c_int32, c_int32], c_uint64),
-        ("fire_tensor_full_i64", [POINTER(c_size_t), c_size_t, c_int64, c_int32, c_int32], c_uint64),
-        ("fire_tensor_arange", [c_double, c_double, c_double, c_int32, c_int32], c_uint64),
-        ("fire_tensor_arange_i64", [c_int64, c_int64, c_int64, c_int32, c_int32], c_uint64),
-        ("fire_tensor_linspace", [c_double, c_double, c_size_t, c_int32, c_int32], c_uint64),
-        ("fire_tensor_rand_gen", [POINTER(c_size_t), c_size_t, c_uint64, c_int32], c_uint64),
-        ("fire_tensor_randn_gen", [POINTER(c_size_t), c_size_t, c_uint64, c_int32], c_uint64),
-        ("fire_tensor_randint_gen", [POINTER(c_size_t), c_size_t, c_int64, c_int64, c_int32, c_uint64, c_int32], c_uint64),
-        ("fire_tensor_bernoulli_gen", [POINTER(c_size_t), c_size_t, c_float, c_int32, c_uint64, c_int32], c_uint64),
-        ("fire_tensor_multinomial", [c_uint64, c_size_t, c_int32, c_uint64], c_uint64),
-        ("fire_tensor_fill_inplace", [c_uint64, c_double], c_int32),
-        ("fire_tensor_fill_i64_inplace", [c_uint64, c_int64], c_int32),
-        ("fire_tensor_zero_inplace", [c_uint64], c_int32),
-        ("fire_tensor_copy_inplace", [c_uint64, c_uint64], c_int32),
-        ("fire_tensor_uniform_inplace", [c_uint64, c_float, c_float, c_uint64], c_int32),
-        ("fire_tensor_normal_inplace", [c_uint64, c_float, c_float, c_uint64], c_int32),
-        ("fire_op_cat", [POINTER(c_uint64), c_size_t, c_ssize_t], c_uint64),
-        ("fire_op_stack", [POINTER(c_uint64), c_size_t, c_ssize_t], c_uint64),
-        ("fire_op_repeat_interleave", [c_uint64, c_size_t, c_ssize_t], c_uint64),
-        ("fire_op_triu", [c_uint64, c_ssize_t], c_uint64),
-        ("fire_op_tril", [c_uint64, c_ssize_t], c_uint64),
-        ("fire_op_compare", [c_int32, c_uint64, c_uint64], c_uint64),
-        ("fire_op_compare_scalar", [c_int32, c_uint64, c_double], c_uint64),
-        ("fire_op_compare_scalar_i64", [c_int32, c_uint64, c_int64], c_uint64),
-        ("fire_op_isnan", [c_uint64], c_uint64),
-        ("fire_op_isinf", [c_uint64], c_uint64),
-        ("fire_op_logical_not", [c_uint64], c_uint64),
-        ("fire_op_logical_and", [c_uint64, c_uint64], c_uint64),
-        ("fire_op_logical_or", [c_uint64, c_uint64], c_uint64),
-        ("fire_op_any_all", [c_uint64, c_int32], c_int32),
-        ("fire_op_any_all_tensor", [c_uint64, c_int32], c_uint64),
-        ("fire_op_any_all_dim", [c_uint64, c_ssize_t, c_int32, c_int32], c_uint64),
-        ("fire_op_where", [c_uint64, c_uint64, c_uint64], c_uint64),
-        ("fire_op_masked_fill", [c_uint64, c_uint64, c_double], c_uint64),
-        ("fire_op_masked_fill_inplace", [c_uint64, c_uint64, c_double], c_int32),
-        ("fire_op_masked_fill_i64", [c_uint64, c_uint64, c_int64], c_uint64),
-        ("fire_op_masked_fill_i64_inplace", [c_uint64, c_uint64, c_int64], c_int32),
-        ("fire_op_masked_select", [c_uint64, c_uint64], c_uint64),
-        ("fire_op_index_select", [c_uint64, c_ssize_t, c_uint64], c_uint64),
-        ("fire_op_gather", [c_uint64, c_ssize_t, c_uint64], c_uint64),
-        ("fire_op_scatter_add", [c_uint64, c_ssize_t, c_uint64, c_uint64], c_uint64),
-        ("fire_op_topk", [c_uint64, c_size_t, c_ssize_t, c_int32, c_int32, POINTER(c_uint64)], c_uint64),
-        ("fire_op_sort", [c_uint64, c_ssize_t, c_int32, POINTER(c_uint64)], c_uint64),
-        ("fire_op_argsort", [c_uint64, c_ssize_t, c_int32], c_uint64),
-        ("fire_op_pow_scalar", [c_uint64, c_double], c_uint64),
-        ("fire_op_pow_tensor", [c_uint64, c_uint64], c_uint64),
-        ("fire_int8_linear_quantize", [c_uint64, c_uint64], c_uint64),
-        ("fire_int8_linear_forward", [c_uint64, c_uint64], c_uint64),
-        ("fire_int8_linear_weight_bytes", [c_uint64], c_int64),
-        ("fire_int8_linear_free", [c_uint64], c_int32),
-        ("fire_adamw_new", [POINTER(c_uint64), c_size_t, c_float, c_float, c_float, c_float, c_float], c_uint64),
-        ("fire_adamw_step", [c_uint64], c_int32),
-        ("fire_adamw_zero_grad", [c_uint64], c_int32),
-        ("fire_adamw_state_bytes", [c_uint64], c_int64),
-        ("fire_adamw_free", [c_uint64], c_int32),
-        ("fire_adamw8bit_new", [POINTER(c_uint64), c_size_t, c_float, c_float, c_float, c_float, c_float], c_uint64),
-        ("fire_adamw8bit_step", [c_uint64], c_int32),
-        ("fire_adamw8bit_zero_grad", [c_uint64], c_int32),
-        ("fire_adamw8bit_state_bytes", [c_uint64], c_int64),
-        ("fire_adamw8bit_free", [c_uint64], c_int32),
-        ("fire_sgd_new", [POINTER(c_uint64), c_size_t, c_float, c_float, c_float], c_uint64),
-        ("fire_sgd_step", [c_uint64], c_int32),
-        ("fire_sgd_zero_grad", [c_uint64], c_int32),
-        ("fire_sgd_free", [c_uint64], c_int32),
-        ("fire_safetensors_save", [c_char_p, POINTER(c_char_p), POINTER(c_uint64), c_size_t], c_int32),
-        ("fire_safetensors_load_json", [c_char_p, c_int32], c_void_p),
-        ("fire_graph_new", [], c_uint64),
-        ("fire_graph_input", [c_uint64, POINTER(c_size_t), c_size_t, c_int32], c_int64),
-        ("fire_graph_unary", [c_uint64, c_int32, c_size_t], c_int64),
-        ("fire_graph_binary", [c_uint64, c_int32, c_size_t, c_size_t], c_int64),
-        ("fire_graph_matmul", [c_uint64, c_size_t, c_size_t], c_int64),
-        ("fire_graph_rms_norm", [c_uint64, c_size_t, c_size_t, c_float], c_int64),
-        ("fire_graph_softmax", [c_uint64, c_size_t, c_ssize_t], c_int64),
-        ("fire_graph_compile", [c_uint64, c_size_t, c_int32], c_uint64),
-        ("fire_graph_free", [c_uint64], c_int32),
-        ("fire_compiled_run", [c_uint64, POINTER(c_uint64), c_size_t], c_uint64),
-        ("fire_compiled_report_json", [c_uint64], c_void_p),
-        ("fire_compiled_free", [c_uint64], c_int32),
-        ("fire_igpu_is_available", [], c_int32),
-        ("fire_device_name_json", [c_int32], c_void_p),
-        ("fire_memory_stats_json", [c_int32], c_void_p),
-        ("fire_reset_peak_memory", [c_int32], c_int32),
-        ("fire_empty_cache", [c_int32], c_int32),
-        ("fire_clear_kernel_cache", [], c_int32),
-        ("fire_synchronize", [c_int32], c_int32),
-        ("fire_execution_stats_json", [], c_void_p),
-        ("fire_reset_execution_stats", [], c_int32),
-        ("fire_string_free", [c_void_p], None),
+        ("fire_tensor_from_f32", [PF, Z, PZ, Z, I], U),
+        ("fire_tensor_from_i32", [PI, Z, PZ, Z, I], U),
+        ("fire_tensor_from_bytes", [P, Z, PZ, Z, I, I], U),
+        ("fire_tensor_zeros", [PZ, Z, I, I], U),
+        ("fire_tensor_ones", [PZ, Z, I, I], U),
+        ("fire_tensor_empty", [PZ, Z, I, I], U),
+        ("fire_tensor_randn", [PZ, Z, U, I], U),
+        ("fire_tensor_shape", [U, PZ, Z], I64),
+        ("fire_tensor_strides", [U, PZ, Z], I64),
+        ("fire_tensor_copy_to_f32", [U, PF, Z], I64),
+        ("fire_tensor_copy_to_i32", [U, PI, Z], I64),
+        ("fire_tensor_copy_to_bytes", [U, P, Z], I64),
+        ("fire_tensor_view", [U, PZ, Z], U),
+        ("fire_tensor_reshape", [U, PZ, Z], U),
+        ("fire_tensor_view_signed", [U, PS, Z], U),
+        ("fire_tensor_reshape_signed", [U, PS, Z], U),
+        ("fire_tensor_flatten", [U, S, S], U),
+        ("fire_tensor_select", [U, S, S], U),
+        ("fire_tensor_slice", [U, S, I, S, I, S, Z], U),
+        ("fire_tensor_permute", [U, PZ, Z], U),
+        ("fire_tensor_transpose", [U, S, S], U),
+        ("fire_tensor_narrow", [U, S, Z, Z], U),
+        ("fire_tensor_expand", [U, PZ, Z], U),
+        ("fire_tensor_narrow_signed", [U, S, S, Z], U),
+        ("fire_tensor_expand_signed", [U, PS, Z], U),
+        ("fire_tensor_add_scaled_inplace", [U, U, F], I),
+        ("fire_tensor_full_dtype", [PZ, Z, D, I, I], U),
+        ("fire_tensor_full_i64", [PZ, Z, I64, I, I], U),
+        ("fire_tensor_arange", [D, D, D, I, I], U),
+        ("fire_tensor_arange_i64", [I64, I64, I64, I, I], U),
+        ("fire_tensor_linspace", [D, D, Z, I, I], U),
+        ("fire_tensor_rand_gen", [PZ, Z, U, I], U),
+        ("fire_tensor_randn_gen", [PZ, Z, U, I], U),
+        ("fire_tensor_randint_gen", [PZ, Z, I64, I64, I, U, I], U),
+        ("fire_tensor_bernoulli_gen", [PZ, Z, F, I, U, I], U),
+        ("fire_tensor_multinomial", [U, Z, I, U], U),
+        ("fire_tensor_fill_inplace", [U, D], I),
+        ("fire_tensor_fill_i64_inplace", [U, I64], I),
+        ("fire_tensor_uniform_inplace", [U, F, F, U], I),
+        ("fire_tensor_normal_inplace", [U, F, F, U], I),
+        ("fire_op_unary", [I, U], U),
+        ("fire_op_binary", [I, U, U], U),
+        ("fire_op_reduce", [I, U, S, I], U),
+        ("fire_op_argmax", [U, S, I], U),
+        ("fire_op_softmax", [U, S, I], U),
+        ("fire_op_rms_norm", [U, U, F], U),
+        ("fire_op_layer_norm", [U, U, U, F], U),
+        ("fire_op_sdpa", [U, U, U, I], U),
+        ("fire_op_cat", [PU, Z, S], U),
+        ("fire_op_stack", [PU, Z, S], U),
+        ("fire_op_repeat_interleave", [U, Z, S], U),
+        ("fire_op_compare", [I, U, U], U),
+        ("fire_op_compare_scalar", [I, U, D], U),
+        ("fire_op_compare_scalar_i64", [I, U, I64], U),
+        ("fire_op_any_all_dim", [U, S, I, I], U),
+        ("fire_op_where", [U, U, U], U),
+        ("fire_op_masked_fill", [U, U, D], U),
+        ("fire_op_masked_fill_inplace", [U, U, D], I),
+        ("fire_op_masked_fill_i64", [U, U, I64], U),
+        ("fire_op_masked_fill_i64_inplace", [U, U, I64], I),
+        ("fire_op_index_select", [U, S, U], U),
+        ("fire_op_gather", [U, S, U], U),
+        ("fire_op_scatter_add", [U, S, U, U], U),
+        ("fire_op_topk", [U, Z, S, I, I, PU], U),
+        ("fire_op_sort", [U, S, I, PU], U),
+        ("fire_op_argsort", [U, S, I], U),
+        ("fire_op_pow_scalar", [U, D], U),
+        ("fire_clamp", [U, I, D, I, D], U),
+        ("fire_addmm", [U, U, U, D, D], U),
+        ("fire_sum_dims", [U, PS, Z, I], U),
+        ("fire_mean_dims", [U, PS, Z, I], U),
+        ("fire_var_ext", [U, PS, Z, Z, I], U),
+        ("fire_min_dim", [U, S, I, PU], U),
+        ("fire_argmin", [U, S, I], U),
+        ("fire_vector_norm", [U, D, PS, Z, I], U),
+        ("fire_conv1d", [U, U, U, Z, Z, Z, Z], U),
+        ("fire_conv2d", [U, U, U, Z, Z, Z, Z, Z, Z, Z], U),
+        ("fire_max_pool2d", [U, Z, Z, Z, Z, Z, Z, PU], U),
+        ("fire_avg_pool2d", [U, Z, Z, Z, Z, Z, Z, I], U),
+        ("fire_pad", [U, PS, Z, D], U),
+        ("fire_rms_norm_opt", [U, U, F], U),
+        ("fire_sdpa_ext", [U, U, U, I, I, I, Z, I, F], U),
+        ("fire_cross_entropy_ext", [U, U, I64, I, F], U),
+        ("fire_fused_linear_cross_entropy", [U, U, U, U, I64, I, F, Z], U),
+        ("fire_apply_rope", [U, D, Z], U),
+        ("fire_batch_norm2d", [U, U, U, U, U, I, F, F], U),
+        ("fire_group_norm", [U, Z, U, U, F], U),
+        ("fire_kv_cache_new", [Z, Z, Z, Z, Z, I, I], U),
+        ("fire_kv_cache_update", [U, Z, U, U, PU], U),
+        ("fire_kv_cache_advance", [U, Z], I),
+        ("fire_adamw_new", [PU, Z, F, F, F, F, F], U),
+        ("fire_adamw8bit_new", [PU, Z, F, F, F, F, F], U),
+        ("fire_sgd_new", [PU, Z, F, F, F], U),
+        ("fire_sgd_new_ext", [PU, Z, F, F, F, I], U),
+        ("fire_muon_new", [PU, Z, F, F, F, I, Z, F, I], U),
+        ("fire_clip_grad_norm_ext", [PU, Z, D, D, PD], I),
+        ("fire_clip_grad_value", [PU, Z, D], I),
+        ("fire_grad_scaler_new", [D, D, D, Z, I], U),
+        ("fire_grad_scaler_unscale_grads", [U, PU, Z], I),
+        ("fire_grad_scaler_unscale_step_adamw", [U, U, PU, Z], I),
+        ("fire_grad_scaler_unscale_step_sgd", [U, U, PU, Z], I),
+        ("fire_grad_scaler_unscale_step_muon", [U, U, PU, Z], I),
+        ("fire_grad_scaler_get_scale", [U, PD], I),
+        ("fire_autocast_enter", [I, I], I),
+        ("fire_token_loader_new", [PI, Z, Z, Z, I, I, U, I], U),
+        ("fire_token_loader_next_batch", [U, PU, PU], I),
+        ("fire_safetensors_save", [CP, PCP, PU, Z], I),
+        ("fire_safetensors_load_json", [CP, I], P),
+        ("fire_graph_input", [U, PZ, Z, I], I64),
+        ("fire_graph_unary", [U, I, Z], I64),
+        ("fire_graph_binary", [U, I, Z, Z], I64),
+        ("fire_graph_matmul", [U, Z, Z], I64),
+        ("fire_graph_rms_norm", [U, Z, Z, F], I64),
+        ("fire_graph_softmax", [U, Z, S], I64),
+        ("fire_graph_add_layer_norm", [U, Z, Z, Z, F], I64),
+        ("fire_graph_add_cross_entropy", [U, Z, Z], I64),
+        ("fire_graph_compile", [U, Z, I], U),
+        ("fire_graph_compile_training", [U, Z, PZ, Z, I], U),
+        ("fire_compiled_run", [U, PU, Z], U),
+        ("fire_joint_graph_run_step", [U, PU, Z, PU, Z], U),
     ]
     for name, argtypes, restype in specs:
         fn = getattr(lib, name)
@@ -423,8 +375,7 @@ def shape_array(shape: Sequence[int]) -> tuple[Any, int]:
         raise FireError(f"Dimension out of range in shape {dims}", code="INVALID_ARGUMENT")
     if not dims:
         return (None, 0)
-    arr_t = c_size_t * len(dims)
-    return (arr_t(*dims), len(dims))
+    return ((c_size_t * len(dims))(*dims), len(dims))
 
 
 def signed_shape_array(shape: Sequence[int]) -> tuple[Any, int]:
@@ -433,13 +384,11 @@ def signed_shape_array(shape: Sequence[int]) -> tuple[Any, int]:
         raise FireError(f"Signed dimension out of range in shape {dims}", code="INVALID_ARGUMENT")
     if not dims:
         return (None, 0)
-    arr_t = c_ssize_t * len(dims)
-    return (arr_t(*dims), len(dims))
+    return ((c_ssize_t * len(dims))(*dims), len(dims))
 
 
 def handle_array(handles: Sequence[int]) -> tuple[Any, int]:
     vals = [int(h) for h in handles]
     if not vals:
         return (None, 0)
-    arr_t = c_uint64 * len(vals)
-    return (arr_t(*vals), len(vals))
+    return ((c_uint64 * len(vals))(*vals), len(vals))

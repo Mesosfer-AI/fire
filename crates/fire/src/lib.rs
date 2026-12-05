@@ -2,28 +2,49 @@
 //! `fire` — fast-compiling, memory-efficient deep learning framework in Rust.
 //!
 //! This umbrella crate re-exports the layered Fire workspace crates (`types`, `alloc`, `backend`,
-//! `tensor`, `compile`, `nn`, `optim`) alongside a curated [`prelude`] for ergonomic model
-//! construction, compilation, training, and serialization.
+//! `tensor`, `compile`, `nn`, `optim`, `data`) alongside a curated [`prelude`] for ergonomic model
+//! construction, compilation, training, data loading, and serialization.
 
 pub use fire_alloc as alloc;
 pub use fire_backend as backend;
 pub use fire_compile as compile;
+pub use fire_data as data;
 pub use fire_nn as nn;
 pub use fire_optim as optim;
 pub use fire_tensor as tensor;
 pub use fire_types as types;
 
-/// Curated re-exports for everyday tensor, compilation, neural network, and optimizer usage.
+/// Curated re-exports for everyday tensor, compilation, neural network, optimizer, AMP, and data usage.
 pub mod prelude {
-    pub use fire_compile::{CompileReport, CompiledGraph, GraphBuilder, MemoryPlanStats};
-    pub use fire_nn::safetensors::{load_safetensors, save_safetensors};
+    pub use fire_backend::{
+        cuda_device_count, cuda_is_available, CrossEntropyOpts, ReductionMode, SdpaOpts,
+    };
+    pub use fire_compile::{
+        compile_training_graph, trace_fn, CompileReport, CompiledGraph, CompiledTrainingGraph,
+        GraphBuilder, MemoryPlanStats, SymDim, TracedTensor, Tracer, TrainingStepReport,
+    };
+    pub use fire_data::{
+        BatchSampler, DataLoader, DataLoaderConfig, Dataset, RandomSampler, Sampler,
+        SequentialSampler, TensorDataset, TokenBatchLoader, TokenFileFormat, TokenStreamDataset,
+    };
+    pub use fire_nn::safetensors::{
+        load_safetensors, load_safetensors_with_metadata, save_safetensors,
+        save_safetensors_with_metadata,
+    };
     pub use fire_nn::{
-        CausalSelfAttention, Embedding, Int8Linear, LayerNorm, Linear, Module, RMSNorm,
+        BatchNorm2d, CausalSelfAttention, Conv1d, Conv2d, Dropout, Embedding, GPTConfig, GroupNorm,
+        Int8Linear, KVCache, LayerNorm, Linear, LoadStateDictReport, MlpActivation, Module,
+        ModuleDict, ModuleList, RMSNorm, RotaryEmbedding, Sequential, TransformerBlock, GPT, MLP,
     };
     pub use fire_optim::{
-        clip_grad_norm, AdamW, AdamW8bit, AdamWConfig, Sgd, WarmupCosineScheduler,
+        clip_grad_norm, clip_grad_norm_, clip_grad_value_, AdamW, AdamW8bit, AdamWConfig,
+        AdjustLrFn, CosineAnnealingLR, LinearLR, Muon, MuonConfig, OptimizerStateDict, ParamGroup,
+        Sgd, StepLR, WarmupCosineScheduler,
     };
-    pub use fire_tensor::checkpoint::checkpoint;
-    pub use fire_tensor::{no_grad, Tensor};
-    pub use fire_types::{DType, Device, FireError, FireResult, Shape, Strides};
+    pub use fire_tensor::{
+        autocast, autocast_dtype, checkpoint, checkpoint_multi, grad, gradcheck, inference_mode,
+        is_autocast_enabled, is_grad_enabled, is_inference_mode, no_grad, AutocastGuard,
+        GradScaler, GradScalerConfig, GradcheckConfig, InferenceModeGuard, NoGradGuard, Tensor,
+    };
+    pub use fire_types::{DType, Device, FireError, FireResult, Generator, Shape, Strides};
 }

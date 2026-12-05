@@ -221,13 +221,22 @@ impl OpenClLib {
         macro_rules! load_req {
             ($name:literal, $ty:ty) => {{
                 // SAFETY: Symbol name matches the standard Khronos OpenCL C API signature `$ty`,
-                // and `_lib` is retained inside `Self` for the full lifetime of the function pointer.
-                let sym: libloading::Symbol<'_, $ty> = unsafe { lib.get($name) }.map_err(|e| {
-                    FireError::BackendUnavailable(format!(
-                        "Missing OpenCL symbol {}: {e}",
-                        String::from_utf8_lossy($name).trim_end_matches('\0')
-                    ))
-                })?;
+                // `_lib` is retained inside `Self` for the full lifetime of the function pointer,
+                // and loading as `Option<$ty>` with `lift_option` safely rejects null addresses.
+                let sym = unsafe { lib.get::<Option<$ty>>($name) }
+                    .map_err(|e| {
+                        FireError::BackendUnavailable(format!(
+                            "Missing OpenCL symbol {}: {e}",
+                            String::from_utf8_lossy($name).trim_end_matches('\0')
+                        ))
+                    })?
+                    .lift_option()
+                    .ok_or_else(|| {
+                        FireError::BackendUnavailable(format!(
+                            "OpenCL symbol {} resolved to null",
+                            String::from_utf8_lossy($name).trim_end_matches('\0')
+                        ))
+                    })?;
                 *sym
             }};
         }
@@ -235,7 +244,11 @@ impl OpenClLib {
         macro_rules! load_opt {
             ($name:literal, $ty:ty) => {{
                 // SAFETY: Optional OpenCL 1.2/2.0+ symbol matching Khronos C signature `$ty`.
-                unsafe { lib.get::<$ty>($name) }.ok().map(|s| *s)
+                // Loading as `Option<$ty>` with `lift_option` safely rejects null addresses.
+                unsafe { lib.get::<Option<$ty>>($name) }
+                    .ok()
+                    .and_then(libloading::Symbol::lift_option)
+                    .map(|s| *s)
             }};
         }
 
@@ -352,6 +365,7 @@ fn cl_error_name(code: ClInt) -> &'static str {
         -4 => "CL_MEM_OBJECT_ALLOCATION_FAILURE",
         -5 => "CL_OUT_OF_RESOURCES",
         -6 => "CL_OUT_OF_HOST_MEMORY",
+        -8 => "CL_MEM_COPY_OVERLAP",
         -11 => "CL_BUILD_PROGRAM_FAILURE",
         -30 => "CL_INVALID_VALUE",
         -34 => "CL_INVALID_CONTEXT",

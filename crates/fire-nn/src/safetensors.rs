@@ -19,9 +19,26 @@ const MAX_HEADER_BYTES: usize = 100 * 1024 * 1024;
 
 /// Serializes named tensors into a Hugging Face `.safetensors` file.
 pub fn save_safetensors(path: &Path, tensors: &[(&str, &Tensor)]) -> FireResult<()> {
+    save_safetensors_with_metadata(path, tensors, &BTreeMap::new())
+}
+
+/// Serializes named tensors along with optional `"__metadata__"` string pairs into a `.safetensors` file.
+pub fn save_safetensors_with_metadata(
+    path: &Path,
+    tensors: &[(&str, &Tensor)],
+    metadata: &BTreeMap<String, String>,
+) -> FireResult<()> {
     let mut header = Map::new();
     let mut payload = Vec::new();
     let mut seen = HashSet::with_capacity(tensors.len());
+
+    if !metadata.is_empty() {
+        let mut meta_obj = Map::with_capacity(metadata.len());
+        for (k, v) in metadata {
+            meta_obj.insert(k.clone(), Value::String(v.clone()));
+        }
+        header.insert("__metadata__".to_string(), Value::Object(meta_obj));
+    }
 
     for &(name, tensor) in tensors {
         if name == "__metadata__" {
@@ -101,6 +118,15 @@ pub fn save_safetensors(path: &Path, tensors: &[(&str, &Tensor)]) -> FireResult<
 
 /// Loads all tensors from a `.safetensors` file onto `device` with full bounds validation.
 pub fn load_safetensors(path: &Path, device: Device) -> FireResult<BTreeMap<String, Tensor>> {
+    let (tensors, _) = load_safetensors_with_metadata(path, device)?;
+    Ok(tensors)
+}
+
+/// Loads all tensors and optional `"__metadata__"` string entries from a `.safetensors` file.
+pub fn load_safetensors_with_metadata(
+    path: &Path,
+    device: Device,
+) -> FireResult<(BTreeMap<String, Tensor>, BTreeMap<String, String>)> {
     let raw = fs::read(path)
         .map_err(|e| FireError::IoError(format!("Failed to read '{}': {e}", path.display())))?;
 
@@ -147,15 +173,27 @@ pub fn load_safetensors(path: &Path, device: Device) -> FireResult<BTreeMap<Stri
     })?;
 
     let mut out = BTreeMap::new();
+    let mut metadata = BTreeMap::new();
     for (name, entry) in header_map {
         if name == "__metadata__" {
+            let meta_obj = entry.as_object().ok_or_else(|| {
+                FireError::IoError("Safetensors '__metadata__' entry must be a JSON object".into())
+            })?;
+            for (k, v) in meta_obj {
+                let val_str = v.as_str().ok_or_else(|| {
+                    FireError::IoError(format!(
+                        "Safetensors '__metadata__' value for '{k}' must be a JSON string"
+                    ))
+                })?;
+                metadata.insert(k.clone(), val_str.to_string());
+            }
             continue;
         }
         let tensor = parse_tensor_entry(name, entry, data_section, device)?;
         out.insert(name.clone(), tensor);
     }
 
-    Ok(out)
+    Ok((out, metadata))
 }
 
 fn parse_tensor_entry(

@@ -150,3 +150,73 @@ fn dtype_f16_bf16_roundtrip_and_meta_dry_run() -> FireResult<()> {
     assert!(mb.grad().is_some());
     Ok(())
 }
+
+#[test]
+fn consumed_graph_tracker_cascading_gc_drains_dead_chains_and_keeps_live_siblings() -> FireResult<()>
+{
+    let x = Tensor::from_f32(&[2.0], &[1], Device::Cpu)?.with_requires_grad(true);
+    let one = Tensor::from_f32(&[1.0], &[1], Device::Cpu)?;
+
+    // 1. Live sibling branch `c = a + x` where `a` is consumed via `b.backward()`.
+    let a = x.mul(&x)?;
+    let a_id = a.id();
+    let b = a.sum_dims(&[], false)?;
+    let b_id = b.id();
+    let c = a.add(&x)?;
+    b.backward()?;
+    drop(b);
+    drop(a);
+
+    // 2. Deep 40-op consumed chain + partial `grad(&[&loss], &[&mid])` chain across an unconsumed bridge.
+    let mut dead_ids: Vec<u64> = vec![b_id];
+    for _ in 0..120 {
+        let mut cur = x.add(&one)?;
+        dead_ids.push(cur.id());
+        for _ in 0..39 {
+            cur = cur.add(&one)?;
+            dead_ids.push(cur.id());
+        }
+        let loss = cur.sum_dims(&[], false)?;
+        dead_ids.push(loss.id());
+        loss.backward()?;
+    }
+
+    // Partial-graph `grad` stopping at `mid` (unconsumed upstream bridge above `x`).
+    {
+        let u1 = x.mul(&x)?;
+        let mid = u1.add(&one)?;
+        let h1 = mid.mul(&mid)?;
+        let h2 = h1.add(&one)?;
+        dead_ids.push(h1.id());
+        dead_ids.push(h2.id());
+        let g = crate::autograd::grad(&[&h2], &[&mid], None, false, false)?;
+        assert!(g[0].is_some());
+    }
+
+    // Force cascading GC while `c` is still alive: all dead chains drain completely, while `a` stays tracked.
+    let live_after_gc = crate::autograd::debug_force_consumed_gc_and_len();
+    for id in &dead_ids {
+        assert!(
+            !crate::autograd::debug_consumed_tracker_has_id(*id),
+            "Dead consumed node {id} leaked across cascading GC"
+        );
+    }
+    assert!(
+        crate::autograd::debug_consumed_tracker_has_id(a_id),
+        "Consumed node `a` referenced by live sibling `c` must remain tracked"
+    );
+    assert!(crate::autograd::grad(&[&c], &[&x], None, false, false).is_err());
+
+    // Dropping `c` releases the final reference to `a`; cascading GC removes `a` too.
+    drop(c);
+    let after_drop_c = crate::autograd::debug_force_consumed_gc_and_len();
+    assert!(
+        !crate::autograd::debug_consumed_tracker_has_id(a_id),
+        "Consumed node `a` leaked after live sibling `c` was dropped"
+    );
+    assert!(
+        after_drop_c <= live_after_gc && after_drop_c < 64,
+        "Unexpected consumed tracker size after GC: before={live_after_gc}, after={after_drop_c}"
+    );
+    Ok(())
+}

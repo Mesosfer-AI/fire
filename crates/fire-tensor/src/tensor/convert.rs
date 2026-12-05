@@ -6,50 +6,62 @@ use std::sync::Arc;
 use fire_backend::StorageBuffer;
 use fire_types::{DType, Device, FireError, FireResult};
 
-use crate::autograd::{is_grad_enabled, GradNode};
+use crate::autograd::{is_grad_enabled, GradNode, SavedSlot};
 use crate::tensor::{checked_byte_len, Tensor};
 
 struct ContiguousBackward {
-    input: Tensor,
+    input: SavedSlot<Tensor>,
 }
 
 impl GradNode for ContiguousBackward {
     fn inputs(&self) -> Vec<Tensor> {
-        vec![self.input.clone()]
+        self.input.with_ref(|t| vec![t.clone()]).unwrap_or_default()
     }
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
         Ok(vec![Some(grad_output.clone())])
     }
+
+    fn release_variables(&self) {
+        self.input.release();
+    }
 }
 
 struct ToDeviceBackward {
-    input: Tensor,
+    input: SavedSlot<Tensor>,
     src_device: Device,
 }
 
 impl GradNode for ToDeviceBackward {
     fn inputs(&self) -> Vec<Tensor> {
-        vec![self.input.clone()]
+        self.input.with_ref(|t| vec![t.clone()]).unwrap_or_default()
     }
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
         Ok(vec![Some(grad_output.to_device(self.src_device)?)])
     }
+
+    fn release_variables(&self) {
+        self.input.release();
+    }
 }
 
 struct ToDTypeBackward {
-    input: Tensor,
+    input: SavedSlot<Tensor>,
     src_dtype: DType,
 }
 
 impl GradNode for ToDTypeBackward {
     fn inputs(&self) -> Vec<Tensor> {
-        vec![self.input.clone()]
+        self.input.with_ref(|t| vec![t.clone()]).unwrap_or_default()
     }
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
         Ok(vec![Some(grad_output.to_dtype(self.src_dtype)?)])
+    }
+
+    fn release_variables(&self) {
+        self.input.release();
     }
 }
 
@@ -86,7 +98,7 @@ impl Tensor {
         let grad_fn: Option<Arc<dyn GradNode>> =
             if is_grad_enabled() && self.requires_grad() && self.dtype().is_floating_point() {
                 Some(Arc::new(ContiguousBackward {
-                    input: self.clone(),
+                    input: SavedSlot::new(self.clone()),
                 }))
             } else {
                 None
@@ -112,7 +124,7 @@ impl Tensor {
         let grad_fn: Option<Arc<dyn GradNode>> =
             if is_grad_enabled() && self.requires_grad() && self.dtype().is_floating_point() {
                 Some(Arc::new(ContiguousBackward {
-                    input: self.clone(),
+                    input: SavedSlot::new(self.clone()),
                 }))
             } else {
                 None
@@ -142,33 +154,25 @@ impl Tensor {
             StorageBuffer::from_bytes(device, &bytes)?
         };
 
-        if self.is_leaf() {
-            Ok(Self::from_buffer_leaf(
-                buf,
-                self.shape().clone(),
-                self.dtype(),
-                self.requires_grad(),
-            ))
-        } else {
-            let grad_fn: Option<Arc<dyn GradNode>> =
-                if is_grad_enabled() && self.requires_grad() && self.dtype().is_floating_point() {
-                    Some(Arc::new(ToDeviceBackward {
-                        input: self.clone(),
-                        src_device: self.device(),
-                    }))
-                } else {
-                    None
-                };
-            Ok(Self::from_buffer_with_grad(
-                buf,
-                self.shape().clone(),
-                self.dtype(),
-                grad_fn,
-            ))
-        }
+        let grad_fn: Option<Arc<dyn GradNode>> =
+            if is_grad_enabled() && self.requires_grad() && self.dtype().is_floating_point() {
+                Some(Arc::new(ToDeviceBackward {
+                    input: SavedSlot::new(self.clone()),
+                    src_device: self.device(),
+                }))
+            } else {
+                None
+            };
+        Ok(Self::from_buffer_with_grad(
+            buf,
+            self.shape().clone(),
+            self.dtype(),
+            grad_fn,
+        ))
     }
 
-    /// Casts this tensor to `dtype` using `fire_types::DType` bit conversions (zero `unsafe`).
+    /// Casts this tensor to `dtype` natively on iGPU or via `fire_types::DType` bit conversions
+    /// on CPU (zero `unsafe`).
     pub fn to_dtype(&self, dtype: DType) -> FireResult<Self> {
         if self.dtype() == dtype {
             return Ok(self.clone());
@@ -176,6 +180,11 @@ impl Tensor {
         let dst_byte_len = checked_byte_len(self.numel(), dtype)?;
         let buf = if self.device() == Device::Meta {
             StorageBuffer::alloc_zeroed(Device::Meta, dst_byte_len)?
+        } else if self.numel() == 0 {
+            StorageBuffer::alloc_zeroed(self.device(), 0)?
+        } else if self.device() == Device::Igpu && self.dtype() != DType::F64 && dtype != DType::F64
+        {
+            self.with_view(|vx| fire_backend::run_cast(vx, dtype))?
         } else {
             crate::record_host_fallback(self.device());
             let src_bytes = self.to_bytes()?;
@@ -189,7 +198,7 @@ impl Tensor {
             && dtype.is_floating_point()
         {
             Some(Arc::new(ToDTypeBackward {
-                input: self.clone(),
+                input: SavedSlot::new(self.clone()),
                 src_dtype: self.dtype(),
             }))
         } else {

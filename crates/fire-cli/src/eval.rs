@@ -1,4 +1,7 @@
-//! Parity evaluation engine implementing all 15 contract operations on the real Fire runtime.
+//! Parity evaluation engine implementing all 22 contract operations on the real Fire runtime.
+
+#[path = "eval_full.rs"]
+mod eval_full;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -790,6 +793,15 @@ fn run_op(op: &str, payload: &Value, device: Device) -> FireResult<(Value, f64)>
         "shape_ops" => Ok((eval_shape_ops(payload, device)?, 0.0)),
         "indexing_ops" => Ok((eval_indexing_ops(payload, device)?, 0.0)),
         "compare_ops" => Ok((eval_compare_ops(payload, device)?, 0.0)),
+        "math_linalg_ops" => Ok((eval_full::eval_math_linalg_ops(payload, device)?, 0.0)),
+        "conv_pool_ops" => Ok((eval_full::eval_conv_pool_ops(payload, device)?, 0.0)),
+        "loss_norm_bwd_ops" => Ok((eval_full::eval_loss_norm_bwd_ops(payload, device)?, 0.0)),
+        "sdpa_gqa_bwd_ops" => Ok((eval_full::eval_sdpa_gqa_bwd_ops(payload, device)?, 0.0)),
+        "nn_llm_block_ops" => Ok((eval_full::eval_nn_llm_block_ops(payload, device)?, 0.0)),
+        "optim_groups_muon_ops" => {
+            Ok((eval_full::eval_optim_groups_muon_ops(payload, device)?, 0.0))
+        }
+        "amp_compile_data_ops" => eval_full::eval_amp_compile_data_ops(payload, device),
         other => Err(FireError::UnknownOp(format!("Unknown op: {other}"))),
     }
 }

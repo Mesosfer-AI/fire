@@ -1,4 +1,5 @@
-//! Layer 0 memory primitives: 64-byte aligned buffers, power-of-2 CPU slab pool, and telemetry.
+//! Layer 0 memory primitives: 64-byte aligned buffers, thread-local + power-of-2 CPU slab pool,
+//! and atomic memory telemetry.
 
 pub mod aligned;
 pub mod slab_pool;

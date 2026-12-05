@@ -1,8 +1,143 @@
-//! Native OpenCL C kernel sources and dynamic fused pointwise shader codegen.
+//! Native OpenCL C kernel sources, portable F32/F16/BF16 conversion preamble, and dynamic fused shader codegen.
 
 use std::fmt::Write as _;
 
 use crate::{BinaryOp, FusedStep, UnaryOp};
+
+macro_rules! dtype_conv_header_str {
+    () => {
+        r#"
+static inline float fire_f16_to_f32(ushort bits) {
+    uint sign = ((uint)(bits & (ushort)0x8000u)) << 16u;
+    uint exp = (uint)((bits >> 10u) & (ushort)0x1Fu);
+    uint frac = (uint)(bits & (ushort)0x03FFu);
+    uint out_bits;
+    if (exp == 0u) {
+        if (frac == 0u) {
+            out_bits = sign;
+        } else {
+            uint m = frac;
+            int e = -14;
+            while ((m & 0x0400u) == 0u) {
+                m <<= 1u;
+                e -= 1;
+            }
+            m &= 0x03FFu;
+            out_bits = sign | (((uint)(e + 127)) << 23u) | (m << 13u);
+        }
+    } else if (exp == 31u) {
+        if (frac == 0u) {
+            out_bits = sign | 0x7F800000u;
+        } else {
+            out_bits = sign | 0x7FC00000u | (frac << 13u);
+        }
+    } else {
+        out_bits = sign | ((exp + 112u) << 23u) | (frac << 13u);
+    }
+    return as_float(out_bits);
+}
+
+static inline ushort fire_f32_to_f16(float v) {
+    uint bits = as_uint(v);
+    ushort sign = (ushort)((bits >> 16u) & 0x8000u);
+    int exp = (int)((bits >> 23u) & 0xFFu);
+    uint frac = bits & 0x007FFFFFu;
+    if (exp == 0xFF) {
+        if (frac == 0u) {
+            return (ushort)(sign | (ushort)0x7C00u);
+        }
+        return (ushort)(sign | (ushort)0x7E00u | (ushort)(frac >> 13u));
+    }
+    int new_exp = exp - 127 + 15;
+    if (new_exp >= 31) {
+        return (ushort)(sign | (ushort)0x7C00u);
+    }
+    if (new_exp <= 0) {
+        if (new_exp < -10) {
+            return sign;
+        }
+        uint shift = (uint)(1 - new_exp);
+        uint full = frac | 0x00800000u;
+        uint sticky = ((full & ((1u << shift) - 1u)) != 0u) ? 1u : 0u;
+        uint mant = (full >> shift) | sticky;
+        uint round = 0x0FFFu + ((mant >> 13u) & 1u);
+        return (ushort)(sign | (ushort)((mant + round) >> 13u));
+    }
+    uint round = 0x0FFFu + ((frac >> 13u) & 1u);
+    uint rounded = frac + round;
+    if ((rounded & 0x00800000u) != 0u) {
+        int bumped = new_exp + 1;
+        if (bumped >= 31) {
+            return (ushort)(sign | (ushort)0x7C00u);
+        }
+        return (ushort)(sign | (ushort)(((uint)bumped) << 10u));
+    }
+    return (ushort)(sign | (ushort)(((uint)new_exp) << 10u) | (ushort)(rounded >> 13u));
+}
+
+static inline float fire_bf16_to_f32(ushort bits) {
+    return as_float(((uint)bits) << 16u);
+}
+
+static inline ushort fire_f32_to_bf16(float v) {
+    uint bits = as_uint(v);
+    if ((bits & 0x7FFFFFFFu) > 0x7F800000u) {
+        return (ushort)(((bits >> 16u) & 0xFFFFu) | 0x0040u);
+    }
+    uint rounding = 0x7FFFu + ((bits >> 16u) & 1u);
+    return (ushort)((bits + rounding) >> 16u);
+}
+
+static inline float load_elem(const __global uchar* buf, ulong idx, int dtype_code) {
+    if (dtype_code == 0) {
+        return ((const __global float*)buf)[idx];
+    } else if (dtype_code == 1) {
+        return fire_f16_to_f32(((const __global ushort*)buf)[idx]);
+    } else {
+        return fire_bf16_to_f32(((const __global ushort*)buf)[idx]);
+    }
+}
+
+static inline void store_elem(__global uchar* buf, ulong idx, int dtype_code, float val) {
+    if (dtype_code == 0) {
+        ((__global float*)buf)[idx] = val;
+    } else if (dtype_code == 1) {
+        ((__global ushort*)buf)[idx] = fire_f32_to_f16(val);
+    } else {
+        ((__global ushort*)buf)[idx] = fire_f32_to_bf16(val);
+    }
+}
+
+static inline void atomic_add_f32(volatile __global float* addr, float val) {
+    if (val == 0.0f) return;
+    volatile __global uint* uaddr = (volatile __global uint*)addr;
+    uint expected = *uaddr;
+    for (;;) {
+        float sum = as_float(expected) + val;
+        uint desired = as_uint(sum);
+        uint prev = atomic_cmpxchg(uaddr, expected, desired);
+        if (prev == expected) {
+            break;
+        }
+        expected = prev;
+    }
+}
+
+static inline long load_index(const __global uchar* buf, ulong idx, int is_i64) {
+    if (is_i64 != 0) {
+        return ((const __global long*)buf)[idx];
+    }
+    return (long)(((const __global int*)buf)[idx]);
+}
+"#
+    };
+}
+
+pub(crate) use dtype_conv_header_str;
+
+/// Portable OpenCL C 1.2/3.0 preamble providing IEEE-754 F32/F16/BF16 load/store,
+/// `atomic_add_f32`, and I32/I64 index loading without requiring `cl_khr_fp16`.
+pub const DTYPE_CONV_HEADER: &str = dtype_conv_header_str!();
 
 /// Maps [`UnaryOp`] to the opcode switched in [`UNARY_SRC`].
 #[inline]
@@ -19,6 +154,10 @@ pub(crate) const fn unary_op_code(op: UnaryOp) -> u32 {
         UnaryOp::Relu => 8,
         UnaryOp::Tanh => 9,
         UnaryOp::Sigmoid => 10,
+        UnaryOp::Sin => 11,
+        UnaryOp::Cos => 12,
+        UnaryOp::Square => 13,
+        UnaryOp::Reciprocal => 14,
     }
 }
 
@@ -35,45 +174,139 @@ pub(crate) const fn binary_op_code(op: BinaryOp) -> u32 {
     }
 }
 
-/// OpenCL C kernel that materializes any rank <= 6 strided/broadcast `f32` view into contiguous storage.
-pub(crate) const STRIDED_COPY_SRC: &str = r#"
-__kernel void strided_copy_f32(
-    __global const float* src,
-    __global float* dst,
+/// Generic OpenCL C kernel that materializes any rank <= 8 strided/broadcast view of any dtype
+/// (`elem_bytes` in `{1, 2, 4, 8}`) into contiguous device storage.
+pub(crate) const STRIDED_COPY_BYTES_SRC: &str = r#"
+__kernel void strided_copy_bytes(
+    const __global uchar* src,
+    __global uchar* dst,
     const uint numel,
+    const uint elem_bytes,
     const uint rank,
     const uint src_off,
-    const uint d0, const uint d1, const uint d2, const uint d3, const uint d4, const uint d5,
-    const uint s0, const uint s1, const uint s2, const uint s3, const uint s4, const uint s5
+    const uint d0, const uint d1, const uint d2, const uint d3,
+    const uint d4, const uint d5, const uint d6, const uint d7,
+    const uint s0, const uint s1, const uint s2, const uint s3,
+    const uint s4, const uint s5, const uint s6, const uint s7
 ) {
     uint gid = get_global_id(0);
     if (gid >= numel) return;
-    uint dims[6] = {d0, d1, d2, d3, d4, d5};
-    uint strides[6] = {s0, s1, s2, s3, s4, s5};
+    uint dims[8] = {d0, d1, d2, d3, d4, d5, d6, d7};
+    uint strides[8] = {s0, s1, s2, s3, s4, s5, s6, s7};
     uint rem = gid;
-    uint pos = src_off;
+    ulong pos = (ulong)src_off;
     for (int i = (int)rank - 1; i >= 0; --i) {
         uint dim = dims[i];
         uint coord = rem % dim;
         rem /= dim;
-        pos += coord * strides[i];
+        pos += (ulong)coord * (ulong)strides[i];
     }
-    dst[gid] = src[pos];
+    if (elem_bytes == 4u) {
+        ((__global uint*)dst)[gid] = ((const __global uint*)src)[pos];
+    } else if (elem_bytes == 2u) {
+        ((__global ushort*)dst)[gid] = ((const __global ushort*)src)[pos];
+    } else if (elem_bytes == 8u) {
+        ((__global ulong*)dst)[gid] = ((const __global ulong*)src)[pos];
+    } else if (elem_bytes == 1u) {
+        dst[gid] = src[pos];
+    } else {
+        ulong dst_b = (ulong)gid * (ulong)elem_bytes;
+        ulong src_b = pos * (ulong)elem_bytes;
+        for (uint b = 0u; b < elem_bytes; ++b) {
+            dst[dst_b + b] = src[src_b + b];
+        }
+    }
 }
 "#;
 
-/// OpenCL C kernel implementing all 11 unary ops natively on iGPU.
-pub(crate) const UNARY_SRC: &str = r#"
-__kernel void unary_f32(
-    __global const float* x,
-    __global float* out,
-    const uint x_off,
+/// Arbitrary-rank (> 8) strided copy kernel reading packed `[dims[rank], strides[rank]]` from device metadata.
+pub(crate) const STRIDED_COPY_BYTES_ND_SRC: &str = r#"
+__kernel void strided_copy_bytes_nd(
+    const __global uchar* src,
+    __global uchar* dst,
+    const __global uint* meta,
     const uint numel,
-    const uint op_code
+    const uint elem_bytes,
+    const uint rank,
+    const uint src_off
 ) {
     uint gid = get_global_id(0);
     if (gid >= numel) return;
-    float v = x[x_off + gid];
+    uint rem = gid;
+    ulong pos = (ulong)src_off;
+    for (int i = (int)rank - 1; i >= 0; --i) {
+        uint dim = meta[i];
+        uint coord = rem % dim;
+        rem /= dim;
+        pos += (ulong)coord * (ulong)meta[(int)rank + i];
+    }
+    if (elem_bytes == 4u) {
+        ((__global uint*)dst)[gid] = ((const __global uint*)src)[pos];
+    } else if (elem_bytes == 2u) {
+        ((__global ushort*)dst)[gid] = ((const __global ushort*)src)[pos];
+    } else if (elem_bytes == 8u) {
+        ((__global ulong*)dst)[gid] = ((const __global ulong*)src)[pos];
+    } else if (elem_bytes == 1u) {
+        dst[gid] = src[pos];
+    } else {
+        ulong dst_b = (ulong)gid * (ulong)elem_bytes;
+        ulong src_b = pos * (ulong)elem_bytes;
+        for (uint b = 0u; b < elem_bytes; ++b) {
+            dst[dst_b + b] = src[src_b + b];
+        }
+    }
+}
+"#;
+
+/// Fills a contiguous device float buffer (`F32`/`F16`/`BF16`) with a constant scalar value.
+pub(crate) const FILL_FLOAT_SRC: &str = concat!(
+    dtype_conv_header_str!(),
+    r#"
+__kernel void fill_float(
+    __global uchar* out,
+    const uint numel,
+    const float value,
+    const int dtype_code
+) {
+    uint gid = get_global_id(0);
+    if (gid >= numel) return;
+    store_elem(out, (ulong)gid, dtype_code, value);
+}
+"#
+);
+
+/// Converts a contiguous `F32` scratch accumulation buffer into `F32`/`F16`/`BF16`.
+pub(crate) const CAST_F32_TO_DTYPE_SRC: &str = concat!(
+    dtype_conv_header_str!(),
+    r#"
+__kernel void cast_f32_to_dtype(
+    const __global float* src,
+    __global uchar* dst,
+    const uint numel,
+    const int dtype_code
+) {
+    uint gid = get_global_id(0);
+    if (gid >= numel) return;
+    store_elem(dst, (ulong)gid, dtype_code, src[gid]);
+}
+"#
+);
+
+/// OpenCL C kernel implementing all 15 unary ops natively for `F32`, `F16`, and `BF16`.
+pub(crate) const UNARY_SRC: &str = concat!(
+    dtype_conv_header_str!(),
+    r#"
+__kernel void unary_float(
+    const __global uchar* x,
+    __global uchar* out,
+    const uint x_off,
+    const uint numel,
+    const uint op_code,
+    const int dtype_code
+) {
+    uint gid = get_global_id(0);
+    if (gid >= numel) return;
+    float v = load_elem(x, (ulong)x_off + (ulong)gid, dtype_code);
     float res = v;
     switch (op_code) {
         case 0u: res = -v; break;
@@ -87,27 +320,35 @@ __kernel void unary_f32(
         case 8u: res = isnan(v) ? v : (v > 0.0f ? v : 0.0f); break;
         case 9u: res = tanh(v); break;
         case 10u: res = 1.0f / (1.0f + exp(-v)); break;
+        case 11u: res = sin(v); break;
+        case 12u: res = cos(v); break;
+        case 13u: res = v * v; break;
+        case 14u: res = 1.0f / v; break;
         default: break;
     }
-    out[gid] = res;
+    store_elem(out, (ulong)gid, dtype_code, res);
 }
-"#;
+"#
+);
 
-/// Fast dense contiguous OpenCL C binary kernel (matching shapes, zero stride division).
-pub(crate) const BINARY_DENSE_SRC: &str = r#"
-__kernel void binary_dense_f32(
-    __global const float* a,
-    __global const float* b,
-    __global float* out,
+/// Fast dense contiguous OpenCL C binary kernel (`F32`/`F16`/`BF16`, zero stride division).
+pub(crate) const BINARY_DENSE_SRC: &str = concat!(
+    dtype_conv_header_str!(),
+    r#"
+__kernel void binary_dense_float(
+    const __global uchar* a,
+    const __global uchar* b,
+    __global uchar* out,
     const uint a_off,
     const uint b_off,
     const uint numel,
-    const uint op_code
+    const uint op_code,
+    const int dtype_code
 ) {
     uint gid = get_global_id(0);
     if (gid >= numel) return;
-    float av = a[a_off + gid];
-    float bv = b[b_off + gid];
+    float av = load_elem(a, (ulong)a_off + (ulong)gid, dtype_code);
+    float bv = load_elem(b, (ulong)b_off + (ulong)gid, dtype_code);
     float res = av;
     switch (op_code) {
         case 0u: res = av + bv; break;
@@ -118,21 +359,25 @@ __kernel void binary_dense_f32(
         case 5u: res = (isnan(av) || isnan(bv)) ? NAN : fmin(av, bv); break;
         default: break;
     }
-    out[gid] = res;
+    store_elem(out, (ulong)gid, dtype_code, res);
 }
-"#;
+"#
+);
 
-/// General strided & broadcast OpenCL C binary kernel supporting arbitrary layouts up to rank 6.
-pub(crate) const BINARY_BROADCAST_SRC: &str = r#"
-__kernel void binary_broadcast_f32(
-    __global const float* a,
-    __global const float* b,
-    __global float* out,
+/// General strided & broadcast OpenCL C binary kernel supporting arbitrary layouts up to rank 6 (`F32`/`F16`/`BF16`).
+pub(crate) const BINARY_BROADCAST_SRC: &str = concat!(
+    dtype_conv_header_str!(),
+    r#"
+__kernel void binary_broadcast_float(
+    const __global uchar* a,
+    const __global uchar* b,
+    __global uchar* out,
     const uint numel,
     const uint rank,
     const uint a_off,
     const uint b_off,
     const uint op_code,
+    const int dtype_code,
     const uint d0, const uint d1, const uint d2, const uint d3, const uint d4, const uint d5,
     const uint as0, const uint as1, const uint as2, const uint as3, const uint as4, const uint as5,
     const uint bs0, const uint bs1, const uint bs2, const uint bs3, const uint bs4, const uint bs5
@@ -143,17 +388,17 @@ __kernel void binary_broadcast_f32(
     uint a_s[6] = {as0, as1, as2, as3, as4, as5};
     uint b_s[6] = {bs0, bs1, bs2, bs3, bs4, bs5};
     uint rem = gid;
-    uint ia = a_off;
-    uint ib = b_off;
+    ulong ia = (ulong)a_off;
+    ulong ib = (ulong)b_off;
     for (int i = (int)rank - 1; i >= 0; --i) {
         uint dim = dims[i];
         uint coord = rem % dim;
         rem /= dim;
-        ia += coord * a_s[i];
-        ib += coord * b_s[i];
+        ia += (ulong)coord * (ulong)a_s[i];
+        ib += (ulong)coord * (ulong)b_s[i];
     }
-    float av = a[ia];
-    float bv = b[ib];
+    float av = load_elem(a, ia, dtype_code);
+    float bv = load_elem(b, ib, dtype_code);
     float res = av;
     switch (op_code) {
         case 0u: res = av + bv; break;
@@ -164,65 +409,75 @@ __kernel void binary_broadcast_f32(
         case 5u: res = (isnan(av) || isnan(bv)) ? NAN : fmin(av, bv); break;
         default: break;
     }
-    out[gid] = res;
+    store_elem(out, (ulong)gid, dtype_code, res);
 }
-"#;
+"#
+);
 
-/// Numerically stable OpenCL C `softmax` / `log_softmax` kernel along any axis.
-pub(crate) const SOFTMAX_SRC: &str = r#"
-__kernel void softmax_f32(
-    __global const float* x,
-    __global float* out,
+/// Numerically stable OpenCL C `softmax` / `log_softmax` kernel along any axis (`F32`/`F16`/`BF16`).
+pub(crate) const SOFTMAX_SRC: &str = concat!(
+    dtype_conv_header_str!(),
+    r#"
+__kernel void softmax_float(
+    const __global uchar* x,
+    __global uchar* out,
     const uint x_off,
     const uint outer,
     const uint reduce_len,
     const uint inner,
-    const uint is_log
+    const uint is_log,
+    const int dtype_code
 ) {
-    uint gid = get_global_id(0);
-    uint total_slices = outer * inner;
+    ulong gid = (ulong)get_global_id(0);
+    ulong total_slices = (ulong)outer * (ulong)inner;
     if (gid >= total_slices) return;
-    uint o = gid / inner;
-    uint i = gid % inner;
-    uint base = o * reduce_len * inner + i;
-    float max_v = x[x_off + base];
+    ulong o = gid / (ulong)inner;
+    ulong i = gid % (ulong)inner;
+    ulong base = o * (ulong)reduce_len * (ulong)inner + i;
+    ulong x_base = (ulong)x_off + base;
+    float max_v = load_elem(x, x_base, dtype_code);
     for (uint k = 1u; k < reduce_len; ++k) {
-        float v = x[x_off + base + k * inner];
+        float v = load_elem(x, x_base + (ulong)k * (ulong)inner, dtype_code);
         if (v > max_v) max_v = v;
     }
     float sum_exp = 0.0f;
     for (uint k = 0u; k < reduce_len; ++k) {
-        sum_exp += exp(x[x_off + base + k * inner] - max_v);
+        float v = load_elem(x, x_base + (ulong)k * (ulong)inner, dtype_code);
+        sum_exp += exp(v - max_v);
     }
     if (is_log != 0u) {
         float lse = log(sum_exp);
         for (uint k = 0u; k < reduce_len; ++k) {
-            out[base + k * inner] = (x[x_off + base + k * inner] - max_v) - lse;
+            float v = load_elem(x, x_base + (ulong)k * (ulong)inner, dtype_code);
+            store_elem(out, base + (ulong)k * (ulong)inner, dtype_code, (v - max_v) - lse);
         }
     } else {
         float inv_sum = 1.0f / sum_exp;
         for (uint k = 0u; k < reduce_len; ++k) {
-            out[base + k * inner] = exp(x[x_off + base + k * inner] - max_v) * inv_sum;
+            float v = load_elem(x, x_base + (ulong)k * (ulong)inner, dtype_code);
+            store_elem(out, base + (ulong)k * (ulong)inner, dtype_code, exp(v - max_v) * inv_sum);
         }
     }
 }
-"#;
+"#
+);
 
-/// Builds local-memory tiled 2D & 3D batched OpenCL C matmul source for work-group tile size `tile`.
+/// Builds local-memory tiled 2D & 3D batched OpenCL C matmul source (`F32`/`F16`/`BF16`, `f32` accumulation).
 pub(crate) fn matmul_tiled_source(tile: usize) -> String {
     format!(
-        r#"
+        r#"{DTYPE_CONV_HEADER}
 #define TILE {tile}
-__kernel void matmul_tiled_f32(
-    __global const float* A,
-    __global const float* B,
-    __global float* C,
+__kernel void matmul_tiled_float(
+    const __global uchar* A,
+    const __global uchar* B,
+    __global uchar* C,
     const uint batch,
     const uint M,
     const uint N,
     const uint K,
     const uint a_off, const uint sa_b, const uint sa_r, const uint sa_c,
-    const uint b_off, const uint sb_b, const uint sb_r, const uint sb_c
+    const uint b_off, const uint sb_b, const uint sb_r, const uint sb_c,
+    const int dtype_code
 ) {{
     __local float As[TILE][TILE];
     __local float Bs[TILE][TILE];
@@ -234,16 +489,19 @@ __kernel void matmul_tiled_f32(
     uint b_idx = get_group_id(2);
     if (b_idx >= batch) return;
 
+    ulong a_batch_base = (ulong)a_off + (ulong)b_idx * (ulong)sa_b;
+    ulong b_batch_base = (ulong)b_off + (ulong)b_idx * (ulong)sb_b;
+
     float acc = 0.0f;
     uint num_tiles = (K + (uint)TILE - 1u) / (uint)TILE;
     for (uint t = 0u; t < num_tiles; ++t) {{
         uint a_col = t * (uint)TILE + lx;
         uint b_row = t * (uint)TILE + ly;
         As[ly][lx] = (row < M && a_col < K)
-            ? A[a_off + b_idx * sa_b + row * sa_r + a_col * sa_c]
+            ? load_elem(A, a_batch_base + (ulong)row * (ulong)sa_r + (ulong)a_col * (ulong)sa_c, dtype_code)
             : 0.0f;
         Bs[ly][lx] = (b_row < K && col < N)
-            ? B[b_off + b_idx * sb_b + b_row * sb_r + col * sb_c]
+            ? load_elem(B, b_batch_base + (ulong)b_row * (ulong)sb_r + (ulong)col * (ulong)sb_c, dtype_code)
             : 0.0f;
         barrier(CLK_LOCAL_MEM_FENCE);
         for (uint k = 0u; k < (uint)TILE; ++k) {{
@@ -252,172 +510,198 @@ __kernel void matmul_tiled_f32(
         barrier(CLK_LOCAL_MEM_FENCE);
     }}
     if (row < M && col < N) {{
-        C[b_idx * M * N + row * N + col] = acc;
+        store_elem(C, (ulong)b_idx * (ulong)M * (ulong)N + (ulong)row * (ulong)N + (ulong)col, dtype_code, acc);
     }}
 }}
 "#
     )
 }
 
-/// Axis reduction kernel (`0=Sum`, `1=Mean`, `2=Welford Var (unbiased=false)`, `3=Max`).
-pub(crate) const REDUCE_SRC: &str = r#"
-__kernel void reduce_f32(
-    __global const float* x,
-    __global float* out,
+/// Axis reduction kernel (`0=Sum`, `1=Mean`, `2=Welford Var (unbiased=false)`, `3=Max`) for `F32`/`F16`/`BF16`.
+pub(crate) const REDUCE_SRC: &str = concat!(
+    dtype_conv_header_str!(),
+    r#"
+__kernel void reduce_float(
+    const __global uchar* x,
+    __global uchar* out,
     const uint x_off,
     const uint outer,
     const uint reduce_len,
     const uint inner,
-    const uint op_code
+    const uint op_code,
+    const int dtype_code
 ) {
-    uint idx = get_global_id(0);
-    uint total = outer * inner;
+    ulong idx = (ulong)get_global_id(0);
+    ulong total = (ulong)outer * (ulong)inner;
     if (idx >= total) return;
-    uint o = idx / inner;
-    uint i = idx % inner;
-    uint base = x_off + o * reduce_len * inner + i;
+    ulong o = idx / (ulong)inner;
+    ulong i = idx % (ulong)inner;
+    ulong base = (ulong)x_off + o * (ulong)reduce_len * (ulong)inner + i;
     if (op_code == 0u) {
         float acc = 0.0f;
         for (uint k = 0u; k < reduce_len; ++k) {
-            acc += x[base + k * inner];
+            acc += load_elem(x, base + (ulong)k * (ulong)inner, dtype_code);
         }
-        out[idx] = acc;
+        store_elem(out, idx, dtype_code, acc);
     } else if (op_code == 1u) {
         float acc = 0.0f;
         for (uint k = 0u; k < reduce_len; ++k) {
-            acc += x[base + k * inner];
+            acc += load_elem(x, base + (ulong)k * (ulong)inner, dtype_code);
         }
-        out[idx] = acc / (float)reduce_len;
+        store_elem(out, idx, dtype_code, acc / (float)reduce_len);
     } else if (op_code == 2u) {
         float mean = 0.0f;
         float m2 = 0.0f;
         for (uint k = 0u; k < reduce_len; ++k) {
-            float v = x[base + k * inner];
+            float v = load_elem(x, base + (ulong)k * (ulong)inner, dtype_code);
             float delta = v - mean;
             mean += delta / (float)(k + 1u);
             float delta2 = v - mean;
             m2 += delta * delta2;
         }
-        out[idx] = m2 / (float)reduce_len;
+        store_elem(out, idx, dtype_code, m2 / (float)reduce_len);
     } else {
-        float best = x[base];
+        float best = load_elem(x, base, dtype_code);
         for (uint k = 1u; k < reduce_len; ++k) {
-            float v = x[base + k * inner];
-            if (isnan(v) || v > best) {
+            float v = load_elem(x, base + (ulong)k * (ulong)inner, dtype_code);
+            if (isnan(v) || (!isnan(best) && v > best)) {
                 best = v;
             }
         }
-        out[idx] = best;
+        store_elem(out, idx, dtype_code, best);
     }
 }
-"#;
+"#
+);
 
-/// Axis argmax kernel outputting compact `int32` indices.
-pub(crate) const ARGMAX_SRC: &str = r#"
-__kernel void argmax_f32(
-    __global const float* x,
+/// Axis argmax kernel outputting compact `int32` indices for `F32`/`F16`/`BF16`.
+pub(crate) const ARGMAX_SRC: &str = concat!(
+    dtype_conv_header_str!(),
+    r#"
+__kernel void argmax_float(
+    const __global uchar* x,
     __global int* out,
     const uint x_off,
     const uint outer,
     const uint reduce_len,
-    const uint inner
+    const uint inner,
+    const int dtype_code
 ) {
-    uint idx = get_global_id(0);
-    uint total = outer * inner;
+    ulong idx = (ulong)get_global_id(0);
+    ulong total = (ulong)outer * (ulong)inner;
     if (idx >= total) return;
-    uint o = idx / inner;
-    uint i = idx % inner;
-    uint base = x_off + o * reduce_len * inner + i;
-    float best = x[base];
+    ulong o = idx / (ulong)inner;
+    ulong i = idx % (ulong)inner;
+    ulong base = (ulong)x_off + o * (ulong)reduce_len * (ulong)inner + i;
+    float best = load_elem(x, base, dtype_code);
     int best_idx = 0;
     for (uint k = 1u; k < reduce_len; ++k) {
-        float v = x[base + k * inner];
-        if (v > best) {
+        float v = load_elem(x, base + (ulong)k * (ulong)inner, dtype_code);
+        if ((!isnan(best) && isnan(v)) || (v > best)) {
             best = v;
             best_idx = (int)k;
         }
     }
     out[idx] = best_idx;
 }
-"#;
+"#
+);
 
-/// Fused OpenCL C `rms_norm` kernel along the last dimension.
-pub(crate) const RMS_NORM_SRC: &str = r#"
-__kernel void rms_norm_f32(
-    __global const float* x,
-    __global const float* weight,
-    __global float* out,
+/// Fused OpenCL C `rms_norm` kernel along the last dimension (`F32`/`F16`/`BF16`, optional weight).
+pub(crate) const RMS_NORM_SRC: &str = concat!(
+    dtype_conv_header_str!(),
+    r#"
+__kernel void rms_norm_float(
+    const __global uchar* x,
+    const __global uchar* weight,
+    __global uchar* out,
     const uint x_off,
     const uint w_off,
+    const uint has_weight,
     const uint rows,
     const uint d,
-    const float eps
+    const float eps,
+    const int dtype_code
 ) {
     uint r = get_global_id(0);
     if (r >= rows) return;
-    uint base = r * d;
+    ulong base = (ulong)r * (ulong)d;
+    ulong x_base = (ulong)x_off + base;
     float sum_sq = 0.0f;
     for (uint j = 0u; j < d; ++j) {
-        float v = x[x_off + base + j];
+        float v = load_elem(x, x_base + (ulong)j, dtype_code);
         sum_sq += v * v;
     }
     float inv_rms = 1.0f / sqrt(sum_sq / (float)d + eps);
     for (uint j = 0u; j < d; ++j) {
-        out[base + j] = x[x_off + base + j] * inv_rms * weight[w_off + j];
+        float xv = load_elem(x, x_base + (ulong)j, dtype_code);
+        float wv = (has_weight != 0u) ? load_elem(weight, (ulong)w_off + (ulong)j, dtype_code) : 1.0f;
+        store_elem(out, base + (ulong)j, dtype_code, xv * inv_rms * wv);
     }
 }
-"#;
+"#
+);
 
-/// Weight-only symmetric per-channel Int8 linear OpenCL C kernel (`char` is signed 8-bit in OpenCL C).
-pub(crate) const INT8_LINEAR_SRC: &str = r#"
-__kernel void int8_linear_f32(
-    __global const float* x,
-    __global const char* w_q,
-    __global const float* scales,
-    __global const float* bias,
+/// Weight-only symmetric per-channel Int8 linear OpenCL C kernel (`F32`/`F16`/`BF16` activations, `I8` weights).
+pub(crate) const INT8_LINEAR_SRC: &str = concat!(
+    dtype_conv_header_str!(),
+    r#"
+__kernel void int8_linear_float(
+    const __global uchar* x,
+    const __global char* w_q,
+    const __global float* scales,
+    const __global float* bias,
     const uint has_bias,
-    __global float* out,
+    __global uchar* out,
     const uint x_off,
     const uint w_off,
     const uint s_off,
     const uint b_off,
     const uint M,
     const uint N,
-    const uint K
+    const uint K,
+    const int dtype_code
 ) {
     uint col = get_global_id(0);
     uint row = get_global_id(1);
     if (row >= M || col >= N) return;
     float acc = 0.0f;
-    uint x_base = x_off + row * K;
-    uint w_base = w_off + col * K;
+    ulong x_base = (ulong)x_off + (ulong)row * (ulong)K;
+    ulong w_base = (ulong)w_off + (ulong)col * (ulong)K;
     for (uint k = 0u; k < K; ++k) {
-        acc += x[x_base + k] * (float)w_q[w_base + k];
+        float xv = load_elem(x, x_base + (ulong)k, dtype_code);
+        acc += xv * (float)w_q[w_base + (ulong)k];
     }
-    float val = acc * scales[s_off + col];
+    float val = acc * scales[(ulong)s_off + (ulong)col];
     if (has_bias != 0u) {
-        val += bias[b_off + col];
+        val += bias[(ulong)b_off + (ulong)col];
     }
-    out[row * N + col] = val;
+    store_elem(out, (ulong)row * (ulong)N + (ulong)col, dtype_code, val);
 }
-"#;
+"#
+);
 
-/// Generates a single fused OpenCL C kernel for an arbitrary `&[FusedStep]` pointwise chain.
+/// Generates a single fused OpenCL C kernel for an arbitrary `&[FusedStep]` pointwise chain
+/// supporting `F32`, `F16`, and `BF16` natively via `dtype_code`.
 pub(crate) fn build_fused_opencl_source(steps: &[FusedStep], num_inputs: usize) -> String {
-    let mut src = String::with_capacity(512 + steps.len() * 64);
-    src.push_str("__kernel void fused_pointwise(\n");
+    let mut src = String::with_capacity(DTYPE_CONV_HEADER.len() + 512 + steps.len() * 64);
+    src.push_str(DTYPE_CONV_HEADER);
+    src.push_str("\n__kernel void fused_pointwise(\n");
     for i in 0..num_inputs {
-        let _ = writeln!(src, "    __global const float* in{i},");
+        let _ = writeln!(src, "    const __global uchar* in{i},");
     }
-    src.push_str("    __global float* out,\n    const uint numel\n) {\n");
+    src.push_str(
+        "    __global uchar* out,\n    const uint numel,\n    const int dtype_code\n) {\n",
+    );
     src.push_str("    uint gid = get_global_id(0);\n");
     src.push_str("    if (gid >= numel) return;\n");
+    src.push_str("    ulong idx = (ulong)gid;\n");
     src.push_str("    float acc = 0.0f;\n");
 
     for &step in steps {
         match step {
             FusedStep::LoadInput(idx) => {
-                let _ = writeln!(src, "    acc = in{idx}[gid];");
+                let _ = writeln!(src, "    acc = load_elem(in{idx}, idx, dtype_code);");
             }
             FusedStep::AddConst(c) => {
                 let lit = format_cl_f32(c);
@@ -442,10 +726,17 @@ pub(crate) fn build_fused_opencl_source(steps: &[FusedStep], num_inputs: usize) 
                     UnaryOp::Relu => "    acc = isnan(acc) ? acc : (acc > 0.0f ? acc : 0.0f);\n",
                     UnaryOp::Tanh => "    acc = tanh(acc);\n",
                     UnaryOp::Sigmoid => "    acc = 1.0f / (1.0f + exp(-acc));\n",
+                    UnaryOp::Sin => "    acc = sin(acc);\n",
+                    UnaryOp::Cos => "    acc = cos(acc);\n",
+                    UnaryOp::Square => "    acc = acc * acc;\n",
+                    UnaryOp::Reciprocal => "    acc = 1.0f / acc;\n",
                 });
             }
             FusedStep::BinaryWithInput(op, idx) => {
-                let _ = writeln!(src, "    {{ float rhs = in{idx}[gid];");
+                let _ = writeln!(
+                    src,
+                    "    {{ float rhs = load_elem(in{idx}, idx, dtype_code);"
+                );
                 src.push_str(match op {
                     BinaryOp::Add => "      acc = acc + rhs; }\n",
                     BinaryOp::Sub => "      acc = acc - rhs; }\n",
@@ -462,7 +753,7 @@ pub(crate) fn build_fused_opencl_source(steps: &[FusedStep], num_inputs: usize) 
         }
     }
 
-    src.push_str("    out[gid] = acc;\n}\n");
+    src.push_str("    store_elem(out, idx, dtype_code, acc);\n}\n");
     src
 }
 

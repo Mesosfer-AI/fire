@@ -1,145 +1,176 @@
-//! Differentiable normalization primitives (`rms_norm`, `layer_norm`) with exact analytical backward passes.
+//! Differentiable normalization primitives (`rms_norm`, `rms_norm_opt`, `layer_norm`)
+//! backed by fused device-native forward and backward kernels.
 
 use std::sync::Arc;
 
 use fire_types::{FireError, FireResult};
 
-use crate::autograd::{is_grad_enabled, reduce_grad_to_shape, GradNode, SavedTensor};
-use crate::ops::{
-    scalar_const_like, validate_float_dtype, validate_same_device, validate_same_dtype,
-};
+use crate::autograd::{is_grad_enabled, GradNode, SavedSlot, SavedTensor};
+use crate::ops::amp::autocast_fp32;
+use crate::ops::{validate_float_dtype, validate_same_device, validate_same_dtype};
 use crate::tensor::Tensor;
 
+type RmsNormSavedState = (Tensor, Option<Tensor>, SavedTensor, Option<SavedTensor>);
+type LayerNormSavedState = (Tensor, Tensor, Tensor, SavedTensor, SavedTensor);
+
 struct RmsNormBackward {
-    x: Tensor,
-    weight: Tensor,
-    saved_x: SavedTensor,
-    saved_w: SavedTensor,
+    state: SavedSlot<RmsNormSavedState>,
     eps: f32,
 }
 
 impl GradNode for RmsNormBackward {
     fn inputs(&self) -> Vec<Tensor> {
-        vec![self.x.clone(), self.weight.clone()]
+        self.state
+            .with_ref(|(x, weight, _, _)| match weight {
+                Some(w) => vec![x.clone(), w.clone()],
+                None => vec![x.clone()],
+            })
+            .unwrap_or_default()
     }
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
-        let x = self.saved_x.check_and_get()?;
-        let w = self.saved_w.check_and_get()?;
-        let eps_t = scalar_const_like(self.eps, x)?;
+        let (x_orig, weight, saved_x, saved_w) = self.state.get()?;
+        let x = saved_x.check_and_get()?;
+        match (&weight, &saved_w) {
+            (Some(w_orig), Some(saved_w)) => {
+                let w = saved_w.check_and_get()?;
+                let (gx_buf, gw_buf) = Tensor::with_views(&[grad_output, x, w], |views| {
+                    fire_backend::run_rms_norm_backward(
+                        views[0],
+                        views[1],
+                        Some(views[2]),
+                        self.eps,
+                    )
+                })?;
+                let gx = x_orig
+                    .requires_grad()
+                    .then(|| Tensor::from_storage_buffer(gx_buf, x.shape().clone(), x.dtype()));
+                let gw = if w_orig.requires_grad() {
+                    let buf = gw_buf.ok_or_else(|| {
+                        FireError::BackendError(
+                            "run_rms_norm_backward returned None for grad_weight with weight present"
+                                .into(),
+                        )
+                    })?;
+                    Some(Tensor::from_storage_buffer(
+                        buf,
+                        w.shape().clone(),
+                        w.dtype(),
+                    ))
+                } else {
+                    None
+                };
+                Ok(vec![gx, gw])
+            }
+            (None, None) => {
+                let (gx_buf, _) = Tensor::with_views(&[grad_output, x], |views| {
+                    fire_backend::run_rms_norm_backward(views[0], views[1], None, self.eps)
+                })?;
+                let gx = x_orig
+                    .requires_grad()
+                    .then(|| Tensor::from_storage_buffer(gx_buf, x.shape().clone(), x.dtype()));
+                Ok(vec![gx])
+            }
+            _ => Err(FireError::BackendError(
+                "Inconsistent optional weight state in RmsNormBackward".into(),
+            )),
+        }
+    }
 
-        let mean_sq = x.mul(x)?.mean_dim(-1, true)?;
-        let r = mean_sq.add(&eps_t)?.rsqrt()?;
-
-        let gx = if self.x.requires_grad() {
-            let dy_w = grad_output.mul(w)?;
-            let mean_dy_w_x = dy_w.mul(x)?.mean_dim(-1, true)?;
-            let r_sq = r.mul(&r)?;
-            let correction = x.mul(&r_sq)?.mul(&mean_dy_w_x)?;
-            Some(r.mul(&dy_w.sub(&correction)?)?)
-        } else {
-            None
-        };
-
-        let gw = if self.weight.requires_grad() {
-            let dw_full = grad_output.mul(x)?.mul(&r)?;
-            Some(reduce_grad_to_shape(&dw_full, w.shape())?)
-        } else {
-            None
-        };
-
-        Ok(vec![gx, gw])
+    fn release_variables(&self) {
+        self.state.release();
     }
 }
 
 struct LayerNormBackward {
-    x: Tensor,
-    weight: Tensor,
-    bias: Tensor,
-    saved_x: SavedTensor,
-    saved_w: SavedTensor,
+    state: SavedSlot<LayerNormSavedState>,
     eps: f32,
 }
 
 impl GradNode for LayerNormBackward {
     fn inputs(&self) -> Vec<Tensor> {
-        vec![self.x.clone(), self.weight.clone(), self.bias.clone()]
+        self.state
+            .with_ref(|(x, w, b, _, _)| vec![x.clone(), w.clone(), b.clone()])
+            .unwrap_or_default()
     }
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
-        let x = self.saved_x.check_and_get()?;
-        let w = self.saved_w.check_and_get()?;
-        let eps_t = scalar_const_like(self.eps, x)?;
-
-        let mean = x.mean_dim(-1, true)?;
-        let centered = x.sub(&mean)?;
-        let var = centered.mul(&centered)?.mean_dim(-1, true)?;
-        let r = var.add(&eps_t)?.rsqrt()?;
-        let x_hat = centered.mul(&r)?;
-
-        let gx = if self.x.requires_grad() {
-            let g = grad_output.mul(w)?;
-            let mean_g = g.mean_dim(-1, true)?;
-            let mean_g_xhat = g.mul(&x_hat)?.mean_dim(-1, true)?;
-            let inner = g.sub(&mean_g)?.sub(&x_hat.mul(&mean_g_xhat)?)?;
-            Some(r.mul(&inner)?)
-        } else {
-            None
-        };
-
-        let gw = if self.weight.requires_grad() {
-            Some(reduce_grad_to_shape(&grad_output.mul(&x_hat)?, w.shape())?)
-        } else {
-            None
-        };
-
-        let gb = if self.bias.requires_grad() {
-            Some(reduce_grad_to_shape(grad_output, self.bias.shape())?)
-        } else {
-            None
-        };
-
+        let (x_orig, w_orig, b_orig, saved_x, saved_w) = self.state.get()?;
+        let x = saved_x.check_and_get()?;
+        let w = saved_w.check_and_get()?;
+        let (gx_buf, gw_buf, gb_buf) = Tensor::with_views(&[grad_output, x, w], |views| {
+            fire_backend::run_layer_norm_backward(views[0], views[1], views[2], self.eps)
+        })?;
+        let gx = x_orig
+            .requires_grad()
+            .then(|| Tensor::from_storage_buffer(gx_buf, x.shape().clone(), x.dtype()));
+        let gw = w_orig
+            .requires_grad()
+            .then(|| Tensor::from_storage_buffer(gw_buf, w.shape().clone(), w.dtype()));
+        let gb = b_orig
+            .requires_grad()
+            .then(|| Tensor::from_storage_buffer(gb_buf, b_orig.shape().clone(), b_orig.dtype()));
         Ok(vec![gx, gw, gb])
+    }
+
+    fn release_variables(&self) {
+        self.state.release();
     }
 }
 
 impl Tensor {
     /// Root Mean Square normalization `x * rsqrt(mean(x^2, -1) + eps) * weight`.
     pub fn rms_norm(&self, weight: &Tensor, eps: f32) -> FireResult<Self> {
-        validate_same_device("rms_norm", self, weight)?;
-        validate_same_dtype("rms_norm", self, weight)?;
-        validate_float_dtype("rms_norm", self)?;
-        if self.rank() == 0
-            || weight.rank() != 1
-            || self.dims()[self.rank() - 1] != weight.dims()[0]
-        {
-            return Err(FireError::ShapeMismatch(format!(
-                "rms_norm: weight shape {} incompatible with input shape {}",
-                weight.shape(),
-                self.shape()
-            )));
+        self.rms_norm_opt(Some(weight), eps)
+    }
+
+    /// Root Mean Square normalization over the last dimension with optional affine `weight`.
+    pub fn rms_norm_opt(&self, weight: Option<&Tensor>, eps: f32) -> FireResult<Self> {
+        if let Some(w) = weight {
+            validate_same_device("rms_norm", self, w)?;
+        }
+        let x = autocast_fp32(self)?;
+        let w_owned = weight.map(autocast_fp32).transpose()?;
+        let w_ref = w_owned.as_ref();
+        validate_float_dtype("rms_norm", &x)?;
+        if x.rank() == 0 {
+            return Err(FireError::ShapeMismatch(
+                "rms_norm requires input rank >= 1".into(),
+            ));
+        }
+        if let Some(w) = w_ref {
+            validate_same_dtype("rms_norm", &x, w)?;
+            if w.rank() != 1 || x.dims()[x.rank() - 1] != w.dims()[0] {
+                return Err(FireError::ShapeMismatch(format!(
+                    "rms_norm: weight shape {} incompatible with input shape {}",
+                    w.shape(),
+                    x.shape()
+                )));
+            }
         }
 
-        let out_buf = Tensor::with_two_views(self, weight, |vx, vw| {
-            fire_backend::run_rms_norm(vx, vw, eps)
-        })?;
-        let grad_fn: Option<Arc<dyn GradNode>> =
-            if is_grad_enabled() && (self.requires_grad() || weight.requires_grad()) {
-                Some(Arc::new(RmsNormBackward {
-                    x: self.clone(),
-                    weight: weight.clone(),
-                    saved_x: SavedTensor::save(self),
-                    saved_w: SavedTensor::save(weight),
-                    eps,
-                }))
-            } else {
-                None
-            };
+        let out_buf = match w_ref {
+            Some(w) => Tensor::with_views(&[&x, w], |views| {
+                fire_backend::run_rms_norm_opt(views[0], Some(views[1]), eps)
+            })?,
+            None => x.with_view(|vx| fire_backend::run_rms_norm_opt(vx, None, eps))?,
+        };
+        let out_shape = x.shape().clone();
+        let out_dtype = x.dtype();
+        let needs_grad =
+            is_grad_enabled() && (x.requires_grad() || w_ref.is_some_and(Tensor::requires_grad));
+        let grad_fn: Option<Arc<dyn GradNode>> = if needs_grad {
+            let saved_x = SavedTensor::save(&x)?;
+            let saved_w = w_ref.map(SavedTensor::save).transpose()?;
+            Some(Arc::new(RmsNormBackward {
+                state: SavedSlot::new((x, w_owned, saved_x, saved_w)),
+                eps,
+            }))
+        } else {
+            None
+        };
         Ok(Self::from_buffer_with_grad(
-            out_buf,
-            self.shape().clone(),
-            self.dtype(),
-            grad_fn,
+            out_buf, out_shape, out_dtype, grad_fn,
         ))
     }
 
@@ -147,45 +178,44 @@ impl Tensor {
     pub fn layer_norm(&self, weight: &Tensor, bias: &Tensor, eps: f32) -> FireResult<Self> {
         validate_same_device("layer_norm", self, weight)?;
         validate_same_device("layer_norm", self, bias)?;
-        validate_same_dtype("layer_norm", self, weight)?;
-        validate_same_dtype("layer_norm", self, bias)?;
-        validate_float_dtype("layer_norm", self)?;
-        if self.rank() == 0
-            || weight.rank() != 1
-            || bias.rank() != 1
-            || self.dims()[self.rank() - 1] != weight.dims()[0]
-            || weight.dims()[0] != bias.dims()[0]
+        let x = autocast_fp32(self)?;
+        let w = autocast_fp32(weight)?;
+        let b = autocast_fp32(bias)?;
+        validate_same_dtype("layer_norm", &x, &w)?;
+        validate_same_dtype("layer_norm", &x, &b)?;
+        validate_float_dtype("layer_norm", &x)?;
+        if x.rank() == 0
+            || w.rank() != 1
+            || b.rank() != 1
+            || x.dims()[x.rank() - 1] != w.dims()[0]
+            || w.dims()[0] != b.dims()[0]
         {
             return Err(FireError::ShapeMismatch(format!(
                 "layer_norm: weight {} / bias {} incompatible with input {}",
-                weight.shape(),
-                bias.shape(),
-                self.shape()
+                w.shape(),
+                b.shape(),
+                x.shape()
             )));
         }
 
-        let out_buf = Tensor::with_three_views(self, weight, bias, |vx, vw, vb| {
-            fire_backend::run_layer_norm(vx, vw, vb, eps)
+        let out_buf = Tensor::with_views(&[&x, &w, &b], |views| {
+            fire_backend::run_layer_norm(views[0], views[1], views[2], eps)
         })?;
-        let grad_fn: Option<Arc<dyn GradNode>> = if is_grad_enabled()
-            && (self.requires_grad() || weight.requires_grad() || bias.requires_grad())
-        {
-            Some(Arc::new(LayerNormBackward {
-                x: self.clone(),
-                weight: weight.clone(),
-                bias: bias.clone(),
-                saved_x: SavedTensor::save(self),
-                saved_w: SavedTensor::save(weight),
-                eps,
-            }))
-        } else {
-            None
-        };
+        let out_shape = x.shape().clone();
+        let out_dtype = x.dtype();
+        let grad_fn: Option<Arc<dyn GradNode>> =
+            if is_grad_enabled() && (x.requires_grad() || w.requires_grad() || b.requires_grad()) {
+                let saved_x = SavedTensor::save(&x)?;
+                let saved_w = SavedTensor::save(&w)?;
+                Some(Arc::new(LayerNormBackward {
+                    state: SavedSlot::new((x, w, b, saved_x, saved_w)),
+                    eps,
+                }))
+            } else {
+                None
+            };
         Ok(Self::from_buffer_with_grad(
-            out_buf,
-            self.shape().clone(),
-            self.dtype(),
-            grad_fn,
+            out_buf, out_shape, out_dtype, grad_fn,
         ))
     }
 }

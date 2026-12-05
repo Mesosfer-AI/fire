@@ -1,0 +1,10 @@
+{
+  "total": 57,
+  "passed": 57,
+  "failed": 0,
+  "baseline_avg_ms": 113.054,
+  "baseline_p95_ms": 36.043,
+  "rust_avg_ms": 16.463,
+  "rust_p95_ms": 26.682,
+  "failures": []
+}

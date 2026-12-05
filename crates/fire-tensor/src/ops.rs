@@ -1,7 +1,10 @@
 //! Differentiable tensor operations delegating kernel execution to `fire-backend`.
 
+pub mod amp;
 mod binary;
 mod compare;
+pub mod conv;
+pub mod gradcheck;
 mod indexing;
 mod linalg;
 mod loss_embed;
@@ -80,13 +83,8 @@ pub(crate) fn scalar_const(
     }
 }
 
-/// High-accuracy error function `erf(z)` (Abramowitz & Stegun 7.1.26, max error < 1.5e-7).
-pub(crate) fn erf_f64(z: f64) -> f64 {
-    let sign = if z < 0.0 { -1.0 } else { 1.0 };
-    let x = z.abs();
-    let t = 1.0 / (1.0 + 0.3275911 * x);
-    let poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t
-        + 0.254829592)
-        * t;
-    sign * (1.0 - poly * (-x * x).exp())
+/// Creates a 1-element constant tensor in full `f64` precision broadcastable to `like`.
+pub(crate) fn scalar_const_f64_like(val: f64, like: &Tensor) -> FireResult<Tensor> {
+    let shape: &[usize] = if like.rank() == 0 { &[] } else { &[1] };
+    Tensor::full_with_dtype(shape, val, like.dtype(), like.device())
 }

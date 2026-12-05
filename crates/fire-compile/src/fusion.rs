@@ -1,8 +1,11 @@
-//! Pointwise operator fusion pass collapsing single-consumer same-shape chains.
+//! Graph operator fusion passes: Matmul Epilogue Fusion and Pointwise Chain Fusion.
 //!
-//! Collapses linear chains of `IrOp::Unary` and `IrOp::Binary` nodes (for example
-//! `t0 = x * scale; t1 = t0 + bias; t2 = silu(t1); t3 = t2 + residual`) into a single
-//! `IrOp::FusedChain`, eliminating intermediate tensor allocations and memory round-trips.
+//! 1. **Matmul Epilogue Fusion** collapses `Matmul(lhs, rhs) -> Add(_, bias) -> optional Unary(act)`
+//!    (and `Matmul(lhs, rhs) -> Unary(act)`) single-consumer sequences into a single
+//!    `IrOp::MatmulEpilogue` node.
+//! 2. **Pointwise Chain Fusion** collapses linear chains of single-consumer same-shape `F32`
+//!    `IrOp::Unary` and `IrOp::Binary` nodes into a single `IrOp::FusedChain`, eliminating
+//!    intermediate tensor allocations and memory round-trips.
 
 use fire_backend::{BinaryOp, FusedStep};
 use fire_types::{DType, Shape};
@@ -34,11 +37,19 @@ impl PendingChain {
     }
 }
 
-/// Optimizes an [`IrGraph`] by fusing consecutive single-consumer same-shape pointwise ops.
+/// Optimizes an [`IrGraph`] by running Matmul Epilogue Fusion followed by Pointwise Chain Fusion.
 ///
-/// Returns `(optimized_graph, fused_groups)` where `fused_groups` is the number of
-/// multi-op `IrOp::FusedChain` nodes emitted.
+/// Returns `(optimized_graph, fused_ops_count)` where `fused_ops_count` counts both fused
+/// `IrOp::MatmulEpilogue` nodes and multi-op `IrOp::FusedChain` nodes.
 pub fn optimize_graph(graph: IrGraph) -> (IrGraph, usize) {
+    let (after_epilogue, epilogue_fusions) = fuse_matmul_epilogues(graph);
+    let (after_pointwise, pointwise_fusions) = fuse_pointwise_chains(after_epilogue);
+    (after_pointwise, epilogue_fusions + pointwise_fusions)
+}
+
+/// Pass 1: Fuses `Matmul -> single-use Add(bias) -> optional single-use Unary(act)` and
+/// `Matmul -> single-use Unary(act)` into `IrOp::MatmulEpilogue`.
+fn fuse_matmul_epilogues(graph: IrGraph) -> (IrGraph, usize) {
     let n = graph.nodes.len();
     let mut use_count = vec![0usize; n];
     for node in &graph.nodes {
@@ -49,12 +60,201 @@ pub fn optimize_graph(graph: IrGraph) -> (IrGraph, usize) {
         });
     }
 
+    let mut is_output = vec![false; n];
+    for &out_id in graph.outputs() {
+        if out_id < n {
+            is_output[out_id] = true;
+        }
+    }
+
+    let mut sole_consumer: Vec<Option<usize>> = vec![None; n];
+    for node in &graph.nodes {
+        node.for_each_operand(|dep| {
+            if dep < n && use_count[dep] == 1 && !is_output[dep] {
+                sole_consumer[dep] = Some(node.id);
+            }
+        });
+    }
+
+    let mut skip = vec![false; n];
+    let mut replace: Vec<Option<IrOp>> = vec![None; n];
+    let mut epilogue_fusions = 0usize;
+
+    for m in 0..n {
+        if skip[m] || replace[m].is_some() {
+            continue;
+        }
+        match &graph.nodes[m].op {
+            IrOp::MatmulEpilogue {
+                bias, activation, ..
+            } => {
+                if bias.is_some() || activation.is_some() {
+                    epilogue_fusions += 1;
+                }
+            }
+            IrOp::Matmul { a, b } => {
+                let (lhs, rhs) = (*a, *b);
+                if use_count[m] != 1 || is_output[m] {
+                    continue;
+                }
+                let Some(c1) = sole_consumer[m] else {
+                    continue;
+                };
+                if skip[c1] || replace[c1].is_some() {
+                    continue;
+                }
+
+                let m_node = &graph.nodes[m];
+                let c1_node = &graph.nodes[c1];
+
+                match &c1_node.op {
+                    IrOp::Binary {
+                        op: BinaryOp::Add,
+                        a: ba,
+                        b: bb,
+                    } if *ba == m || *bb == m => {
+                        let bias_id = if *ba == m { *bb } else { *ba };
+                        if bias_id == m
+                            || skip[bias_id]
+                            || c1_node.shape != m_node.shape
+                            || c1_node.dtype != m_node.dtype
+                            || graph.nodes[bias_id].dtype != m_node.dtype
+                        {
+                            continue;
+                        }
+
+                        // Check for trailing single-consumer activation: Matmul -> Add -> Unary.
+                        let trailing_act = if use_count[c1] == 1 && !is_output[c1] {
+                            sole_consumer[c1].and_then(|c2| {
+                                if skip[c2] || replace[c2].is_some() {
+                                    return None;
+                                }
+                                let c2_node = &graph.nodes[c2];
+                                match &c2_node.op {
+                                    IrOp::Unary { op: act, x }
+                                        if *x == c1
+                                            && c2_node.shape == c1_node.shape
+                                            && c2_node.dtype == c1_node.dtype =>
+                                    {
+                                        Some((c2, *act))
+                                    }
+                                    _ => None,
+                                }
+                            })
+                        } else {
+                            None
+                        };
+
+                        if let Some((c2, act)) = trailing_act {
+                            skip[m] = true;
+                            skip[c1] = true;
+                            replace[c2] = Some(IrOp::MatmulEpilogue {
+                                lhs,
+                                rhs,
+                                bias: Some(bias_id),
+                                activation: Some(act),
+                            });
+                            epilogue_fusions += 1;
+                        } else {
+                            skip[m] = true;
+                            replace[c1] = Some(IrOp::MatmulEpilogue {
+                                lhs,
+                                rhs,
+                                bias: Some(bias_id),
+                                activation: None,
+                            });
+                            epilogue_fusions += 1;
+                        }
+                    }
+                    IrOp::Unary { op: act, x } if *x == m => {
+                        if c1_node.shape != m_node.shape || c1_node.dtype != m_node.dtype {
+                            continue;
+                        }
+                        skip[m] = true;
+                        replace[c1] = Some(IrOp::MatmulEpilogue {
+                            lhs,
+                            rhs,
+                            bias: None,
+                            activation: Some(*act),
+                        });
+                        epilogue_fusions += 1;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Fast path when no nodes were absorbed into a new MatmulEpilogue.
+    if !skip.iter().any(|&s| s) {
+        return (graph, epilogue_fusions);
+    }
+
+    let mut new_nodes = Vec::with_capacity(n);
+    let mut new_input_ids = Vec::with_capacity(graph.input_ids.len());
+    let mut remap = vec![0usize; n];
+
+    for (old_id, node) in graph.nodes.iter().enumerate() {
+        if skip[old_id] {
+            continue;
+        }
+        let op_src = replace[old_id].as_ref().unwrap_or(&node.op);
+        let mapped_op = remap_ir_op(op_src, |dep| remap[dep]);
+        let new_id = new_nodes.len();
+        if matches!(mapped_op, IrOp::Input(_)) {
+            new_input_ids.push(new_id);
+        }
+        new_nodes.push(IrNode {
+            id: new_id,
+            op: mapped_op,
+            shape: node.shape.clone(),
+            dtype: node.dtype,
+        });
+        remap[old_id] = new_id;
+    }
+
+    let new_outputs: Vec<ValueId> = graph.outputs().iter().map(|&id| remap[id]).collect();
+    let new_output = new_outputs
+        .first()
+        .copied()
+        .unwrap_or_else(|| remap[graph.output]);
+
+    let optimized = IrGraph {
+        nodes: new_nodes,
+        input_ids: new_input_ids,
+        input_sym_shapes: graph.input_sym_shapes,
+        input_devices: graph.input_devices,
+        output: new_output,
+        outputs: new_outputs,
+    };
+    (optimized, epilogue_fusions)
+}
+
+/// Pass 2: Fuses consecutive single-consumer same-shape `F32` pointwise ops into `FusedChain`.
+fn fuse_pointwise_chains(graph: IrGraph) -> (IrGraph, usize) {
+    let n = graph.nodes.len();
+    let mut use_count = vec![0usize; n];
+    for node in &graph.nodes {
+        node.for_each_operand(|dep| {
+            if dep < n {
+                use_count[dep] += 1;
+            }
+        });
+    }
+
+    let mut is_output = vec![false; n];
+    for &out_id in graph.outputs() {
+        if out_id < n {
+            is_output[out_id] = true;
+        }
+    }
+
     let mut emitter = FusionEmitter::new(n);
 
     for node in &graph.nodes {
         let id = node.id;
-        let is_output = id == graph.output;
-        let can_defer = use_count[id] == 1 && !is_output;
+        let can_defer = use_count[id] == 1 && !is_output[id];
 
         match &node.op {
             IrOp::Input(slot) => {
@@ -184,52 +384,131 @@ pub fn optimize_graph(graph: IrGraph) -> (IrGraph, usize) {
                 emitter.fused_groups += 1;
                 emitter.remap[id] = Some(new_id);
             }
-            IrOp::Matmul { a, b } => {
-                let a_new = emitter.resolve_value(*a);
-                let b_new = emitter.resolve_value(*b);
-                let new_id = emitter.push_node(
-                    IrOp::Matmul { a: a_new, b: b_new },
-                    node.shape.clone(),
-                    node.dtype,
-                );
-                emitter.remap[id] = Some(new_id);
-            }
-            IrOp::RmsNorm { x, weight, eps } => {
-                let x_new = emitter.resolve_value(*x);
-                let w_new = emitter.resolve_value(*weight);
-                let new_id = emitter.push_node(
-                    IrOp::RmsNorm {
-                        x: x_new,
-                        weight: w_new,
-                        eps: *eps,
-                    },
-                    node.shape.clone(),
-                    node.dtype,
-                );
-                emitter.remap[id] = Some(new_id);
-            }
-            IrOp::Softmax { x, dim } => {
-                let x_new = emitter.resolve_value(*x);
-                let new_id = emitter.push_node(
-                    IrOp::Softmax {
-                        x: x_new,
-                        dim: *dim,
-                    },
-                    node.shape.clone(),
-                    node.dtype,
-                );
+            other => {
+                let mapped = remap_ir_op(other, |dep| emitter.resolve_value(dep));
+                let new_id = emitter.push_node(mapped, node.shape.clone(), node.dtype);
                 emitter.remap[id] = Some(new_id);
             }
         }
     }
 
-    let new_output = emitter.resolve_value(graph.output);
+    let new_outputs: Vec<ValueId> = graph
+        .outputs()
+        .iter()
+        .map(|&id| emitter.resolve_value(id))
+        .collect();
+    let new_output = new_outputs
+        .first()
+        .copied()
+        .unwrap_or_else(|| emitter.resolve_value(graph.output));
+
     let optimized = IrGraph {
         nodes: emitter.new_nodes,
         input_ids: emitter.new_input_ids,
+        input_sym_shapes: graph.input_sym_shapes,
+        input_devices: graph.input_devices,
         output: new_output,
+        outputs: new_outputs,
     };
     (optimized, emitter.fused_groups)
+}
+
+fn remap_ir_op<F: FnMut(ValueId) -> ValueId>(op: &IrOp, mut map: F) -> IrOp {
+    match op {
+        IrOp::Input(slot) => IrOp::Input(*slot),
+        IrOp::Unary { op, x } => IrOp::Unary {
+            op: *op,
+            x: map(*x),
+        },
+        IrOp::Binary { op, a, b } => IrOp::Binary {
+            op: *op,
+            a: map(*a),
+            b: map(*b),
+        },
+        IrOp::FusedChain { steps, inputs } => IrOp::FusedChain {
+            steps: steps.clone(),
+            inputs: inputs.iter().map(|&id| map(id)).collect(),
+        },
+        IrOp::Matmul { a, b } => IrOp::Matmul {
+            a: map(*a),
+            b: map(*b),
+        },
+        IrOp::MatmulEpilogue {
+            lhs,
+            rhs,
+            bias,
+            activation,
+        } => IrOp::MatmulEpilogue {
+            lhs: map(*lhs),
+            rhs: map(*rhs),
+            bias: bias.map(&mut map),
+            activation: *activation,
+        },
+        IrOp::RmsNorm { x, weight, eps } => IrOp::RmsNorm {
+            x: map(*x),
+            weight: map(*weight),
+            eps: *eps,
+        },
+        IrOp::LayerNorm {
+            input,
+            weight,
+            bias,
+            eps,
+        } => IrOp::LayerNorm {
+            input: map(*input),
+            weight: map(*weight),
+            bias: map(*bias),
+            eps: *eps,
+        },
+        IrOp::Softmax { x, dim } => IrOp::Softmax {
+            x: map(*x),
+            dim: *dim,
+        },
+        IrOp::Reshape {
+            input,
+            target_shape,
+        } => IrOp::Reshape {
+            input: map(*input),
+            target_shape: target_shape.clone(),
+        },
+        IrOp::Transpose { input, dim0, dim1 } => IrOp::Transpose {
+            input: map(*input),
+            dim0: *dim0,
+            dim1: *dim1,
+        },
+        IrOp::Reduce {
+            op,
+            input,
+            dims,
+            keepdim,
+        } => IrOp::Reduce {
+            op: *op,
+            input: map(*input),
+            dims: dims.clone(),
+            keepdim: *keepdim,
+        },
+        IrOp::Embedding { weight, indices } => IrOp::Embedding {
+            weight: map(*weight),
+            indices: map(*indices),
+        },
+        IrOp::Sdpa {
+            q,
+            k,
+            v,
+            is_causal,
+            enable_gqa,
+        } => IrOp::Sdpa {
+            q: map(*q),
+            k: map(*k),
+            v: map(*v),
+            is_causal: *is_causal,
+            enable_gqa: *enable_gqa,
+        },
+        IrOp::CrossEntropy { logits, targets } => IrOp::CrossEntropy {
+            logits: map(*logits),
+            targets: map(*targets),
+        },
+    }
 }
 
 #[inline]

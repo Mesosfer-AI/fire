@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use fire_types::{FireError, FireResult, Shape, Strides};
 
-use crate::autograd::{is_grad_enabled, reduce_grad_to_shape, GradNode};
+use crate::autograd::{is_grad_enabled, reduce_grad_to_shape, GradNode, SavedSlot};
 use crate::tensor::Tensor;
 
 fn maybe_grad<N: GradNode + 'static>(
@@ -18,29 +18,33 @@ fn maybe_grad<N: GradNode + 'static>(
 }
 
 struct ReshapeBackward {
-    input: Tensor,
+    input: SavedSlot<Tensor>,
     input_shape: Shape,
 }
 
 impl GradNode for ReshapeBackward {
     fn inputs(&self) -> Vec<Tensor> {
-        vec![self.input.clone()]
+        self.input.with_ref(|t| vec![t.clone()]).unwrap_or_default()
     }
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
         Ok(vec![Some(grad_output.reshape(self.input_shape.dims())?)])
     }
+
+    fn release_variables(&self) {
+        self.input.release();
+    }
 }
 
 struct TransposeBackward {
-    input: Tensor,
+    input: SavedSlot<Tensor>,
     dim0: usize,
     dim1: usize,
 }
 
 impl GradNode for TransposeBackward {
     fn inputs(&self) -> Vec<Tensor> {
-        vec![self.input.clone()]
+        self.input.with_ref(|t| vec![t.clone()]).unwrap_or_default()
     }
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
@@ -48,25 +52,34 @@ impl GradNode for TransposeBackward {
             grad_output.transpose(self.dim0 as isize, self.dim1 as isize)?,
         )])
     }
+
+    fn release_variables(&self) {
+        self.input.release();
+    }
 }
 
 struct PermuteBackward {
-    input: Tensor,
+    input: SavedSlot<Tensor>,
     inv_dims: Vec<usize>,
 }
 
 impl GradNode for PermuteBackward {
     fn inputs(&self) -> Vec<Tensor> {
-        vec![self.input.clone()]
+        self.input.with_ref(|t| vec![t.clone()]).unwrap_or_default()
     }
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
         Ok(vec![Some(grad_output.permute(&self.inv_dims)?)])
     }
+
+    fn release_variables(&self) {
+        self.input.release();
+    }
 }
 
 struct NarrowBackward {
-    input: Tensor,
+    input: SavedSlot<Tensor>,
+    input_shape: Shape,
     dim: usize,
     start: usize,
     length: usize,
@@ -74,27 +87,55 @@ struct NarrowBackward {
 
 impl GradNode for NarrowBackward {
     fn inputs(&self) -> Vec<Tensor> {
-        vec![self.input.clone()]
+        self.input.with_ref(|t| vec![t.clone()]).unwrap_or_default()
     }
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
-        let grad_in = Tensor::zeros(self.input.dims(), grad_output.dtype(), grad_output.device())?;
-        if self.length > 0 && grad_output.numel() > 0 {
-            let slice = grad_in.narrow(self.dim as isize, self.start, self.length)?;
-            slice.add_scaled_(grad_output, 1.0)?;
+        if self.length == 0 || grad_output.numel() == 0 {
+            let grad_in = Tensor::zeros(
+                self.input_shape.dims(),
+                grad_output.dtype(),
+                grad_output.device(),
+            )?;
+            return Ok(vec![Some(grad_in)]);
         }
+        if grad_output.dtype().is_floating_point() {
+            let rank = self.input_shape.rank();
+            let dim_size = self.input_shape.dims()[self.dim];
+            let right = dim_size.saturating_sub(self.start + self.length);
+            if self.start == 0 && right == 0 {
+                return Ok(vec![Some(grad_output.clone())]);
+            }
+            let mut pad_pairs = vec![0isize; 2 * (rank - self.dim)];
+            let pair_start = pad_pairs.len() - 2;
+            pad_pairs[pair_start] = self.start as isize;
+            pad_pairs[pair_start + 1] = right as isize;
+            let grad_in = crate::autograd::no_grad(|| grad_output.pad(&pad_pairs, 0.0))?;
+            return Ok(vec![Some(grad_in)]);
+        }
+        let grad_in = Tensor::zeros(
+            self.input_shape.dims(),
+            grad_output.dtype(),
+            grad_output.device(),
+        )?;
+        let slice = grad_in.narrow(self.dim as isize, self.start, self.length)?;
+        slice.add_scaled_(grad_output, 1.0)?;
         Ok(vec![Some(grad_in)])
+    }
+
+    fn release_variables(&self) {
+        self.input.release();
     }
 }
 
 struct ExpandBackward {
-    input: Tensor,
+    input: SavedSlot<Tensor>,
     input_shape: Shape,
 }
 
 impl GradNode for ExpandBackward {
     fn inputs(&self) -> Vec<Tensor> {
-        vec![self.input.clone()]
+        self.input.with_ref(|t| vec![t.clone()]).unwrap_or_default()
     }
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
@@ -103,75 +144,101 @@ impl GradNode for ExpandBackward {
             &self.input_shape,
         )?)])
     }
+
+    fn release_variables(&self) {
+        self.input.release();
+    }
 }
 
 struct IdentityViewBackward {
-    input: Tensor,
+    input: SavedSlot<Tensor>,
 }
 
 impl GradNode for IdentityViewBackward {
     fn inputs(&self) -> Vec<Tensor> {
-        vec![self.input.clone()]
+        self.input.with_ref(|t| vec![t.clone()]).unwrap_or_default()
     }
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
         Ok(vec![Some(grad_output.clone())])
     }
+
+    fn release_variables(&self) {
+        self.input.release();
+    }
 }
 
 struct UnsqueezeBackward {
-    input: Tensor,
+    input: SavedSlot<Tensor>,
     dim: usize,
 }
 
 impl GradNode for UnsqueezeBackward {
     fn inputs(&self) -> Vec<Tensor> {
-        vec![self.input.clone()]
+        self.input.with_ref(|t| vec![t.clone()]).unwrap_or_default()
     }
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
         Ok(vec![Some(grad_output.squeeze_dim(self.dim as isize)?)])
     }
+
+    fn release_variables(&self) {
+        self.input.release();
+    }
 }
 
 struct SqueezeBackward {
-    input: Tensor,
+    input: SavedSlot<Tensor>,
     input_shape: Shape,
 }
 
 impl GradNode for SqueezeBackward {
     fn inputs(&self) -> Vec<Tensor> {
-        vec![self.input.clone()]
+        self.input.with_ref(|t| vec![t.clone()]).unwrap_or_default()
     }
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
         Ok(vec![Some(grad_output.reshape(self.input_shape.dims())?)])
     }
+
+    fn release_variables(&self) {
+        self.input.release();
+    }
 }
 
 struct SelectBackward {
-    input: Tensor,
+    input: SavedSlot<Tensor>,
+    input_shape: Shape,
     dim: usize,
     index: usize,
 }
 
 impl GradNode for SelectBackward {
     fn inputs(&self) -> Vec<Tensor> {
-        vec![self.input.clone()]
+        self.input.with_ref(|t| vec![t.clone()]).unwrap_or_default()
     }
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
-        let grad_in = Tensor::zeros(self.input.dims(), grad_output.dtype(), grad_output.device())?;
+        let grad_in = Tensor::zeros(
+            self.input_shape.dims(),
+            grad_output.dtype(),
+            grad_output.device(),
+        )?;
         if grad_output.numel() > 0 {
             let target = grad_in.select(self.dim as isize, self.index as isize)?;
             target.add_scaled_(grad_output, 1.0)?;
         }
         Ok(vec![Some(grad_in)])
     }
+
+    fn release_variables(&self) {
+        self.input.release();
+    }
 }
 
 struct SliceBackward {
-    input: Tensor,
+    input: SavedSlot<Tensor>,
+    input_shape: Shape,
     dim: usize,
     start: usize,
     end: usize,
@@ -180,11 +247,15 @@ struct SliceBackward {
 
 impl GradNode for SliceBackward {
     fn inputs(&self) -> Vec<Tensor> {
-        vec![self.input.clone()]
+        self.input.with_ref(|t| vec![t.clone()]).unwrap_or_default()
     }
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
-        let grad_in = Tensor::zeros(self.input.dims(), grad_output.dtype(), grad_output.device())?;
+        let grad_in = Tensor::zeros(
+            self.input_shape.dims(),
+            grad_output.dtype(),
+            grad_output.device(),
+        )?;
         if grad_output.numel() > 0 {
             let target = grad_in.slice(
                 self.dim as isize,
@@ -195,6 +266,10 @@ impl GradNode for SliceBackward {
             target.add_scaled_(grad_output, 1.0)?;
         }
         Ok(vec![Some(grad_in)])
+    }
+
+    fn release_variables(&self) {
+        self.input.release();
     }
 }
 
@@ -218,7 +293,7 @@ impl Tensor {
         }
         let new_strides = Strides::contiguous(&target);
         let grad_fn = maybe_grad(self, || ReshapeBackward {
-            input: self.clone(),
+            input: SavedSlot::new(self.clone()),
             input_shape: self.shape().clone(),
         });
         Ok(self.make_view_tensor(target, new_strides, self.storage_offset(), grad_fn))
@@ -261,7 +336,7 @@ impl Tensor {
             let _ = self.shape().resolve_dim_or_scalar(dim0)?;
             let _ = self.shape().resolve_dim_or_scalar(dim1)?;
             let grad_fn = maybe_grad(self, || IdentityViewBackward {
-                input: self.clone(),
+                input: SavedSlot::new(self.clone()),
             });
             return Ok(self.make_view_tensor(
                 self.shape().clone(),
@@ -277,7 +352,7 @@ impl Tensor {
         new_dims.swap(d0, d1);
         new_strides.swap(d0, d1);
         let grad_fn = maybe_grad(self, || TransposeBackward {
-            input: self.clone(),
+            input: SavedSlot::new(self.clone()),
             dim0: d0,
             dim1: d1,
         });
@@ -294,7 +369,7 @@ impl Tensor {
         match self.rank() {
             0 | 1 => {
                 let grad_fn = maybe_grad(self, || IdentityViewBackward {
-                    input: self.clone(),
+                    input: SavedSlot::new(self.clone()),
                 });
                 Ok(self.make_view_tensor(
                     self.shape().clone(),
@@ -338,7 +413,7 @@ impl Tensor {
             new_strides.push(old_strides[src_dim]);
         }
         let grad_fn = maybe_grad(self, || PermuteBackward {
-            input: self.clone(),
+            input: SavedSlot::new(self.clone()),
             inv_dims,
         });
         Ok(self.make_view_tensor(
@@ -373,7 +448,8 @@ impl Tensor {
         let mut new_dims = self.dims().to_vec();
         new_dims[d] = length;
         let grad_fn = maybe_grad(self, || NarrowBackward {
-            input: self.clone(),
+            input: SavedSlot::new(self.clone()),
+            input_shape: self.shape().clone(),
             dim: d,
             start,
             length,
@@ -408,7 +484,7 @@ impl Tensor {
         let target = Shape::try_new(shape)?;
         let new_strides = self.strides().expand(self.shape(), &target)?;
         let grad_fn = maybe_grad(self, || ExpandBackward {
-            input: self.clone(),
+            input: SavedSlot::new(self.clone()),
             input_shape: self.shape().clone(),
         });
         Ok(self.make_view_tensor(target, new_strides, self.storage_offset(), grad_fn))
@@ -418,7 +494,7 @@ impl Tensor {
     pub fn expand_signed(&self, shape: &[isize]) -> FireResult<Self> {
         let (target, new_strides) = self.strides().expand_signed(self.shape(), shape)?;
         let grad_fn = maybe_grad(self, || ExpandBackward {
-            input: self.clone(),
+            input: SavedSlot::new(self.clone()),
             input_shape: self.shape().clone(),
         });
         Ok(self.make_view_tensor(target, new_strides, self.storage_offset(), grad_fn))
@@ -444,7 +520,7 @@ impl Tensor {
         new_strides.push(inserted_stride);
         new_strides.extend_from_slice(&old_strides[d..]);
         let grad_fn = maybe_grad(self, || UnsqueezeBackward {
-            input: self.clone(),
+            input: SavedSlot::new(self.clone()),
             dim: d,
         });
         Ok(self.make_view_tensor(
@@ -466,7 +542,7 @@ impl Tensor {
             }
         }
         let grad_fn = maybe_grad(self, || SqueezeBackward {
-            input: self.clone(),
+            input: SavedSlot::new(self.clone()),
             input_shape: self.shape().clone(),
         });
         Ok(self.make_view_tensor(
@@ -487,7 +563,7 @@ impl Tensor {
                 )));
             }
             let grad_fn = maybe_grad(self, || SqueezeBackward {
-                input: self.clone(),
+                input: SavedSlot::new(self.clone()),
                 input_shape: self.shape().clone(),
             });
             return Ok(self.make_view_tensor(
@@ -499,7 +575,7 @@ impl Tensor {
         }
         let d = self.shape().resolve_dim(dim)?;
         let grad_fn = maybe_grad(self, || SqueezeBackward {
-            input: self.clone(),
+            input: SavedSlot::new(self.clone()),
             input_shape: self.shape().clone(),
         });
         if self.dims()[d] != 1 {
@@ -585,7 +661,8 @@ impl Tensor {
         new_dims.remove(d);
         new_strides.remove(d);
         let grad_fn = maybe_grad(self, || SelectBackward {
-            input: self.clone(),
+            input: SavedSlot::new(self.clone()),
+            input_shape: self.shape().clone(),
             dim: d,
             index: idx,
         });
@@ -644,7 +721,8 @@ impl Tensor {
         new_dims[d] = new_len;
         new_strides[d] = new_stride;
         let grad_fn = maybe_grad(self, || SliceBackward {
-            input: self.clone(),
+            input: SavedSlot::new(self.clone()),
+            input_shape: self.shape().clone(),
             dim: d,
             start: start_val,
             end: end_val,

@@ -121,8 +121,11 @@ impl DType {
             if new_exp < -10 {
                 return sign;
             }
-            let mant = (frac | 0x0080_0000) >> (1 - new_exp);
-            let round = 0x1000 + ((mant >> 13) & 1);
+            let shift = (1 - new_exp) as u32;
+            let full = frac | 0x0080_0000;
+            let sticky = u32::from((full & ((1u32 << shift) - 1)) != 0);
+            let mant = (full >> shift) | sticky;
+            let round = 0x0FFF + ((mant >> 13) & 1);
             return sign | ((mant + round) >> 13) as u16;
         }
         let round = 0x0FFF + ((frac >> 13) & 1);
@@ -225,5 +228,17 @@ mod tests {
         assert_eq!(DType::promote(DType::I64, DType::F32), DType::F32);
         assert_eq!(DType::promote(DType::I8, DType::U8), DType::I32);
         assert_eq!(DType::promote(DType::U8, DType::I8), DType::I32);
+    }
+
+    #[test]
+    fn f16_subnormal_round_to_nearest_even() {
+        // Exact halfway tie 2^-25 (between 0 and min subnormal 2^-24) rounds to even (0x0000).
+        assert_eq!(DType::f32_to_f16_bits(2.0f32.powi(-25)), 0x0000);
+        assert_eq!(DType::f32_to_f16_bits(-2.0f32.powi(-25)), 0x8000);
+        // Strictly above 2^-25 (sticky bit set) rounds up to min subnormal (0x0001).
+        assert_eq!(DType::f32_to_f16_bits(f32::from_bits(0x3300_0001)), 0x0001);
+        assert_eq!(DType::f32_to_f16_bits(f32::from_bits(0xB300_0001)), 0x8001);
+        // Largest subnormal boundary carries cleanly into minimum normal (2^-14 -> 0x0400).
+        assert_eq!(DType::f32_to_f16_bits(f32::from_bits(0x387F_FFFF)), 0x0400);
     }
 }

@@ -3,6 +3,7 @@
 pub mod cache;
 pub mod ffi;
 pub mod kernels;
+pub mod kernels_ext;
 pub mod pool;
 
 use std::mem::size_of;
@@ -21,16 +22,17 @@ use crate::igpu::ffi::{
 };
 use crate::igpu::kernels::{
     binary_op_code, build_fused_opencl_source, matmul_tiled_source, unary_op_code, ARGMAX_SRC,
-    BINARY_BROADCAST_SRC, BINARY_DENSE_SRC, INT8_LINEAR_SRC, REDUCE_SRC, RMS_NORM_SRC, SOFTMAX_SRC,
-    STRIDED_COPY_SRC, UNARY_SRC,
+    BINARY_BROADCAST_SRC, BINARY_DENSE_SRC, CAST_F32_TO_DTYPE_SRC, FILL_FLOAT_SRC, INT8_LINEAR_SRC,
+    REDUCE_SRC, RMS_NORM_SRC, SOFTMAX_SRC, STRIDED_COPY_BYTES_ND_SRC, STRIDED_COPY_BYTES_SRC,
+    UNARY_SRC,
 };
 use crate::igpu::pool::{IgpuBuffer, IgpuSlabPool, OpenClHandle};
 use crate::{BinaryOp, FusedStep, ReduceOp, StorageBuffer, TensorView, UnaryOp};
 
 /// Thread-safe OpenCL iGPU runtime owning the device handle, slab pool, and compiled kernel cache.
 pub struct IgpuContext {
-    handle: Arc<OpenClHandle>,
-    pool: Arc<IgpuSlabPool>,
+    pub(crate) handle: Arc<OpenClHandle>,
+    pub(crate) pool: Arc<IgpuSlabPool>,
     cache: Mutex<KernelCache>,
 }
 
@@ -106,6 +108,11 @@ impl IgpuContext {
         self.pool.alloc_from_bytes(data)
     }
 
+    /// Copies all bytes from `src` to `dst` directly on device using `clEnqueueCopyBuffer`.
+    pub fn copy_buffer(&self, src: &IgpuBuffer, dst: &mut IgpuBuffer) -> FireResult<()> {
+        self.pool.copy_buffer(src, dst)
+    }
+
     pub fn memory_stats(&self) -> MemoryStatsSnapshot {
         self.pool.stats()
     }
@@ -119,6 +126,8 @@ impl IgpuContext {
     }
 
     pub fn clear_kernel_cache(&self) {
+        // Lock queue before cache so no in-flight kernel uses handles being released.
+        let _queue_guard = self.handle.queue.lock().unwrap_or_else(|e| e.into_inner());
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         cache.clear();
     }
@@ -133,9 +142,7 @@ impl IgpuContext {
         cl_check(st, "clFinish")
     }
 
-    /// Materializes a contiguous or rank <= 6 strided `f32` iGPU view natively on device.
-    ///
-    /// Returns `Ok(None)` if the view requires host fallback (e.g., strided non-`f32` or rank > 6).
+    /// Materializes any contiguous or strided/broadcast iGPU view of any dtype and rank natively on device.
     pub(crate) fn materialize_contiguous(
         &self,
         view: TensorView<'_>,
@@ -150,11 +157,16 @@ impl IgpuContext {
         }
 
         if view.is_contiguous() {
-            let start = view.offset * elem_size;
-            if start + out_bytes > src.len() {
+            let start = view
+                .offset
+                .checked_mul(elem_size)
+                .ok_or_else(|| FireError::OutOfBounds("Contiguous view offset overflow".into()))?;
+            let end = start
+                .checked_add(out_bytes)
+                .ok_or_else(|| FireError::OutOfBounds("Contiguous view end overflow".into()))?;
+            if end > src.len() {
                 return Err(FireError::OutOfBounds(format!(
-                    "Contiguous iGPU view {start}..{} exceeds buffer length {}",
-                    start + out_bytes,
+                    "Contiguous iGPU view {start}..{end} exceeds buffer length {}",
                     src.len()
                 )));
             }
@@ -164,59 +176,43 @@ impl IgpuContext {
             return Ok(Some((out, 0, true)));
         }
 
-        if view.dtype == DType::F32 && view.shape.rank() <= 6 {
-            let (out, cu, hit) =
-                self.strided_copy_f32(src, view.offset, view.shape, view.strides)?;
-            return Ok(Some((out, cu, hit)));
-        }
-
-        Ok(None)
+        let (out, cu, hit) =
+            self.strided_copy_any(src, elem_size, view.offset, view.shape, view.strides)?;
+        Ok(Some((out, cu, hit)))
     }
 
-    /// Runs a unary op natively on iGPU (`F32`, contiguous or strided up to rank 6).
+    /// Runs a unary op natively on iGPU for `F32`, `F16`, and `BF16`.
     pub(crate) fn run_unary(
         &self,
         op: UnaryOp,
         x: TensorView<'_>,
     ) -> FireResult<(IgpuBuffer, u64, bool)> {
+        let dtype_code = float_dtype_code(x.dtype)?;
+        let elem_size = x.dtype.byte_size();
         let numel = x.shape.numel();
         if numel == 0 {
             return Ok((self.pool.alloc_zeroed(0)?, 0, true));
         }
 
-        let src_buf = require_igpu_buf(&x)?;
-        let owned_tmp: Option<IgpuBuffer>;
-        let (x_mem, x_off) = if x.is_contiguous() {
-            owned_tmp = None;
-            (require_raw_mem(src_buf)?, to_u32(x.offset, "unary x_off")?)
-        } else {
-            let (mat, _, _) = self.strided_copy_f32(src_buf, x.offset, x.shape, x.strides)?;
-            let m = require_raw_mem(&mat)?;
-            owned_tmp = Some(mat);
-            (m, 0u32)
-        };
-
-        let out = self.pool.alloc_uninit(numel * 4)?;
+        let (x_mem, x_off, _x_tmp) = self.ensure_contiguous_igpu(x)?;
+        let out = self.pool.alloc_uninit(numel * elem_size)?;
         let out_mem = require_raw_mem(&out)?;
         let n_u32 = to_u32(numel, "unary numel")?;
         let code = unary_op_code(op);
 
-        let (compile_us, hit) = {
-            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            let (kernel, cu, hit) = cache.get_or_build("unary_f32", UNARY_SRC)?;
-            self.set_arg_mem(kernel, 0, x_mem)?;
-            self.set_arg_mem(kernel, 1, out_mem)?;
-            self.set_arg_u32(kernel, 2, x_off)?;
-            self.set_arg_u32(kernel, 3, n_u32)?;
-            self.set_arg_u32(kernel, 4, code)?;
-            self.enqueue_and_finish(kernel, &[numel], None)?;
-            (cu, hit)
-        };
-        drop(owned_tmp);
+        let (compile_us, hit) =
+            self.launch_cached_kernel("unary_float", UNARY_SRC, &[numel], None, |ctx, k| {
+                ctx.set_arg_mem(k, 0, x_mem)?;
+                ctx.set_arg_mem(k, 1, out_mem)?;
+                ctx.set_arg_u32(k, 2, x_off)?;
+                ctx.set_arg_u32(k, 3, n_u32)?;
+                ctx.set_arg_u32(k, 4, code)?;
+                ctx.set_arg_i32(k, 5, dtype_code)
+            })?;
         Ok((out, compile_us, hit))
     }
 
-    /// Runs a binary op with native OpenCL broadcasting (rank <= 6) and fast dense path.
+    /// Runs a binary op with native OpenCL broadcasting and fast dense path for `F32`, `F16`, and `BF16`.
     pub(crate) fn run_binary(
         &self,
         op: BinaryOp,
@@ -224,6 +220,14 @@ impl IgpuContext {
         b: TensorView<'_>,
         out_shape: &Shape,
     ) -> FireResult<(IgpuBuffer, u64, bool)> {
+        let dtype_code = float_dtype_code(a.dtype)?;
+        if a.dtype != b.dtype {
+            return Err(FireError::DTypeMismatch(format!(
+                "Binary op dtype mismatch: {} vs {}",
+                a.dtype, b.dtype
+            )));
+        }
+        let elem_size = a.dtype.byte_size();
         let a_strides = a.strides.expand(a.shape, out_shape)?;
         let b_strides = b.strides.expand(b.shape, out_shape)?;
         let numel = out_shape.numel();
@@ -231,59 +235,105 @@ impl IgpuContext {
             return Ok((self.pool.alloc_zeroed(0)?, 0, true));
         }
 
-        let a_mem = require_raw_mem(require_igpu_buf(&a)?)?;
-        let b_mem = require_raw_mem(require_igpu_buf(&b)?)?;
-        let out = self.pool.alloc_uninit(numel * 4)?;
+        let a_buf = require_igpu_buf(&a)?;
+        let b_buf = require_igpu_buf(&b)?;
+        validate_view_bounds(a.offset, out_shape, &a_strides, elem_size, a_buf.len())?;
+        validate_view_bounds(b.offset, out_shape, &b_strides, elem_size, b_buf.len())?;
+
+        let out = self.pool.alloc_uninit(numel * elem_size)?;
         let out_mem = require_raw_mem(&out)?;
         let n_u32 = to_u32(numel, "binary numel")?;
-        let a_off = to_u32(a.offset, "binary a_off")?;
-        let b_off = to_u32(b.offset, "binary b_off")?;
         let code = binary_op_code(op);
 
         let dense_same_shape =
             a.shape == out_shape && b.shape == out_shape && a.is_contiguous() && b.is_contiguous();
 
-        let (compile_us, hit) = {
-            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if dense_same_shape {
-                let (kernel, cu, hit) = cache.get_or_build("binary_dense_f32", BINARY_DENSE_SRC)?;
-                self.set_arg_mem(kernel, 0, a_mem)?;
-                self.set_arg_mem(kernel, 1, b_mem)?;
-                self.set_arg_mem(kernel, 2, out_mem)?;
-                self.set_arg_u32(kernel, 3, a_off)?;
-                self.set_arg_u32(kernel, 4, b_off)?;
-                self.set_arg_u32(kernel, 5, n_u32)?;
-                self.set_arg_u32(kernel, 6, code)?;
-                self.enqueue_and_finish(kernel, &[numel], None)?;
-                (cu, hit)
-            } else {
-                let dims6 = pack_u32_6(out_shape.dims(), "binary dims")?;
-                let as6 = pack_u32_6(a_strides.as_slice(), "binary a_strides")?;
-                let bs6 = pack_u32_6(b_strides.as_slice(), "binary b_strides")?;
-                let rank = to_u32(out_shape.rank(), "binary rank")?;
-                let (kernel, cu, hit) =
-                    cache.get_or_build("binary_broadcast_f32", BINARY_BROADCAST_SRC)?;
-                self.set_arg_mem(kernel, 0, a_mem)?;
-                self.set_arg_mem(kernel, 1, b_mem)?;
-                self.set_arg_mem(kernel, 2, out_mem)?;
-                self.set_arg_u32(kernel, 3, n_u32)?;
-                self.set_arg_u32(kernel, 4, rank)?;
-                self.set_arg_u32(kernel, 5, a_off)?;
-                self.set_arg_u32(kernel, 6, b_off)?;
-                self.set_arg_u32(kernel, 7, code)?;
-                for i in 0..6 {
-                    self.set_arg_u32(kernel, (8 + i) as u32, dims6[i])?;
-                    self.set_arg_u32(kernel, (14 + i) as u32, as6[i])?;
-                    self.set_arg_u32(kernel, (20 + i) as u32, bs6[i])?;
-                }
-                self.enqueue_and_finish(kernel, &[numel], None)?;
-                (cu, hit)
-            }
-        };
+        if dense_same_shape {
+            let a_mem = require_raw_mem(a_buf)?;
+            let b_mem = require_raw_mem(b_buf)?;
+            let a_off = to_u32(a.offset, "binary a_off")?;
+            let b_off = to_u32(b.offset, "binary b_off")?;
+            let (compile_us, hit) = self.launch_cached_kernel(
+                "binary_dense_float",
+                BINARY_DENSE_SRC,
+                &[numel],
+                None,
+                |ctx, k| {
+                    ctx.set_arg_mem(k, 0, a_mem)?;
+                    ctx.set_arg_mem(k, 1, b_mem)?;
+                    ctx.set_arg_mem(k, 2, out_mem)?;
+                    ctx.set_arg_u32(k, 3, a_off)?;
+                    ctx.set_arg_u32(k, 4, b_off)?;
+                    ctx.set_arg_u32(k, 5, n_u32)?;
+                    ctx.set_arg_u32(k, 6, code)?;
+                    ctx.set_arg_i32(k, 7, dtype_code)
+                },
+            )?;
+            return Ok((out, compile_us, hit));
+        }
+
+        if out_shape.rank() <= 6 {
+            let a_mem = require_raw_mem(a_buf)?;
+            let b_mem = require_raw_mem(b_buf)?;
+            let a_off = to_u32(a.offset, "binary a_off")?;
+            let b_off = to_u32(b.offset, "binary b_off")?;
+            let dims6 = pack_u32_6(out_shape.dims(), "binary dims")?;
+            let as6 = pack_u32_6(a_strides.as_slice(), "binary a_strides")?;
+            let bs6 = pack_u32_6(b_strides.as_slice(), "binary b_strides")?;
+            let rank = to_u32(out_shape.rank(), "binary rank")?;
+            let (compile_us, hit) = self.launch_cached_kernel(
+                "binary_broadcast_float",
+                BINARY_BROADCAST_SRC,
+                &[numel],
+                None,
+                |ctx, k| {
+                    ctx.set_arg_mem(k, 0, a_mem)?;
+                    ctx.set_arg_mem(k, 1, b_mem)?;
+                    ctx.set_arg_mem(k, 2, out_mem)?;
+                    ctx.set_arg_u32(k, 3, n_u32)?;
+                    ctx.set_arg_u32(k, 4, rank)?;
+                    ctx.set_arg_u32(k, 5, a_off)?;
+                    ctx.set_arg_u32(k, 6, b_off)?;
+                    ctx.set_arg_u32(k, 7, code)?;
+                    ctx.set_arg_i32(k, 8, dtype_code)?;
+                    for i in 0..6 {
+                        ctx.set_arg_u32(k, (9 + i) as u32, dims6[i])?;
+                        ctx.set_arg_u32(k, (15 + i) as u32, as6[i])?;
+                        ctx.set_arg_u32(k, (21 + i) as u32, bs6[i])?;
+                    }
+                    Ok(())
+                },
+            )?;
+            return Ok((out, compile_us, hit));
+        }
+
+        // Rank > 6 broadcast path: materialize both expanded views on device, then run dense kernel.
+        let (a_mat, _, _) =
+            self.strided_copy_any(a_buf, elem_size, a.offset, out_shape, &a_strides)?;
+        let (b_mat, _, _) =
+            self.strided_copy_any(b_buf, elem_size, b.offset, out_shape, &b_strides)?;
+        let a_mem = require_raw_mem(&a_mat)?;
+        let b_mem = require_raw_mem(&b_mat)?;
+        let (compile_us, hit) = self.launch_cached_kernel(
+            "binary_dense_float",
+            BINARY_DENSE_SRC,
+            &[numel],
+            None,
+            |ctx, k| {
+                ctx.set_arg_mem(k, 0, a_mem)?;
+                ctx.set_arg_mem(k, 1, b_mem)?;
+                ctx.set_arg_mem(k, 2, out_mem)?;
+                ctx.set_arg_u32(k, 3, 0)?;
+                ctx.set_arg_u32(k, 4, 0)?;
+                ctx.set_arg_u32(k, 5, n_u32)?;
+                ctx.set_arg_u32(k, 6, code)?;
+                ctx.set_arg_i32(k, 7, dtype_code)
+            },
+        )?;
         Ok((out, compile_us, hit))
     }
 
-    /// Runs axis reduction (`Sum`, `Mean`, Welford `Var`, `Max`) natively on iGPU.
+    /// Runs axis reduction (`Sum`, `Mean`, Welford `Var`, `Max`) natively on iGPU for `F32`, `F16`, `BF16`.
     pub(crate) fn run_reduce(
         &self,
         op: ReduceOp,
@@ -291,7 +341,9 @@ impl IgpuContext {
         dim: usize,
         keepdim: bool,
     ) -> FireResult<(Shape, IgpuBuffer, u64, bool)> {
-        let out_shape = crate::cpu::reduce::reduce_output_shape(x.shape, dim, keepdim)?;
+        let dtype_code = float_dtype_code(x.dtype)?;
+        let elem_size = x.dtype.byte_size();
+        let out_shape = reduce_output_shape_local(x.shape, dim, keepdim)?;
         let dims = x.shape.dims();
         let reduce_len = dims[dim];
         if reduce_len == 0 && matches!(op, ReduceOp::Max) {
@@ -300,22 +352,20 @@ impl IgpuContext {
             ));
         }
         let out_numel = out_shape.numel();
-        if out_numel == 0 || reduce_len == 0 {
-            return Ok((out_shape, self.pool.alloc_zeroed(out_numel * 4)?, 0, true));
+        if out_numel == 0 {
+            return Ok((out_shape, self.pool.alloc_zeroed(0)?, 0, true));
+        }
+        if reduce_len == 0 {
+            let fill_val = match op {
+                ReduceOp::Sum => 0.0f32,
+                ReduceOp::Mean | ReduceOp::Var => f32::NAN,
+                ReduceOp::Max => unreachable!(),
+            };
+            let (out, cu, hit) = self.fill_float_buf(out_numel, x.dtype, fill_val)?;
+            return Ok((out_shape, out, cu, hit));
         }
 
-        let src_buf = require_igpu_buf(&x)?;
-        let owned_tmp: Option<IgpuBuffer>;
-        let (x_mem, x_off) = if x.is_contiguous() {
-            owned_tmp = None;
-            (require_raw_mem(src_buf)?, to_u32(x.offset, "reduce x_off")?)
-        } else {
-            let (mat, _, _) = self.strided_copy_f32(src_buf, x.offset, x.shape, x.strides)?;
-            let m = require_raw_mem(&mat)?;
-            owned_tmp = Some(mat);
-            (m, 0u32)
-        };
-
+        let (x_mem, x_off, _x_tmp) = self.ensure_contiguous_igpu(x)?;
         let outer: usize = dims[..dim].iter().product();
         let inner: usize = dims[dim + 1..].iter().product();
         let total = outer * inner;
@@ -326,34 +376,36 @@ impl IgpuContext {
             ReduceOp::Max => 3,
         };
 
-        let out = self.pool.alloc_uninit(out_numel * 4)?;
+        let out = self.pool.alloc_uninit(out_numel * elem_size)?;
         let out_mem = require_raw_mem(&out)?;
+        let outer_u32 = to_u32(outer, "reduce outer")?;
+        let len_u32 = to_u32(reduce_len, "reduce len")?;
+        let inner_u32 = to_u32(inner, "reduce inner")?;
+        let _ = to_u32(total, "reduce total")?;
 
-        let (compile_us, hit) = {
-            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            let (kernel, cu, hit) = cache.get_or_build("reduce_f32", REDUCE_SRC)?;
-            self.set_arg_mem(kernel, 0, x_mem)?;
-            self.set_arg_mem(kernel, 1, out_mem)?;
-            self.set_arg_u32(kernel, 2, x_off)?;
-            self.set_arg_u32(kernel, 3, to_u32(outer, "reduce outer")?)?;
-            self.set_arg_u32(kernel, 4, to_u32(reduce_len, "reduce len")?)?;
-            self.set_arg_u32(kernel, 5, to_u32(inner, "reduce inner")?)?;
-            self.set_arg_u32(kernel, 6, op_code)?;
-            self.enqueue_and_finish(kernel, &[total], None)?;
-            (cu, hit)
-        };
-        drop(owned_tmp);
+        let (compile_us, hit) =
+            self.launch_cached_kernel("reduce_float", REDUCE_SRC, &[total], None, |ctx, k| {
+                ctx.set_arg_mem(k, 0, x_mem)?;
+                ctx.set_arg_mem(k, 1, out_mem)?;
+                ctx.set_arg_u32(k, 2, x_off)?;
+                ctx.set_arg_u32(k, 3, outer_u32)?;
+                ctx.set_arg_u32(k, 4, len_u32)?;
+                ctx.set_arg_u32(k, 5, inner_u32)?;
+                ctx.set_arg_u32(k, 6, op_code)?;
+                ctx.set_arg_i32(k, 7, dtype_code)
+            })?;
         Ok((out_shape, out, compile_us, hit))
     }
 
-    /// Runs axis `argmax` natively on iGPU, outputting compact `DType::I32` indices.
+    /// Runs axis `argmax` natively on iGPU for `F32`, `F16`, `BF16`, outputting compact `DType::I32` indices.
     pub(crate) fn run_argmax(
         &self,
         x: TensorView<'_>,
         dim: usize,
         keepdim: bool,
     ) -> FireResult<(Shape, IgpuBuffer, u64, bool)> {
-        let out_shape = crate::cpu::reduce::reduce_output_shape(x.shape, dim, keepdim)?;
+        let dtype_code = float_dtype_code(x.dtype)?;
+        let out_shape = reduce_output_shape_local(x.shape, dim, keepdim)?;
         let dims = x.shape.dims();
         let reduce_len = dims[dim];
         if reduce_len == 0 {
@@ -366,48 +418,40 @@ impl IgpuContext {
             return Ok((out_shape, self.pool.alloc_zeroed(0)?, 0, true));
         }
 
-        let src_buf = require_igpu_buf(&x)?;
-        let owned_tmp: Option<IgpuBuffer>;
-        let (x_mem, x_off) = if x.is_contiguous() {
-            owned_tmp = None;
-            (require_raw_mem(src_buf)?, to_u32(x.offset, "argmax x_off")?)
-        } else {
-            let (mat, _, _) = self.strided_copy_f32(src_buf, x.offset, x.shape, x.strides)?;
-            let m = require_raw_mem(&mat)?;
-            owned_tmp = Some(mat);
-            (m, 0u32)
-        };
-
+        let (x_mem, x_off, _x_tmp) = self.ensure_contiguous_igpu(x)?;
         let outer: usize = dims[..dim].iter().product();
         let inner: usize = dims[dim + 1..].iter().product();
         let total = outer * inner;
 
         let out = self.pool.alloc_uninit(out_numel * 4)?;
         let out_mem = require_raw_mem(&out)?;
+        let outer_u32 = to_u32(outer, "argmax outer")?;
+        let len_u32 = to_u32(reduce_len, "argmax len")?;
+        let inner_u32 = to_u32(inner, "argmax inner")?;
+        let _ = to_u32(total, "argmax total")?;
 
-        let (compile_us, hit) = {
-            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            let (kernel, cu, hit) = cache.get_or_build("argmax_f32", ARGMAX_SRC)?;
-            self.set_arg_mem(kernel, 0, x_mem)?;
-            self.set_arg_mem(kernel, 1, out_mem)?;
-            self.set_arg_u32(kernel, 2, x_off)?;
-            self.set_arg_u32(kernel, 3, to_u32(outer, "argmax outer")?)?;
-            self.set_arg_u32(kernel, 4, to_u32(reduce_len, "argmax len")?)?;
-            self.set_arg_u32(kernel, 5, to_u32(inner, "argmax inner")?)?;
-            self.enqueue_and_finish(kernel, &[total], None)?;
-            (cu, hit)
-        };
-        drop(owned_tmp);
+        let (compile_us, hit) =
+            self.launch_cached_kernel("argmax_float", ARGMAX_SRC, &[total], None, |ctx, k| {
+                ctx.set_arg_mem(k, 0, x_mem)?;
+                ctx.set_arg_mem(k, 1, out_mem)?;
+                ctx.set_arg_u32(k, 2, x_off)?;
+                ctx.set_arg_u32(k, 3, outer_u32)?;
+                ctx.set_arg_u32(k, 4, len_u32)?;
+                ctx.set_arg_u32(k, 5, inner_u32)?;
+                ctx.set_arg_i32(k, 6, dtype_code)
+            })?;
         Ok((out_shape, out, compile_us, hit))
     }
 
-    /// Runs numerically stable `softmax` or `log_softmax` along any axis natively on iGPU.
+    /// Runs numerically stable `softmax` or `log_softmax` along any axis natively on iGPU (`F32`/`F16`/`BF16`).
     pub(crate) fn run_softmax(
         &self,
         x: TensorView<'_>,
         dim: usize,
         log: bool,
     ) -> FireResult<(IgpuBuffer, u64, bool)> {
+        let dtype_code = float_dtype_code(x.dtype)?;
+        let elem_size = x.dtype.byte_size();
         let dims = x.shape.dims();
         if dim >= dims.len() {
             return Err(FireError::InvalidArgument(format!(
@@ -420,52 +464,52 @@ impl IgpuContext {
             return Ok((self.pool.alloc_zeroed(0)?, 0, true));
         }
 
-        let src_buf = require_igpu_buf(&x)?;
-        let owned_tmp: Option<IgpuBuffer>;
-        let (x_mem, x_off) = if x.is_contiguous() {
-            owned_tmp = None;
-            (
-                require_raw_mem(src_buf)?,
-                to_u32(x.offset, "softmax x_off")?,
-            )
-        } else {
-            let (mat, _, _) = self.strided_copy_f32(src_buf, x.offset, x.shape, x.strides)?;
-            let m = require_raw_mem(&mat)?;
-            owned_tmp = Some(mat);
-            (m, 0u32)
-        };
-
+        let (x_mem, x_off, _x_tmp) = self.ensure_contiguous_igpu(x)?;
         let outer: usize = dims[..dim].iter().product();
         let reduce_len = dims[dim];
         let inner: usize = dims[dim + 1..].iter().product();
         let total_slices = outer * inner;
 
-        let out = self.pool.alloc_uninit(numel * 4)?;
+        let out = self.pool.alloc_uninit(numel * elem_size)?;
         let out_mem = require_raw_mem(&out)?;
+        let outer_u32 = to_u32(outer, "softmax outer")?;
+        let len_u32 = to_u32(reduce_len, "softmax reduce_len")?;
+        let inner_u32 = to_u32(inner, "softmax inner")?;
+        let _ = to_u32(total_slices, "softmax total_slices")?;
 
-        let (compile_us, hit) = {
-            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            let (kernel, cu, hit) = cache.get_or_build("softmax_f32", SOFTMAX_SRC)?;
-            self.set_arg_mem(kernel, 0, x_mem)?;
-            self.set_arg_mem(kernel, 1, out_mem)?;
-            self.set_arg_u32(kernel, 2, x_off)?;
-            self.set_arg_u32(kernel, 3, to_u32(outer, "softmax outer")?)?;
-            self.set_arg_u32(kernel, 4, to_u32(reduce_len, "softmax reduce_len")?)?;
-            self.set_arg_u32(kernel, 5, to_u32(inner, "softmax inner")?)?;
-            self.set_arg_u32(kernel, 6, u32::from(log))?;
-            self.enqueue_and_finish(kernel, &[total_slices], None)?;
-            (cu, hit)
-        };
-        drop(owned_tmp);
+        let (compile_us, hit) = self.launch_cached_kernel(
+            "softmax_float",
+            SOFTMAX_SRC,
+            &[total_slices],
+            None,
+            |ctx, k| {
+                ctx.set_arg_mem(k, 0, x_mem)?;
+                ctx.set_arg_mem(k, 1, out_mem)?;
+                ctx.set_arg_u32(k, 2, x_off)?;
+                ctx.set_arg_u32(k, 3, outer_u32)?;
+                ctx.set_arg_u32(k, 4, len_u32)?;
+                ctx.set_arg_u32(k, 5, inner_u32)?;
+                ctx.set_arg_u32(k, 6, u32::from(log))?;
+                ctx.set_arg_i32(k, 7, dtype_code)
+            },
+        )?;
         Ok((out, compile_us, hit))
     }
 
-    /// Runs local-memory tiled 2D or 3D batched matrix multiplication natively on iGPU.
+    /// Runs local-memory tiled 2D or 3D batched matrix multiplication natively on iGPU (`F32`/`F16`/`BF16`).
     pub(crate) fn run_matmul(
         &self,
         a: TensorView<'_>,
         b: TensorView<'_>,
     ) -> FireResult<(Shape, IgpuBuffer, u64, bool)> {
+        if a.dtype != b.dtype {
+            return Err(FireError::DTypeMismatch(format!(
+                "Matmul dtype mismatch: {} vs {}",
+                a.dtype, b.dtype
+            )));
+        }
+        let dtype_code = float_dtype_code(a.dtype)?;
+        let elem_size = a.dtype.byte_size();
         let out_shape = Shape::matmul_output(a.shape, b.shape)?;
         let (batch, m, k, n) = if a.shape.rank() == 2 {
             (1, a.shape.dims()[0], a.shape.dims()[1], b.shape.dims()[1])
@@ -478,10 +522,15 @@ impl IgpuContext {
             )
         };
 
-        let out_bytes = out_shape.numel() * 4;
+        let out_bytes = out_shape.numel() * elem_size;
         if batch == 0 || m == 0 || n == 0 || k == 0 {
             return Ok((out_shape, self.pool.alloc_zeroed(out_bytes)?, 0, true));
         }
+
+        let a_buf = require_igpu_buf(&a)?;
+        let b_buf = require_igpu_buf(&b)?;
+        validate_view_bounds(a.offset, a.shape, a.strides, elem_size, a_buf.len())?;
+        validate_view_bounds(b.offset, b.shape, b.strides, elem_size, b_buf.len())?;
 
         let a_s = a.strides.as_slice();
         let b_s = b.strides.as_slice();
@@ -496,118 +545,131 @@ impl IgpuContext {
             (b_s[0], b_s[1], b_s[2])
         };
 
-        let a_mem = require_raw_mem(require_igpu_buf(&a)?)?;
-        let b_mem = require_raw_mem(require_igpu_buf(&b)?)?;
+        let a_mem = require_raw_mem(a_buf)?;
+        let b_mem = require_raw_mem(b_buf)?;
         let out = self.pool.alloc_uninit(out_bytes)?;
         let out_mem = require_raw_mem(&out)?;
 
-        let tile = if self.handle.max_work_group_size >= 256 {
-            16usize
-        } else {
-            8usize
-        };
+        let tile = self.tile_size_2d();
         let src = matmul_tiled_source(tile);
         let global = [n.div_ceil(tile) * tile, m.div_ceil(tile) * tile, batch];
         let local = [tile, tile, 1];
 
-        let (compile_us, hit) = {
-            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            let (kernel, cu, hit) = cache.get_or_build("matmul_tiled_f32", &src)?;
-            self.set_arg_mem(kernel, 0, a_mem)?;
-            self.set_arg_mem(kernel, 1, b_mem)?;
-            self.set_arg_mem(kernel, 2, out_mem)?;
-            self.set_arg_u32(kernel, 3, to_u32(batch, "matmul batch")?)?;
-            self.set_arg_u32(kernel, 4, to_u32(m, "matmul M")?)?;
-            self.set_arg_u32(kernel, 5, to_u32(n, "matmul N")?)?;
-            self.set_arg_u32(kernel, 6, to_u32(k, "matmul K")?)?;
-            self.set_arg_u32(kernel, 7, to_u32(a.offset, "matmul a_off")?)?;
-            self.set_arg_u32(kernel, 8, to_u32(sa_b, "matmul sa_b")?)?;
-            self.set_arg_u32(kernel, 9, to_u32(sa_r, "matmul sa_r")?)?;
-            self.set_arg_u32(kernel, 10, to_u32(sa_c, "matmul sa_c")?)?;
-            self.set_arg_u32(kernel, 11, to_u32(b.offset, "matmul b_off")?)?;
-            self.set_arg_u32(kernel, 12, to_u32(sb_b, "matmul sb_b")?)?;
-            self.set_arg_u32(kernel, 13, to_u32(sb_r, "matmul sb_r")?)?;
-            self.set_arg_u32(kernel, 14, to_u32(sb_c, "matmul sb_c")?)?;
-            self.enqueue_and_finish(kernel, &global, Some(&local))?;
-            (cu, hit)
-        };
+        let batch_u32 = to_u32(batch, "matmul batch")?;
+        let m_u32 = to_u32(m, "matmul M")?;
+        let n_u32 = to_u32(n, "matmul N")?;
+        let k_u32 = to_u32(k, "matmul K")?;
+        let a_off_u32 = to_u32(a.offset, "matmul a_off")?;
+        let sa_b_u32 = to_u32(sa_b, "matmul sa_b")?;
+        let sa_r_u32 = to_u32(sa_r, "matmul sa_r")?;
+        let sa_c_u32 = to_u32(sa_c, "matmul sa_c")?;
+        let b_off_u32 = to_u32(b.offset, "matmul b_off")?;
+        let sb_b_u32 = to_u32(sb_b, "matmul sb_b")?;
+        let sb_r_u32 = to_u32(sb_r, "matmul sb_r")?;
+        let sb_c_u32 = to_u32(sb_c, "matmul sb_c")?;
+
+        let (compile_us, hit) = self.launch_cached_kernel(
+            "matmul_tiled_float",
+            &src,
+            &global,
+            Some(&local),
+            |ctx, k_handle| {
+                ctx.set_arg_mem(k_handle, 0, a_mem)?;
+                ctx.set_arg_mem(k_handle, 1, b_mem)?;
+                ctx.set_arg_mem(k_handle, 2, out_mem)?;
+                ctx.set_arg_u32(k_handle, 3, batch_u32)?;
+                ctx.set_arg_u32(k_handle, 4, m_u32)?;
+                ctx.set_arg_u32(k_handle, 5, n_u32)?;
+                ctx.set_arg_u32(k_handle, 6, k_u32)?;
+                ctx.set_arg_u32(k_handle, 7, a_off_u32)?;
+                ctx.set_arg_u32(k_handle, 8, sa_b_u32)?;
+                ctx.set_arg_u32(k_handle, 9, sa_r_u32)?;
+                ctx.set_arg_u32(k_handle, 10, sa_c_u32)?;
+                ctx.set_arg_u32(k_handle, 11, b_off_u32)?;
+                ctx.set_arg_u32(k_handle, 12, sb_b_u32)?;
+                ctx.set_arg_u32(k_handle, 13, sb_r_u32)?;
+                ctx.set_arg_u32(k_handle, 14, sb_c_u32)?;
+                ctx.set_arg_i32(k_handle, 15, dtype_code)
+            },
+        )?;
         Ok((out_shape, out, compile_us, hit))
     }
 
-    /// Runs fused `RMSNorm` along the last dimension natively on iGPU.
+    /// Runs fused `RMSNorm` along the last dimension natively on iGPU (`F32`/`F16`/`BF16`).
     pub(crate) fn run_rms_norm(
         &self,
         x: TensorView<'_>,
         weight: TensorView<'_>,
         eps: f32,
     ) -> FireResult<(IgpuBuffer, u64, bool)> {
+        self.run_rms_norm_opt(x, Some(weight), eps)
+    }
+
+    /// Runs fused `RMSNorm` with optional learnable `weight` natively on iGPU (`F32`/`F16`/`BF16`).
+    pub fn run_rms_norm_opt(
+        &self,
+        x: TensorView<'_>,
+        weight: Option<TensorView<'_>>,
+        eps: f32,
+    ) -> FireResult<(IgpuBuffer, u64, bool)> {
+        let dtype_code = float_dtype_code(x.dtype)?;
+        let elem_size = x.dtype.byte_size();
         let Some(&d) = x.shape.dims().last() else {
             return Err(FireError::ShapeMismatch(
                 "RMSNorm requires input rank >= 1".into(),
             ));
         };
-        if weight.shape.dims() != [d] {
-            return Err(FireError::ShapeMismatch(format!(
-                "RMSNorm weight shape {} must match last dim [{d}]",
-                weight.shape
-            )));
+        if let Some(w) = weight {
+            if w.dtype != x.dtype {
+                return Err(FireError::DTypeMismatch(format!(
+                    "RMSNorm dtype mismatch: {} vs {}",
+                    x.dtype, w.dtype
+                )));
+            }
+            if w.shape.dims() != [d] {
+                return Err(FireError::ShapeMismatch(format!(
+                    "RMSNorm weight shape {} must match last dim [{d}]",
+                    w.shape
+                )));
+            }
         }
         let numel = x.shape.numel();
         if numel == 0 || d == 0 {
-            return Ok((self.pool.alloc_zeroed(numel * 4)?, 0, true));
+            return Ok((self.pool.alloc_zeroed(numel * elem_size)?, 0, true));
         }
 
-        let x_buf = require_igpu_buf(&x)?;
-        let w_buf = require_igpu_buf(&weight)?;
-        let x_tmp: Option<IgpuBuffer>;
-        let (x_mem, x_off) = if x.is_contiguous() {
-            x_tmp = None;
-            (require_raw_mem(x_buf)?, to_u32(x.offset, "rms_norm x_off")?)
-        } else {
-            let (mat, _, _) = self.strided_copy_f32(x_buf, x.offset, x.shape, x.strides)?;
-            let m = require_raw_mem(&mat)?;
-            x_tmp = Some(mat);
-            (m, 0u32)
-        };
-
-        let w_tmp: Option<IgpuBuffer>;
-        let (w_mem, w_off) = if weight.is_contiguous() {
-            w_tmp = None;
-            (
-                require_raw_mem(w_buf)?,
-                to_u32(weight.offset, "rms_norm w_off")?,
-            )
-        } else {
-            let (mat, _, _) =
-                self.strided_copy_f32(w_buf, weight.offset, weight.shape, weight.strides)?;
-            let m = require_raw_mem(&mat)?;
-            w_tmp = Some(mat);
-            (m, 0u32)
+        let (x_mem, x_off, _x_tmp) = self.ensure_contiguous_igpu(x)?;
+        let (w_mem, w_off, has_weight, _w_tmp) = match weight {
+            Some(w) => {
+                let (wm, wo, wt) = self.ensure_contiguous_igpu(w)?;
+                (wm, wo, 1u32, wt)
+            }
+            None => (x_mem, 0u32, 0u32, None),
         };
 
         let rows = numel / d;
-        let out = self.pool.alloc_uninit(numel * 4)?;
+        let out = self.pool.alloc_uninit(numel * elem_size)?;
         let out_mem = require_raw_mem(&out)?;
+        let rows_u32 = to_u32(rows, "rms_norm rows")?;
+        let d_u32 = to_u32(d, "rms_norm d")?;
 
-        let (compile_us, hit) = {
-            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            let (kernel, cu, hit) = cache.get_or_build("rms_norm_f32", RMS_NORM_SRC)?;
-            self.set_arg_mem(kernel, 0, x_mem)?;
-            self.set_arg_mem(kernel, 1, w_mem)?;
-            self.set_arg_mem(kernel, 2, out_mem)?;
-            self.set_arg_u32(kernel, 3, x_off)?;
-            self.set_arg_u32(kernel, 4, w_off)?;
-            self.set_arg_u32(kernel, 5, to_u32(rows, "rms_norm rows")?)?;
-            self.set_arg_u32(kernel, 6, to_u32(d, "rms_norm d")?)?;
-            self.set_arg_f32(kernel, 7, eps)?;
-            self.enqueue_and_finish(kernel, &[rows], None)?;
-            (cu, hit)
-        };
-        drop((x_tmp, w_tmp));
+        let (compile_us, hit) =
+            self.launch_cached_kernel("rms_norm_float", RMS_NORM_SRC, &[rows], None, |ctx, k| {
+                ctx.set_arg_mem(k, 0, x_mem)?;
+                ctx.set_arg_mem(k, 1, w_mem)?;
+                ctx.set_arg_mem(k, 2, out_mem)?;
+                ctx.set_arg_u32(k, 3, x_off)?;
+                ctx.set_arg_u32(k, 4, w_off)?;
+                ctx.set_arg_u32(k, 5, has_weight)?;
+                ctx.set_arg_u32(k, 6, rows_u32)?;
+                ctx.set_arg_u32(k, 7, d_u32)?;
+                ctx.set_arg_f32(k, 8, eps)?;
+                ctx.set_arg_i32(k, 9, dtype_code)
+            })?;
         Ok((out, compile_us, hit))
     }
 
-    /// Runs weight-only symmetric Int8 linear natively on iGPU.
+    /// Runs weight-only symmetric Int8 linear natively on iGPU (`F32`/`F16`/`BF16` activations).
     pub(crate) fn run_int8_linear(
         &self,
         x: TensorView<'_>,
@@ -615,57 +677,60 @@ impl IgpuContext {
         scales: TensorView<'_>,
         bias: Option<TensorView<'_>>,
     ) -> FireResult<(Shape, IgpuBuffer, u64, bool)> {
+        let dtype_code = float_dtype_code(x.dtype)?;
+        let elem_size = x.dtype.byte_size();
         let (m, n, k, out_shape) = validate_int8_linear(&x, &w_q, &scales, bias.as_ref())?;
         if m == 0 || n == 0 {
             return Ok((out_shape, self.pool.alloc_zeroed(0)?, 0, true));
         }
 
-        let x_buf = require_igpu_buf(&x)?;
-        let x_tmp: Option<IgpuBuffer>;
-        let (x_mem, x_off) = if x.is_contiguous() {
-            x_tmp = None;
-            (require_raw_mem(x_buf)?, to_u32(x.offset, "int8 x_off")?)
+        let (s_mem, s_off, _s_tmp) = self.ensure_contiguous_igpu(scales)?;
+        let (x_mem, x_off, _x_tmp) = if k > 0 {
+            self.ensure_contiguous_igpu(x)?
         } else {
-            let (mat, _, _) = self.strided_copy_f32(x_buf, x.offset, x.shape, x.strides)?;
-            let mem = require_raw_mem(&mat)?;
-            x_tmp = Some(mat);
-            (mem, 0u32)
+            (s_mem, 0u32, None)
+        };
+        let (w_mem, w_off, _w_tmp) = if k > 0 {
+            self.ensure_contiguous_igpu(w_q)?
+        } else {
+            (s_mem, 0u32, None)
+        };
+        let (b_mem, b_off, has_bias, _b_tmp) = match bias {
+            Some(bv) => {
+                let (bm, bo, bt) = self.ensure_contiguous_igpu(bv)?;
+                (bm, bo, 1u32, bt)
+            }
+            None => (s_mem, 0u32, 0u32, None),
         };
 
-        let w_mem = require_raw_mem(require_igpu_buf(&w_q)?)?;
-        let s_mem = require_raw_mem(require_igpu_buf(&scales)?)?;
-        let (b_mem, b_off, has_bias) = match bias {
-            Some(bv) => (
-                require_raw_mem(require_igpu_buf(&bv)?)?,
-                to_u32(bv.offset, "int8 b_off")?,
-                1u32,
-            ),
-            None => (s_mem, 0u32, 0u32),
-        };
-
-        let out = self.pool.alloc_uninit(out_shape.numel() * 4)?;
+        let out = self.pool.alloc_uninit(out_shape.numel() * elem_size)?;
         let out_mem = require_raw_mem(&out)?;
+        let m_u32 = to_u32(m, "int8 M")?;
+        let n_u32 = to_u32(n, "int8 N")?;
+        let k_u32 = to_u32(k, "int8 K")?;
 
-        let (compile_us, hit) = {
-            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            let (kernel, cu, hit) = cache.get_or_build("int8_linear_f32", INT8_LINEAR_SRC)?;
-            self.set_arg_mem(kernel, 0, x_mem)?;
-            self.set_arg_mem(kernel, 1, w_mem)?;
-            self.set_arg_mem(kernel, 2, s_mem)?;
-            self.set_arg_mem(kernel, 3, b_mem)?;
-            self.set_arg_u32(kernel, 4, has_bias)?;
-            self.set_arg_mem(kernel, 5, out_mem)?;
-            self.set_arg_u32(kernel, 6, x_off)?;
-            self.set_arg_u32(kernel, 7, to_u32(w_q.offset, "int8 w_off")?)?;
-            self.set_arg_u32(kernel, 8, to_u32(scales.offset, "int8 s_off")?)?;
-            self.set_arg_u32(kernel, 9, b_off)?;
-            self.set_arg_u32(kernel, 10, to_u32(m, "int8 M")?)?;
-            self.set_arg_u32(kernel, 11, to_u32(n, "int8 N")?)?;
-            self.set_arg_u32(kernel, 12, to_u32(k, "int8 K")?)?;
-            self.enqueue_and_finish(kernel, &[n, m], None)?;
-            (cu, hit)
-        };
-        drop(x_tmp);
+        let (compile_us, hit) = self.launch_cached_kernel(
+            "int8_linear_float",
+            INT8_LINEAR_SRC,
+            &[n, m],
+            None,
+            |ctx, kh| {
+                ctx.set_arg_mem(kh, 0, x_mem)?;
+                ctx.set_arg_mem(kh, 1, w_mem)?;
+                ctx.set_arg_mem(kh, 2, s_mem)?;
+                ctx.set_arg_mem(kh, 3, b_mem)?;
+                ctx.set_arg_u32(kh, 4, has_bias)?;
+                ctx.set_arg_mem(kh, 5, out_mem)?;
+                ctx.set_arg_u32(kh, 6, x_off)?;
+                ctx.set_arg_u32(kh, 7, w_off)?;
+                ctx.set_arg_u32(kh, 8, s_off)?;
+                ctx.set_arg_u32(kh, 9, b_off)?;
+                ctx.set_arg_u32(kh, 10, m_u32)?;
+                ctx.set_arg_u32(kh, 11, n_u32)?;
+                ctx.set_arg_u32(kh, 12, k_u32)?;
+                ctx.set_arg_i32(kh, 13, dtype_code)
+            },
+        )?;
         Ok((out_shape, out, compile_us, hit))
     }
 
@@ -676,23 +741,23 @@ impl IgpuContext {
         num_inputs: usize,
     ) -> FireResult<(u64, bool)> {
         let src = build_fused_opencl_source(steps, num_inputs);
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        let (_, compile_us, hit) = cache.get_or_build("fused_pointwise", &src)?;
-        Ok((compile_us, hit))
+        self.precompile_kernel("fused_pointwise", &src)
     }
 
-    /// Compiles/reuses and executes a single fused OpenCL C kernel for `steps` over `inputs`.
+    /// Compiles/reuses and executes a single fused OpenCL C kernel for `steps` over `inputs` (`F32`/`F16`/`BF16`).
     pub(crate) fn run_fused_pointwise(
         &self,
         steps: &[FusedStep],
         inputs: &[TensorView<'_>],
         out_shape: &Shape,
     ) -> FireResult<(IgpuBuffer, u64, bool)> {
+        let dtype = inputs.first().map_or(DType::F32, |v| v.dtype);
+        let dtype_code = float_dtype_code(dtype)?;
+        let elem_size = dtype.byte_size();
         let numel = out_shape.numel();
         let src = build_fused_opencl_source(steps, inputs.len());
         if numel == 0 {
-            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            let (_, cu, hit) = cache.get_or_build("fused_pointwise", &src)?;
+            let (cu, hit) = self.precompile_kernel("fused_pointwise", &src)?;
             return Ok((self.pool.alloc_zeroed(0)?, cu, hit));
         }
 
@@ -701,120 +766,65 @@ impl IgpuContext {
         for inp in inputs {
             let expanded = inp.strides.expand(inp.shape, out_shape)?;
             let src_buf = require_igpu_buf(inp)?;
+            validate_view_bounds(inp.offset, out_shape, &expanded, elem_size, src_buf.len())?;
             if inp.shape == out_shape && inp.is_dense_zero_offset() {
                 input_mems.push(require_raw_mem(src_buf)?);
             } else {
                 let (mat, _, _) =
-                    self.strided_copy_f32(src_buf, inp.offset, out_shape, &expanded)?;
+                    self.strided_copy_any(src_buf, elem_size, inp.offset, out_shape, &expanded)?;
                 input_mems.push(require_raw_mem(&mat)?);
                 temp_bufs.push(mat);
             }
         }
 
-        let out = self.pool.alloc_uninit(numel * 4)?;
+        let out = self.pool.alloc_uninit(numel * elem_size)?;
         let out_mem = require_raw_mem(&out)?;
         let n_u32 = to_u32(numel, "fused numel")?;
 
-        let (compile_us, hit) = {
-            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            let (kernel, cu, hit) = cache.get_or_build("fused_pointwise", &src)?;
-            for (idx, &mem) in input_mems.iter().enumerate() {
-                self.set_arg_mem(kernel, idx as u32, mem)?;
-            }
-            self.set_arg_mem(kernel, input_mems.len() as u32, out_mem)?;
-            self.set_arg_u32(kernel, (input_mems.len() + 1) as u32, n_u32)?;
-            self.enqueue_and_finish(kernel, &[numel], None)?;
-            (cu, hit)
-        };
+        let (compile_us, hit) =
+            self.launch_cached_kernel("fused_pointwise", &src, &[numel], None, |ctx, k| {
+                for (idx, &mem) in input_mems.iter().enumerate() {
+                    ctx.set_arg_mem(k, idx as u32, mem)?;
+                }
+                ctx.set_arg_mem(k, input_mems.len() as u32, out_mem)?;
+                ctx.set_arg_u32(k, (input_mems.len() + 1) as u32, n_u32)?;
+                ctx.set_arg_i32(k, (input_mems.len() + 2) as u32, dtype_code)
+            })?;
         drop(temp_bufs);
         Ok((out, compile_us, hit))
     }
 
-    fn strided_copy_f32(
+    /// Precompiles a kernel into `self.cache` without exposing a raw `ClKernel` outside the lock.
+    pub(crate) fn precompile_kernel(&self, name: &str, src: &str) -> FireResult<(u64, bool)> {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, compile_us, hit) = cache.get_or_build(name, src)?;
+        Ok((compile_us, hit))
+    }
+
+    /// Looks up or compiles a cached kernel and executes it atomically under the `queue -> cache`
+    /// lock order (matching [`Self::clear_kernel_cache`]), eliminating any UAF race between kernel
+    /// launch and cache eviction.
+    pub(crate) fn launch_cached_kernel<F>(
         &self,
-        src: &IgpuBuffer,
-        src_off: usize,
-        out_shape: &Shape,
-        strides: &Strides,
-    ) -> FireResult<(IgpuBuffer, u64, bool)> {
-        let numel = out_shape.numel();
-        if numel == 0 {
-            return Ok((self.pool.alloc_zeroed(0)?, 0, true));
-        }
-        let dims6 = pack_u32_6(out_shape.dims(), "strided_copy dims")?;
-        let strides6 = pack_u32_6(strides.as_slice(), "strided_copy strides")?;
-        let src_mem = require_raw_mem(src)?;
-        let dst = self.pool.alloc_uninit(numel * 4)?;
-        let dst_mem = require_raw_mem(&dst)?;
-
-        let (compile_us, hit) = {
-            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            let (kernel, cu, hit) = cache.get_or_build("strided_copy_f32", STRIDED_COPY_SRC)?;
-            self.set_arg_mem(kernel, 0, src_mem)?;
-            self.set_arg_mem(kernel, 1, dst_mem)?;
-            self.set_arg_u32(kernel, 2, to_u32(numel, "strided_copy numel")?)?;
-            self.set_arg_u32(kernel, 3, to_u32(out_shape.rank(), "strided_copy rank")?)?;
-            self.set_arg_u32(kernel, 4, to_u32(src_off, "strided_copy src_off")?)?;
-            for i in 0..6 {
-                self.set_arg_u32(kernel, (5 + i) as u32, dims6[i])?;
-                self.set_arg_u32(kernel, (11 + i) as u32, strides6[i])?;
-            }
-            self.enqueue_and_finish(kernel, &[numel], None)?;
-            (cu, hit)
-        };
-        Ok((dst, compile_us, hit))
-    }
-
-    fn set_arg_mem(&self, kernel: ClKernel, idx: u32, mem: ClMem) -> FireResult<()> {
-        // SAFETY: `kernel` is a valid compiled ClKernel; `&mem` points to a `ClMem` handle for the call.
-        let st = unsafe {
-            (self.handle.lib.cl_set_kernel_arg)(
-                kernel,
-                idx,
-                size_of::<ClMem>(),
-                (&mem as *const ClMem).cast(),
-            )
-        };
-        cl_check(st, "clSetKernelArg(mem)")
-    }
-
-    fn set_arg_u32(&self, kernel: ClKernel, idx: u32, val: u32) -> FireResult<()> {
-        // SAFETY: `kernel` is valid; `&val` points to a 4-byte `u32` matching OpenCL `uint`.
-        let st = unsafe {
-            (self.handle.lib.cl_set_kernel_arg)(
-                kernel,
-                idx,
-                size_of::<u32>(),
-                (&val as *const u32).cast(),
-            )
-        };
-        cl_check(st, "clSetKernelArg(u32)")
-    }
-
-    fn set_arg_f32(&self, kernel: ClKernel, idx: u32, val: f32) -> FireResult<()> {
-        // SAFETY: `kernel` is valid; `&val` points to a 4-byte `f32` matching OpenCL `float`.
-        let st = unsafe {
-            (self.handle.lib.cl_set_kernel_arg)(
-                kernel,
-                idx,
-                size_of::<f32>(),
-                (&val as *const f32).cast(),
-            )
-        };
-        cl_check(st, "clSetKernelArg(f32)")
-    }
-
-    fn enqueue_and_finish(
-        &self,
-        kernel: ClKernel,
+        name: &str,
+        src: &str,
         global: &[usize],
         local: Option<&[usize]>,
-    ) -> FireResult<()> {
+        bind_args: F,
+    ) -> FireResult<(u64, bool)>
+    where
+        F: FnOnce(&Self, ClKernel) -> FireResult<()>,
+    {
         let queue_guard = self.handle.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let (kernel, compile_us, hit) = cache.get_or_build(name, src)?;
+        bind_args(self, kernel)?;
         let queue = *queue_guard;
         let local_ptr = local.map_or(ptr::null(), |l| l.as_ptr());
-        // SAFETY: `queue` and `kernel` are valid, `queue_guard` serializes command queue access,
-        // all args are bound, `global` has length `work_dim`, and `local_ptr` is null or matches.
+        // SAFETY: `queue` and `kernel` are valid, `queue_guard` serializes arg binding and queue
+        // submission, `cache` remains locked until `clFinish` completes so `clear_kernel_cache`
+        // cannot release `kernel` while in use, all kernel args were bound by `bind_args`, and
+        // `global`/`local_ptr` match `work_dim`.
         let st = unsafe {
             (self.handle.lib.cl_enqueue_nd_range_kernel)(
                 queue,
@@ -831,8 +841,259 @@ impl IgpuContext {
         cl_check(st, "clEnqueueNDRangeKernel")?;
         // SAFETY: Valid OpenCL command queue still serialized by `queue_guard`.
         let fin = unsafe { (self.handle.lib.cl_finish)(queue) };
+        drop(cache);
         drop(queue_guard);
-        cl_check(fin, "clFinish(kernel)")
+        cl_check(fin, "clFinish(kernel)")?;
+        Ok((compile_us, hit))
+    }
+
+    /// Returns `(cl_mem, elem_offset, owned_temp)` for a non-empty `view`, materializing strided layouts on device.
+    pub(crate) fn ensure_contiguous_igpu(
+        &self,
+        view: TensorView<'_>,
+    ) -> FireResult<(ClMem, u32, Option<IgpuBuffer>)> {
+        let src_buf = require_igpu_buf(&view)?;
+        let elem_size = view.dtype.byte_size();
+        validate_view_bounds(
+            view.offset,
+            view.shape,
+            view.strides,
+            elem_size,
+            src_buf.len(),
+        )?;
+        if view.is_contiguous() {
+            Ok((
+                require_raw_mem(src_buf)?,
+                to_u32(view.offset, "contiguous offset")?,
+                None,
+            ))
+        } else {
+            let (mat, _, _) =
+                self.strided_copy_any(src_buf, elem_size, view.offset, view.shape, view.strides)?;
+            let m = require_raw_mem(&mat)?;
+            Ok((m, 0u32, Some(mat)))
+        }
+    }
+
+    /// Copies any strided/broadcast layout of any element byte width and rank into dense device storage.
+    pub(crate) fn strided_copy_any(
+        &self,
+        src: &IgpuBuffer,
+        elem_bytes: usize,
+        src_off: usize,
+        out_shape: &Shape,
+        strides: &Strides,
+    ) -> FireResult<(IgpuBuffer, u64, bool)> {
+        let numel = out_shape.numel();
+        if numel == 0 {
+            return Ok((self.pool.alloc_zeroed(0)?, 0, true));
+        }
+        validate_view_bounds(src_off, out_shape, strides, elem_bytes, src.len())?;
+        let src_mem = require_raw_mem(src)?;
+        let dst = self.pool.alloc_uninit(numel * elem_bytes)?;
+        let dst_mem = require_raw_mem(&dst)?;
+        let n_u32 = to_u32(numel, "strided_copy numel")?;
+        let eb_u32 = to_u32(elem_bytes, "strided_copy elem_bytes")?;
+        let rank_u32 = to_u32(out_shape.rank(), "strided_copy rank")?;
+        let off_u32 = to_u32(src_off, "strided_copy src_off")?;
+
+        if out_shape.rank() <= 8 {
+            let dims8 = pack_u32_8(out_shape.dims(), "strided_copy dims")?;
+            let strides8 = pack_u32_8(strides.as_slice(), "strided_copy strides")?;
+            let (compile_us, hit) = self.launch_cached_kernel(
+                "strided_copy_bytes",
+                STRIDED_COPY_BYTES_SRC,
+                &[numel],
+                None,
+                |ctx, k| {
+                    ctx.set_arg_mem(k, 0, src_mem)?;
+                    ctx.set_arg_mem(k, 1, dst_mem)?;
+                    ctx.set_arg_u32(k, 2, n_u32)?;
+                    ctx.set_arg_u32(k, 3, eb_u32)?;
+                    ctx.set_arg_u32(k, 4, rank_u32)?;
+                    ctx.set_arg_u32(k, 5, off_u32)?;
+                    for i in 0..8 {
+                        ctx.set_arg_u32(k, (6 + i) as u32, dims8[i])?;
+                        ctx.set_arg_u32(k, (14 + i) as u32, strides8[i])?;
+                    }
+                    Ok(())
+                },
+            )?;
+            return Ok((dst, compile_us, hit));
+        }
+
+        // Arbitrary rank > 8: pack `[dims..., strides...]` as little-endian u32 metadata on device.
+        let mut meta_bytes = Vec::with_capacity(out_shape.rank() * 8);
+        for &d in out_shape.dims() {
+            meta_bytes.extend_from_slice(&to_u32(d, "strided_copy_nd dim")?.to_le_bytes());
+        }
+        for &s in strides.as_slice() {
+            meta_bytes.extend_from_slice(&to_u32(s, "strided_copy_nd stride")?.to_le_bytes());
+        }
+        let meta_buf = self.pool.alloc_from_bytes(&meta_bytes)?;
+        let meta_mem = require_raw_mem(&meta_buf)?;
+        let (compile_us, hit) = self.launch_cached_kernel(
+            "strided_copy_bytes_nd",
+            STRIDED_COPY_BYTES_ND_SRC,
+            &[numel],
+            None,
+            |ctx, k| {
+                ctx.set_arg_mem(k, 0, src_mem)?;
+                ctx.set_arg_mem(k, 1, dst_mem)?;
+                ctx.set_arg_mem(k, 2, meta_mem)?;
+                ctx.set_arg_u32(k, 3, n_u32)?;
+                ctx.set_arg_u32(k, 4, eb_u32)?;
+                ctx.set_arg_u32(k, 5, rank_u32)?;
+                ctx.set_arg_u32(k, 6, off_u32)
+            },
+        )?;
+        drop(meta_buf);
+        Ok((dst, compile_us, hit))
+    }
+
+    /// Allocates and fills a device float buffer (`F32`/`F16`/`BF16`) with `value`.
+    pub(crate) fn fill_float_buf(
+        &self,
+        numel: usize,
+        dtype: DType,
+        value: f32,
+    ) -> FireResult<(IgpuBuffer, u64, bool)> {
+        let dtype_code = float_dtype_code(dtype)?;
+        let elem_size = dtype.byte_size();
+        if numel == 0 {
+            return Ok((self.pool.alloc_zeroed(0)?, 0, true));
+        }
+        if value.to_bits() == 0 {
+            return Ok((self.pool.alloc_zeroed(numel * elem_size)?, 0, true));
+        }
+        let out = self.pool.alloc_uninit(numel * elem_size)?;
+        let out_mem = require_raw_mem(&out)?;
+        let n_u32 = to_u32(numel, "fill numel")?;
+        let (compile_us, hit) =
+            self.launch_cached_kernel("fill_float", FILL_FLOAT_SRC, &[numel], None, |ctx, k| {
+                ctx.set_arg_mem(k, 0, out_mem)?;
+                ctx.set_arg_u32(k, 1, n_u32)?;
+                ctx.set_arg_f32(k, 2, value)?;
+                ctx.set_arg_i32(k, 3, dtype_code)
+            })?;
+        Ok((out, compile_us, hit))
+    }
+
+    /// Converts a contiguous `F32` device buffer into target float `dtype` (`F32`/`F16`/`BF16`).
+    pub(crate) fn cast_f32_to_dtype(
+        &self,
+        src_f32: &IgpuBuffer,
+        numel: usize,
+        dtype: DType,
+    ) -> FireResult<(IgpuBuffer, u64, bool)> {
+        let dtype_code = float_dtype_code(dtype)?;
+        if numel == 0 {
+            return Ok((self.pool.alloc_zeroed(0)?, 0, true));
+        }
+        let src_mem = require_raw_mem(src_f32)?;
+        let out = self.pool.alloc_uninit(numel * dtype.byte_size())?;
+        let out_mem = require_raw_mem(&out)?;
+        let n_u32 = to_u32(numel, "cast numel")?;
+        let (compile_us, hit) = self.launch_cached_kernel(
+            "cast_f32_to_dtype",
+            CAST_F32_TO_DTYPE_SRC,
+            &[numel],
+            None,
+            |ctx, k| {
+                ctx.set_arg_mem(k, 0, src_mem)?;
+                ctx.set_arg_mem(k, 1, out_mem)?;
+                ctx.set_arg_u32(k, 2, n_u32)?;
+                ctx.set_arg_i32(k, 3, dtype_code)
+            },
+        )?;
+        Ok((out, compile_us, hit))
+    }
+
+    #[inline]
+    pub(crate) fn tile_size_2d(&self) -> usize {
+        if self.handle.max_work_group_size >= 256 {
+            16
+        } else if self.handle.max_work_group_size >= 64 {
+            8
+        } else if self.handle.max_work_group_size >= 16 {
+            4
+        } else {
+            1
+        }
+    }
+
+    #[inline]
+    pub(crate) fn reduce_wg_size(&self, work_len: usize) -> usize {
+        if work_len >= 16 && self.handle.max_work_group_size >= 64 {
+            64
+        } else {
+            1
+        }
+    }
+
+    pub(crate) fn set_arg_mem(&self, kernel: ClKernel, idx: u32, mem: ClMem) -> FireResult<()> {
+        // SAFETY: `kernel` is a valid compiled ClKernel; `&mem` points to a `ClMem` handle for the call.
+        let st = unsafe {
+            (self.handle.lib.cl_set_kernel_arg)(
+                kernel,
+                idx,
+                size_of::<ClMem>(),
+                (&mem as *const ClMem).cast(),
+            )
+        };
+        cl_check(st, "clSetKernelArg(mem)")
+    }
+
+    pub(crate) fn set_arg_u32(&self, kernel: ClKernel, idx: u32, val: u32) -> FireResult<()> {
+        // SAFETY: `kernel` is valid; `&val` points to a 4-byte `u32` matching OpenCL `uint`.
+        let st = unsafe {
+            (self.handle.lib.cl_set_kernel_arg)(
+                kernel,
+                idx,
+                size_of::<u32>(),
+                (&val as *const u32).cast(),
+            )
+        };
+        cl_check(st, "clSetKernelArg(u32)")
+    }
+
+    pub(crate) fn set_arg_i32(&self, kernel: ClKernel, idx: u32, val: i32) -> FireResult<()> {
+        // SAFETY: `kernel` is valid; `&val` points to a 4-byte `i32` matching OpenCL `int`.
+        let st = unsafe {
+            (self.handle.lib.cl_set_kernel_arg)(
+                kernel,
+                idx,
+                size_of::<i32>(),
+                (&val as *const i32).cast(),
+            )
+        };
+        cl_check(st, "clSetKernelArg(i32)")
+    }
+
+    pub(crate) fn set_arg_i64(&self, kernel: ClKernel, idx: u32, val: i64) -> FireResult<()> {
+        // SAFETY: `kernel` is valid; `&val` points to an 8-byte `i64` matching OpenCL `long`.
+        let st = unsafe {
+            (self.handle.lib.cl_set_kernel_arg)(
+                kernel,
+                idx,
+                size_of::<i64>(),
+                (&val as *const i64).cast(),
+            )
+        };
+        cl_check(st, "clSetKernelArg(i64)")
+    }
+
+    pub(crate) fn set_arg_f32(&self, kernel: ClKernel, idx: u32, val: f32) -> FireResult<()> {
+        // SAFETY: `kernel` is valid; `&val` points to a 4-byte `f32` matching OpenCL `float`.
+        let st = unsafe {
+            (self.handle.lib.cl_set_kernel_arg)(
+                kernel,
+                idx,
+                size_of::<f32>(),
+                (&val as *const f32).cast(),
+            )
+        };
+        cl_check(st, "clSetKernelArg(f32)")
     }
 }
 
@@ -918,7 +1179,7 @@ fn collect_opencl_devices(
             let driver_version = query_device_string(lib, device, CL_DRIVER_VERSION);
             let host_unified = query_device_bool(lib, device, CL_DEVICE_HOST_UNIFIED_MEMORY);
             let max_work_group_size =
-                query_device_usize(lib, device, CL_DEVICE_MAX_WORK_GROUP_SIZE).max(64);
+                query_device_usize(lib, device, CL_DEVICE_MAX_WORK_GROUP_SIZE).max(1);
             candidates.push(DiscoveredDevice {
                 device,
                 name,
@@ -1018,7 +1279,30 @@ fn query_device_usize(lib: &OpenClLib, device: ClDeviceId, param: ClUint) -> usi
     }
 }
 
-fn require_igpu_buf<'a>(view: &TensorView<'a>) -> FireResult<&'a IgpuBuffer> {
+#[inline]
+pub(crate) fn float_dtype_code(dtype: DType) -> FireResult<i32> {
+    match dtype {
+        DType::F32 => Ok(0),
+        DType::F16 => Ok(1),
+        DType::BF16 => Ok(2),
+        other => Err(FireError::DTypeMismatch(format!(
+            "OpenCL iGPU float kernel requires F32, F16, or BF16, got {other}"
+        ))),
+    }
+}
+
+#[inline]
+pub(crate) fn index_is_i64(dtype: DType, op: &str) -> FireResult<i32> {
+    match dtype {
+        DType::I32 => Ok(0),
+        DType::I64 => Ok(1),
+        other => Err(FireError::DTypeMismatch(format!(
+            "{op} indices must be I32 or I64, got {other}"
+        ))),
+    }
+}
+
+pub(crate) fn require_igpu_buf<'a>(view: &TensorView<'a>) -> FireResult<&'a IgpuBuffer> {
     match view.buf {
         StorageBuffer::Igpu(buf) => Ok(buf),
         other => Err(FireError::DeviceMismatch(format!(
@@ -1028,7 +1312,7 @@ fn require_igpu_buf<'a>(view: &TensorView<'a>) -> FireResult<&'a IgpuBuffer> {
     }
 }
 
-fn require_raw_mem(buf: &IgpuBuffer) -> FireResult<ClMem> {
+pub(crate) fn require_raw_mem(buf: &IgpuBuffer) -> FireResult<ClMem> {
     buf.raw_mem().ok_or_else(|| {
         FireError::InvalidArgument(
             "Attempted to pass empty zero-byte iGPU buffer to OpenCL kernel".into(),
@@ -1037,7 +1321,7 @@ fn require_raw_mem(buf: &IgpuBuffer) -> FireResult<ClMem> {
 }
 
 #[inline]
-fn to_u32(val: usize, label: &str) -> FireResult<u32> {
+pub(crate) fn to_u32(val: usize, label: &str) -> FireResult<u32> {
     u32::try_from(val).map_err(|_| {
         FireError::InvalidArgument(format!(
             "OpenCL argument '{label}' value {val} exceeds u32::MAX"
@@ -1045,7 +1329,16 @@ fn to_u32(val: usize, label: &str) -> FireResult<u32> {
     })
 }
 
-fn pack_u32_6(slice: &[usize], label: &str) -> FireResult<[u32; 6]> {
+#[inline]
+pub(crate) fn to_i32(val: isize, label: &str) -> FireResult<i32> {
+    i32::try_from(val).map_err(|_| {
+        FireError::InvalidArgument(format!(
+            "OpenCL argument '{label}' value {val} exceeds i32 range"
+        ))
+    })
+}
+
+pub(crate) fn pack_u32_6(slice: &[usize], label: &str) -> FireResult<[u32; 6]> {
     if slice.len() > 6 {
         return Err(FireError::InvalidArgument(format!(
             "OpenCL kernel '{label}' supports rank <= 6, got {}",
@@ -1057,4 +1350,75 @@ fn pack_u32_6(slice: &[usize], label: &str) -> FireResult<[u32; 6]> {
         *slot = to_u32(v, label)?;
     }
     Ok(arr)
+}
+
+pub(crate) fn pack_u32_8(slice: &[usize], label: &str) -> FireResult<[u32; 8]> {
+    if slice.len() > 8 {
+        return Err(FireError::InvalidArgument(format!(
+            "OpenCL kernel '{label}' supports rank <= 8, got {}",
+            slice.len()
+        )));
+    }
+    let mut arr = [1u32; 8];
+    for (slot, &v) in arr.iter_mut().zip(slice.iter()) {
+        *slot = to_u32(v, label)?;
+    }
+    Ok(arr)
+}
+
+pub(crate) fn validate_view_bounds(
+    offset: usize,
+    shape: &Shape,
+    strides: &Strides,
+    elem_bytes: usize,
+    buf_bytes: usize,
+) -> FireResult<()> {
+    if shape.numel() == 0 {
+        return Ok(());
+    }
+    let mut max_elem = offset;
+    for (&d, &s) in shape.dims().iter().zip(strides.as_slice().iter()) {
+        if d > 1 {
+            let span = (d - 1).checked_mul(s).ok_or_else(|| {
+                FireError::OutOfBounds("Strided view offset overflows usize".into())
+            })?;
+            max_elem = max_elem.checked_add(span).ok_or_else(|| {
+                FireError::OutOfBounds("Strided view max index overflows usize".into())
+            })?;
+        }
+    }
+    let end_bytes = max_elem
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(elem_bytes))
+        .ok_or_else(|| FireError::OutOfBounds("View byte end overflows usize".into()))?;
+    if end_bytes > buf_bytes {
+        return Err(FireError::OutOfBounds(format!(
+            "iGPU view end byte {end_bytes} exceeds buffer length {buf_bytes}"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn reduce_output_shape_local(
+    shape: &Shape,
+    dim: usize,
+    keepdim: bool,
+) -> FireResult<Shape> {
+    let dims = shape.dims();
+    if dim >= dims.len() {
+        return Err(FireError::InvalidArgument(format!(
+            "Reduction dimension {dim} out of range for shape {shape}"
+        )));
+    }
+    let mut out_dims = Vec::with_capacity(if keepdim { dims.len() } else { dims.len() - 1 });
+    for (i, &d) in dims.iter().enumerate() {
+        if i == dim {
+            if keepdim {
+                out_dims.push(1);
+            }
+        } else {
+            out_dims.push(d);
+        }
+    }
+    Ok(Shape::from(out_dims))
 }

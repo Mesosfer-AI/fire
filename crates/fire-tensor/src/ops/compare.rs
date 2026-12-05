@@ -20,6 +20,18 @@ pub enum CompareOp {
 
 impl CompareOp {
     #[inline]
+    const fn op_code(self) -> u32 {
+        match self {
+            Self::Eq => 0,
+            Self::Ne => 1,
+            Self::Lt => 2,
+            Self::Le => 3,
+            Self::Gt => 4,
+            Self::Ge => 5,
+        }
+    }
+
+    #[inline]
     fn eval_ord(self, ord: Option<Ordering>) -> bool {
         match (self, ord) {
             (Self::Ne, None) => true,
@@ -33,6 +45,11 @@ impl CompareOp {
             _ => false,
         }
     }
+}
+
+#[inline]
+fn is_igpu_native_cmp_dtype(dtype: DType) -> bool {
+    matches!(dtype, DType::F32 | DType::F16 | DType::BF16 | DType::Bool)
 }
 
 /// Exact comparison between a signed 64-bit integer and an IEEE-754 `f64` scalar.
@@ -175,6 +192,30 @@ impl Tensor {
         if out_shape.numel() == 0 {
             return Tensor::from_bool(&[], out_shape.dims(), self.device());
         }
+        let both_exact_int =
+            !self.dtype().is_floating_point() && !other.dtype().is_floating_point();
+        if self.device() == Device::Igpu
+            && out_shape.rank() <= 8
+            && (both_exact_int
+                || (is_igpu_native_cmp_dtype(self.dtype())
+                    && is_igpu_native_cmp_dtype(other.dtype())))
+        {
+            let common = DType::promote(self.dtype(), other.dtype());
+            let a = if self.dtype() == common {
+                self.clone()
+            } else {
+                crate::autograd::no_grad(|| self.to_dtype(common))?
+            };
+            let b = if other.dtype() == common {
+                other.clone()
+            } else {
+                crate::autograd::no_grad(|| other.to_dtype(common))?
+            };
+            let buf = Tensor::with_two_views(&a, &b, |va, vb| {
+                fire_backend::run_compare_igpu(va, Some(vb), 0.0, op.op_code(), &out_shape)
+            })?;
+            return Ok(Tensor::from_storage_buffer(buf, out_shape, DType::Bool));
+        }
 
         crate::record_host_fallback(self.device());
         let (a_bytes, b_bytes) = (self.to_bytes()?, other.to_bytes()?);
@@ -202,6 +243,19 @@ impl Tensor {
         if self.numel() == 0 {
             return Tensor::from_bool(&[], self.dims(), self.device());
         }
+        if self.device() == Device::Igpu
+            && self.rank() <= 8
+            && is_igpu_native_cmp_dtype(self.dtype())
+        {
+            let buf = self.with_view(|va| {
+                fire_backend::run_compare_igpu(va, None, val, op.op_code(), self.shape())
+            })?;
+            return Ok(Tensor::from_storage_buffer(
+                buf,
+                self.shape().clone(),
+                DType::Bool,
+            ));
+        }
 
         crate::record_host_fallback(self.device());
         let bytes = self.to_bytes()?;
@@ -226,6 +280,20 @@ impl Tensor {
         }
         if self.numel() == 0 {
             return Tensor::from_bool(&[], self.dims(), self.device());
+        }
+        if self.device() == Device::Igpu
+            && self.rank() <= 8
+            && is_igpu_native_cmp_dtype(self.dtype())
+            && (-16_777_216..=16_777_216).contains(&val)
+        {
+            let buf = self.with_view(|va| {
+                fire_backend::run_compare_igpu(va, None, val as f64, op.op_code(), self.shape())
+            })?;
+            return Ok(Tensor::from_storage_buffer(
+                buf,
+                self.shape().clone(),
+                DType::Bool,
+            ));
         }
 
         crate::record_host_fallback(self.device());
@@ -306,11 +374,25 @@ impl Tensor {
 
     /// Returns a `DType::Bool` tensor indicating which elements are `NaN`.
     pub fn isnan(&self) -> FireResult<Tensor> {
+        if self.device() == Device::Igpu
+            && self.numel() > 0
+            && self.rank() <= 8
+            && matches!(self.dtype(), DType::F32 | DType::F16 | DType::BF16)
+        {
+            return self.ne_tensor(self);
+        }
         self.float_predicate(f64::is_nan)
     }
 
     /// Returns a `DType::Bool` tensor indicating which elements are `+Inf` or `-Inf`.
     pub fn isinf(&self) -> FireResult<Tensor> {
+        if self.device() == Device::Igpu
+            && self.numel() > 0
+            && self.rank() <= 8
+            && matches!(self.dtype(), DType::F32 | DType::F16 | DType::BF16)
+        {
+            return crate::autograd::no_grad(|| self.abs()?.eq_scalar(f64::INFINITY));
+        }
         self.float_predicate(f64::is_infinite)
     }
 
@@ -338,6 +420,18 @@ impl Tensor {
         if self.numel() == 0 {
             return Tensor::from_bool(&[], self.dims(), self.device());
         }
+        if self.device() == Device::Igpu
+            && self.rank() <= 8
+            && is_igpu_native_cmp_dtype(self.dtype())
+        {
+            let buf =
+                self.with_view(|va| fire_backend::run_logical_igpu(va, None, 2, self.shape()))?;
+            return Ok(Tensor::from_storage_buffer(
+                buf,
+                self.shape().clone(),
+                DType::Bool,
+            ));
+        }
         crate::record_host_fallback(self.device());
         let out: Vec<bool> = decode_to_bools(self)?.into_iter().map(|b| !b).collect();
         Tensor::from_bool(&out, self.dims(), self.device())
@@ -345,18 +439,19 @@ impl Tensor {
 
     /// Broadcasted elementwise logical conjunction (`bool(self) && bool(other)`).
     pub fn logical_and(&self, other: &Tensor) -> FireResult<Tensor> {
-        self.logical_binary(other, "logical_and", |a, b| a && b)
+        self.logical_binary(other, "logical_and", 0, |a, b| a && b)
     }
 
     /// Broadcasted elementwise logical disjunction (`bool(self) || bool(other)`).
     pub fn logical_or(&self, other: &Tensor) -> FireResult<Tensor> {
-        self.logical_binary(other, "logical_or", |a, b| a || b)
+        self.logical_binary(other, "logical_or", 1, |a, b| a || b)
     }
 
     fn logical_binary(
         &self,
         other: &Tensor,
         op: &str,
+        op_code: u32,
         f: fn(bool, bool) -> bool,
     ) -> FireResult<Tensor> {
         validate_same_device(op, self, other)?;
@@ -366,6 +461,34 @@ impl Tensor {
         }
         if out_shape.numel() == 0 {
             return Tensor::from_bool(&[], out_shape.dims(), self.device());
+        }
+        let both_exact_int =
+            !self.dtype().is_floating_point() && !other.dtype().is_floating_point();
+        if self.device() == Device::Igpu
+            && out_shape.rank() <= 8
+            && (both_exact_int
+                || (is_igpu_native_cmp_dtype(self.dtype())
+                    && is_igpu_native_cmp_dtype(other.dtype())))
+        {
+            let (a, b) = if self.dtype() == other.dtype() {
+                (self.clone(), other.clone())
+            } else {
+                let a_bool = if self.dtype() == DType::Bool {
+                    self.clone()
+                } else {
+                    crate::autograd::no_grad(|| self.to_dtype(DType::Bool))?
+                };
+                let b_bool = if other.dtype() == DType::Bool {
+                    other.clone()
+                } else {
+                    crate::autograd::no_grad(|| other.to_dtype(DType::Bool))?
+                };
+                (a_bool, b_bool)
+            };
+            let buf = Tensor::with_two_views(&a, &b, |va, vb| {
+                fire_backend::run_logical_igpu(va, Some(vb), op_code, &out_shape)
+            })?;
+            return Ok(Tensor::from_storage_buffer(buf, out_shape, DType::Bool));
         }
         crate::record_host_fallback(self.device());
         let (av, bv) = (decode_to_bools(self)?, decode_to_bools(other)?);

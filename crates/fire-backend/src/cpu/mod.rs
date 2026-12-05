@@ -1,5 +1,6 @@
 //! CPU compute kernels and safe typed-view helpers.
 
+pub mod conv_pool;
 pub mod elementwise;
 pub mod fused;
 pub mod matmul;
@@ -156,8 +157,12 @@ pub(crate) fn write_float_at(
     val: f32,
 ) -> FireResult<()> {
     let stride = dtype.byte_size();
-    let start = elem_idx * stride;
-    let end = start + stride;
+    let start = elem_idx.checked_mul(stride).ok_or_else(|| {
+        FireError::OutOfBounds(format!("Output index {elem_idx} overflows byte offset"))
+    })?;
+    let end = start.checked_add(stride).ok_or_else(|| {
+        FireError::OutOfBounds(format!("Output index {elem_idx} overflows byte end"))
+    })?;
     if end > bytes.len() {
         return Err(FireError::OutOfBounds(format!(
             "Output index {elem_idx} out of bounds for buffer of {} bytes",
@@ -330,7 +335,9 @@ pub(crate) fn materialize_contiguous(
     let src = src_buf.as_slice();
     let elem_size = view.dtype.byte_size();
     let numel = view.shape.numel();
-    let out_bytes = numel * elem_size;
+    let out_bytes = numel.checked_mul(elem_size).ok_or_else(|| {
+        FireError::OutOfBounds("Output byte size overflow in materialize_contiguous".into())
+    })?;
 
     if numel == 0 {
         return pool.alloc_zeroed(0);
@@ -359,7 +366,9 @@ pub(crate) fn materialize_contiguous(
         let s_start = src_elem.checked_mul(elem_size).ok_or_else(|| {
             FireError::OutOfBounds("Strided offset overflow in materialize_contiguous".into())
         })?;
-        let s_end = s_start + elem_size;
+        let s_end = s_start.checked_add(elem_size).ok_or_else(|| {
+            FireError::OutOfBounds("Strided end overflow in materialize_contiguous".into())
+        })?;
         if s_end > src.len() {
             return Err(FireError::OutOfBounds(format!(
                 "Strided element {src_elem} exceeds storage length {} bytes",

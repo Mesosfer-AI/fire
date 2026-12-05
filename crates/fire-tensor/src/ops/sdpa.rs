@@ -1,169 +1,157 @@
-//! Differentiable scaled dot-product attention (`sdpa`) for 4D `[B, H, T, D]` tensors.
+//! Differentiable scaled dot-product attention (`sdpa`, `sdpa_ext`) with tiled `O(T)` Flash-style backward.
 
 use std::sync::Arc;
 
-use fire_types::{DType, Device, FireError, FireResult, Shape};
+use fire_backend::SdpaOpts;
+use fire_types::{DType, FireError, FireResult, Shape};
 
-use crate::autograd::{is_grad_enabled, GradNode, SavedTensor};
+use crate::autograd::{is_grad_enabled, GradNode, SavedSlot, SavedTensor};
+use crate::ops::amp::autocast_low_precision;
 use crate::ops::{validate_float_dtype, validate_same_device, validate_same_dtype};
 use crate::tensor::Tensor;
 
-struct SdpaBackward {
-    q: Tensor,
-    k: Tensor,
-    v: Tensor,
-    saved_q: SavedTensor,
-    saved_k: SavedTensor,
-    saved_v: SavedTensor,
-    is_causal: bool,
+type SdpaSavedState = (
+    Tensor,
+    Tensor,
+    Tensor,
+    SavedTensor,
+    SavedTensor,
+    SavedTensor,
+    SavedTensor,
+    Tensor,
+);
+
+struct SdpaExtBackward {
+    state: SavedSlot<SdpaSavedState>,
+    opts: SdpaOpts,
 }
 
-impl GradNode for SdpaBackward {
+impl GradNode for SdpaExtBackward {
     fn inputs(&self) -> Vec<Tensor> {
-        vec![self.q.clone(), self.k.clone(), self.v.clone()]
+        self.state
+            .with_ref(|(q, k, v, _, _, _, _, _)| vec![q.clone(), k.clone(), v.clone()])
+            .unwrap_or_default()
     }
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
-        let q = self.saved_q.check_and_get()?;
-        let k = self.saved_k.check_and_get()?;
-        let v = self.saved_v.check_and_get()?;
+        let (q_orig, k_orig, v_orig, saved_q, saved_k, saved_v, saved_out, lse) =
+            self.state.get()?;
+        let q = saved_q.check_and_get()?;
+        let k = saved_k.check_and_get()?;
+        let v = saved_v.check_and_get()?;
+        let out = saved_out.check_and_get()?;
 
-        let (need_q, need_k, need_v) = (
-            self.q.requires_grad(),
-            self.k.requires_grad(),
-            self.v.requires_grad(),
-        );
-        if q.device() == Device::Meta || q.numel() == 0 || k.numel() == 0 || v.numel() == 0 {
-            return Ok(vec![
-                if need_q {
-                    Some(Tensor::zeros(q.dims(), q.dtype(), q.device())?)
-                } else {
-                    None
-                },
-                if need_k {
-                    Some(Tensor::zeros(k.dims(), k.dtype(), k.device())?)
-                } else {
-                    None
-                },
-                if need_v {
-                    Some(Tensor::zeros(v.dims(), v.dtype(), v.device())?)
-                } else {
-                    None
-                },
-            ]);
-        }
-
-        let orig_dtype = q.dtype();
-        let (b, h, t_q, d_qk) = (q.dims()[0], q.dims()[1], q.dims()[2], q.dims()[3]);
-        let (t_k, d_v) = (k.dims()[2], v.dims()[3]);
-        let bh = b * h;
-
-        let q3 = q.to_dtype(DType::F32)?.reshape(&[bh, t_q, d_qk])?;
-        let k3 = k.to_dtype(DType::F32)?.reshape(&[bh, t_k, d_qk])?;
-        let v3 = v.to_dtype(DType::F32)?.reshape(&[bh, t_k, d_v])?;
-        let do3 = grad_output.to_dtype(DType::F32)?.reshape(&[bh, t_q, d_v])?;
-
-        let scale = Tensor::full(&[1], 1.0 / (d_qk as f32).sqrt(), q.device())?;
-        let mut scores = q3.matmul(&k3.transpose(1, 2)?)?.mul(&scale)?;
-        if self.is_causal {
-            let mut mask = vec![0.0f32; t_q * t_k];
-            for (r, row) in mask.chunks_exact_mut(t_k).enumerate() {
-                if r + 1 < t_k {
-                    row[(r + 1)..].fill(-1e30);
-                }
-            }
-            let mask_t = Tensor::from_f32(&mask, &[1, t_q, t_k], q.device())?;
-            scores = scores.add(&mask_t)?;
-        }
-
-        let probs = scores.softmax(-1)?;
-        let gv = if need_v {
-            let dv3 = probs.transpose(1, 2)?.matmul(&do3)?;
-            Some(dv3.reshape(v.dims())?.to_dtype(orig_dtype)?)
-        } else {
-            None
-        };
-
-        let (gq, gk) = if need_q || need_k {
-            let dp = do3.matmul(&v3.transpose(1, 2)?)?;
-            let row_dot = dp.mul(&probs)?.sum_dim(-1, true)?;
-            let ds = probs.mul(&dp.sub(&row_dot)?)?.mul(&scale)?;
-            let gq = if need_q {
-                Some(ds.matmul(&k3)?.reshape(q.dims())?.to_dtype(orig_dtype)?)
-            } else {
-                None
-            };
-            let gk = if need_k {
-                Some(
-                    ds.transpose(1, 2)?
-                        .matmul(&q3)?
-                        .reshape(k.dims())?
-                        .to_dtype(orig_dtype)?,
+        let (dq_buf, dk_buf, dv_buf) =
+            Tensor::with_views(&[grad_output, q, k, v, out, &lse], |views| {
+                fire_backend::run_sdpa_ext_backward(
+                    views[0], views[1], views[2], views[3], views[4], views[5], self.opts,
                 )
-            } else {
-                None
-            };
-            (gq, gk)
-        } else {
-            (None, None)
-        };
+            })?;
 
-        Ok(vec![gq, gk, gv])
+        let dq = q_orig
+            .requires_grad()
+            .then(|| Tensor::from_storage_buffer(dq_buf, q.shape().clone(), q.dtype()));
+        let dk = k_orig
+            .requires_grad()
+            .then(|| Tensor::from_storage_buffer(dk_buf, k.shape().clone(), k.dtype()));
+        let dv = v_orig
+            .requires_grad()
+            .then(|| Tensor::from_storage_buffer(dv_buf, v.shape().clone(), v.dtype()));
+        Ok(vec![dq, dk, dv])
+    }
+
+    fn release_variables(&self) {
+        self.state.release();
     }
 }
 
 impl Tensor {
     /// Scaled dot-product attention for 4D `[B, H, T, D]` query (`self`), key `k`, and value `v`.
     pub fn sdpa(&self, k: &Tensor, v: &Tensor, is_causal: bool) -> FireResult<Self> {
+        self.sdpa_ext(
+            k,
+            v,
+            SdpaOpts {
+                is_causal,
+                ..SdpaOpts::default()
+            },
+        )
+    }
+
+    /// Extended tiled `O(T)` scaled dot-product attention supporting causal masking, GQA,
+    /// sliding-window attention, and custom scale with Flash-style `O(T)` backward.
+    pub fn sdpa_ext(&self, k: &Tensor, v: &Tensor, opts: SdpaOpts) -> FireResult<Self> {
         validate_same_device("sdpa", self, k)?;
         validate_same_device("sdpa", self, v)?;
-        validate_same_dtype("sdpa", self, k)?;
-        validate_same_dtype("sdpa", self, v)?;
-        validate_float_dtype("sdpa", self)?;
-        if self.rank() != 4 || k.rank() != 4 || v.rank() != 4 {
+        let q = autocast_low_precision(self)?;
+        let k = autocast_low_precision(k)?;
+        let v = autocast_low_precision(v)?;
+        validate_same_dtype("sdpa", &q, &k)?;
+        validate_same_dtype("sdpa", &q, &v)?;
+        validate_float_dtype("sdpa", &q)?;
+
+        if q.rank() != 4 || k.rank() != 4 || v.rank() != 4 {
             return Err(FireError::ShapeMismatch(format!(
                 "sdpa expects 4D [B, H, T, D] tensors, got {}, {}, {}",
-                self.shape(),
-                k.shape(),
-                v.shape()
-            )));
-        }
-        if self.dims()[..2] != k.dims()[..2]
-            || k.dims()[..3] != v.dims()[..3]
-            || self.dims()[3] != k.dims()[3]
-        {
-            return Err(FireError::ShapeMismatch(format!(
-                "sdpa q/k/v shapes incompatible: {}, {}, {}",
-                self.shape(),
+                q.shape(),
                 k.shape(),
                 v.shape()
             )));
         }
 
-        let out_shape = Shape::new(&[self.dims()[0], self.dims()[1], self.dims()[2], v.dims()[3]]);
-        let out_buf = Tensor::with_three_views(self, k, v, |vq, vk, vv| {
-            fire_backend::run_sdpa(vq, vk, vv, is_causal)
+        let (qd, kd, vd) = (q.dims(), k.dims(), v.dims());
+        if qd[0] != kd[0] || qd[0] != vd[0] || kd[1] != vd[1] || kd[2] != vd[2] || qd[3] != kd[3] {
+            return Err(FireError::ShapeMismatch(format!(
+                "sdpa q/k/v shapes incompatible: {}, {}, {}",
+                q.shape(),
+                k.shape(),
+                v.shape()
+            )));
+        }
+        if opts.enable_gqa {
+            if kd[1] == 0 || !qd[1].is_multiple_of(kd[1]) {
+                return Err(FireError::ShapeMismatch(format!(
+                    "sdpa GQA requires Hkv > 0 and Hq ({}) divisible by Hkv ({})",
+                    qd[1], kd[1]
+                )));
+            }
+        } else if qd[1] != kd[1] {
+            return Err(FireError::ShapeMismatch(format!(
+                "sdpa head count mismatch without enable_gqa: Hq={} vs Hkv={}",
+                qd[1], kd[1]
+            )));
+        }
+        if qd[3] == 0 {
+            return Err(FireError::InvalidArgument(
+                "sdpa head dimension D cannot be 0".into(),
+            ));
+        }
+
+        let out_shape = Shape::new(&[qd[0], qd[1], qd[2], vd[3]]);
+        let lse_shape = Shape::new(&[qd[0], qd[1], qd[2]]);
+        let (out_buf, lse_buf) = Tensor::with_views(&[&q, &k, &v], |views| {
+            fire_backend::run_sdpa_ext(views[0], views[1], views[2], opts)
         })?;
-        let grad_fn: Option<Arc<dyn GradNode>> = if is_grad_enabled()
-            && (self.requires_grad() || k.requires_grad() || v.requires_grad())
-        {
-            Some(Arc::new(SdpaBackward {
-                q: self.clone(),
-                k: k.clone(),
-                v: v.clone(),
-                saved_q: SavedTensor::save(self),
-                saved_k: SavedTensor::save(k),
-                saved_v: SavedTensor::save(v),
-                is_causal,
-            }))
+        let raw_out = Self::from_storage_buffer(out_buf, out_shape, q.dtype());
+
+        if !is_grad_enabled() || !(q.requires_grad() || k.requires_grad() || v.requires_grad()) {
+            return Ok(raw_out);
+        }
+
+        let lse_dtype = if q.dtype() == DType::F64 {
+            DType::F64
         } else {
-            None
+            DType::F32
         };
-        Ok(Self::from_buffer_with_grad(
-            out_buf,
-            out_shape,
-            self.dtype(),
-            grad_fn,
-        ))
+        let lse = Self::from_storage_buffer(lse_buf, lse_shape, lse_dtype);
+        let saved_q = SavedTensor::save(&q)?;
+        let saved_k = SavedTensor::save(&k)?;
+        let saved_v = SavedTensor::save(&v)?;
+        let saved_out = SavedTensor::save(&raw_out)?;
+        let node = SdpaExtBackward {
+            state: SavedSlot::new((q, k, v, saved_q, saved_k, saved_v, saved_out, lse)),
+            opts,
+        };
+        Ok(raw_out.attach_grad_fn(Arc::new(node)))
     }
 }

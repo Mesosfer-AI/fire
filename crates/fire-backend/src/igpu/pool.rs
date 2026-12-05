@@ -147,9 +147,30 @@ impl IgpuSlabPool {
         })
     }
 
+    /// Copies all bytes directly between two equal-length OpenCL buffers on device.
+    pub(crate) fn copy_buffer(
+        self: &Arc<Self>,
+        src: &IgpuBuffer,
+        dst: &mut IgpuBuffer,
+    ) -> FireResult<()> {
+        if src.len != dst.len {
+            return Err(FireError::ShapeMismatch(format!(
+                "copy_buffer byte mismatch: src {} vs dst {}",
+                src.len, dst.len
+            )));
+        }
+        if src.len == 0 {
+            return Ok(());
+        }
+        self.copy_buffer_range(src, 0, dst, 0, src.len)
+    }
+
     /// Device-to-device copy between two OpenCL buffers without host round-trips.
+    ///
+    /// Automatically stages partial same-buffer overlapping copies through a pooled scratch buffer
+    /// to avoid `CL_MEM_COPY_OVERLAP`.
     pub(crate) fn copy_buffer_range(
-        &self,
+        self: &Arc<Self>,
         src: &IgpuBuffer,
         src_offset: usize,
         dst: &IgpuBuffer,
@@ -159,16 +180,36 @@ impl IgpuSlabPool {
         if bytes == 0 {
             return Ok(());
         }
+        let src_end = src_offset
+            .checked_add(bytes)
+            .ok_or_else(|| FireError::OutOfBounds("Source copy range overflows usize".into()))?;
+        let dst_end = dst_offset.checked_add(bytes).ok_or_else(|| {
+            FireError::OutOfBounds("Destination copy range overflows usize".into())
+        })?;
+        if src_end > src.len || dst_end > dst.len {
+            return Err(FireError::OutOfBounds(format!(
+                "iGPU copy_buffer_range out of bounds: src {src_offset}..{src_end} (len {}), dst {dst_offset}..{dst_end} (len {})",
+                src.len, dst.len
+            )));
+        }
         let src_mem = src
             .raw_mem()
             .ok_or_else(|| FireError::OutOfBounds("Source iGPU buffer is empty".into()))?;
         let dst_mem = dst
             .raw_mem()
             .ok_or_else(|| FireError::OutOfBounds("Destination iGPU buffer is empty".into()))?;
+        if src_mem == dst_mem && src_offset == dst_offset {
+            return Ok(());
+        }
+        if src_mem == dst_mem && src_offset < dst_end && dst_offset < src_end {
+            let scratch = self.alloc_uninit(bytes)?;
+            self.copy_buffer_range(src, src_offset, &scratch, 0, bytes)?;
+            return self.copy_buffer_range(&scratch, 0, dst, dst_offset, bytes);
+        }
         let queue_guard = self.handle.queue.lock().unwrap_or_else(|e| e.into_inner());
         let queue = *queue_guard;
         // SAFETY: `src_mem` and `dst_mem` are valid OpenCL buffers belonging to `self.handle.context`
-        // with caller-verified byte ranges; queue access is serialized by holding `queue_guard`.
+        // with bounds-checked byte ranges; queue access is serialized by holding `queue_guard`.
         let status = unsafe {
             (self.handle.lib.cl_enqueue_copy_buffer)(
                 queue,
@@ -189,20 +230,45 @@ impl IgpuSlabPool {
         cl_check(fin, "clFinish(copy)")
     }
 
+    /// Reads a single 4-byte little-endian `u32` scalar (such as an atomic status flag) from device.
+    pub(crate) fn read_u32_scalar(&self, buf: &IgpuBuffer) -> FireResult<u32> {
+        if buf.len < 4 {
+            return Err(FireError::OutOfBounds(format!(
+                "Cannot read u32 scalar from iGPU buffer of {} bytes",
+                buf.len
+            )));
+        }
+        let mem = buf
+            .raw_mem()
+            .ok_or_else(|| FireError::OutOfBounds("iGPU scalar buffer is empty".into()))?;
+        let bytes = self.read_range(mem, 4)?;
+        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    /// Reads a single 4-byte little-endian `f32` scalar from device.
+    pub(crate) fn read_f32_scalar(&self, buf: &IgpuBuffer) -> FireResult<f32> {
+        Ok(f32::from_bits(self.read_u32_scalar(buf)?))
+    }
+
     /// Releases all idle cached `cl_mem` slabs back to the OpenCL driver.
     pub(crate) fn empty_cache(&self) {
         let drained: BTreeMap<usize, Vec<ClMem>> = {
             let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *guard)
+            let drained = std::mem::take(&mut *guard);
+            let mut released_bytes = 0usize;
+            for (cap, handles) in &drained {
+                released_bytes = released_bytes.saturating_add(cap.saturating_mul(handles.len()));
+            }
+            if released_bytes > 0 {
+                self.tracker.record_pool_release(released_bytes);
+            }
+            drained
         };
-        let mut released_bytes = 0usize;
-        for (cap, handles) in drained {
+        for (_, handles) in drained {
             for mem in handles {
-                released_bytes = released_bytes.saturating_add(cap);
                 self.release_mem_raw(mem);
             }
         }
-        self.tracker.record_pool_release(released_bytes);
     }
 
     pub(crate) fn stats(&self) -> MemoryStatsSnapshot {
@@ -225,10 +291,13 @@ impl IgpuSlabPool {
 
         let reused = {
             let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
-            guard.get_mut(&bucket).and_then(Vec::pop)
+            let popped = guard.get_mut(&bucket).and_then(Vec::pop);
+            if popped.is_some() {
+                self.tracker.record_pool_release(bucket);
+            }
+            popped
         };
         if let Some(mem) = reused {
-            self.tracker.record_pool_release(bucket);
             return Ok((mem, bucket, true));
         }
 
@@ -356,15 +425,16 @@ impl IgpuSlabPool {
     }
 
     fn recycle_mem(&self, mem: ClMem, logical_len: usize, cap: usize) {
-        let current_pooled = self.tracker.snapshot().reserved_pooled_bytes;
-        if cap > 0 && current_pooled.saturating_add(cap) <= MAX_IGPU_POOLED_BYTES {
+        if cap > 0 {
             let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
-            let bucket = guard.entry(cap).or_default();
-            if bucket.len() < MAX_SLABS_PER_BUCKET {
-                bucket.push(mem);
-                drop(guard);
-                self.tracker.record_free(logical_len, cap);
-                return;
+            let current_pooled = self.tracker.snapshot().reserved_pooled_bytes;
+            if current_pooled.saturating_add(cap) <= MAX_IGPU_POOLED_BYTES {
+                let bucket = guard.entry(cap).or_default();
+                if bucket.len() < MAX_SLABS_PER_BUCKET {
+                    bucket.push(mem);
+                    self.tracker.record_free(logical_len, cap);
+                    return;
+                }
             }
         }
         self.release_mem_raw(mem);

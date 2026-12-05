@@ -122,7 +122,12 @@ class FirePyTorchParityTest(unittest.TestCase):
             self._assert_close(fire.sum(x_f, dim=1, keepdim=True), x_t.sum(dim=1, keepdim=True), dev)
             self._assert_close(fire.mean(x_f, dim=-1, keepdim=False), x_t.mean(dim=-1, keepdim=False), dev)
             self._assert_close(
-                fire.var(x_f, dim=1, keepdim=False), x_t.var(dim=1, unbiased=False, keepdim=False), dev
+                fire.var(x_f, dim=1, keepdim=False), x_t.var(dim=1, keepdim=False), dev
+            )
+            self._assert_close(
+                fire.var(x_f, dim=1, unbiased=False, keepdim=False),
+                x_t.var(dim=1, unbiased=False, keepdim=False),
+                dev,
             )
             self._assert_close(fire.max(x_f, dim=-1, keepdim=False), x_t.max(dim=-1, keepdim=False).values, dev)
             self.assertEqual(fire.argmax(x_f, dim=-1).tolist(), x_t.argmax(dim=-1).tolist())

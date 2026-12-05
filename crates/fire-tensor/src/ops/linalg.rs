@@ -1,61 +1,344 @@
-//! Differentiable 2D and 3D batched matrix multiplication (`matmul`).
+//! Differentiable N-D broadcasting matrix multiplication (`matmul`), fused `addmm`, and 1D `outer`.
 
 use std::sync::Arc;
 
-use fire_types::{FireResult, Shape};
+use fire_types::{FireError, FireResult, Shape};
 
-use crate::autograd::{is_grad_enabled, GradNode, SavedTensor};
-use crate::ops::{validate_float_dtype, validate_same_device, validate_same_dtype};
+use crate::autograd::{is_grad_enabled, reduce_grad_to_shape, GradNode, SavedSlot, SavedTensor};
+use crate::ops::amp::autocast_low_precision;
+use crate::ops::{
+    scalar_const_f64_like, validate_float_dtype, validate_same_device, validate_same_dtype,
+};
 use crate::tensor::Tensor;
 
 struct MatmulBackward {
-    a: Tensor,
-    b: Tensor,
-    saved_a: SavedTensor,
-    saved_b: SavedTensor,
+    state: SavedSlot<(Tensor, Tensor, SavedTensor, SavedTensor)>,
 }
 
 impl GradNode for MatmulBackward {
     fn inputs(&self) -> Vec<Tensor> {
-        vec![self.a.clone(), self.b.clone()]
+        self.state
+            .with_ref(|(a, b, _, _)| vec![a.clone(), b.clone()])
+            .unwrap_or_default()
     }
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
-        let ga = if self.a.requires_grad() {
-            let b_val = self.saved_b.check_and_get()?;
-            let bt = b_val.transpose(-2, -1)?;
-            Some(grad_output.matmul(&bt)?)
+        let (a, b, saved_a, saved_b) = self.state.get()?;
+        let ra = a.rank();
+        let rb = b.rank();
+        let need_a = a.requires_grad();
+        let need_b = b.requires_grad();
+
+        match (ra, rb) {
+            (1, 1) => {
+                let ga = if need_a {
+                    Some(saved_b.check_and_get()?.mul(grad_output)?)
+                } else {
+                    None
+                };
+                let gb = if need_b {
+                    Some(saved_a.check_and_get()?.mul(grad_output)?)
+                } else {
+                    None
+                };
+                Ok(vec![ga, gb])
+            }
+            (1, 2) => {
+                let ga = if need_a {
+                    let b_val = saved_b.check_and_get()?;
+                    Some(b_val.matmul(&grad_output.unsqueeze(-1)?)?.squeeze_dim(-1)?)
+                } else {
+                    None
+                };
+                let gb = if need_b {
+                    let a_val = saved_a.check_and_get()?;
+                    Some(a_val.outer(grad_output)?)
+                } else {
+                    None
+                };
+                Ok(vec![ga, gb])
+            }
+            (2, 1) => {
+                let ga = if need_a {
+                    let b_val = saved_b.check_and_get()?;
+                    Some(grad_output.outer(b_val)?)
+                } else {
+                    None
+                };
+                let gb = if need_b {
+                    let a_val = saved_a.check_and_get()?;
+                    Some(
+                        a_val
+                            .transpose(0, 1)?
+                            .matmul(&grad_output.unsqueeze(-1)?)?
+                            .squeeze_dim(-1)?,
+                    )
+                } else {
+                    None
+                };
+                Ok(vec![ga, gb])
+            }
+            _ => {
+                // General N-D case: promote 1D operands to 2D, run batched matmul, reduce
+                // broadcasted batch axes back to the promoted operand shape, then squeeze.
+                let go_p = if ra == 1 {
+                    grad_output.unsqueeze(-2)?
+                } else if rb == 1 {
+                    grad_output.unsqueeze(-1)?
+                } else {
+                    grad_output.clone()
+                };
+
+                let ga = if need_a {
+                    let b_val = saved_b.check_and_get()?;
+                    let b_p = if rb == 1 {
+                        b_val.unsqueeze(-1)?
+                    } else {
+                        b_val.clone()
+                    };
+                    let da_full = go_p.matmul(&b_p.transpose(-2, -1)?)?;
+                    let target_a = if ra == 1 {
+                        Shape::new(&[1, a.dims()[0]])
+                    } else {
+                        a.shape().clone()
+                    };
+                    let da_reduced = reduce_grad_to_shape(&da_full, &target_a)?;
+                    Some(if ra == 1 {
+                        da_reduced.squeeze_dim(-2)?
+                    } else {
+                        da_reduced
+                    })
+                } else {
+                    None
+                };
+
+                let gb = if need_b {
+                    let a_val = saved_a.check_and_get()?;
+                    let a_p = if ra == 1 {
+                        a_val.unsqueeze(0)?
+                    } else {
+                        a_val.clone()
+                    };
+                    let db_full = a_p.transpose(-2, -1)?.matmul(&go_p)?;
+                    let target_b = if rb == 1 {
+                        Shape::new(&[b.dims()[0], 1])
+                    } else {
+                        b.shape().clone()
+                    };
+                    let db_reduced = reduce_grad_to_shape(&db_full, &target_b)?;
+                    Some(if rb == 1 {
+                        db_reduced.squeeze_dim(-1)?
+                    } else {
+                        db_reduced
+                    })
+                } else {
+                    None
+                };
+
+                Ok(vec![ga, gb])
+            }
+        }
+    }
+
+    fn release_variables(&self) {
+        self.state.release();
+    }
+}
+
+struct AddmmBackward {
+    state: SavedSlot<(Tensor, Tensor, Tensor, SavedTensor, SavedTensor)>,
+    beta: f64,
+    alpha: f64,
+}
+
+impl GradNode for AddmmBackward {
+    fn inputs(&self) -> Vec<Tensor> {
+        self.state
+            .with_ref(|(bias, mat1, mat2, _, _)| vec![bias.clone(), mat1.clone(), mat2.clone()])
+            .unwrap_or_default()
+    }
+
+    fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
+        let (bias, mat1, mat2, saved_mat1, saved_mat2) = self.state.get()?;
+        let g_bias = if bias.requires_grad() {
+            if self.beta == 1.0 {
+                Some(reduce_grad_to_shape(grad_output, bias.shape())?)
+            } else {
+                // Multiplying by 0.0 when beta == 0.0 preserves IEEE-754 NaN/Inf * 0.0 = NaN
+                // (matching PyTorch FunctionsManual.cpp).
+                let beta_t = scalar_const_f64_like(self.beta, grad_output)?;
+                let scaled = grad_output.mul(&beta_t)?;
+                Some(reduce_grad_to_shape(&scaled, bias.shape())?)
+            }
         } else {
             None
         };
-        let gb = if self.b.requires_grad() {
-            let a_val = self.saved_a.check_and_get()?;
-            let at = a_val.transpose(-2, -1)?;
-            Some(at.matmul(grad_output)?)
+
+        let g_mat1 = if mat1.requires_grad() {
+            let m2 = saved_mat2.check_and_get()?;
+            let raw = grad_output.matmul(&m2.transpose(0, 1)?)?;
+            if self.alpha == 1.0 {
+                Some(raw)
+            } else {
+                let alpha_t = scalar_const_f64_like(self.alpha, &raw)?;
+                Some(raw.mul(&alpha_t)?)
+            }
+        } else {
+            None
+        };
+
+        let g_mat2 = if mat2.requires_grad() {
+            let m1 = saved_mat1.check_and_get()?;
+            let raw = m1.transpose(0, 1)?.matmul(grad_output)?;
+            if self.alpha == 1.0 {
+                Some(raw)
+            } else {
+                let alpha_t = scalar_const_f64_like(self.alpha, &raw)?;
+                Some(raw.mul(&alpha_t)?)
+            }
+        } else {
+            None
+        };
+
+        Ok(vec![g_bias, g_mat1, g_mat2])
+    }
+
+    fn release_variables(&self) {
+        self.state.release();
+    }
+}
+
+struct OuterBackward {
+    state: SavedSlot<(Tensor, Tensor, SavedTensor, SavedTensor)>,
+}
+
+impl GradNode for OuterBackward {
+    fn inputs(&self) -> Vec<Tensor> {
+        self.state
+            .with_ref(|(a, b, _, _)| vec![a.clone(), b.clone()])
+            .unwrap_or_default()
+    }
+
+    fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
+        let (a, b, saved_a, saved_b) = self.state.get()?;
+        let ga = if a.requires_grad() {
+            let b_val = saved_b.check_and_get()?;
+            Some(grad_output.matmul(b_val)?)
+        } else {
+            None
+        };
+        let gb = if b.requires_grad() {
+            let a_val = saved_a.check_and_get()?;
+            Some(grad_output.transpose(0, 1)?.matmul(a_val)?)
         } else {
             None
         };
         Ok(vec![ga, gb])
     }
+
+    fn release_variables(&self) {
+        self.state.release();
+    }
 }
 
 impl Tensor {
-    /// 2D matrix multiplication `[M, K] @ [K, N]` or 3D batched `[B, M, K] @ [B, K, N]`.
+    /// General N-D broadcasting matrix multiplication matching PyTorch `torch.matmul` (`1D..N-D`).
     pub fn matmul(&self, other: &Tensor) -> FireResult<Self> {
         validate_same_device("matmul", self, other)?;
-        validate_same_dtype("matmul", self, other)?;
-        validate_float_dtype("matmul", self)?;
-        let _ = Shape::matmul_output(self.shape(), other.shape())?;
+        let a = autocast_low_precision(self)?;
+        let b = autocast_low_precision(other)?;
+        validate_same_dtype("matmul", &a, &b)?;
+        validate_float_dtype("matmul", &a)?;
+        if a.rank() == 0 || b.rank() == 0 {
+            return Err(FireError::ShapeMismatch(format!(
+                "matmul requires both operands to be at least 1D, got {} and {}",
+                a.shape(),
+                b.shape()
+            )));
+        }
 
-        let (out_shape, out_buf) = Tensor::with_two_views(self, other, fire_backend::run_matmul)?;
+        let (out_shape, out_buf) = Tensor::with_two_views(&a, &b, fire_backend::run_matmul_nd)?;
+
+        let grad_fn: Option<Arc<dyn GradNode>> =
+            if is_grad_enabled() && (a.requires_grad() || b.requires_grad()) {
+                let saved_a = SavedTensor::save(&a)?;
+                let saved_b = SavedTensor::save(&b)?;
+                Some(Arc::new(MatmulBackward {
+                    state: SavedSlot::new((a.clone(), b, saved_a, saved_b)),
+                }))
+            } else {
+                None
+            };
+
+        Ok(Self::from_buffer_with_grad(
+            out_buf,
+            out_shape,
+            a.dtype(),
+            grad_fn,
+        ))
+    }
+
+    /// Fused matrix multiply-add `beta * self + alpha * (mat1 @ mat2)` matching `torch.addmm`.
+    pub fn addmm(&self, mat1: &Tensor, mat2: &Tensor, beta: f64, alpha: f64) -> FireResult<Self> {
+        validate_same_device("addmm", self, mat1)?;
+        validate_same_device("addmm", mat1, mat2)?;
+        let bias = autocast_low_precision(self)?;
+        let m1 = autocast_low_precision(mat1)?;
+        let m2 = autocast_low_precision(mat2)?;
+        validate_same_dtype("addmm", &bias, &m1)?;
+        validate_same_dtype("addmm", &m1, &m2)?;
+        validate_float_dtype("addmm", &bias)?;
+
+        let (out_shape, out_buf) = Tensor::with_three_views(&bias, &m1, &m2, |vb, v1, v2| {
+            fire_backend::run_addmm(vb, v1, v2, beta, alpha)
+        })?;
+
+        let grad_fn: Option<Arc<dyn GradNode>> = if is_grad_enabled()
+            && (bias.requires_grad() || m1.requires_grad() || m2.requires_grad())
+        {
+            let saved_m1 = SavedTensor::save(&m1)?;
+            let saved_m2 = SavedTensor::save(&m2)?;
+            Some(Arc::new(AddmmBackward {
+                state: SavedSlot::new((bias.clone(), m1, m2, saved_m1, saved_m2)),
+                beta,
+                alpha,
+            }))
+        } else {
+            None
+        };
+
+        Ok(Self::from_buffer_with_grad(
+            out_buf,
+            out_shape,
+            bias.dtype(),
+            grad_fn,
+        ))
+    }
+
+    /// Outer product of two 1D vectors `self [M]` and `other [N]`, returning `[M, N]`.
+    pub fn outer(&self, other: &Tensor) -> FireResult<Self> {
+        validate_same_device("outer", self, other)?;
+        validate_same_dtype("outer", self, other)?;
+        validate_float_dtype("outer", self)?;
+        if self.rank() != 1 || other.rank() != 1 {
+            return Err(FireError::ShapeMismatch(format!(
+                "outer requires two 1D tensors, got {} and {}",
+                self.shape(),
+                other.shape()
+            )));
+        }
+
+        let (out_shape, out_buf) = Tensor::with_two_views(self, other, fire_backend::run_outer)?;
 
         let grad_fn: Option<Arc<dyn GradNode>> =
             if is_grad_enabled() && (self.requires_grad() || other.requires_grad()) {
-                Some(Arc::new(MatmulBackward {
-                    a: self.clone(),
-                    b: other.clone(),
-                    saved_a: SavedTensor::save(self),
-                    saved_b: SavedTensor::save(other),
+                Some(Arc::new(OuterBackward {
+                    state: SavedSlot::new((
+                        self.clone(),
+                        other.clone(),
+                        SavedTensor::save(self)?,
+                        SavedTensor::save(other)?,
+                    )),
                 }))
             } else {
                 None
