@@ -1,0 +1,138 @@
+name: CI Parity & Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ubuntu-parity:
+    name: Linux Rust + Python + OpenCL (pocl) Parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      FIRE_OPENCL_ALLOW_CPU_ICD: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install OpenCL ICD (pocl) for CI kernel verification
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ocl-icd-libopencl1 pocl-opencl-icd
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install PyTorch CPU Oracle
+        run: |
+          python -m pip install --upgrade pip
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+
+      - name: Rust fmt & clippy (-D warnings)
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Rust unit & PyTorch-ported raw float parity tests
+        run: cargo test --workspace
+
+      - name: Build release workspace & stage libfire_ffi.so
+        run: |
+          cargo build --release --workspace
+          cp target/release/libfire_ffi.so python/fire/libfire_ffi.so
+
+      - name: Python SDK parity tests (import fire vs torch)
+        env:
+          PYTHONPATH: python
+        run: python -m unittest discover -s python/tests -v
+
+      - name: Phase 8 frozen SHA-256 verify & Phase 10 live-compare (38 cases, concurrency=4)
+        run: |
+          python scripts/traffic_diff.py self-test
+          python scripts/pytorch_oracle_driver.py serve --port 18000 &
+          PY_PID=$!
+          ./target/release/fire-cli serve --addr 127.0.0.1:18080 &
+          RS_PID=$!
+          cleanup() {
+            kill "$PY_PID" "$RS_PID" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:18000/health >/dev/null && curl -sf http://127.0.0.1:18080/health >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+
+          python scripts/traffic_diff.py verify \
+            --mode http \
+            --baseline .migration/foundation/baseline.jsonl \
+            --base-url http://127.0.0.1:18080 \
+            --ignore-fields timestamp,request_id,backend_meta \
+            --report .migration/foundation/verify-report.json
+
+          python scripts/traffic_diff.py live-compare \
+            --cases .migration/foundation/real-traffic-cases.jsonl \
+            --original-url http://127.0.0.1:18000 \
+            --rust-url http://127.0.0.1:18080 \
+            --ignore-fields timestamp,request_id,backend_meta \
+            --concurrency 4 \
+            --report .migration/foundation/live-compare-report.json
+
+  windows-parity:
+    name: Windows MSVC Rust + Python Parity
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      FIRE_ALLOW_NO_IGPU: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install PyTorch CPU Oracle
+        run: |
+          python -m pip install --upgrade pip
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+
+      - name: Rust clippy & tests
+        shell: pwsh
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Build release & run Python parity tests
+        shell: pwsh
+        run: |
+          cargo build --release --workspace
+          Copy-Item target\release\fire_ffi.dll python\fire\fire_ffi.dll -Force
+          $env:PYTHONPATH = "python"
+          python -m unittest discover -s python/tests -v

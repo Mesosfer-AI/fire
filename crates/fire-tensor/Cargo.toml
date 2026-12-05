@@ -1,0 +1,14 @@
+[package]
+name = "fire-tensor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-copy strided Tensor views, storage versioning, reverse-mode autograd, and activation checkpointing"
+
+[dependencies]
+fire-alloc.workspace = true
+fire-backend.workspace = true
+fire-types.workspace = true
+
+[lints]
+workspace = true

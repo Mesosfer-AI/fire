@@ -1,0 +1,219 @@
+//! Blockwise 8-bit quantized AdamW optimizer (~72-73% state memory reduction vs FP32 AdamW).
+//!
+//! Stores first moments `m` as symmetric per-block `i8` + `f32` scale and second-moment
+//! root magnitudes `sqrt(v)` as unsigned per-block `u8` + `f32` scale across 64-element blocks,
+//! dequantizing each block into stack registers for exact FP32 AdamW updates before re-quantizing.
+
+use fire_tensor::Tensor;
+use fire_types::{DType, Device, FireError, FireResult};
+
+use crate::adamw::AdamWConfig;
+
+/// Number of scalar elements sharing one FP32 quantization scale per moment buffer.
+pub const BLOCK_SIZE: usize = 64;
+
+struct QuantParamState {
+    step: u64,
+    m_q: Vec<i8>,
+    m_scales: Vec<f32>,
+    v_q: Vec<u8>,
+    v_scales: Vec<f32>,
+}
+
+impl QuantParamState {
+    fn new(numel: usize) -> Self {
+        let blocks = numel.div_ceil(BLOCK_SIZE);
+        Self {
+            step: 0,
+            m_q: vec![0i8; numel],
+            m_scales: vec![0.0f32; blocks],
+            v_q: vec![0u8; numel],
+            v_scales: vec![0.0f32; blocks],
+        }
+    }
+
+    fn byte_len(&self) -> usize {
+        self.m_q.len()
+            + self.v_q.len()
+            + (self.m_scales.len() + self.v_scales.len()) * std::mem::size_of::<f32>()
+    }
+}
+
+/// Blockwise 8-bit AdamW optimizer compressing moment states to ~2.125 bytes/parameter
+/// (vs 8 bytes/parameter for standard FP32 [`crate::AdamW`]).
+pub struct AdamW8bit {
+    params: Vec<Tensor>,
+    states: Vec<QuantParamState>,
+    cfg: AdamWConfig,
+}
+
+impl AdamW8bit {
+    /// Initializes an `AdamW8bit` optimizer over `params` with configuration `cfg`.
+    pub fn new(params: Vec<Tensor>, cfg: AdamWConfig) -> Self {
+        let states = params
+            .iter()
+            .map(|p| {
+                let n = if p.device() == Device::Meta {
+                    0
+                } else {
+                    p.numel()
+                };
+                QuantParamState::new(n)
+            })
+            .collect();
+        Self {
+            params,
+            states,
+            cfg,
+        }
+    }
+
+    /// Executes one fused blockwise dequantize -> AdamW update -> re-quantize step.
+    pub fn step(&mut self) -> FireResult<()> {
+        let b1 = f64::from(self.cfg.beta1);
+        let b2 = f64::from(self.cfg.beta2);
+        let lr = f64::from(self.cfg.lr);
+        let wd = f64::from(self.cfg.weight_decay);
+        let beta1 = self.cfg.beta1;
+        let beta2 = self.cfg.beta2;
+        let one_minus_b1 = (1.0 - b1) as f32;
+        let one_minus_b2 = (1.0 - b2) as f32;
+        let wd_factor = (1.0 - lr * wd) as f32;
+        let eps = self.cfg.eps;
+        let apply_wd = self.cfg.weight_decay != 0.0;
+
+        for (param, state) in self.params.iter().zip(self.states.iter_mut()) {
+            if param.device() == Device::Meta {
+                continue;
+            }
+            let Some(grad) = param.grad() else {
+                continue;
+            };
+            if param.dtype() != DType::F32 || grad.dtype() != DType::F32 {
+                return Err(FireError::DTypeMismatch(format!(
+                    "AdamW8bit expects F32 param and grad, got {} and {}",
+                    param.dtype(),
+                    grad.dtype()
+                )));
+            }
+
+            fire_tensor::record_host_fallback(param.device());
+            let mut p_vals = param.to_f32_vec()?;
+            let g_vals = grad.to_f32_vec()?;
+            let n = p_vals.len();
+            if n != g_vals.len() {
+                return Err(FireError::ShapeMismatch(format!(
+                    "AdamW8bit param numel {n} differs from grad numel {}",
+                    g_vals.len()
+                )));
+            }
+            if state.m_q.len() != n {
+                *state = QuantParamState::new(n);
+            }
+
+            state.step += 1;
+            let bc1 = 1.0 - b1.powf(state.step as f64);
+            let bc2 = 1.0 - b2.powf(state.step as f64);
+            let step_size = (lr / bc1) as f32;
+            let bc2_sqrt = bc2.sqrt() as f32;
+
+            let num_blocks = n.div_ceil(BLOCK_SIZE);
+            let mut m_block = [0.0f32; BLOCK_SIZE];
+            let mut s_block = [0.0f32; BLOCK_SIZE];
+
+            for b in 0..num_blocks {
+                let start = b * BLOCK_SIZE;
+                let end = (start + BLOCK_SIZE).min(n);
+                let len = end - start;
+                let m_scale_prev = state.m_scales[b];
+                let v_scale_prev = state.v_scales[b];
+
+                let mut max_m_abs = 0.0f32;
+                let mut max_s = 0.0f32;
+
+                for (j, (p, &g)) in p_vals[start..end]
+                    .iter_mut()
+                    .zip(g_vals[start..end].iter())
+                    .enumerate()
+                {
+                    let idx = start + j;
+                    if apply_wd {
+                        *p *= wd_factor;
+                    }
+
+                    // Dequantize m (symmetric i8) and v = (u8 * scale)^2 in registers.
+                    let m_prev = f32::from(state.m_q[idx]) * m_scale_prev;
+                    let s_prev = f32::from(state.v_q[idx]) * v_scale_prev;
+                    let v_prev = s_prev * s_prev;
+
+                    let m_new = beta1 * m_prev + one_minus_b1 * g;
+                    let v_new = (beta2 * v_prev + one_minus_b2 * (g * g)).max(0.0);
+                    let s_new = v_new.sqrt();
+
+                    let denom = s_new / bc2_sqrt + eps;
+                    *p -= step_size * (m_new / denom);
+
+                    m_block[j] = m_new;
+                    s_block[j] = s_new;
+                    max_m_abs = max_m_abs.max(m_new.abs());
+                    max_s = max_s.max(s_new);
+                }
+
+                // Re-quantize first moment block symmetrically into [-127, 127].
+                if max_m_abs > 0.0 {
+                    let m_scale = max_m_abs / 127.0;
+                    let inv = 1.0 / m_scale;
+                    state.m_scales[b] = m_scale;
+                    for (dst, &val) in state.m_q[start..end].iter_mut().zip(m_block[..len].iter()) {
+                        *dst = (val * inv).round().clamp(-127.0, 127.0) as i8;
+                    }
+                } else {
+                    state.m_scales[b] = 0.0;
+                    state.m_q[start..end].fill(0);
+                }
+
+                // Re-quantize sqrt(v) block into [0, 255] preserving small-moment dynamic range.
+                if max_s > 0.0 {
+                    let v_scale = max_s / 255.0;
+                    let inv = 1.0 / v_scale;
+                    state.v_scales[b] = v_scale;
+                    for (dst, &val) in state.v_q[start..end].iter_mut().zip(s_block[..len].iter()) {
+                        *dst = (val * inv).round().clamp(0.0, 255.0) as u8;
+                    }
+                } else {
+                    state.v_scales[b] = 0.0;
+                    state.v_q[start..end].fill(0);
+                }
+            }
+
+            param.copy_from_f32_(&p_vals)?;
+        }
+
+        Ok(())
+    }
+
+    /// Clears gradients on all tracked parameters (releasing grad buffers to `None`).
+    pub fn zero_grad(&self) {
+        for p in &self.params {
+            p.zero_grad();
+        }
+    }
+
+    /// Exact byte size of quantized moment buffers and per-block scales:
+    /// `sum(m_q.len() + v_q.len() + (m_scales.len() + v_scales.len()) * 4)`.
+    pub fn state_bytes(&self) -> usize {
+        self.states.iter().map(QuantParamState::byte_len).sum()
+    }
+
+    /// Updates the optimizer learning rate.
+    #[inline]
+    pub fn set_lr(&mut self, lr: f32) {
+        self.cfg.lr = lr;
+    }
+
+    /// Current learning rate.
+    #[inline]
+    pub fn lr(&self) -> f32 {
+        self.cfg.lr
+    }
+}

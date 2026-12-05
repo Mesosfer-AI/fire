@@ -1,0 +1,511 @@
+//! Thread-safe opaque handle registry, FFI panic boundary, and thread-local error state.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ffi::{CStr, CString};
+use std::os::raw::c_char;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use fire_compile::{CompiledGraph, GraphBuilder};
+use fire_nn::Int8Linear;
+use fire_optim::{AdamW, AdamW8bit, Sgd};
+use fire_tensor::Tensor;
+use fire_types::{DType, Device, FireError, FireResult};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+struct Registry {
+    tensors: Mutex<HashMap<u64, Tensor>>,
+    graphs: Mutex<HashMap<u64, GraphBuilder>>,
+    compiled: Mutex<HashMap<u64, CompiledGraph>>,
+    int8_linears: Mutex<HashMap<u64, Int8Linear>>,
+    adamw: Mutex<HashMap<u64, AdamW>>,
+    adamw8bit: Mutex<HashMap<u64, AdamW8bit>>,
+    sgd: Mutex<HashMap<u64, Sgd>>,
+}
+
+static REGISTRY: OnceLock<Registry> = OnceLock::new();
+
+fn registry() -> &'static Registry {
+    REGISTRY.get_or_init(|| Registry {
+        tensors: Mutex::new(HashMap::new()),
+        graphs: Mutex::new(HashMap::new()),
+        compiled: Mutex::new(HashMap::new()),
+        int8_linears: Mutex::new(HashMap::new()),
+        adamw: Mutex::new(HashMap::new()),
+        adamw8bit: Mutex::new(HashMap::new()),
+        sgd: Mutex::new(HashMap::new()),
+    })
+}
+
+fn next_handle() -> u64 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+thread_local! {
+    static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
+    static LAST_ERROR_CODE: RefCell<CString> = RefCell::new(CString::default());
+}
+
+fn sanitize_cstring(msg: &str) -> CString {
+    let clean = msg.replace('\0', " ");
+    CString::new(clean).unwrap_or_default()
+}
+
+pub(crate) fn clear_last_error() {
+    LAST_ERROR.with(|slot| *slot.borrow_mut() = CString::default());
+    LAST_ERROR_CODE.with(|slot| *slot.borrow_mut() = CString::default());
+}
+
+pub(crate) fn set_last_error(err: &FireError) {
+    let code = err.error_code();
+    let msg = format!("{code}: {err}");
+    LAST_ERROR.with(|slot| *slot.borrow_mut() = sanitize_cstring(&msg));
+    LAST_ERROR_CODE.with(|slot| *slot.borrow_mut() = sanitize_cstring(code));
+}
+
+pub(crate) fn set_last_error_raw(code: &str, msg: &str) {
+    let full = format!("{code}: {msg}");
+    LAST_ERROR.with(|slot| *slot.borrow_mut() = sanitize_cstring(&full));
+    LAST_ERROR_CODE.with(|slot| *slot.borrow_mut() = sanitize_cstring(code));
+}
+
+/// Returns the thread-local error message from the most recent failed FFI call (or empty string).
+#[no_mangle]
+pub extern "C" fn fire_last_error() -> *const c_char {
+    LAST_ERROR.with(|slot| slot.borrow().as_ptr())
+}
+
+/// Returns the canonical machine-readable error code from the most recent failed FFI call.
+#[no_mangle]
+pub extern "C" fn fire_last_error_code() -> *const c_char {
+    LAST_ERROR_CODE.with(|slot| slot.borrow().as_ptr())
+}
+
+/// Executes a fallible FFI closure inside `catch_unwind`, returning `0` on error.
+pub(crate) fn catch_handle<F>(f: F) -> u64
+where
+    F: FnOnce() -> FireResult<u64>,
+{
+    clear_last_error();
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(Ok(h)) => h,
+        Ok(Err(err)) => {
+            set_last_error(&err);
+            0
+        }
+        Err(_) => {
+            set_last_error_raw("BACKEND_ERROR", "Internal panic caught at FFI boundary");
+            0
+        }
+    }
+}
+
+/// Executes a fallible FFI closure inside `catch_unwind`, returning `0` on success or `-1` on error.
+pub(crate) fn catch_status<F>(f: F) -> i32
+where
+    F: FnOnce() -> FireResult<()>,
+{
+    clear_last_error();
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(Ok(())) => 0,
+        Ok(Err(err)) => {
+            set_last_error(&err);
+            -1
+        }
+        Err(_) => {
+            set_last_error_raw("BACKEND_ERROR", "Internal panic caught at FFI boundary");
+            -1
+        }
+    }
+}
+
+/// Executes a fallible FFI closure returning `i64`, returning `-1` on error.
+pub(crate) fn catch_i64<F>(f: F) -> i64
+where
+    F: FnOnce() -> FireResult<i64>,
+{
+    clear_last_error();
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(Ok(v)) => v,
+        Ok(Err(err)) => {
+            set_last_error(&err);
+            -1
+        }
+        Err(_) => {
+            set_last_error_raw("BACKEND_ERROR", "Internal panic caught at FFI boundary");
+            -1
+        }
+    }
+}
+
+/// Executes a fallible FFI closure returning `i32`, returning `-1` on error.
+pub(crate) fn catch_i32<F>(f: F) -> i32
+where
+    F: FnOnce() -> FireResult<i32>,
+{
+    clear_last_error();
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(Ok(v)) => v,
+        Ok(Err(err)) => {
+            set_last_error(&err);
+            -1
+        }
+        Err(_) => {
+            set_last_error_raw("BACKEND_ERROR", "Internal panic caught at FFI boundary");
+            -1
+        }
+    }
+}
+
+/// Executes a fallible FFI closure returning an owned heap C string (null on error).
+pub(crate) fn catch_cstring<F>(f: F) -> *mut c_char
+where
+    F: FnOnce() -> FireResult<String>,
+{
+    clear_last_error();
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(Ok(s)) => sanitize_cstring(&s).into_raw(),
+        Ok(Err(err)) => {
+            set_last_error(&err);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error_raw("BACKEND_ERROR", "Internal panic caught at FFI boundary");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+pub(crate) fn decode_device(code: i32) -> FireResult<Device> {
+    match code {
+        0 => Ok(Device::Cpu),
+        1 => Ok(Device::Igpu),
+        2 => Ok(Device::Meta),
+        3 => Ok(Device::Cuda(0)),
+        4 => Ok(Device::Rocm(0)),
+        _ => Err(FireError::InvalidArgument(format!(
+            "Unknown device code {code}"
+        ))),
+    }
+}
+
+pub(crate) fn encode_device(device: Device) -> i32 {
+    match device {
+        Device::Cpu => 0,
+        Device::Igpu => 1,
+        Device::Meta => 2,
+        Device::Cuda(_) => 3,
+        Device::Rocm(_) => 4,
+    }
+}
+
+pub(crate) fn decode_dtype(code: i32) -> FireResult<DType> {
+    match code {
+        0 => Ok(DType::F32),
+        1 => Ok(DType::F16),
+        2 => Ok(DType::BF16),
+        3 => Ok(DType::I32),
+        4 => Ok(DType::I8),
+        5 => Ok(DType::U8),
+        6 => Ok(DType::Bool),
+        _ => Err(FireError::DTypeMismatch(format!(
+            "Unknown dtype code {code}"
+        ))),
+    }
+}
+
+/// Safely reads a C pointer + length into an immutable Rust slice (handling 0-length null safely).
+pub(crate) unsafe fn read_slice<'a, T>(
+    ptr: *const T,
+    len: usize,
+    name: &str,
+) -> FireResult<&'a [T]> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+    if ptr.is_null() {
+        return Err(FireError::InvalidArgument(format!(
+            "Null pointer for '{name}' with len {len}"
+        )));
+    }
+    Ok(std::slice::from_raw_parts(ptr, len))
+}
+
+/// Safely reads a C mutable buffer pointer + length (handling 0-length null safely).
+pub(crate) unsafe fn write_slice<'a, T>(
+    ptr: *mut T,
+    len: usize,
+    name: &str,
+) -> FireResult<&'a mut [T]> {
+    if len == 0 {
+        return Ok(&mut []);
+    }
+    if ptr.is_null() {
+        return Err(FireError::InvalidArgument(format!(
+            "Null output pointer for '{name}' with len {len}"
+        )));
+    }
+    Ok(std::slice::from_raw_parts_mut(ptr, len))
+}
+
+/// Safely decodes a NUL-terminated UTF-8 C string pointer.
+pub(crate) unsafe fn read_cstr<'a>(ptr: *const c_char, name: &str) -> FireResult<&'a str> {
+    if ptr.is_null() {
+        return Err(FireError::InvalidArgument(format!(
+            "Null string pointer for '{name}'"
+        )));
+    }
+    CStr::from_ptr(ptr)
+        .to_str()
+        .map_err(|e| FireError::InvalidArgument(format!("Invalid UTF-8 in '{name}': {e}")))
+}
+
+fn lock_err(kind: &str) -> FireError {
+    FireError::BackendError(format!("Poisoned FFI {kind} registry lock"))
+}
+
+pub(crate) fn insert_tensor(t: Tensor) -> FireResult<u64> {
+    let id = next_handle();
+    registry()
+        .tensors
+        .lock()
+        .map_err(|_| lock_err("tensor"))?
+        .insert(id, t);
+    Ok(id)
+}
+
+pub(crate) fn get_tensor(id: u64) -> FireResult<Tensor> {
+    if id == 0 {
+        return Err(FireError::InvalidArgument("Null tensor handle (0)".into()));
+    }
+    registry()
+        .tensors
+        .lock()
+        .map_err(|_| lock_err("tensor"))?
+        .get(&id)
+        .cloned()
+        .ok_or_else(|| FireError::InvalidArgument(format!("Unknown tensor handle {id}")))
+}
+
+pub(crate) fn replace_tensor(id: u64, t: Tensor) -> FireResult<()> {
+    let mut map = registry().tensors.lock().map_err(|_| lock_err("tensor"))?;
+    let slot = map
+        .get_mut(&id)
+        .ok_or_else(|| FireError::InvalidArgument(format!("Unknown tensor handle {id}")))?;
+    *slot = t;
+    Ok(())
+}
+
+pub(crate) fn remove_tensor(id: u64) -> FireResult<()> {
+    if id == 0 {
+        return Ok(());
+    }
+    registry()
+        .tensors
+        .lock()
+        .map_err(|_| lock_err("tensor"))?
+        .remove(&id);
+    Ok(())
+}
+
+pub(crate) fn insert_graph(g: GraphBuilder) -> FireResult<u64> {
+    let id = next_handle();
+    registry()
+        .graphs
+        .lock()
+        .map_err(|_| lock_err("graph"))?
+        .insert(id, g);
+    Ok(id)
+}
+
+pub(crate) fn with_graph_mut<F, R>(id: u64, f: F) -> FireResult<R>
+where
+    F: FnOnce(&mut GraphBuilder) -> FireResult<R>,
+{
+    let mut map = registry().graphs.lock().map_err(|_| lock_err("graph"))?;
+    let g = map
+        .get_mut(&id)
+        .ok_or_else(|| FireError::InvalidArgument(format!("Unknown graph handle {id}")))?;
+    f(g)
+}
+
+pub(crate) fn take_graph(id: u64) -> FireResult<GraphBuilder> {
+    registry()
+        .graphs
+        .lock()
+        .map_err(|_| lock_err("graph"))?
+        .remove(&id)
+        .ok_or_else(|| FireError::InvalidArgument(format!("Unknown graph handle {id}")))
+}
+
+pub(crate) fn insert_compiled(c: CompiledGraph) -> FireResult<u64> {
+    let id = next_handle();
+    registry()
+        .compiled
+        .lock()
+        .map_err(|_| lock_err("compiled"))?
+        .insert(id, c);
+    Ok(id)
+}
+
+pub(crate) fn with_compiled<F, R>(id: u64, f: F) -> FireResult<R>
+where
+    F: FnOnce(&CompiledGraph) -> FireResult<R>,
+{
+    let map = registry()
+        .compiled
+        .lock()
+        .map_err(|_| lock_err("compiled"))?;
+    let c = map
+        .get(&id)
+        .ok_or_else(|| FireError::InvalidArgument(format!("Unknown compiled graph handle {id}")))?;
+    f(c)
+}
+
+pub(crate) fn remove_compiled(id: u64) -> FireResult<()> {
+    if id != 0 {
+        registry()
+            .compiled
+            .lock()
+            .map_err(|_| lock_err("compiled"))?
+            .remove(&id);
+    }
+    Ok(())
+}
+
+pub(crate) fn insert_int8_linear(lin: Int8Linear) -> FireResult<u64> {
+    let id = next_handle();
+    registry()
+        .int8_linears
+        .lock()
+        .map_err(|_| lock_err("int8_linear"))?
+        .insert(id, lin);
+    Ok(id)
+}
+
+pub(crate) fn with_int8_linear<F, R>(id: u64, f: F) -> FireResult<R>
+where
+    F: FnOnce(&Int8Linear) -> FireResult<R>,
+{
+    let map = registry()
+        .int8_linears
+        .lock()
+        .map_err(|_| lock_err("int8_linear"))?;
+    let lin = map
+        .get(&id)
+        .ok_or_else(|| FireError::InvalidArgument(format!("Unknown Int8Linear handle {id}")))?;
+    f(lin)
+}
+
+pub(crate) fn remove_int8_linear(id: u64) -> FireResult<()> {
+    if id != 0 {
+        registry()
+            .int8_linears
+            .lock()
+            .map_err(|_| lock_err("int8_linear"))?
+            .remove(&id);
+    }
+    Ok(())
+}
+
+pub(crate) fn insert_adamw(opt: AdamW) -> FireResult<u64> {
+    let id = next_handle();
+    registry()
+        .adamw
+        .lock()
+        .map_err(|_| lock_err("adamw"))?
+        .insert(id, opt);
+    Ok(id)
+}
+
+pub(crate) fn with_adamw_mut<F, R>(id: u64, f: F) -> FireResult<R>
+where
+    F: FnOnce(&mut AdamW) -> FireResult<R>,
+{
+    let mut map = registry().adamw.lock().map_err(|_| lock_err("adamw"))?;
+    let opt = map
+        .get_mut(&id)
+        .ok_or_else(|| FireError::InvalidArgument(format!("Unknown AdamW handle {id}")))?;
+    f(opt)
+}
+
+pub(crate) fn remove_adamw(id: u64) -> FireResult<()> {
+    if id != 0 {
+        registry()
+            .adamw
+            .lock()
+            .map_err(|_| lock_err("adamw"))?
+            .remove(&id);
+    }
+    Ok(())
+}
+
+pub(crate) fn insert_adamw8bit(opt: AdamW8bit) -> FireResult<u64> {
+    let id = next_handle();
+    registry()
+        .adamw8bit
+        .lock()
+        .map_err(|_| lock_err("adamw8bit"))?
+        .insert(id, opt);
+    Ok(id)
+}
+
+pub(crate) fn with_adamw8bit_mut<F, R>(id: u64, f: F) -> FireResult<R>
+where
+    F: FnOnce(&mut AdamW8bit) -> FireResult<R>,
+{
+    let mut map = registry()
+        .adamw8bit
+        .lock()
+        .map_err(|_| lock_err("adamw8bit"))?;
+    let opt = map
+        .get_mut(&id)
+        .ok_or_else(|| FireError::InvalidArgument(format!("Unknown AdamW8bit handle {id}")))?;
+    f(opt)
+}
+
+pub(crate) fn remove_adamw8bit(id: u64) -> FireResult<()> {
+    if id != 0 {
+        registry()
+            .adamw8bit
+            .lock()
+            .map_err(|_| lock_err("adamw8bit"))?
+            .remove(&id);
+    }
+    Ok(())
+}
+
+pub(crate) fn insert_sgd(opt: Sgd) -> FireResult<u64> {
+    let id = next_handle();
+    registry()
+        .sgd
+        .lock()
+        .map_err(|_| lock_err("sgd"))?
+        .insert(id, opt);
+    Ok(id)
+}
+
+pub(crate) fn with_sgd_mut<F, R>(id: u64, f: F) -> FireResult<R>
+where
+    F: FnOnce(&mut Sgd) -> FireResult<R>,
+{
+    let mut map = registry().sgd.lock().map_err(|_| lock_err("sgd"))?;
+    let opt = map
+        .get_mut(&id)
+        .ok_or_else(|| FireError::InvalidArgument(format!("Unknown Sgd handle {id}")))?;
+    f(opt)
+}
+
+pub(crate) fn remove_sgd(id: u64) -> FireResult<()> {
+    if id != 0 {
+        registry()
+            .sgd
+            .lock()
+            .map_err(|_| lock_err("sgd"))?
+            .remove(&id);
+    }
+    Ok(())
+}

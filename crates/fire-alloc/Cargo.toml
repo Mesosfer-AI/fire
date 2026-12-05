@@ -1,0 +1,12 @@
+[package]
+name = "fire-alloc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Layer 0 aligned memory buffers, power-of-2 CPU slab pool, and atomic memory telemetry for Fire"
+
+[dependencies]
+fire-types.workspace = true
+
+[lints]
+workspace = true

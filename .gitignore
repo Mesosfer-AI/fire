@@ -1,0 +1,20 @@
+# Rust build artifacts
+/target/
+/target_*/
+
+# Runtime OpenCL / JIT binary caches
+.fire_cache/
+
+# Python build, caches, and compiled native shared libraries
+/dist/
+/build/
+*.egg-info/
+__pycache__/
+*.py[cod]
+python/fire/*.dll
+python/fire/*.so
+python/fire/*.dylib
+
+# Temporary benchmark artifacts
+*.tmp
+*.log

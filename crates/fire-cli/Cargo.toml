@@ -1,0 +1,19 @@
+[package]
+name = "fire-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI and HTTP JSON parity verification server for the Fire Rust migration pipeline"
+
+[dependencies]
+fire.workspace = true
+fire-backend.workspace = true
+fire-compile.workspace = true
+fire-nn.workspace = true
+fire-optim.workspace = true
+fire-tensor.workspace = true
+fire-types.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

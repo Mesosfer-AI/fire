@@ -1,0 +1,88 @@
+name: Benchmark PyTorch vs Fire
+
+on:
+  workflow_dispatch:
+    inputs:
+      measure_pytorch_cpp_build:
+        description: "Build PyTorch CPU C++ from source (clean + 3x incremental, ~45-75 min)"
+        required: false
+        default: true
+        type: boolean
+      pytorch_tag:
+        description: "PyTorch git tag to compile when measure_pytorch_cpp_build is enabled"
+        required: false
+        default: "v2.5.1"
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  benchmark-ubuntu:
+    name: PyTorch vs Fire Benchmark (Ubuntu 16 GB RAM)
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      FIRE_OPENCL_ALLOW_CPU_ICD: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space for PyTorch C++ build
+        if: ${{ inputs.measure_pytorch_cpp_build }}
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost
+          df -h /
+
+      - name: Install native compilers, lld, ninja, cmake & OpenCL ICD
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang lld cmake ninja-build \
+            ocl-icd-libopencl1 pocl-opencl-icd
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install PyTorch CPU wheel & C++ build prerequisites
+        run: |
+          python -m pip install --upgrade pip
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install pyyaml typing_extensions setuptools packaging wheel
+
+      - name: Shallow-clone PyTorch source for C++ build benchmark
+        if: ${{ inputs.measure_pytorch_cpp_build }}
+        run: |
+          git clone --depth 1 --branch "${{ inputs.pytorch_tag }}" \
+            --recursive --shallow-submodules \
+            https://github.com/pytorch/pytorch.git /tmp/pytorch-src
+
+      - name: Build Fire release binary & stage libfire_ffi.so
+        run: |
+          cargo build --release --workspace
+          cp target/release/libfire_ffi.so python/fire/libfire_ffi.so
+
+      - name: Run PyTorch vs Fire benchmark suite
+        run: |
+          if [ "${{ inputs.measure_pytorch_cpp_build }}" = "true" ]; then
+            python scripts/benchmark_pytorch_vs_fire.py --pytorch-src-dir /tmp/pytorch-src
+          else
+            python scripts/benchmark_pytorch_vs_fire.py
+          fi
+
+      - name: Publish benchmark report to GitHub Actions Step Summary
+        run: cat "report/banchmark pytorch vs fire/benchmark_report.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload benchmark report artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytorch-vs-fire-benchmark-report
+          path: report/banchmark pytorch vs fire/
+          retention-days: 30

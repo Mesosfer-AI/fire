@@ -1,0 +1,9 @@
+//! C-ABI shared library binding exposing the Fire Rust deep learning core to Python and C/C++.
+//!
+//! All `extern "C"` entrypoints trap Rust panics at the FFI boundary via `catch_unwind` and
+//! surface structured error diagnostics via `fire_last_error` / `fire_last_error_code`.
+
+pub mod compile_api;
+pub mod handles;
+pub mod ops_api;
+pub mod tensor_api;

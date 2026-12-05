@@ -1,0 +1,234 @@
+//! CPU compute kernels and safe typed-view helpers.
+
+pub mod elementwise;
+pub mod fused;
+pub mod matmul;
+pub mod reduce;
+
+use std::sync::Arc;
+
+use fire_alloc::{CpuSlabPool, PooledCpuBuffer};
+use fire_types::{DType, FireError, FireResult};
+
+use crate::{StorageBuffer, TensorView};
+
+/// Extracts the backing `PooledCpuBuffer` from a `TensorView` or returns `DeviceMismatch`.
+#[inline]
+pub(crate) fn require_cpu_buf<'a>(view: &TensorView<'a>) -> FireResult<&'a PooledCpuBuffer> {
+    match view.buf {
+        StorageBuffer::Cpu(buf) => Ok(buf),
+        other => Err(FireError::DeviceMismatch(format!(
+            "Expected CPU buffer, got {:?}",
+            other.device()
+        ))),
+    }
+}
+
+/// Validates that `dtype` is a floating-point representation supported by float compute kernels.
+#[inline]
+pub(crate) fn ensure_float_dtype(dtype: DType, op_name: &str) -> FireResult<()> {
+    if dtype.is_floating_point() {
+        Ok(())
+    } else {
+        Err(FireError::DTypeMismatch(format!(
+            "{op_name} requires a floating-point dtype, got {dtype}"
+        )))
+    }
+}
+
+/// Converts little-endian bytes into `Vec<f32>`, checking length is a multiple of 4.
+pub(crate) fn bytes_to_f32_vec(bytes: &[u8]) -> FireResult<Vec<f32>> {
+    if !bytes.len().is_multiple_of(4) {
+        return Err(FireError::DTypeMismatch(format!(
+            "Cannot reinterpret {} bytes as f32 (not a multiple of 4)",
+            bytes.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4);
+    let (chunks, _) = bytes.as_chunks::<4>();
+    for &chunk in chunks {
+        out.push(f32::from_le_bytes(chunk));
+    }
+    Ok(out)
+}
+
+/// Converts little-endian bytes into `Vec<i32>`, checking length is a multiple of 4.
+pub(crate) fn bytes_to_i32_vec(bytes: &[u8]) -> FireResult<Vec<i32>> {
+    if !bytes.len().is_multiple_of(4) {
+        return Err(FireError::DTypeMismatch(format!(
+            "Cannot reinterpret {} bytes as i32 (not a multiple of 4)",
+            bytes.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4);
+    let (chunks, _) = bytes.as_chunks::<4>();
+    for &chunk in chunks {
+        out.push(i32::from_le_bytes(chunk));
+    }
+    Ok(out)
+}
+
+/// Reads a single floating-point scalar at element index `elem_idx` as `f32`.
+#[inline]
+pub(crate) fn read_float_at(bytes: &[u8], dtype: DType, elem_idx: usize) -> FireResult<f32> {
+    let stride = dtype.byte_size();
+    let start = elem_idx.checked_mul(stride).ok_or_else(|| {
+        FireError::OutOfBounds(format!("Element index {elem_idx} overflows byte offset"))
+    })?;
+    let end = start.checked_add(stride).ok_or_else(|| {
+        FireError::OutOfBounds(format!("Element index {elem_idx} overflows byte end"))
+    })?;
+    if end > bytes.len() {
+        return Err(FireError::OutOfBounds(format!(
+            "Element index {elem_idx} (bytes {start}..{end}) out of bounds for buffer of {} bytes",
+            bytes.len()
+        )));
+    }
+    match dtype {
+        DType::F32 => Ok(f32::from_le_bytes([
+            bytes[start],
+            bytes[start + 1],
+            bytes[start + 2],
+            bytes[start + 3],
+        ])),
+        DType::F16 => Ok(DType::f16_bits_to_f32(u16::from_le_bytes([
+            bytes[start],
+            bytes[start + 1],
+        ]))),
+        DType::BF16 => Ok(DType::bf16_bits_to_f32(u16::from_le_bytes([
+            bytes[start],
+            bytes[start + 1],
+        ]))),
+        _ => Err(FireError::DTypeMismatch(format!(
+            "Expected floating-point dtype, got {dtype}"
+        ))),
+    }
+}
+
+/// Writes a single floating-point scalar `val` at element index `elem_idx` in target `dtype`.
+#[inline]
+pub(crate) fn write_float_at(
+    bytes: &mut [u8],
+    dtype: DType,
+    elem_idx: usize,
+    val: f32,
+) -> FireResult<()> {
+    let stride = dtype.byte_size();
+    let start = elem_idx * stride;
+    let end = start + stride;
+    if end > bytes.len() {
+        return Err(FireError::OutOfBounds(format!(
+            "Output index {elem_idx} out of bounds for buffer of {} bytes",
+            bytes.len()
+        )));
+    }
+    match dtype {
+        DType::F32 => {
+            bytes[start..end].copy_from_slice(&val.to_le_bytes());
+            Ok(())
+        }
+        DType::F16 => {
+            bytes[start..end].copy_from_slice(&DType::f32_to_f16_bits(val).to_le_bytes());
+            Ok(())
+        }
+        DType::BF16 => {
+            bytes[start..end].copy_from_slice(&DType::f32_to_bf16_bits(val).to_le_bytes());
+            Ok(())
+        }
+        _ => Err(FireError::DTypeMismatch(format!(
+            "Expected floating-point dtype, got {dtype}"
+        ))),
+    }
+}
+
+/// Reads an `i32` scalar at element index `elem_idx` with bounds checking.
+#[inline]
+pub(crate) fn read_i32_at(bytes: &[u8], elem_idx: usize) -> FireResult<i32> {
+    let start = elem_idx.checked_mul(4).ok_or_else(|| {
+        FireError::OutOfBounds(format!("i32 index {elem_idx} overflows byte offset"))
+    })?;
+    let end = start.checked_add(4).ok_or_else(|| {
+        FireError::OutOfBounds(format!("i32 index {elem_idx} overflows byte end"))
+    })?;
+    if end > bytes.len() {
+        return Err(FireError::OutOfBounds(format!(
+            "i32 element index {elem_idx} out of bounds for buffer of {} bytes",
+            bytes.len()
+        )));
+    }
+    Ok(i32::from_le_bytes([
+        bytes[start],
+        bytes[start + 1],
+        bytes[start + 2],
+        bytes[start + 3],
+    ]))
+}
+
+/// Allocates a contiguous `PooledCpuBuffer` of `dtype` populated from `f32` values.
+pub(crate) fn f32_slice_to_cpu_buf(
+    pool: &Arc<CpuSlabPool>,
+    dtype: DType,
+    vals: &[f32],
+) -> FireResult<PooledCpuBuffer> {
+    let mut out = pool.alloc_zeroed(vals.len() * dtype.byte_size())?;
+    if dtype == DType::F32 {
+        out.as_f32_mut_slice().copy_from_slice(vals);
+        return Ok(out);
+    }
+    let out_bytes = out.as_mut_slice();
+    for (idx, &v) in vals.iter().enumerate() {
+        write_float_at(out_bytes, dtype, idx, v)?;
+    }
+    Ok(out)
+}
+
+/// Copies any strided/offset/broadcast CPU `TensorView` into a dense C-contiguous `PooledCpuBuffer`.
+pub(crate) fn materialize_contiguous(
+    pool: &Arc<CpuSlabPool>,
+    view: TensorView<'_>,
+) -> FireResult<PooledCpuBuffer> {
+    let src_buf = require_cpu_buf(&view)?;
+    let src = src_buf.as_slice();
+    let elem_size = view.dtype.byte_size();
+    let numel = view.shape.numel();
+    let out_bytes = numel * elem_size;
+
+    if numel == 0 {
+        return pool.alloc_zeroed(0);
+    }
+
+    if view.is_contiguous() {
+        let start = view.offset.checked_mul(elem_size).ok_or_else(|| {
+            FireError::OutOfBounds("Storage offset overflow in materialize_contiguous".into())
+        })?;
+        let end = start.checked_add(out_bytes).ok_or_else(|| {
+            FireError::OutOfBounds("Slice end overflow in materialize_contiguous".into())
+        })?;
+        if end > src.len() {
+            return Err(FireError::OutOfBounds(format!(
+                "Contiguous view byte range {start}..{end} exceeds storage length {}",
+                src.len()
+            )));
+        }
+        return pool.alloc_from_bytes(&src[start..end]);
+    }
+
+    let mut out = pool.alloc_zeroed(out_bytes)?;
+    let dst = out.as_mut_slice();
+    for flat in 0..numel {
+        let src_elem = view.strides.offset_for_flat(view.shape, view.offset, flat);
+        let s_start = src_elem.checked_mul(elem_size).ok_or_else(|| {
+            FireError::OutOfBounds("Strided offset overflow in materialize_contiguous".into())
+        })?;
+        let s_end = s_start + elem_size;
+        if s_end > src.len() {
+            return Err(FireError::OutOfBounds(format!(
+                "Strided element {src_elem} exceeds storage length {} bytes",
+                src.len()
+            )));
+        }
+        let d_start = flat * elem_size;
+        dst[d_start..d_start + elem_size].copy_from_slice(&src[s_start..s_end]);
+    }
+    Ok(out)
+}

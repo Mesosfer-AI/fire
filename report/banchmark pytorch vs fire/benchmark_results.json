@@ -1,0 +1,177 @@
+{
+  "versions": {
+    "timestamp_utc": "2026-12-05T07:58:05.290791+00:00",
+    "os": "Windows-10-10.0.26300-SP0",
+    "python": "3.10.6",
+    "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
+    "cargo": "cargo 1.98.1 (797e8a9bc 2026-08-05)",
+    "pytorch": "2.14.1+cpu",
+    "fire": "0.1.0",
+    "igpu_device": "Intel(R) UHD Graphics"
+  },
+  "command": "python scripts/benchmark_pytorch_vs_fire.py",
+  "build": {
+    "scope": "10-crate Cargo workspace (fire-types..fire-cli)",
+    "profile": "release (opt-level=3, lto=thin, codegen-units=4)",
+    "backends": "cpu + igpu_opencl (dynamic OpenCL.dll) + meta",
+    "jobs": 2,
+    "cache_state": "offline local Cargo registry cache, zero proc-macros",
+    "clean_command": "cargo build --release --workspace --target-dir target_clean_bench",
+    "clean_reps": 1,
+    "clean_median_s": 55.253,
+    "incremental_command": "cargo build --release --workspace (after editing crates/fire-nn/src/linear.rs)",
+    "incremental_reps": 3,
+    "incremental_runs_s": [
+      39.145,
+      33.473,
+      34.689
+    ],
+    "incremental_median_s": 34.689,
+    "pytorch_comparable": "belum terukur (PyTorch terpasang berupa wheel pra-kompilasi 2.14.1+cpu; build penuh C++ libtorch tidak dijalankan pada mesin 7.9 GB RAM)"
+  },
+  "graph_compile": {
+    "shape": [
+      64,
+      512
+    ],
+    "dtype": "float32",
+    "reps": 5,
+    "pytorch_cpu": {
+      "backend_used": "aot_eager",
+      "inductor_error": "InvalidCxxCompiler: Compiler: cl is not found.",
+      "cold_first_call_ms_median": 128.681,
+      "warm_cached_call_ms_median": 1.143
+    },
+    "fire_cpu": {
+      "cold_compile_phase_ms_median": 0.022,
+      "cold_first_call_ms_median": 1.442,
+      "warm_cached_call_ms_median": 1.047,
+      "warm_exec_only_ms_median": 1.054,
+      "fused_groups": 1,
+      "memory_plan": {
+        "bytes_saved_pct": 0.0,
+        "num_allocated_slots": 2,
+        "num_ssa_intermediates": 2,
+        "planned_peak_bytes": 262144,
+        "unplanned_bytes": 262144
+      }
+    },
+    "fire_igpu": {
+      "device_name": "Intel(R) UHD Graphics",
+      "cold_cache_hit": false,
+      "cold_compile_phase_ms_median": 2.073,
+      "cold_kernel_compile_ms_median": 0.647,
+      "cold_first_call_ms_median": 6.464,
+      "warm_compile_phase_ms_median": 0.015,
+      "warm_kernel_compile_ms_median": 0.0,
+      "warm_cache_hit": true,
+      "warm_cached_call_ms_median": 1.147,
+      "warm_exec_only_ms_median": 0.904,
+      "alloc_peak_active_mb_median": 1.002,
+      "alloc_reserved_pooled_mb_median": 0.125,
+      "process_peak_ws_mb_median": 64.539,
+      "execution_stats": {
+        "cpu_fallback_ops": 0,
+        "cpu_ops": 0,
+        "igpu_ops": 6,
+        "last_kernel_cache_hit": true,
+        "last_kernel_compile_us": 0,
+        "meta_ops": 0
+      }
+    }
+  },
+  "cpu_memory_inference": {
+    "shape": "4-layer MLP+RMSNorm [32, 512] -> 1024 -> 512",
+    "dtype": "float32",
+    "reps": 5,
+    "pytorch_cpu": {
+      "peak_ws_mb_median": 200.754,
+      "peak_commit_mb_median": 560.18,
+      "elapsed_ms_median": 2.22
+    },
+    "fire_cpu_fp32": {
+      "peak_ws_mb_median": 29.742,
+      "peak_commit_mb_median": 22.117,
+      "alloc_peak_active_mb_median": 10.063,
+      "alloc_reserved_pooled_mb_median": 2.377,
+      "elapsed_ms_median": 14.547,
+      "execution_stats": {
+        "cpu_fallback_ops": 0,
+        "cpu_ops": 14,
+        "igpu_ops": 0,
+        "last_kernel_cache_hit": false,
+        "last_kernel_compile_us": 0,
+        "meta_ops": 0
+      }
+    },
+    "fire_cpu_int8_weight_only": {
+      "note": "Weight-only symmetric Int8 quantization (different weight dtype from FP32 baseline)",
+      "peak_ws_mb_median": 28.047,
+      "peak_commit_mb_median": 20.324,
+      "alloc_peak_active_mb_median": 2.391,
+      "quant_weight_mb": 2.012,
+      "elapsed_ms_median": 664.11
+    }
+  },
+  "cpu_memory_training_step": {
+    "shape": "2-layer MLP+RMSNorm+CrossEntropy [32, 256] -> 512 -> 256 (fwd+bwd+AdamW)",
+    "dtype": "float32",
+    "reps": 5,
+    "pytorch_cpu_adamw": {
+      "peak_ws_mb_median": 262.484,
+      "peak_commit_mb_median": 686.918,
+      "opt_state_mb": 2.008,
+      "elapsed_ms_median": 10.635
+    },
+    "fire_cpu_adamw": {
+      "peak_ws_mb_median": 25.895,
+      "peak_commit_mb_median": 17.945,
+      "alloc_peak_active_mb_median": 2.82,
+      "alloc_reserved_pooled_mb_median": 0.907,
+      "opt_state_mb": 2.008,
+      "elapsed_ms_median": 14.263,
+      "execution_stats": {
+        "cpu_fallback_ops": 0,
+        "cpu_ops": 36,
+        "igpu_ops": 0,
+        "last_kernel_cache_hit": false,
+        "last_kernel_compile_us": 0,
+        "meta_ops": 0
+      }
+    },
+    "fire_cpu_adamw8bit": {
+      "note": "Blockwise 8-bit quantized optimizer moments (different optimizer state dtype)",
+      "peak_ws_mb_median": 24.441,
+      "peak_commit_mb_median": 16.473,
+      "alloc_peak_active_mb_median": 2.82,
+      "opt_state_mb": 0.533,
+      "elapsed_ms_median": 20.738
+    }
+  },
+  "igpu_memory": {
+    "shape": "2-layer MLP+RMSNorm [32, 512] -> 1024 -> 512 (no_grad, clFinish synced)",
+    "dtype": "float32",
+    "reps": 5,
+    "pytorch_igpu": "belum terukur (PyTorch lokal adalah build 2.14.1+cpu tanpa backend Intel iGPU/XPU)",
+    "fire_igpu": {
+      "device_name": "Intel(R) UHD Graphics",
+      "host_unified_memory_note": "Intel UHD iGPU uses HostUnifiedMemory=1 (CL_MEM_ALLOC_HOST_PTR). OpenCL pool bytes are reported separately and NOT added on top of process PeakWorkingSetSize to prevent double-counting shared pages.",
+      "igpu_pool_peak_active_mb_median": 6.063,
+      "igpu_pool_reserved_mb_median": 2.313,
+      "process_peak_ws_mb_median": 70.336,
+      "elapsed_ms_median": 5.292,
+      "execution_stats": {
+        "cpu_fallback_ops": 0,
+        "cpu_ops": 0,
+        "igpu_ops": 6,
+        "last_kernel_cache_hit": true,
+        "last_kernel_compile_us": 252,
+        "meta_ops": 0
+      }
+    }
+  },
+  "discrete_gpu_memory": {
+    "status": "belum terukur",
+    "reason": "Tidak ada perangkat GPU diskret (CUDA/ROCm) terpasang pada mesin pengujian lokal. API allocator Fire sudah memisahkan active_bytes dan reserved_pooled_bytes serta mengembalikan BACKEND_UNAVAILABLE secara eksplisit pada Device::Cuda / Device::Rocm."
+  }
+}

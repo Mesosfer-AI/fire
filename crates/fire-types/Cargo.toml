@@ -1,0 +1,13 @@
+[package]
+name = "fire-types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Core metadata types (DType, Device, Shape, Strides, Error, RNG) for Fire"
+
+[dependencies]
+smallvec.workspace = true
+
+[lints]
+workspace = true

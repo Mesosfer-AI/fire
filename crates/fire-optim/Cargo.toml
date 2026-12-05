@@ -1,0 +1,13 @@
+[package]
+name = "fire-optim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Memory-efficient fused optimizers (AdamW, blockwise AdamW8bit, SGD) and LR schedulers"
+
+[dependencies]
+fire-tensor.workspace = true
+fire-types.workspace = true
+
+[lints]
+workspace = true

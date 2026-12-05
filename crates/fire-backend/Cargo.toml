@@ -1,0 +1,14 @@
+[package]
+name = "fire-backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pluggable CPU, Intel/portable OpenCL 3.0 iGPU, and 0-byte Meta backends for Fire"
+
+[dependencies]
+fire-alloc.workspace = true
+fire-types.workspace = true
+libloading.workspace = true
+
+[lints]
+workspace = true

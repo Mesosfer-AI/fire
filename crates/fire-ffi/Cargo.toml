@@ -1,0 +1,23 @@
+[package]
+name = "fire-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "C-ABI shared library binding exposing Fire Rust core to Python and C/C++"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+fire.workspace = true
+fire-alloc.workspace = true
+fire-backend.workspace = true
+fire-compile.workspace = true
+fire-nn.workspace = true
+fire-optim.workspace = true
+fire-tensor.workspace = true
+fire-types.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
