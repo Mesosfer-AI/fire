@@ -86,7 +86,13 @@ impl MemoryTracker {
 
 #[inline]
 fn saturating_sub_atomic(atom: &AtomicUsize, val: usize) {
-    let _ = atom.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-        Some(cur.saturating_sub(val))
-    });
+    let mut cur = atom.load(Ordering::Relaxed);
+    while let Err(next) = atom.compare_exchange_weak(
+        cur,
+        cur.saturating_sub(val),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        cur = next;
+    }
 }

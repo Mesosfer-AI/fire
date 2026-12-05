@@ -42,7 +42,6 @@ dependencies = [
 name = "fire-cli"
 version = "0.1.0"
 dependencies = [
- "fire",
  "fire-backend",
  "fire-compile",
  "fire-nn",
@@ -65,7 +64,6 @@ dependencies = [
 name = "fire-ffi"
 version = "0.1.0"
 dependencies = [
- "fire",
  "fire-alloc",
  "fire-backend",
  "fire-compile",

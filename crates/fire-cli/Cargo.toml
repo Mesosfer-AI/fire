@@ -6,7 +6,6 @@ license.workspace = true
 description = "CLI and HTTP JSON parity verification server for the Fire Rust migration pipeline"
 
 [dependencies]
-fire.workspace = true
 fire-backend.workspace = true
 fire-compile.workspace = true
 fire-nn.workspace = true

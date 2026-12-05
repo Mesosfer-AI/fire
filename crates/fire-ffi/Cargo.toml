@@ -9,7 +9,6 @@ description = "C-ABI shared library binding exposing Fire Rust core to Python an
 crate-type = ["cdylib"]
 
 [dependencies]
-fire.workspace = true
 fire-alloc.workspace = true
 fire-backend.workspace = true
 fire-compile.workspace = true

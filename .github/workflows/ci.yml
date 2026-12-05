@@ -123,11 +123,15 @@ jobs:
         run: |
           Get-ChildItem -Force | Remove-Item -Recurse -Force
           git init --object-format=sha256 .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git remote add origin "https://github.com/$env:GITHUB_REPOSITORY.git"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $auth = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("x-access-token:$env:GH_TOKEN"))
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" `
               -c protocol.version=2 fetch --no-tags --depth=1 origin "$env:FETCH_REF"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -146,16 +150,20 @@ jobs:
           python -m pip install --upgrade pip
           pip install --index-url https://download.pytorch.org/whl/cpu torch
 
-      - name: Rust clippy & tests
+      - name: Rust clippy (-D warnings)
         shell: pwsh
-        run: |
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Rust unit & parity tests
+        shell: pwsh
+        run: cargo test --workspace
 
       - name: Build release & run Python parity tests
         shell: pwsh
         run: |
           cargo build --release --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item target\release\fire_ffi.dll python\fire\fire_ffi.dll -Force
           $env:PYTHONPATH = "python"
           python -m unittest discover -s python/tests -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
