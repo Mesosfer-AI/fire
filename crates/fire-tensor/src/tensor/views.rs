@@ -13,7 +13,7 @@ fn maybe_grad<N: GradNode + 'static>(
     t: &Tensor,
     build: impl FnOnce() -> N,
 ) -> Option<Arc<dyn GradNode>> {
-    (is_grad_enabled() && t.requires_grad() && t.dtype().is_floating_point())
+    (is_grad_enabled() && t.requires_grad() && t.dtype().supports_autograd())
         .then(|| Arc::new(build()) as Arc<dyn GradNode>)
 }
 

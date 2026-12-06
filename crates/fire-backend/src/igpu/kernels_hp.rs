@@ -2211,9 +2211,9 @@ fn any_igpu_fp8_dtype_code(dtype: DType, op: &str) -> FireResult<i32> {
         DType::Bool => Ok(7),
         DType::F8E4M3Fn => Ok(8),
         DType::F8E5M2 => Ok(9),
-        DType::F64 => Err(FireError::DTypeMismatch(format!(
-            "{op} does not support F64 natively on iGPU"
-        ))),
+        DType::F64 | DType::Complex64 | DType::Complex128 => Err(FireError::DTypeMismatch(
+            format!("{op} does not support {dtype} natively in generic iGPU kernel"),
+        )),
     }
 }
 
@@ -2233,12 +2233,12 @@ fn small_int_add_code(dtype: DType, op: &str) -> FireResult<i32> {
 #[inline]
 fn encode_scalar_bits_hp(dtype: DType, val: f64) -> u64 {
     match dtype {
-        DType::F32 => u64::from((val as f32).to_bits()),
+        DType::F32 | DType::Complex64 => u64::from((val as f32).to_bits()),
         DType::F16 => u64::from(DType::f32_to_f16_bits(val as f32)),
         DType::BF16 => u64::from(DType::f32_to_bf16_bits(val as f32)),
         DType::F8E4M3Fn => u64::from(DType::f32_to_f8e4m3fn_bits(val as f32)),
         DType::F8E5M2 => u64::from(DType::f32_to_f8e5m2_bits(val as f32)),
-        DType::F64 => val.to_bits(),
+        DType::F64 | DType::Complex128 => val.to_bits(),
         DType::I32 => u64::from((val as i32) as u32),
         DType::I64 => (val as i64) as u64,
         DType::I8 => u64::from((val as i8) as u8),

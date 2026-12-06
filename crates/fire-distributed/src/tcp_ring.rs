@@ -1575,6 +1575,8 @@ fn dtype_from_wire_u8(code: u8) -> FireResult<DType> {
         8 => Ok(DType::F64),
         9 => Ok(DType::F8E4M3Fn),
         10 => Ok(DType::F8E5M2),
+        11 => Ok(DType::Complex64),
+        12 => Ok(DType::Complex128),
         _ => Err(FireError::DTypeMismatch(format!(
             "Unknown wire DType code {code}"
         ))),

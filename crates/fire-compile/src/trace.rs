@@ -8,7 +8,7 @@ use fire_backend::{BinaryOp, ReduceOp, UnaryOp};
 use fire_tensor::Tensor;
 use fire_types::{DType, Device, FireError, FireResult, Shape};
 
-use crate::ir::{GraphBuilder, IrGraph, SymDim, ValueId};
+use crate::ir::{GraphBuilder, IrGraph, IrPadMode, SymDim, ValueId};
 
 /// Shared functional proxy tracer wrapping a [`GraphBuilder`] inside a `Mutex`.
 #[derive(Debug, Default)]
@@ -423,6 +423,248 @@ impl TracedTensor {
     pub fn cross_entropy(&self, targets: &TracedTensor) -> FireResult<TracedTensor> {
         self.check_compat(targets, "cross_entropy")?;
         self.record_op(|gb| gb.cross_entropy(self.id, targets.id))
+    }
+
+    /// 1D convolution over `[N, C_in, L]` with `weight [C_out, C_in/groups, K]` and optional `bias [C_out]`.
+    pub fn conv1d(
+        &self,
+        weight: &TracedTensor,
+        bias: Option<&TracedTensor>,
+        stride: usize,
+        padding: usize,
+        dilation: usize,
+        groups: usize,
+    ) -> FireResult<TracedTensor> {
+        self.check_compat(weight, "conv1d")?;
+        let bias_id = match bias {
+            Some(b) => {
+                self.check_compat(b, "conv1d")?;
+                Some(b.id)
+            }
+            None => None,
+        };
+        self.record_op(|gb| {
+            gb.conv1d(
+                self.id, weight.id, bias_id, stride, padding, dilation, groups,
+            )
+        })
+    }
+
+    /// 2D convolution over `[N, C_in, H, W]` with `weight [C_out, C_in/groups, KH, KW]` and optional `bias [C_out]`.
+    pub fn conv2d(
+        &self,
+        weight: &TracedTensor,
+        bias: Option<&TracedTensor>,
+        stride: [usize; 2],
+        padding: [usize; 2],
+        dilation: [usize; 2],
+        groups: usize,
+    ) -> FireResult<TracedTensor> {
+        self.check_compat(weight, "conv2d")?;
+        let bias_id = match bias {
+            Some(b) => {
+                self.check_compat(b, "conv2d")?;
+                Some(b.id)
+            }
+            None => None,
+        };
+        self.record_op(|gb| {
+            gb.conv2d(
+                self.id, weight.id, bias_id, stride, padding, dilation, groups,
+            )
+        })
+    }
+
+    /// 2D max pooling over `[N, C, H, W]`.
+    pub fn max_pool2d(
+        &self,
+        kernel_size: [usize; 2],
+        stride: [usize; 2],
+        padding: [usize; 2],
+    ) -> FireResult<TracedTensor> {
+        self.record_op(|gb| gb.max_pool2d(self.id, kernel_size, stride, padding))
+    }
+
+    /// 2D average pooling over `[N, C, H, W]`.
+    pub fn avg_pool2d(
+        &self,
+        kernel_size: [usize; 2],
+        stride: [usize; 2],
+        padding: [usize; 2],
+    ) -> FireResult<TracedTensor> {
+        self.record_op(|gb| gb.avg_pool2d(self.id, kernel_size, stride, padding))
+    }
+
+    /// 2D adaptive average pooling to fixed spatial `output_size = [H_out, W_out]`.
+    pub fn adaptive_avg_pool2d(&self, output_size: [usize; 2]) -> FireResult<TracedTensor> {
+        self.record_op(|gb| gb.adaptive_avg_pool2d(self.id, output_size))
+    }
+
+    /// 2D batch normalization over `[N, C, H, W]` with optional affine parameters and running stats.
+    #[allow(clippy::too_many_arguments)]
+    pub fn batch_norm2d(
+        &self,
+        weight: Option<&TracedTensor>,
+        bias: Option<&TracedTensor>,
+        running_mean: Option<&TracedTensor>,
+        running_var: Option<&TracedTensor>,
+        training: bool,
+        momentum: f32,
+        eps: f32,
+    ) -> FireResult<TracedTensor> {
+        let w_id = match weight {
+            Some(w) => {
+                self.check_compat(w, "batch_norm2d")?;
+                Some(w.id)
+            }
+            None => None,
+        };
+        let b_id = match bias {
+            Some(b) => {
+                self.check_compat(b, "batch_norm2d")?;
+                Some(b.id)
+            }
+            None => None,
+        };
+        let rm_id = match running_mean {
+            Some(rm) => {
+                self.check_compat(rm, "batch_norm2d")?;
+                Some(rm.id)
+            }
+            None => None,
+        };
+        let rv_id = match running_var {
+            Some(rv) => {
+                self.check_compat(rv, "batch_norm2d")?;
+                Some(rv.id)
+            }
+            None => None,
+        };
+        self.record_op(|gb| {
+            gb.batch_norm2d(self.id, w_id, b_id, rm_id, rv_id, training, momentum, eps)
+        })
+    }
+
+    /// Group normalization over `[N, C, ...]` splitting `C` into `num_groups` groups.
+    pub fn group_norm(
+        &self,
+        num_groups: usize,
+        weight: Option<&TracedTensor>,
+        bias: Option<&TracedTensor>,
+        eps: f32,
+    ) -> FireResult<TracedTensor> {
+        let w_id = match weight {
+            Some(w) => {
+                self.check_compat(w, "group_norm")?;
+                Some(w.id)
+            }
+            None => None,
+        };
+        let b_id = match bias {
+            Some(b) => {
+                self.check_compat(b, "group_norm")?;
+                Some(b.id)
+            }
+            None => None,
+        };
+        self.record_op(|gb| gb.group_norm(self.id, w_id, b_id, num_groups, eps))
+    }
+
+    /// Constant N-D padding with PyTorch last-dim-first `(left, right, ...)` pairs.
+    pub fn pad(&self, pad: &[isize], value: f64) -> FireResult<TracedTensor> {
+        self.pad_with_mode(pad, IrPadMode::Constant, value)
+    }
+
+    /// General N-D padding with configurable boundary `mode` (`Constant`, `Reflect`, `Replicate`, `Circular`).
+    pub fn pad_with_mode(
+        &self,
+        pad: &[isize],
+        mode: IrPadMode,
+        value: f64,
+    ) -> FireResult<TracedTensor> {
+        self.record_op(|gb| gb.pad(self.id, pad.to_vec(), mode, value))
+    }
+
+    /// Elementwise value clamping to `[min, max]`.
+    pub fn clamp(&self, min: Option<f64>, max: Option<f64>) -> FireResult<TracedTensor> {
+        self.record_op(|gb| gb.clamp(self.id, min, max))
+    }
+
+    /// Broadcasted ternary selection `self ? x : y` (callable as `cond.where_cond(&x, &y)` or `TracedTensor::where_cond(&cond, &x, &y)`).
+    pub fn where_cond(&self, x: &TracedTensor, y: &TracedTensor) -> FireResult<TracedTensor> {
+        self.check_compat(x, "where_cond")?;
+        self.check_compat(y, "where_cond")?;
+        self.record_op(|gb| gb.where_cond(self.id, x.id, y.id))
+    }
+
+    /// Gathers values along `dim` using same-rank integer `index`.
+    pub fn gather(&self, dim: isize, index: &TracedTensor) -> FireResult<TracedTensor> {
+        self.check_compat(index, "gather")?;
+        self.record_op(|gb| gb.gather(self.id, dim, index.id))
+    }
+
+    /// Selects slices along `dim` using 1-D integer `index`.
+    pub fn index_select(&self, dim: isize, index: &TracedTensor) -> FireResult<TracedTensor> {
+        self.check_compat(index, "index_select")?;
+        self.record_op(|gb| gb.index_select(self.id, dim, index.id))
+    }
+
+    /// Elementwise LeakyReLU activation `x > 0 ? x : negative_slope * x`.
+    pub fn leaky_relu(&self, negative_slope: f64) -> FireResult<TracedTensor> {
+        self.record_op(|gb| gb.leaky_relu(self.id, negative_slope))
+    }
+
+    /// Elementwise ELU activation `x > 0 ? x : alpha * (exp(x) - 1)`.
+    pub fn elu(&self, alpha: f64) -> FireResult<TracedTensor> {
+        self.record_op(|gb| gb.elu(self.id, alpha))
+    }
+
+    /// Elementwise SELU activation.
+    pub fn selu(&self) -> FireResult<TracedTensor> {
+        self.record_op(|gb| gb.selu(self.id))
+    }
+
+    /// Elementwise Mish activation `x * tanh(softplus(x))`.
+    pub fn mish(&self) -> FireResult<TracedTensor> {
+        self.record_op(|gb| gb.mish(self.id))
+    }
+
+    /// Elementwise Hardswish activation.
+    pub fn hardswish(&self) -> FireResult<TracedTensor> {
+        self.record_op(|gb| gb.hardswish(self.id))
+    }
+
+    /// Elementwise Hardsigmoid activation.
+    pub fn hardsigmoid(&self) -> FireResult<TracedTensor> {
+        self.record_op(|gb| gb.hardsigmoid(self.id))
+    }
+
+    /// Elementwise numerically stable Softplus activation `(1 / beta) * ln(1 + exp(beta * x))`.
+    pub fn softplus(&self, beta: f64, threshold: f64) -> FireResult<TracedTensor> {
+        self.record_op(|gb| gb.softplus(self.id, beta, threshold))
+    }
+
+    /// Mean squared error loss `mean((self - target)^2)`.
+    pub fn mse_loss(&self, target: &TracedTensor) -> FireResult<TracedTensor> {
+        self.check_compat(target, "mse_loss")?;
+        self.record_op(|gb| gb.mse_loss(self.id, target.id))
+    }
+
+    /// Numerically stable binary cross-entropy loss with logits (mean reduction).
+    pub fn bce_with_logits_loss(&self, target: &TracedTensor) -> FireResult<TracedTensor> {
+        self.check_compat(target, "bce_with_logits_loss")?;
+        self.record_op(|gb| gb.bce_with_logits_loss(self.id, target.id))
+    }
+
+    /// Kullback-Leibler divergence loss (`batchmean` or elementwise `mean`, optional `log_target`).
+    pub fn kl_div_loss(
+        &self,
+        target: &TracedTensor,
+        batchmean: bool,
+        log_target: bool,
+    ) -> FireResult<TracedTensor> {
+        self.check_compat(target, "kl_div_loss")?;
+        self.record_op(|gb| gb.kl_div_loss(self.id, target.id, batchmean, log_target))
     }
 }
 

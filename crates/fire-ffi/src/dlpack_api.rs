@@ -43,6 +43,7 @@ pub const K_DL_INT: u8 = 0;
 pub const K_DL_UINT: u8 = 1;
 pub const K_DL_FLOAT: u8 = 2;
 pub const K_DL_BFLOAT: u8 = 4;
+pub const K_DL_COMPLEX: u8 = 5;
 pub const K_DL_BOOL: u8 = 6;
 pub const K_DL_FLOAT8_E4M3FN: u8 = 10;
 pub const K_DL_FLOAT8_E5M2: u8 = 12;
@@ -164,6 +165,16 @@ fn dtype_to_dlpack(dtype: DType) -> DLDataType {
             bits: 8,
             lanes: 1,
         },
+        DType::Complex64 => DLDataType {
+            code: K_DL_COMPLEX,
+            bits: 64,
+            lanes: 1,
+        },
+        DType::Complex128 => DLDataType {
+            code: K_DL_COMPLEX,
+            bits: 128,
+            lanes: 1,
+        },
     }
 }
 
@@ -186,6 +197,8 @@ fn dtype_from_dlpack(dl: DLDataType) -> FireResult<DType> {
         (K_DL_BOOL, 8) => Ok(DType::Bool),
         (K_DL_FLOAT8_E4M3FN, 8) => Ok(DType::F8E4M3Fn),
         (K_DL_FLOAT8_E5M2, 8) => Ok(DType::F8E5M2),
+        (K_DL_COMPLEX, 64) => Ok(DType::Complex64),
+        (K_DL_COMPLEX, 128) => Ok(DType::Complex128),
         _ => Err(FireError::DTypeMismatch(format!(
             "Unsupported DLPack dtype (code={}, bits={}, lanes={})",
             dl.code, dl.bits, dl.lanes
@@ -853,5 +866,114 @@ pub unsafe extern "C" fn fire_tensor_from_external_cpu(
             ctx,
             deleter,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::handles::remove_tensor;
+
+    unsafe extern "C" fn count_deleter(ctx: *mut c_void) {
+        if !ctx.is_null() {
+            let counter = unsafe { &*(ctx as *const AtomicUsize) };
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn test_dlpack_and_external_cpu_complex64_and_complex128() {
+        // Complex64 (8-byte elem, dtype code 11) zero-copy external + DLPack roundtrip
+        let mut c64_data: Vec<f32> = vec![1.0, 2.0, -3.5, 4.25, 0.5, -1.5];
+        let c64_shape = [3usize];
+        let c64_counter = AtomicUsize::new(0);
+        let h64 = unsafe {
+            fire_tensor_from_external_cpu(
+                c64_data.as_mut_ptr().cast::<u8>(),
+                c64_data.len() * 4,
+                c64_shape.as_ptr(),
+                ptr::null(),
+                1,
+                11,
+                (&c64_counter as *const AtomicUsize as *mut AtomicUsize).cast::<c_void>(),
+                Some(count_deleter),
+            )
+        };
+        assert_ne!(h64, 0);
+        let t64 = get_tensor(h64).unwrap();
+        assert_eq!(t64.dtype(), DType::Complex64);
+        assert_eq!(
+            t64.to_c64_vec().unwrap(),
+            vec![(1.0, 2.0), (-3.5, 4.25), (0.5, -1.5)]
+        );
+
+        let dl_v1 = fire_tensor_to_dlpack_versioned(h64);
+        assert!(!dl_v1.is_null());
+        let managed = unsafe { &*dl_v1.cast::<DLManagedTensorVersioned>() };
+        assert_eq!(managed.dl_tensor.dtype.code, K_DL_COMPLEX);
+        assert_eq!(managed.dl_tensor.dtype.bits, 64);
+        assert_eq!(managed.dl_tensor.dtype.lanes, 1);
+
+        let h64_imp = unsafe { fire_tensor_from_dlpack(dl_v1, 1) };
+        assert_ne!(h64_imp, 0);
+        let mut addr_orig = 0usize;
+        let mut addr_imp = 0usize;
+        assert_eq!(unsafe { fire_tensor_data_ptr(h64, &mut addr_orig) }, 0);
+        assert_eq!(unsafe { fire_tensor_data_ptr(h64_imp, &mut addr_imp) }, 0);
+        assert_eq!(addr_orig, addr_imp);
+        assert_eq!(
+            get_tensor(h64_imp).unwrap().to_c64_vec().unwrap(),
+            vec![(1.0, 2.0), (-3.5, 4.25), (0.5, -1.5)]
+        );
+        drop(t64);
+        remove_tensor(h64).unwrap();
+        assert_eq!(c64_counter.load(Ordering::SeqCst), 0);
+        remove_tensor(h64_imp).unwrap();
+        assert_eq!(c64_counter.load(Ordering::SeqCst), 1);
+
+        // Complex128 (16-byte elem, dtype code 12) read-only external + versioned DLPack roundtrip
+        let mut c128_data: Vec<f64> = vec![10.25, -2.5, 3.75, 8.125];
+        let c128_shape = [2usize];
+        let h128 = unsafe {
+            fire_tensor_from_external_cpu_ro(
+                c128_data.as_mut_ptr().cast::<u8>(),
+                c128_data.len() * 8,
+                c128_shape.as_ptr(),
+                ptr::null(),
+                1,
+                12,
+                1,
+                ptr::null_mut(),
+                None,
+            )
+        };
+        assert_ne!(h128, 0);
+        assert_eq!(fire_tensor_is_read_only(h128), 1);
+        assert_eq!(
+            get_tensor(h128).unwrap().to_c128_vec().unwrap(),
+            vec![(10.25, -2.5), (3.75, 8.125)]
+        );
+
+        // Legacy v0.8 rejects read-only, versioned v1.0 preserves READ_ONLY flag
+        assert!(fire_tensor_to_dlpack(h128).is_null());
+        let dl128 = fire_tensor_to_dlpack_versioned(h128);
+        assert!(!dl128.is_null());
+        let m128 = unsafe { &*dl128.cast::<DLManagedTensorVersioned>() };
+        assert_eq!(m128.dl_tensor.dtype.code, K_DL_COMPLEX);
+        assert_eq!(m128.dl_tensor.dtype.bits, 128);
+        assert_eq!(m128.dl_tensor.dtype.lanes, 1);
+        assert_ne!(m128.flags & DLPACK_FLAG_BITMASK_READ_ONLY, 0);
+
+        let h128_imp = unsafe { fire_tensor_from_dlpack(dl128, 1) };
+        assert_ne!(h128_imp, 0);
+        assert_eq!(fire_tensor_is_read_only(h128_imp), 1);
+        assert_eq!(
+            get_tensor(h128_imp).unwrap().to_c128_vec().unwrap(),
+            vec![(10.25, -2.5), (3.75, 8.125)]
+        );
+        remove_tensor(h128).unwrap();
+        remove_tensor(h128_imp).unwrap();
     }
 }

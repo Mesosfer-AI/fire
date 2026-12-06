@@ -22,10 +22,10 @@ pub struct IInfo {
     pub max: i128,
 }
 
-/// Returns `FInfo` for a floating-point `DType`.
+/// Returns `FInfo` for a floating-point or complex `DType` (matching PyTorch `torch.finfo`).
 pub fn finfo(dtype: DType) -> FireResult<FInfo> {
     match dtype {
-        DType::F64 => Ok(FInfo {
+        DType::F64 | DType::Complex128 => Ok(FInfo {
             bits: 64,
             eps: f64::EPSILON,
             max: f64::MAX,
@@ -34,7 +34,7 @@ pub fn finfo(dtype: DType) -> FireResult<FInfo> {
             smallest_normal: f64::MIN_POSITIVE,
             resolution: 1e-15,
         }),
-        DType::F32 => Ok(FInfo {
+        DType::F32 | DType::Complex64 => Ok(FInfo {
             bits: 32,
             eps: f32::EPSILON as f64,
             max: f32::MAX as f64,

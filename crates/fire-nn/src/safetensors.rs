@@ -209,6 +209,8 @@ fn parse_safetensors_dtype(dtype_str: &str) -> FireResult<DType> {
         "I8" => Ok(DType::I8),
         "U8" => Ok(DType::U8),
         "BOOL" => Ok(DType::Bool),
+        "C64" => Ok(DType::Complex64),
+        "C128" => Ok(DType::Complex128),
         other => DType::parse(other),
     }
 }

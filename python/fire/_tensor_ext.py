@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import struct
 from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 from . import _ffi
@@ -305,5 +306,128 @@ class TensorHpMixin:
         )
         return self  # type: ignore[return-value]
 
+    # Wave 8 complex tensor methods & properties
+    def is_complex(self) -> bool:
+        return self.dtype in _ffi.COMPLEX_DTYPES  # type: ignore[attr-defined]
 
-__all__ = ["TensorHpMixin"]
+    @property
+    def real(self) -> Tensor:
+        from . import fft
+        return fft.real(self)  # type: ignore[arg-type]
+
+    @property
+    def imag(self) -> Tensor:
+        from . import fft
+        return fft.imag(self)  # type: ignore[arg-type]
+
+    def conj(self) -> Tensor:
+        from . import fft
+        return fft.conj(self)  # type: ignore[arg-type]
+
+    def angle(self) -> Tensor:
+        from . import fft
+        return fft.angle(self)  # type: ignore[arg-type]
+
+    def view_as_real(self) -> Tensor:
+        from . import fft
+        return fft.view_as_real(self)  # type: ignore[arg-type]
+
+    def view_as_complex(self) -> Tensor:
+        from . import fft
+        return fft.view_as_complex(self)  # type: ignore[arg-type]
+
+    def cfloat(self) -> Tensor: return self.to(dtype="c64")  # type: ignore[attr-defined,return-value]
+    def cdouble(self) -> Tensor: return self.to(dtype="c128")  # type: ignore[attr-defined,return-value]
+
+
+_COMPLEX_INTEROP_INSTALLED: bool = False
+
+
+def _flatten_complex(data: Any) -> tuple[list[int], list[Any]]:
+    if isinstance(data, (int, float, bool, complex)):
+        return ([], [data])
+    if not isinstance(data, (list, tuple)):
+        raise _ffi.FireError(f"Unsupported tensor data type: {type(data).__name__}", code="INVALID_ARGUMENT")
+    if len(data) == 0:
+        return ([0], [])
+    sub_shape, first_flat = _flatten_complex(data[0])
+    flat = list(first_flat)
+    for item in data[1:]:
+        s, f = _flatten_complex(item)
+        if s != sub_shape:
+            raise _ffi.FireError("Ragged nested sequence cannot form a tensor", code="SHAPE_MISMATCH")
+        flat.extend(f)
+    return ([len(data), *sub_shape], flat)
+
+
+def install_wave8_tensor_interop() -> None:
+    """Extends `factories` & `Tensor` with Complex64/Complex128 and padded-mode interop."""
+    global _COMPLEX_INTEROP_INSTALLED
+    if _COMPLEX_INTEROP_INSTALLED:
+        return
+    _COMPLEX_INTEROP_INSTALLED = True
+
+    from . import factories, functional, tensor as tensor_mod
+    from .tensor import Tensor
+
+    orig_flat = factories.tensor_flat_values
+    orig_pairs = factories._torch_dtype_pairs
+    orig_tensor = factories.tensor
+
+    def _flat_values_with_complex(t: Tensor) -> list[Any]:
+        dt = t.dtype
+        if dt in _ffi.COMPLEX_DTYPES:
+            n = t.numel
+            if n == 0:
+                return []
+            raw = factories.tensor_to_bytes(t)
+            fmt = "f" if dt == "c64" else "d"
+            vals = struct.unpack(f"<{2 * n}{fmt}", raw)
+            return [complex(vals[2 * i], vals[2 * i + 1]) for i in range(n)]
+        return orig_flat(t)
+
+    def _torch_pairs_with_complex(torch_mod: Any) -> tuple[tuple[str, Any], ...]:
+        pairs = list(orig_pairs(torch_mod))
+        if hasattr(torch_mod, "complex64"):
+            pairs.append(("c64", torch_mod.complex64))
+        if hasattr(torch_mod, "complex128"):
+            pairs.append(("c128", torch_mod.complex128))
+        return tuple(pairs)
+
+    def _tensor_with_complex(
+        data: Any,
+        *,
+        dtype: str | None = None,
+        device: str = "cpu",
+        requires_grad: bool = False,
+    ) -> Tensor:
+        if not isinstance(data, Tensor) and not (type(data).__module__.startswith("torch") and hasattr(data, "detach")):
+            dt_key = dtype.strip().lower() if dtype is not None else None
+            target_dt = _ffi.CODE_TO_DTYPE[_ffi.parse_dtype(dt_key)] if dt_key is not None else None
+            shape, flat = _flatten_complex(data)
+            has_complex = any(isinstance(v, complex) for v in flat)
+            if has_complex or target_dt in _ffi.COMPLEX_DTYPES:
+                canon_dt = target_dt if target_dt in _ffi.COMPLEX_DTYPES else "c64"
+                fmt = "f" if canon_dt == "c64" else "d"
+                packed: list[float] = []
+                for v in flat:
+                    cv = complex(v)
+                    packed.append(float(cv.real))
+                    packed.append(float(cv.imag))
+                raw = struct.pack(f"<{len(packed)}{fmt}", *packed) if packed else b""
+                return factories.from_bytes(raw, shape, dtype=canon_dt, device=device, requires_grad=requires_grad)
+        return orig_tensor(data, dtype=dtype, device=device, requires_grad=requires_grad)
+
+    def _tensor_pad_with_mode(
+        self: Tensor, pad: Sequence[int], mode: str = "constant", value: float = 0.0
+    ) -> Tensor:
+        return functional.pad(self, pad, mode=mode, value=value)
+
+    factories.tensor_flat_values = _flat_values_with_complex  # type: ignore[assignment]
+    factories._torch_dtype_pairs = _torch_pairs_with_complex  # type: ignore[assignment]
+    factories.tensor = _tensor_with_complex  # type: ignore[assignment]
+    tensor_mod.tensor = _tensor_with_complex  # type: ignore[assignment]
+    Tensor.pad = _tensor_pad_with_mode  # type: ignore[method-assign]
+
+
+__all__ = ["TensorHpMixin", "install_wave8_tensor_interop"]

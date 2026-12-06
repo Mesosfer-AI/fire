@@ -2,11 +2,15 @@
 
 pub mod conv_pool;
 pub mod elementwise;
+pub mod fft;
 pub mod fp8_gemm;
 pub mod fused;
+pub mod linalg_decomp;
+pub mod losses_act;
 pub mod matmul;
 pub mod reduce;
 pub mod scan_transform;
+pub mod spatial_ext;
 
 use std::sync::Arc;
 

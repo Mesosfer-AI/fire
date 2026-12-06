@@ -4,16 +4,51 @@ pub mod cpu;
 pub mod cuda;
 mod dispatch_ext;
 mod dispatch_hp;
+pub mod dispatch_med;
 pub mod igpu;
 pub mod meta;
 pub mod rocm;
 
 pub use dispatch_ext::*;
 pub use dispatch_hp::*;
+pub use dispatch_med::*;
 
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
+
+/// Lightweight callback signature for backend profiling hooks (`op_name`, `device`, `duration_us`, `bytes`).
+pub type ProfilerHookFn = Arc<dyn Fn(&str, Device, u64, usize) + Send + Sync>;
+
+static PROFILER_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PROFILER_HOOK: OnceLock<RwLock<Option<ProfilerHookFn>>> = OnceLock::new();
+
+/// Installs or clears the global backend profiler hook (zero overhead when inactive).
+pub fn set_profiler_hook(hook: Option<ProfilerHookFn>) {
+    let cell = PROFILER_HOOK.get_or_init(|| RwLock::new(None));
+    let active = hook.is_some();
+    let prev = {
+        let mut guard = cell.write().unwrap_or_else(|e| e.into_inner());
+        let prev = std::mem::replace(&mut *guard, hook);
+        PROFILER_ACTIVE.store(active, Ordering::Release);
+        prev
+    };
+    drop(prev);
+}
+
+/// Emits a backend profiling event if a profiler session is currently active.
+#[inline]
+pub fn emit_profiler_event(op_name: &str, device: Device, duration_us: u64, bytes: usize) {
+    if !PROFILER_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    if let Some(cell) = PROFILER_HOOK.get() {
+        let cb = cell.read().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(f) = cb {
+            f(op_name, device, duration_us, bytes);
+        }
+    }
+}
 
 use fire_alloc::{CpuSlabPool, PooledCpuBuffer};
 use fire_types::{DType, Device, FireError, FireResult, Shape, Strides};
@@ -176,12 +211,14 @@ fn unsupported_device_err(device: Device) -> FireError {
 #[inline]
 fn record_cpu_op() {
     CPU_OPS.fetch_add(1, Ordering::Relaxed);
+    emit_profiler_event("cpu_op", Device::Cpu, 0, 0);
 }
 
 #[inline]
 fn record_igpu_op(compile_us: u64, cache_hit: bool) {
     IGPU_OPS.fetch_add(1, Ordering::Relaxed);
     record_kernel_compile(compile_us, cache_hit);
+    emit_profiler_event("igpu_op", Device::Igpu, compile_us, 0);
 }
 
 #[inline]
@@ -1421,5 +1458,60 @@ mod tests {
         let mm = mm_buf.copy_to_host_f32().expect("d2h");
         // [[1, -2], [3, 4]] @ [[2, 1], [-1, 0.5]] = [[4, 0], [2, 5]]
         assert_eq!(mm, vec![4.0, 0.0, 2.0, 5.0]);
+    }
+
+    #[test]
+    fn set_profiler_hook_drops_previous_outside_lock_and_updates_active_flag() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct ReentrantDropGuard {
+            dropped: Arc<AtomicUsize>,
+        }
+        impl Drop for ReentrantDropGuard {
+            fn drop(&mut self) {
+                // Would deadlock if `set_profiler_hook` dropped `prev` while holding the write lock.
+                emit_profiler_event("drop_reentry", Device::Cpu, 1, 8);
+                self.dropped.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        struct ResetHookOnExit;
+        impl Drop for ResetHookOnExit {
+            fn drop(&mut self) {
+                set_profiler_hook(None);
+            }
+        }
+        let _reset = ResetHookOnExit;
+
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let seen_a = Arc::new(AtomicUsize::new(0));
+        let seen_b = Arc::new(AtomicUsize::new(0));
+
+        let guard_a = ReentrantDropGuard {
+            dropped: Arc::clone(&dropped),
+        };
+        let seen_a_cb = Arc::clone(&seen_a);
+        set_profiler_hook(Some(Arc::new(move |op, _, _, _| {
+            let _keep = &guard_a;
+            if op == "probe_a" {
+                seen_a_cb.fetch_add(1, Ordering::SeqCst);
+            }
+        })));
+        assert!(PROFILER_ACTIVE.load(Ordering::Acquire));
+        emit_profiler_event("probe_a", Device::Cpu, 0, 0);
+        assert_eq!(seen_a.load(Ordering::SeqCst), 1);
+
+        // Replacing hook A with hook B must drop hook A outside the write lock, allowing
+        // hook A's Drop to emit into hook B without deadlocking.
+        let seen_b_cb = Arc::clone(&seen_b);
+        set_profiler_hook(Some(Arc::new(move |op, _, _, _| {
+            if op == "drop_reentry" {
+                seen_b_cb.fetch_add(1, Ordering::SeqCst);
+            }
+        })));
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        assert_eq!(seen_b.load(Ordering::SeqCst), 1);
+
+        set_profiler_hook(None);
+        assert!(!PROFILER_ACTIVE.load(Ordering::Acquire));
     }
 }

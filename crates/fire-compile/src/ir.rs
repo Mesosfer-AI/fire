@@ -18,6 +18,19 @@ pub enum SymDim {
     Symbolic(String),
 }
 
+/// Padding boundary mode for [`IrOp::Pad`] matching `torch.nn.functional.pad`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IrPadMode {
+    /// Fill padded regions with a constant scalar value.
+    Constant,
+    /// Mirror elements across the boundary excluding the edge element itself.
+    Reflect,
+    /// Repeat the boundary edge element.
+    Replicate,
+    /// Wrap around cyclically from the opposite end of each padded axis.
+    Circular,
+}
+
 /// Operation performed by an SSA IR node.
 #[derive(Debug, Clone)]
 pub enum IrOp {
@@ -90,6 +103,124 @@ pub enum IrOp {
     },
     /// Mean cross-entropy loss (`logits [N, V]`, `targets [N]`).
     CrossEntropy { logits: ValueId, targets: ValueId },
+    /// 1D convolution over `[N, C_in, L]` with weight `[C_out, C_in / groups, K]` and optional bias `[C_out]`.
+    Conv1d {
+        input: ValueId,
+        weight: ValueId,
+        bias: Option<ValueId>,
+        stride: usize,
+        padding: usize,
+        dilation: usize,
+        groups: usize,
+    },
+    /// 2D convolution over `[N, C_in, H, W]` with weight `[C_out, C_in / groups, KH, KW]` and optional bias `[C_out]`.
+    Conv2d {
+        input: ValueId,
+        weight: ValueId,
+        bias: Option<ValueId>,
+        stride: [usize; 2],
+        padding: [usize; 2],
+        dilation: [usize; 2],
+        groups: usize,
+    },
+    /// 2D max pooling over `[N, C, H, W]`.
+    MaxPool2d {
+        input: ValueId,
+        kernel_size: [usize; 2],
+        stride: [usize; 2],
+        padding: [usize; 2],
+    },
+    /// 2D average pooling over `[N, C, H, W]`.
+    AvgPool2d {
+        input: ValueId,
+        kernel_size: [usize; 2],
+        stride: [usize; 2],
+        padding: [usize; 2],
+    },
+    /// 2D adaptive average pooling to fixed spatial `output_size = [H_out, W_out]`.
+    AdaptiveAvgPool2d {
+        input: ValueId,
+        output_size: [usize; 2],
+    },
+    /// 2D batch normalization over `[N, C, H, W]` with optional affine parameters and running stats.
+    BatchNorm2d {
+        input: ValueId,
+        weight: Option<ValueId>,
+        bias: Option<ValueId>,
+        running_mean: Option<ValueId>,
+        running_var: Option<ValueId>,
+        training: bool,
+        momentum: f32,
+        eps: f32,
+    },
+    /// Group normalization over `[N, C, ...]` splitting `C` into `num_groups` groups.
+    GroupNorm {
+        input: ValueId,
+        weight: Option<ValueId>,
+        bias: Option<ValueId>,
+        num_groups: usize,
+        eps: f32,
+    },
+    /// N-D padding with PyTorch last-dim-first `(left, right, ...)` pairs and configurable boundary mode.
+    Pad {
+        input: ValueId,
+        pad: Vec<isize>,
+        mode: IrPadMode,
+        value: f64,
+    },
+    /// Elementwise value clamping to `[min, max]`.
+    Clamp {
+        input: ValueId,
+        min: Option<f64>,
+        max: Option<f64>,
+    },
+    /// Broadcasted ternary selection `condition ? x : y`.
+    Where {
+        condition: ValueId,
+        x: ValueId,
+        y: ValueId,
+    },
+    /// Gathers values along `dim` using same-rank integer `index`.
+    Gather {
+        input: ValueId,
+        dim: isize,
+        index: ValueId,
+    },
+    /// Selects slices along `dim` using 1-D integer `index`.
+    IndexSelect {
+        input: ValueId,
+        dim: isize,
+        index: ValueId,
+    },
+    /// LeakyReLU activation `x > 0 ? x : negative_slope * x`.
+    LeakyRelu { x: ValueId, negative_slope: f64 },
+    /// ELU activation `x > 0 ? x : alpha * (exp(x) - 1)`.
+    Elu { x: ValueId, alpha: f64 },
+    /// SELU activation `scale * (x > 0 ? x : alpha * (exp(x) - 1))`.
+    Selu { x: ValueId },
+    /// Mish activation `x * tanh(softplus(x))`.
+    Mish { x: ValueId },
+    /// Hardswish activation `x * clamp(x + 3, 0, 6) / 6`.
+    Hardswish { x: ValueId },
+    /// Hardsigmoid activation `clamp(x + 3, 0, 6) / 6`.
+    Hardsigmoid { x: ValueId },
+    /// Numerically stable Softplus `(1 / beta) * ln(1 + exp(beta * x))` with linear `threshold`.
+    Softplus {
+        x: ValueId,
+        beta: f64,
+        threshold: f64,
+    },
+    /// Mean squared error loss `mean((input - target)^2)`.
+    MseLoss { input: ValueId, target: ValueId },
+    /// Numerically stable binary cross-entropy loss with logits (mean reduction).
+    BceWithLogitsLoss { input: ValueId, target: ValueId },
+    /// Kullback-Leibler divergence loss (`batchmean` or elementwise `mean`, optional `log_target`).
+    KlDivLoss {
+        input: ValueId,
+        target: ValueId,
+        batchmean: bool,
+        log_target: bool,
+    },
 }
 
 /// Single SSA node carrying its value id, operation, static/example output shape, and scalar dtype.
@@ -118,10 +249,23 @@ impl IrNode {
     pub fn for_each_operand<F: FnMut(ValueId)>(&self, mut f: F) {
         match &self.op {
             IrOp::Input(_) => {}
-            IrOp::Unary { x, .. } | IrOp::Softmax { x, .. } => f(*x),
+            IrOp::Unary { x, .. }
+            | IrOp::Softmax { x, .. }
+            | IrOp::LeakyRelu { x, .. }
+            | IrOp::Elu { x, .. }
+            | IrOp::Selu { x }
+            | IrOp::Mish { x }
+            | IrOp::Hardswish { x }
+            | IrOp::Hardsigmoid { x }
+            | IrOp::Softplus { x, .. } => f(*x),
             IrOp::Reshape { input, .. }
             | IrOp::Transpose { input, .. }
-            | IrOp::Reduce { input, .. } => f(*input),
+            | IrOp::Reduce { input, .. }
+            | IrOp::MaxPool2d { input, .. }
+            | IrOp::AvgPool2d { input, .. }
+            | IrOp::AdaptiveAvgPool2d { input, .. }
+            | IrOp::Pad { input, .. }
+            | IrOp::Clamp { input, .. } => f(*input),
             IrOp::Binary { a, b, .. } | IrOp::Matmul { a, b } => {
                 f(*a);
                 f(*b);
@@ -159,6 +303,75 @@ impl IrNode {
             IrOp::CrossEntropy { logits, targets } => {
                 f(*logits);
                 f(*targets);
+            }
+            IrOp::Conv1d {
+                input,
+                weight,
+                bias,
+                ..
+            }
+            | IrOp::Conv2d {
+                input,
+                weight,
+                bias,
+                ..
+            } => {
+                f(*input);
+                f(*weight);
+                if let Some(b) = bias {
+                    f(*b);
+                }
+            }
+            IrOp::BatchNorm2d {
+                input,
+                weight,
+                bias,
+                running_mean,
+                running_var,
+                ..
+            } => {
+                f(*input);
+                if let Some(w) = weight {
+                    f(*w);
+                }
+                if let Some(b) = bias {
+                    f(*b);
+                }
+                if let Some(rm) = running_mean {
+                    f(*rm);
+                }
+                if let Some(rv) = running_var {
+                    f(*rv);
+                }
+            }
+            IrOp::GroupNorm {
+                input,
+                weight,
+                bias,
+                ..
+            } => {
+                f(*input);
+                if let Some(w) = weight {
+                    f(*w);
+                }
+                if let Some(b) = bias {
+                    f(*b);
+                }
+            }
+            IrOp::Where { condition, x, y } => {
+                f(*condition);
+                f(*x);
+                f(*y);
+            }
+            IrOp::Gather { input, index, .. } | IrOp::IndexSelect { input, index, .. } => {
+                f(*input);
+                f(*index);
+            }
+            IrOp::MseLoss { input, target }
+            | IrOp::BceWithLogitsLoss { input, target }
+            | IrOp::KlDivLoss { input, target, .. } => {
+                f(*input);
+                f(*target);
             }
             IrOp::FusedChain { inputs, .. } => {
                 for &inp in inputs {
@@ -671,6 +884,648 @@ impl GraphBuilder {
         Ok(id)
     }
 
+    /// Appends a 1D convolution node (`input [N, C_in, L]`, `weight [C_out, C_in/groups, K]`, optional `bias [C_out]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv1d(
+        &mut self,
+        input: ValueId,
+        weight: ValueId,
+        bias: Option<ValueId>,
+        stride: usize,
+        padding: usize,
+        dilation: usize,
+        groups: usize,
+    ) -> FireResult<ValueId> {
+        let nx = self.require_node(input)?;
+        let nw = self.require_node(weight)?;
+        if !nx.dtype.is_floating_point() {
+            return Err(FireError::DTypeMismatch(format!(
+                "Conv1d requires floating-point dtype, got {}",
+                nx.dtype
+            )));
+        }
+        if nx.dtype != nw.dtype {
+            return Err(FireError::DTypeMismatch(format!(
+                "Conv1d dtype mismatch: input {} vs weight {}",
+                nx.dtype, nw.dtype
+            )));
+        }
+        let bias_shape = if let Some(b_id) = bias {
+            let nb = self.require_node(b_id)?;
+            if nb.dtype != nx.dtype {
+                return Err(FireError::DTypeMismatch(format!(
+                    "Conv1d bias dtype mismatch: expected {}, got {}",
+                    nx.dtype, nb.dtype
+                )));
+            }
+            Some(&nb.shape)
+        } else {
+            None
+        };
+        let out_shape = infer_conv1d_shape(
+            &nx.shape, &nw.shape, bias_shape, stride, padding, dilation, groups,
+        )?;
+        let dtype = nx.dtype;
+        let id = self.nodes.len();
+        self.nodes.push(IrNode {
+            id,
+            op: IrOp::Conv1d {
+                input,
+                weight,
+                bias,
+                stride,
+                padding,
+                dilation,
+                groups,
+            },
+            shape: out_shape,
+            dtype,
+        });
+        Ok(id)
+    }
+
+    /// Appends a 2D convolution node (`input [N, C_in, H, W]`, `weight [C_out, C_in/groups, KH, KW]`, optional `bias [C_out]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv2d(
+        &mut self,
+        input: ValueId,
+        weight: ValueId,
+        bias: Option<ValueId>,
+        stride: [usize; 2],
+        padding: [usize; 2],
+        dilation: [usize; 2],
+        groups: usize,
+    ) -> FireResult<ValueId> {
+        let nx = self.require_node(input)?;
+        let nw = self.require_node(weight)?;
+        if !nx.dtype.is_floating_point() {
+            return Err(FireError::DTypeMismatch(format!(
+                "Conv2d requires floating-point dtype, got {}",
+                nx.dtype
+            )));
+        }
+        if nx.dtype != nw.dtype {
+            return Err(FireError::DTypeMismatch(format!(
+                "Conv2d dtype mismatch: input {} vs weight {}",
+                nx.dtype, nw.dtype
+            )));
+        }
+        let bias_shape = if let Some(b_id) = bias {
+            let nb = self.require_node(b_id)?;
+            if nb.dtype != nx.dtype {
+                return Err(FireError::DTypeMismatch(format!(
+                    "Conv2d bias dtype mismatch: expected {}, got {}",
+                    nx.dtype, nb.dtype
+                )));
+            }
+            Some(&nb.shape)
+        } else {
+            None
+        };
+        let out_shape = infer_conv2d_shape(
+            &nx.shape, &nw.shape, bias_shape, stride, padding, dilation, groups,
+        )?;
+        let dtype = nx.dtype;
+        let id = self.nodes.len();
+        self.nodes.push(IrNode {
+            id,
+            op: IrOp::Conv2d {
+                input,
+                weight,
+                bias,
+                stride,
+                padding,
+                dilation,
+                groups,
+            },
+            shape: out_shape,
+            dtype,
+        });
+        Ok(id)
+    }
+
+    /// Appends a 2D max pooling node over `[N, C, H, W]`.
+    pub fn max_pool2d(
+        &mut self,
+        input: ValueId,
+        kernel_size: [usize; 2],
+        stride: [usize; 2],
+        padding: [usize; 2],
+    ) -> FireResult<ValueId> {
+        let nx = self.require_node(input)?;
+        if !nx.dtype.is_floating_point() {
+            return Err(FireError::DTypeMismatch(format!(
+                "MaxPool2d requires floating-point dtype, got {}",
+                nx.dtype
+            )));
+        }
+        let out_shape = infer_pool2d_shape(&nx.shape, kernel_size, stride, padding, "MaxPool2d")?;
+        let dtype = nx.dtype;
+        let id = self.nodes.len();
+        self.nodes.push(IrNode {
+            id,
+            op: IrOp::MaxPool2d {
+                input,
+                kernel_size,
+                stride,
+                padding,
+            },
+            shape: out_shape,
+            dtype,
+        });
+        Ok(id)
+    }
+
+    /// Appends a 2D average pooling node over `[N, C, H, W]`.
+    pub fn avg_pool2d(
+        &mut self,
+        input: ValueId,
+        kernel_size: [usize; 2],
+        stride: [usize; 2],
+        padding: [usize; 2],
+    ) -> FireResult<ValueId> {
+        let nx = self.require_node(input)?;
+        if !nx.dtype.is_floating_point() {
+            return Err(FireError::DTypeMismatch(format!(
+                "AvgPool2d requires floating-point dtype, got {}",
+                nx.dtype
+            )));
+        }
+        let out_shape = infer_pool2d_shape(&nx.shape, kernel_size, stride, padding, "AvgPool2d")?;
+        let dtype = nx.dtype;
+        let id = self.nodes.len();
+        self.nodes.push(IrNode {
+            id,
+            op: IrOp::AvgPool2d {
+                input,
+                kernel_size,
+                stride,
+                padding,
+            },
+            shape: out_shape,
+            dtype,
+        });
+        Ok(id)
+    }
+
+    /// Appends a 2D adaptive average pooling node targeting `[H_out, W_out]`.
+    pub fn adaptive_avg_pool2d(
+        &mut self,
+        input: ValueId,
+        output_size: [usize; 2],
+    ) -> FireResult<ValueId> {
+        let nx = self.require_node(input)?;
+        if !nx.dtype.is_floating_point() {
+            return Err(FireError::DTypeMismatch(format!(
+                "AdaptiveAvgPool2d requires floating-point dtype, got {}",
+                nx.dtype
+            )));
+        }
+        let out_shape = infer_adaptive_avg_pool2d_shape(&nx.shape, output_size)?;
+        let dtype = nx.dtype;
+        let id = self.nodes.len();
+        self.nodes.push(IrNode {
+            id,
+            op: IrOp::AdaptiveAvgPool2d { input, output_size },
+            shape: out_shape,
+            dtype,
+        });
+        Ok(id)
+    }
+
+    /// Appends a 2D batch normalization node over `[N, C, H, W]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn batch_norm2d(
+        &mut self,
+        input: ValueId,
+        weight: Option<ValueId>,
+        bias: Option<ValueId>,
+        running_mean: Option<ValueId>,
+        running_var: Option<ValueId>,
+        training: bool,
+        momentum: f32,
+        eps: f32,
+    ) -> FireResult<ValueId> {
+        let nx = self.require_node(input)?;
+        if !nx.dtype.is_floating_point() {
+            return Err(FireError::DTypeMismatch(format!(
+                "BatchNorm2d requires floating-point input, got {}",
+                nx.dtype
+            )));
+        }
+        if !eps.is_finite() || eps < 0.0 {
+            return Err(FireError::InvalidArgument(format!(
+                "BatchNorm2d eps must be finite and >= 0, got {eps}"
+            )));
+        }
+        if !momentum.is_finite() || !(0.0..=1.0).contains(&momentum) {
+            return Err(FireError::InvalidArgument(format!(
+                "BatchNorm2d momentum must be in [0.0, 1.0], got {momentum}"
+            )));
+        }
+        if !training && (running_mean.is_none() || running_var.is_none()) {
+            return Err(FireError::InvalidArgument(
+                "BatchNorm2d in eval mode (training=false) requires running_mean and running_var"
+                    .into(),
+            ));
+        }
+        let x_shape = nx.shape.clone();
+        let x_dtype = nx.dtype;
+        let acc_dtype = norm_acc_dtype(x_dtype);
+        if x_shape.rank() != 4 {
+            return Err(FireError::ShapeMismatch(format!(
+                "BatchNorm2d expects 4D [N, C, H, W] input, got {x_shape}"
+            )));
+        }
+        let c = x_shape.dims()[1];
+        for (label, opt_id) in [
+            ("weight", weight),
+            ("bias", bias),
+            ("running_mean", running_mean),
+            ("running_var", running_var),
+        ] {
+            if let Some(pid) = opt_id {
+                let np = self.require_node(pid)?;
+                validate_norm_param_node("BatchNorm2d", label, np, c, x_dtype, acc_dtype)?;
+            }
+        }
+        let m = x_shape.dims()[0]
+            .saturating_mul(x_shape.dims()[2])
+            .saturating_mul(x_shape.dims()[3]);
+        if training && (c == 0 || m == 0 || (m <= 1 && running_var.is_some())) {
+            return Err(FireError::InvalidArgument(format!(
+                "BatchNorm2d requires C > 0 and sufficient batch elements during training, got {x_shape}"
+            )));
+        }
+        let id = self.nodes.len();
+        self.nodes.push(IrNode {
+            id,
+            op: IrOp::BatchNorm2d {
+                input,
+                weight,
+                bias,
+                running_mean,
+                running_var,
+                training,
+                momentum,
+                eps,
+            },
+            shape: x_shape,
+            dtype: x_dtype,
+        });
+        Ok(id)
+    }
+
+    /// Appends a Group Normalization node over `[N, C, ...]`.
+    pub fn group_norm(
+        &mut self,
+        input: ValueId,
+        weight: Option<ValueId>,
+        bias: Option<ValueId>,
+        num_groups: usize,
+        eps: f32,
+    ) -> FireResult<ValueId> {
+        let nx = self.require_node(input)?;
+        if !nx.dtype.is_floating_point() {
+            return Err(FireError::DTypeMismatch(format!(
+                "GroupNorm requires floating-point input, got {}",
+                nx.dtype
+            )));
+        }
+        if num_groups == 0 {
+            return Err(FireError::InvalidArgument(
+                "GroupNorm num_groups must be > 0".into(),
+            ));
+        }
+        if !eps.is_finite() || eps < 0.0 {
+            return Err(FireError::InvalidArgument(format!(
+                "GroupNorm eps must be finite and >= 0, got {eps}"
+            )));
+        }
+        let x_shape = nx.shape.clone();
+        let x_dtype = nx.dtype;
+        let acc_dtype = norm_acc_dtype(x_dtype);
+        if x_shape.rank() < 2 {
+            return Err(FireError::ShapeMismatch(format!(
+                "GroupNorm expects rank >= 2 input [N, C, ...], got {x_shape}"
+            )));
+        }
+        let c = x_shape.dims()[1];
+        if c == 0 || !c.is_multiple_of(num_groups) {
+            return Err(FireError::InvalidArgument(format!(
+                "GroupNorm num_channels ({c}) must be > 0 and divisible by num_groups ({num_groups})"
+            )));
+        }
+        for (label, opt_id) in [("weight", weight), ("bias", bias)] {
+            if let Some(pid) = opt_id {
+                let np = self.require_node(pid)?;
+                validate_norm_param_node("GroupNorm", label, np, c, x_dtype, acc_dtype)?;
+            }
+        }
+        let id = self.nodes.len();
+        self.nodes.push(IrNode {
+            id,
+            op: IrOp::GroupNorm {
+                input,
+                weight,
+                bias,
+                num_groups,
+                eps,
+            },
+            shape: x_shape,
+            dtype: x_dtype,
+        });
+        Ok(id)
+    }
+
+    /// Appends an N-D padding node with last-dim-first `(left, right, ...)` pairs and `mode`.
+    pub fn pad(
+        &mut self,
+        input: ValueId,
+        pad: Vec<isize>,
+        mode: IrPadMode,
+        value: f64,
+    ) -> FireResult<ValueId> {
+        let nx = self.require_node(input)?;
+        if !nx.dtype.is_floating_point() {
+            return Err(FireError::DTypeMismatch(format!(
+                "Pad({mode:?}) requires floating-point dtype, got {}",
+                nx.dtype
+            )));
+        }
+        let out_shape = infer_pad_shape(&nx.shape, &pad, mode)?;
+        let dtype = nx.dtype;
+        let id = self.nodes.len();
+        self.nodes.push(IrNode {
+            id,
+            op: IrOp::Pad {
+                input,
+                pad,
+                mode,
+                value,
+            },
+            shape: out_shape,
+            dtype,
+        });
+        Ok(id)
+    }
+
+    /// Appends an elementwise clamp node restricting values to `[min, max]`.
+    pub fn clamp(
+        &mut self,
+        input: ValueId,
+        min: Option<f64>,
+        max: Option<f64>,
+    ) -> FireResult<ValueId> {
+        let nx = self.require_node(input)?;
+        if !nx.dtype.is_floating_point() {
+            return Err(FireError::DTypeMismatch(format!(
+                "Clamp requires floating-point dtype, got {}",
+                nx.dtype
+            )));
+        }
+        if min.is_none() && max.is_none() {
+            return Err(FireError::InvalidArgument(
+                "Clamp requires at least one of min or max".into(),
+            ));
+        }
+        let shape = nx.shape.clone();
+        let dtype = nx.dtype;
+        let id = self.nodes.len();
+        self.nodes.push(IrNode {
+            id,
+            op: IrOp::Clamp { input, min, max },
+            shape,
+            dtype,
+        });
+        Ok(id)
+    }
+
+    /// Appends a broadcasted ternary selection node `condition ? x : y`.
+    pub fn where_cond(
+        &mut self,
+        condition: ValueId,
+        x: ValueId,
+        y: ValueId,
+    ) -> FireResult<ValueId> {
+        let nc = self.require_node(condition)?;
+        let nx = self.require_node(x)?;
+        let ny = self.require_node(y)?;
+        if nc.dtype != DType::Bool {
+            return Err(FireError::DTypeMismatch(format!(
+                "Where condition must be Bool, got {}",
+                nc.dtype
+            )));
+        }
+        if nx.dtype != ny.dtype {
+            return Err(FireError::DTypeMismatch(format!(
+                "Where branch dtype mismatch: {} vs {}",
+                nx.dtype, ny.dtype
+            )));
+        }
+        let xy_shape = Shape::broadcast(&nx.shape, &ny.shape)?;
+        let out_shape = Shape::broadcast(&nc.shape, &xy_shape)?;
+        let dtype = nx.dtype;
+        let id = self.nodes.len();
+        self.nodes.push(IrNode {
+            id,
+            op: IrOp::Where { condition, x, y },
+            shape: out_shape,
+            dtype,
+        });
+        Ok(id)
+    }
+
+    /// Appends a gather node along `dim` using same-rank integer `index`.
+    pub fn gather(&mut self, input: ValueId, dim: isize, index: ValueId) -> FireResult<ValueId> {
+        let nx = self.require_node(input)?;
+        let ni = self.require_node(index)?;
+        if !matches!(ni.dtype, DType::I32 | DType::I64) {
+            return Err(FireError::DTypeMismatch(format!(
+                "Gather index must be I32 or I64, got {}",
+                ni.dtype
+            )));
+        }
+        let out_shape = infer_gather_shape(&nx.shape, dim, &ni.shape)?;
+        let dtype = nx.dtype;
+        let id = self.nodes.len();
+        self.nodes.push(IrNode {
+            id,
+            op: IrOp::Gather { input, dim, index },
+            shape: out_shape,
+            dtype,
+        });
+        Ok(id)
+    }
+
+    /// Appends an `index_select` node along `dim` using 1-D integer `index`.
+    pub fn index_select(
+        &mut self,
+        input: ValueId,
+        dim: isize,
+        index: ValueId,
+    ) -> FireResult<ValueId> {
+        let nx = self.require_node(input)?;
+        let ni = self.require_node(index)?;
+        if !matches!(ni.dtype, DType::I32 | DType::I64) {
+            return Err(FireError::DTypeMismatch(format!(
+                "IndexSelect index must be I32 or I64, got {}",
+                ni.dtype
+            )));
+        }
+        let out_shape = infer_index_select_shape(&nx.shape, dim, &ni.shape)?;
+        let dtype = nx.dtype;
+        let id = self.nodes.len();
+        self.nodes.push(IrNode {
+            id,
+            op: IrOp::IndexSelect { input, dim, index },
+            shape: out_shape,
+            dtype,
+        });
+        Ok(id)
+    }
+
+    fn push_float_same_shape_op(
+        &mut self,
+        x: ValueId,
+        op_name: &str,
+        op: IrOp,
+    ) -> FireResult<ValueId> {
+        let nx = self.require_node(x)?;
+        if !nx.dtype.is_floating_point() {
+            return Err(FireError::DTypeMismatch(format!(
+                "{op_name} requires floating-point dtype, got {}",
+                nx.dtype
+            )));
+        }
+        let shape = nx.shape.clone();
+        let dtype = nx.dtype;
+        let id = self.nodes.len();
+        self.nodes.push(IrNode {
+            id,
+            op,
+            shape,
+            dtype,
+        });
+        Ok(id)
+    }
+
+    /// Appends a LeakyReLU activation node (`x > 0 ? x : negative_slope * x`).
+    pub fn leaky_relu(&mut self, x: ValueId, negative_slope: f64) -> FireResult<ValueId> {
+        self.push_float_same_shape_op(x, "LeakyRelu", IrOp::LeakyRelu { x, negative_slope })
+    }
+
+    /// Appends an ELU activation node (`x > 0 ? x : alpha * (exp(x) - 1)`).
+    pub fn elu(&mut self, x: ValueId, alpha: f64) -> FireResult<ValueId> {
+        self.push_float_same_shape_op(x, "Elu", IrOp::Elu { x, alpha })
+    }
+
+    /// Appends a SELU activation node.
+    pub fn selu(&mut self, x: ValueId) -> FireResult<ValueId> {
+        self.push_float_same_shape_op(x, "Selu", IrOp::Selu { x })
+    }
+
+    /// Appends a Mish activation node (`x * tanh(softplus(x))`).
+    pub fn mish(&mut self, x: ValueId) -> FireResult<ValueId> {
+        self.push_float_same_shape_op(x, "Mish", IrOp::Mish { x })
+    }
+
+    /// Appends a Hardswish activation node.
+    pub fn hardswish(&mut self, x: ValueId) -> FireResult<ValueId> {
+        self.push_float_same_shape_op(x, "Hardswish", IrOp::Hardswish { x })
+    }
+
+    /// Appends a Hardsigmoid activation node.
+    pub fn hardsigmoid(&mut self, x: ValueId) -> FireResult<ValueId> {
+        self.push_float_same_shape_op(x, "Hardsigmoid", IrOp::Hardsigmoid { x })
+    }
+
+    /// Appends a numerically stable Softplus activation node.
+    pub fn softplus(&mut self, x: ValueId, beta: f64, threshold: f64) -> FireResult<ValueId> {
+        if !beta.is_finite() || beta == 0.0 {
+            return Err(FireError::InvalidArgument(format!(
+                "Softplus beta must be finite and non-zero, got {beta}"
+            )));
+        }
+        if !threshold.is_finite() {
+            return Err(FireError::InvalidArgument(format!(
+                "Softplus threshold must be finite, got {threshold}"
+            )));
+        }
+        self.push_float_same_shape_op(x, "Softplus", IrOp::Softplus { x, beta, threshold })
+    }
+
+    fn push_float_scalar_loss_op(
+        &mut self,
+        input: ValueId,
+        target: ValueId,
+        op_name: &str,
+        op: IrOp,
+    ) -> FireResult<ValueId> {
+        let ni = self.require_node(input)?;
+        let nt = self.require_node(target)?;
+        if !ni.dtype.is_floating_point() || !nt.dtype.is_floating_point() {
+            return Err(FireError::DTypeMismatch(format!(
+                "{op_name} requires floating-point input and target, got {} and {}",
+                ni.dtype, nt.dtype
+            )));
+        }
+        let _ = Shape::broadcast(&ni.shape, &nt.shape)?;
+        let dtype = DType::promote(ni.dtype, nt.dtype);
+        let id = self.nodes.len();
+        self.nodes.push(IrNode {
+            id,
+            op,
+            shape: Shape::scalar(),
+            dtype,
+        });
+        Ok(id)
+    }
+
+    /// Appends a mean squared error loss node `mean((input - target)^2)`.
+    pub fn mse_loss(&mut self, input: ValueId, target: ValueId) -> FireResult<ValueId> {
+        self.push_float_scalar_loss_op(input, target, "MseLoss", IrOp::MseLoss { input, target })
+    }
+
+    /// Appends a numerically stable binary cross-entropy with logits loss node (mean reduction).
+    pub fn bce_with_logits_loss(&mut self, input: ValueId, target: ValueId) -> FireResult<ValueId> {
+        self.push_float_scalar_loss_op(
+            input,
+            target,
+            "BceWithLogitsLoss",
+            IrOp::BceWithLogitsLoss { input, target },
+        )
+    }
+
+    /// Appends a Kullback-Leibler divergence loss node (`batchmean` or elementwise `mean`).
+    pub fn kl_div_loss(
+        &mut self,
+        input: ValueId,
+        target: ValueId,
+        batchmean: bool,
+        log_target: bool,
+    ) -> FireResult<ValueId> {
+        if batchmean {
+            let ni = self.require_node(input)?;
+            if ni.shape.rank() == 0 {
+                return Err(FireError::InvalidArgument(
+                    "KlDivLoss with batchmean=true requires input rank >= 1".into(),
+                ));
+            }
+        }
+        self.push_float_scalar_loss_op(
+            input,
+            target,
+            "KlDivLoss",
+            IrOp::KlDivLoss {
+                input,
+                target,
+                batchmean,
+                log_target,
+            },
+        )
+    }
+
     /// Validates all SSA references and finalizes a single-output graph.
     pub fn finish(self, output: ValueId) -> FireResult<IrGraph> {
         self.build_multi(vec![output])
@@ -963,6 +1818,371 @@ pub(crate) fn infer_cross_entropy_shape(logits: &Shape, targets: &Shape) -> Fire
         ));
     }
     Ok(Shape::scalar())
+}
+
+#[inline]
+pub(crate) fn norm_acc_dtype(x_dtype: DType) -> DType {
+    match x_dtype {
+        DType::F16 | DType::BF16 => DType::F32,
+        other => other,
+    }
+}
+
+fn validate_norm_param_node(
+    op: &str,
+    label: &str,
+    node: &IrNode,
+    channels: usize,
+    input_dtype: DType,
+    acc_dtype: DType,
+) -> FireResult<()> {
+    if node.shape.rank() != 1 || node.shape.dims()[0] != channels {
+        return Err(FireError::ShapeMismatch(format!(
+            "{op}: {label} expected shape [{channels}], got {}",
+            node.shape
+        )));
+    }
+    if node.dtype != input_dtype && node.dtype != acc_dtype {
+        return Err(FireError::DTypeMismatch(format!(
+            "{op}: {label} dtype {} incompatible with input dtype {input_dtype} (expected {input_dtype} or {acc_dtype})",
+            node.dtype
+        )));
+    }
+    Ok(())
+}
+
+fn conv_output_dim(
+    in_size: usize,
+    kernel_size: usize,
+    padding: usize,
+    stride: usize,
+    dilation: usize,
+    op_name: &str,
+) -> FireResult<usize> {
+    if kernel_size == 0 {
+        return Err(FireError::InvalidArgument(format!(
+            "{op_name} kernel size must be > 0"
+        )));
+    }
+    let eff_k = dilation
+        .checked_mul(kernel_size - 1)
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(|| {
+            FireError::InvalidArgument(format!("{op_name} effective kernel size overflows"))
+        })?;
+    let padded = padding
+        .checked_mul(2)
+        .and_then(|p2| in_size.checked_add(p2))
+        .ok_or_else(|| FireError::InvalidArgument(format!("{op_name} padded size overflows")))?;
+    if padded < eff_k {
+        return Err(FireError::ShapeMismatch(format!(
+            "{op_name} padded input size {padded} is smaller than effective kernel size {eff_k}"
+        )));
+    }
+    Ok((padded - eff_k) / stride + 1)
+}
+
+/// Validates and computes output shape `[N, C_out, L_out]` for 1D convolution.
+pub(crate) fn infer_conv1d_shape(
+    input: &Shape,
+    weight: &Shape,
+    bias: Option<&Shape>,
+    stride: usize,
+    padding: usize,
+    dilation: usize,
+    groups: usize,
+) -> FireResult<Shape> {
+    if stride == 0 || dilation == 0 || groups == 0 {
+        return Err(FireError::InvalidArgument(format!(
+            "Conv1d requires stride ({stride}), dilation ({dilation}), and groups ({groups}) >= 1"
+        )));
+    }
+    if input.rank() != 3 || weight.rank() != 3 {
+        return Err(FireError::ShapeMismatch(format!(
+            "Conv1d expects 3D input [N, C_in, L] and 3D weight [C_out, C_in/groups, K], got {input} and {weight}"
+        )));
+    }
+    let (n, c_in, l_in) = (input.dims()[0], input.dims()[1], input.dims()[2]);
+    let (c_out, w_cin, k) = (weight.dims()[0], weight.dims()[1], weight.dims()[2]);
+    let expected_cin = w_cin.checked_mul(groups).ok_or_else(|| {
+        FireError::InvalidArgument("Conv1d weight channels * groups overflow".into())
+    })?;
+    if c_in != expected_cin || c_out < groups || !c_out.is_multiple_of(groups) {
+        return Err(FireError::ShapeMismatch(format!(
+            "Conv1d channel/groups mismatch: input={input}, weight={weight}, groups={groups}"
+        )));
+    }
+    if let Some(b) = bias {
+        if b.dims() != [c_out] {
+            return Err(FireError::ShapeMismatch(format!(
+                "Conv1d bias shape {b} must match [{c_out}]"
+            )));
+        }
+    }
+    let l_out = conv_output_dim(l_in, k, padding, stride, dilation, "Conv1d")?;
+    Shape::try_new(&[n, c_out, l_out])
+}
+
+/// Validates and computes output shape `[N, C_out, H_out, W_out]` for 2D convolution.
+pub(crate) fn infer_conv2d_shape(
+    input: &Shape,
+    weight: &Shape,
+    bias: Option<&Shape>,
+    stride: [usize; 2],
+    padding: [usize; 2],
+    dilation: [usize; 2],
+    groups: usize,
+) -> FireResult<Shape> {
+    if stride[0] == 0 || stride[1] == 0 || dilation[0] == 0 || dilation[1] == 0 || groups == 0 {
+        return Err(FireError::InvalidArgument(format!(
+            "Conv2d requires positive stride ({stride:?}), dilation ({dilation:?}), and groups ({groups})"
+        )));
+    }
+    if input.rank() != 4 || weight.rank() != 4 {
+        return Err(FireError::ShapeMismatch(format!(
+            "Conv2d expects 4D input [N, C_in, H, W] and 4D weight [C_out, C_in/groups, KH, KW], got {input} and {weight}"
+        )));
+    }
+    let (n, c_in, h_in, w_in) = (
+        input.dims()[0],
+        input.dims()[1],
+        input.dims()[2],
+        input.dims()[3],
+    );
+    let (c_out, w_cin, kh, kw) = (
+        weight.dims()[0],
+        weight.dims()[1],
+        weight.dims()[2],
+        weight.dims()[3],
+    );
+    let expected_cin = w_cin.checked_mul(groups).ok_or_else(|| {
+        FireError::InvalidArgument("Conv2d weight channels * groups overflow".into())
+    })?;
+    if c_in != expected_cin || c_out < groups || !c_out.is_multiple_of(groups) {
+        return Err(FireError::ShapeMismatch(format!(
+            "Conv2d channel/groups mismatch: input={input}, weight={weight}, groups={groups}"
+        )));
+    }
+    if let Some(b) = bias {
+        if b.dims() != [c_out] {
+            return Err(FireError::ShapeMismatch(format!(
+                "Conv2d bias shape {b} must match [{c_out}]"
+            )));
+        }
+    }
+    let h_out = conv_output_dim(h_in, kh, padding[0], stride[0], dilation[0], "Conv2d")?;
+    let w_out = conv_output_dim(w_in, kw, padding[1], stride[1], dilation[1], "Conv2d")?;
+    Shape::try_new(&[n, c_out, h_out, w_out])
+}
+
+/// Validates and computes output shape `[N, C, H_out, W_out]` for 2D max/avg pooling.
+pub(crate) fn infer_pool2d_shape(
+    input: &Shape,
+    kernel_size: [usize; 2],
+    stride: [usize; 2],
+    padding: [usize; 2],
+    op_name: &str,
+) -> FireResult<Shape> {
+    if input.rank() != 4 {
+        return Err(FireError::ShapeMismatch(format!(
+            "{op_name} expects 4D [N, C, H, W] input, got {input}"
+        )));
+    }
+    let [kh, kw] = kernel_size;
+    let [sh, sw] = stride;
+    let [ph, pw] = padding;
+    if kh == 0 || kw == 0 || sh == 0 || sw == 0 {
+        return Err(FireError::InvalidArgument(format!(
+            "{op_name} requires positive kernel_size ({kernel_size:?}) and stride ({stride:?})"
+        )));
+    }
+    if ph > kh / 2 || pw > kw / 2 {
+        return Err(FireError::InvalidArgument(format!(
+            "{op_name} pad ({padding:?}) must be at most half of kernel_size ({kernel_size:?})"
+        )));
+    }
+    let (n, c, h_in, w_in) = (
+        input.dims()[0],
+        input.dims()[1],
+        input.dims()[2],
+        input.dims()[3],
+    );
+    if c == 0 || h_in == 0 || w_in == 0 {
+        return Err(FireError::InvalidArgument(format!(
+            "{op_name} requires non-zero channel and spatial dimensions, got {input}"
+        )));
+    }
+    let padded_h = ph
+        .checked_mul(2)
+        .and_then(|p2| h_in.checked_add(p2))
+        .ok_or_else(|| FireError::InvalidArgument(format!("{op_name} padded height overflows")))?;
+    let padded_w = pw
+        .checked_mul(2)
+        .and_then(|p2| w_in.checked_add(p2))
+        .ok_or_else(|| FireError::InvalidArgument(format!("{op_name} padded width overflows")))?;
+    if padded_h < kh || padded_w < kw {
+        return Err(FireError::InvalidArgument(format!(
+            "{op_name} padded input ({padded_h}, {padded_w}) is smaller than kernel ({kh}, {kw})"
+        )));
+    }
+    let h_out = (padded_h - kh) / sh + 1;
+    let w_out = (padded_w - kw) / sw + 1;
+    Shape::try_new(&[n, c, h_out, w_out])
+}
+
+/// Validates and computes output shape for 3D `[C, H, W]` or 4D `[N, C, H, W]` `AdaptiveAvgPool2d`.
+pub(crate) fn infer_adaptive_avg_pool2d_shape(
+    input: &Shape,
+    output_size: [usize; 2],
+) -> FireResult<Shape> {
+    let rank = input.rank();
+    if rank != 3 && rank != 4 {
+        return Err(FireError::ShapeMismatch(format!(
+            "AdaptiveAvgPool2d expects 3D [C, H, W] or 4D [N, C, H, W] input, got {input}"
+        )));
+    }
+    let [oh, ow] = output_size;
+    if oh == 0 || ow == 0 {
+        return Err(FireError::InvalidArgument(format!(
+            "AdaptiveAvgPool2d requires positive output_size, got {output_size:?}"
+        )));
+    }
+    let dims = input.dims();
+    let (h_in, w_in) = (dims[rank - 2], dims[rank - 1]);
+    if h_in == 0 || w_in == 0 {
+        return Err(FireError::InvalidArgument(format!(
+            "AdaptiveAvgPool2d requires non-zero spatial input dims, got {input}"
+        )));
+    }
+    let mut out_dims = dims.to_vec();
+    out_dims[rank - 2] = oh;
+    out_dims[rank - 1] = ow;
+    Shape::try_new(&out_dims)
+}
+
+/// Validates and computes output shape for N-D `Pad` across all [`IrPadMode`] variants.
+pub(crate) fn infer_pad_shape(input: &Shape, pad: &[isize], mode: IrPadMode) -> FireResult<Shape> {
+    if !pad.len().is_multiple_of(2) {
+        return Err(FireError::InvalidArgument(format!(
+            "Pad length must be even, got {}",
+            pad.len()
+        )));
+    }
+    let l_pad = pad.len() / 2;
+    let rank = input.rank();
+    if mode != IrPadMode::Constant && !matches!(l_pad, 1..=3) {
+        return Err(FireError::InvalidArgument(format!(
+            "Pad({mode:?}) requires pad length 2 (1D), 4 (2D), or 6 (3D), got {}",
+            pad.len()
+        )));
+    }
+    if l_pad > rank {
+        return Err(FireError::InvalidArgument(format!(
+            "Pad length {} exceeds twice input rank {rank}",
+            pad.len()
+        )));
+    }
+    let l_diff = rank - l_pad;
+    let in_dims = input.dims();
+    let mut out_dims = Vec::with_capacity(rank);
+    out_dims.extend_from_slice(&in_dims[..l_diff]);
+
+    for (d, &in_dim) in in_dims.iter().enumerate().skip(l_diff) {
+        let pad_idx = 2 * (rank - 1 - d);
+        let left = pad[pad_idx] as i128;
+        let right = pad[pad_idx + 1] as i128;
+        let in_sz = in_dim as i128;
+        match mode {
+            IrPadMode::Constant => {
+                let crop_l = (-left).max(0);
+                let crop_r = (-right).max(0);
+                if in_sz - crop_l - crop_r < 0 {
+                    return Err(FireError::InvalidArgument(format!(
+                        "Negative padding ({left}, {right}) exceeds input size {in_sz} on dim {d}"
+                    )));
+                }
+            }
+            IrPadMode::Reflect => {
+                if in_sz == 0 || left >= in_sz || right >= in_sz {
+                    return Err(FireError::InvalidArgument(format!(
+                        "Reflect padding ({left}, {right}) must be strictly less than input size {in_sz} on dim {d}"
+                    )));
+                }
+            }
+            IrPadMode::Replicate => {
+                if in_sz == 0 {
+                    return Err(FireError::InvalidArgument(format!(
+                        "Replicate padding ({left}, {right}) requires non-empty dim {d}"
+                    )));
+                }
+            }
+            IrPadMode::Circular => {
+                if in_sz == 0 || left > in_sz || right > in_sz {
+                    return Err(FireError::InvalidArgument(format!(
+                        "Circular padding ({left}, {right}) requires non-empty dim {d} and left/right <= {in_sz}"
+                    )));
+                }
+            }
+        }
+        let new_dim = in_sz + left + right;
+        let min_out = match mode {
+            IrPadMode::Reflect | IrPadMode::Replicate => 1i128,
+            IrPadMode::Constant | IrPadMode::Circular => 0i128,
+        };
+        if new_dim < min_out || new_dim > usize::MAX as i128 {
+            return Err(FireError::InvalidArgument(format!(
+                "Padded dimension {new_dim} on dim {d} is out of valid range (must be >= {min_out})"
+            )));
+        }
+        out_dims.push(new_dim as usize);
+    }
+
+    Shape::try_new(&out_dims)
+}
+
+/// Validates and computes output shape for `Gather`.
+pub(crate) fn infer_gather_shape(input: &Shape, dim: isize, index: &Shape) -> FireResult<Shape> {
+    let d_opt = input.resolve_dim_or_scalar(dim)?;
+    if index.rank() != input.rank() {
+        return Err(FireError::ShapeMismatch(format!(
+            "Gather: index rank {} != input rank {}",
+            index.rank(),
+            input.rank()
+        )));
+    }
+    if let Some(d) = d_opt {
+        for (k, (&id, &sd)) in index.dims().iter().zip(input.dims()).enumerate() {
+            if k != d && id > sd {
+                return Err(FireError::ShapeMismatch(format!(
+                    "Gather: index shape {index} exceeds input shape {input} at dim {k}"
+                )));
+            }
+        }
+    }
+    Ok(index.clone())
+}
+
+/// Validates and computes output shape for `IndexSelect`.
+pub(crate) fn infer_index_select_shape(
+    input: &Shape,
+    dim: isize,
+    index: &Shape,
+) -> FireResult<Shape> {
+    let d_opt = input.resolve_dim_or_scalar(dim)?;
+    if index.rank() != 1 {
+        return Err(FireError::ShapeMismatch(format!(
+            "IndexSelect: index must be 1-D, got {index}"
+        )));
+    }
+    let idx_len = index.dims()[0];
+    match d_opt {
+        None => Shape::try_new(&[idx_len]),
+        Some(d) => {
+            let mut out_dims = input.dims().to_vec();
+            out_dims[d] = idx_len;
+            Shape::try_new(&out_dims)
+        }
+    }
 }
 
 /// Validates runtime input shapes against optional symbolic dimension specs and returns the

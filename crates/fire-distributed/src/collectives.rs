@@ -758,6 +758,124 @@ pub(crate) fn reduce_slices(
                 out.push(u8::from(acc));
             }
         }
+        DType::Complex64 => {
+            if matches!(op, DistReduceOp::Min | DistReduceOp::Max) {
+                return Err(FireError::DTypeMismatch(
+                    "Min/Max reduce_op is not supported for Complex64 tensors".into(),
+                ));
+            }
+            for i in 0..numel {
+                let s0 = i * 8;
+                let mut re = f32::from_le_bytes([
+                    slices[0][s0],
+                    slices[0][s0 + 1],
+                    slices[0][s0 + 2],
+                    slices[0][s0 + 3],
+                ]);
+                let mut im = f32::from_le_bytes([
+                    slices[0][s0 + 4],
+                    slices[0][s0 + 5],
+                    slices[0][s0 + 6],
+                    slices[0][s0 + 7],
+                ]);
+                for s in &slices[1..] {
+                    let r = f32::from_le_bytes([s[s0], s[s0 + 1], s[s0 + 2], s[s0 + 3]]);
+                    let m = f32::from_le_bytes([s[s0 + 4], s[s0 + 5], s[s0 + 6], s[s0 + 7]]);
+                    match op {
+                        DistReduceOp::Sum | DistReduceOp::Avg => {
+                            re += r;
+                            im += m;
+                        }
+                        DistReduceOp::Product => {
+                            let nr = re * r - im * m;
+                            let ni = re * m + im * r;
+                            re = nr;
+                            im = ni;
+                        }
+                        DistReduceOp::Min | DistReduceOp::Max => unreachable!(),
+                    }
+                }
+                if op == DistReduceOp::Avg {
+                    let d = slices.len() as f32;
+                    re /= d;
+                    im /= d;
+                }
+                out.extend_from_slice(&re.to_le_bytes());
+                out.extend_from_slice(&im.to_le_bytes());
+            }
+        }
+        DType::Complex128 => {
+            if matches!(op, DistReduceOp::Min | DistReduceOp::Max) {
+                return Err(FireError::DTypeMismatch(
+                    "Min/Max reduce_op is not supported for Complex128 tensors".into(),
+                ));
+            }
+            for i in 0..numel {
+                let s0 = i * 16;
+                let mut re = f64::from_le_bytes([
+                    slices[0][s0],
+                    slices[0][s0 + 1],
+                    slices[0][s0 + 2],
+                    slices[0][s0 + 3],
+                    slices[0][s0 + 4],
+                    slices[0][s0 + 5],
+                    slices[0][s0 + 6],
+                    slices[0][s0 + 7],
+                ]);
+                let mut im = f64::from_le_bytes([
+                    slices[0][s0 + 8],
+                    slices[0][s0 + 9],
+                    slices[0][s0 + 10],
+                    slices[0][s0 + 11],
+                    slices[0][s0 + 12],
+                    slices[0][s0 + 13],
+                    slices[0][s0 + 14],
+                    slices[0][s0 + 15],
+                ]);
+                for s in &slices[1..] {
+                    let r = f64::from_le_bytes([
+                        s[s0],
+                        s[s0 + 1],
+                        s[s0 + 2],
+                        s[s0 + 3],
+                        s[s0 + 4],
+                        s[s0 + 5],
+                        s[s0 + 6],
+                        s[s0 + 7],
+                    ]);
+                    let m = f64::from_le_bytes([
+                        s[s0 + 8],
+                        s[s0 + 9],
+                        s[s0 + 10],
+                        s[s0 + 11],
+                        s[s0 + 12],
+                        s[s0 + 13],
+                        s[s0 + 14],
+                        s[s0 + 15],
+                    ]);
+                    match op {
+                        DistReduceOp::Sum | DistReduceOp::Avg => {
+                            re += r;
+                            im += m;
+                        }
+                        DistReduceOp::Product => {
+                            let nr = re * r - im * m;
+                            let ni = re * m + im * r;
+                            re = nr;
+                            im = ni;
+                        }
+                        DistReduceOp::Min | DistReduceOp::Max => unreachable!(),
+                    }
+                }
+                if op == DistReduceOp::Avg {
+                    let d = slices.len() as f64;
+                    re /= d;
+                    im /= d;
+                }
+                out.extend_from_slice(&re.to_le_bytes());
+                out.extend_from_slice(&im.to_le_bytes());
+            }
+        }
     }
 
     Ok(out)
@@ -861,6 +979,20 @@ pub(crate) fn divide_inplace(buf: &mut [u8], divisor: usize, dtype: DType) -> Fi
             return Err(FireError::DTypeMismatch(
                 "Avg reduce_op is not supported for Bool tensors".into(),
             ));
+        }
+        DType::Complex64 => {
+            let d = divisor as f32;
+            for chunk in buf.as_chunks_mut::<4>().0 {
+                let v = f32::from_le_bytes(*chunk) / d;
+                *chunk = v.to_le_bytes();
+            }
+        }
+        DType::Complex128 => {
+            let d = divisor as f64;
+            for chunk in buf.as_chunks_mut::<8>().0 {
+                let v = f64::from_le_bytes(*chunk) / d;
+                *chunk = v.to_le_bytes();
+            }
         }
     }
     Ok(())

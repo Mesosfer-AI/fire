@@ -21,6 +21,8 @@ pub enum DType {
     F64 = 8,
     F8E4M3Fn = 9,
     F8E5M2 = 10,
+    Complex64 = 11,
+    Complex128 = 12,
 }
 
 impl DType {
@@ -28,14 +30,16 @@ impl DType {
     #[inline]
     pub const fn byte_size(self) -> usize {
         match self {
-            Self::F64 | Self::I64 => 8,
+            Self::Complex128 => 16,
+            Self::F64 | Self::I64 | Self::Complex64 => 8,
             Self::F32 | Self::I32 => 4,
             Self::F16 | Self::BF16 => 2,
             Self::I8 | Self::U8 | Self::Bool | Self::F8E4M3Fn | Self::F8E5M2 => 1,
         }
     }
 
-    /// Returns true if this dtype is a floating-point representation.
+    /// Returns true if this dtype is a real floating-point representation (matching PyTorch:
+    /// `Complex64` and `Complex128` return `false`).
     #[inline]
     pub const fn is_floating_point(self) -> bool {
         matches!(
@@ -44,13 +48,47 @@ impl DType {
         )
     }
 
+    /// Returns true if this dtype is a complex floating-point representation (`Complex64` or `Complex128`).
+    #[inline]
+    pub const fn is_complex(self) -> bool {
+        matches!(self, Self::Complex64 | Self::Complex128)
+    }
+
+    /// Returns true if tensors of this dtype can track gradients (real floating-point or complex).
+    #[inline]
+    pub const fn supports_autograd(self) -> bool {
+        self.is_floating_point() || self.is_complex()
+    }
+
+    /// Returns the underlying real scalar dtype for complex dtypes, or `self` otherwise.
+    #[inline]
+    pub const fn real_dtype(self) -> Self {
+        match self {
+            Self::Complex64 => Self::F32,
+            Self::Complex128 => Self::F64,
+            other => other,
+        }
+    }
+
+    /// Returns the corresponding complex dtype for a real floating-point dtype.
+    #[inline]
+    pub fn complex_from_real(self) -> FireResult<Self> {
+        match self {
+            Self::F64 | Self::Complex128 => Ok(Self::Complex128),
+            Self::F32 | Self::F16 | Self::BF16 | Self::Complex64 => Ok(Self::Complex64),
+            other => Err(FireError::DTypeMismatch(format!(
+                "Cannot form complex dtype from {other}"
+            ))),
+        }
+    }
+
     /// Returns true if this dtype is a signed or unsigned integer representation.
     #[inline]
     pub const fn is_integer(self) -> bool {
         matches!(self, Self::I64 | Self::I32 | Self::I8 | Self::U8)
     }
 
-    /// Canonical Safetensors dtype identifier string.
+    /// Canonical Safetensors / display dtype identifier string.
     #[inline]
     pub const fn safetensors_name(self) -> &'static str {
         match self {
@@ -65,10 +103,12 @@ impl DType {
             Self::I8 => "I8",
             Self::U8 => "U8",
             Self::Bool => "BOOL",
+            Self::Complex64 => "C64",
+            Self::Complex128 => "C128",
         }
     }
 
-    /// Parses a dtype string (`"f64"`, `"f32"`, `"bf16"`, `"f8e4m3fn"`, `"f8e5m2"`, `"i64"`, `"i32"`, `"bool"`, etc.).
+    /// Parses a dtype string (`"f64"`, `"f32"`, `"bf16"`, `"f8e4m3fn"`, `"f8e5m2"`, `"c64"`, `"c128"`, `"i64"`, `"i32"`, `"bool"`, etc.).
     pub fn parse(name: &str) -> FireResult<Self> {
         match name.to_ascii_lowercase().as_str() {
             "f64" | "float64" | "double" => Ok(Self::F64),
@@ -77,6 +117,8 @@ impl DType {
             "bf16" | "bfloat16" => Ok(Self::BF16),
             "f8e4m3fn" | "float8_e4m3fn" | "f8_e4m3" | "f8_e4m3fn" => Ok(Self::F8E4M3Fn),
             "f8e5m2" | "float8_e5m2" | "f8_e5m2" => Ok(Self::F8E5M2),
+            "c64" | "complex64" | "cfloat" => Ok(Self::Complex64),
+            "c128" | "complex128" | "cdouble" => Ok(Self::Complex128),
             "i64" | "int64" | "long" => Ok(Self::I64),
             "i32" | "int32" | "int" => Ok(Self::I32),
             "i8" | "int8" => Ok(Self::I8),
@@ -86,12 +128,15 @@ impl DType {
         }
     }
 
-    /// Promotes two dtypes for mixed binary operations (float > int > bool, wider wins).
+    /// Promotes two dtypes for mixed binary operations (complex > float > int > bool, matching PyTorch).
     pub const fn promote(a: Self, b: Self) -> Self {
         if a as u8 == b as u8 {
             return a;
         }
         match (a, b) {
+            (Self::Complex128, _) | (_, Self::Complex128) => Self::Complex128,
+            (Self::Complex64, Self::F64) | (Self::F64, Self::Complex64) => Self::Complex128,
+            (Self::Complex64, _) | (_, Self::Complex64) => Self::Complex64,
             (Self::F64, _) | (_, Self::F64) => Self::F64,
             (Self::F32, _) | (_, Self::F32) => Self::F32,
             (Self::BF16, Self::F16) | (Self::F16, Self::BF16) => Self::F32,

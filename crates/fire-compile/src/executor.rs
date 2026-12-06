@@ -3,13 +3,17 @@
 
 use std::time::Instant;
 
-use fire_backend::{BinaryOp, CrossEntropyOpts, SdpaOpts, StorageBuffer, TensorView, UnaryOp};
+use fire_backend::{
+    BinaryOp, Conv1dParams, Conv2dParams, CrossEntropyOpts, Pool2dParams, ReduceOp, SdpaOpts,
+    StorageBuffer, TensorView, UnaryOp,
+};
 use fire_tensor::{no_grad, Tensor};
 use fire_types::{DType, Device, FireError, FireResult, Shape};
 
 use crate::fusion::optimize_graph;
 use crate::ir::{
-    infer_reduce_shape, infer_sdpa_shape, validate_sym_binding, IrGraph, IrOp, ValueId,
+    infer_adaptive_avg_pool2d_shape, infer_pad_shape, infer_reduce_shape, infer_sdpa_shape,
+    norm_acc_dtype, validate_sym_binding, IrGraph, IrOp, IrPadMode, ValueId,
 };
 use crate::liveness::{plan_memory, MemoryPlan, MemoryPlanStats};
 
@@ -395,6 +399,279 @@ pub(crate) fn exec_ir_op(
             })?;
             Ok(Tensor::from_storage_buffer(buf, out_shape, tl.dtype()))
         }
+        IrOp::Conv1d {
+            input,
+            weight,
+            bias,
+            stride,
+            padding,
+            dilation,
+            groups,
+        } => {
+            let tx = get_env(env, *input)?;
+            let tw = get_env(env, *weight)?;
+            let params = Conv1dParams {
+                stride: *stride,
+                padding: *padding,
+                dilation: *dilation,
+                groups: *groups,
+            };
+            let (out_shape, buf) = match bias {
+                Some(b_id) => {
+                    let tb = get_env(env, *b_id)?;
+                    with_tensor_views(&[tx, tw, tb], |vs| {
+                        fire_backend::run_conv1d(vs[0], vs[1], Some(vs[2]), params)
+                    })?
+                }
+                None => with_tensor_views(&[tx, tw], |vs| {
+                    fire_backend::run_conv1d(vs[0], vs[1], None, params)
+                })?,
+            };
+            Ok(Tensor::from_storage_buffer(buf, out_shape, tx.dtype()))
+        }
+        IrOp::Conv2d {
+            input,
+            weight,
+            bias,
+            stride,
+            padding,
+            dilation,
+            groups,
+        } => {
+            let tx = get_env(env, *input)?;
+            let tw = get_env(env, *weight)?;
+            let params = Conv2dParams {
+                stride: *stride,
+                padding: *padding,
+                dilation: *dilation,
+                groups: *groups,
+            };
+            let (out_shape, buf) = match bias {
+                Some(b_id) => {
+                    let tb = get_env(env, *b_id)?;
+                    with_tensor_views(&[tx, tw, tb], |vs| {
+                        fire_backend::run_conv2d(vs[0], vs[1], Some(vs[2]), params)
+                    })?
+                }
+                None => with_tensor_views(&[tx, tw], |vs| {
+                    fire_backend::run_conv2d(vs[0], vs[1], None, params)
+                })?,
+            };
+            Ok(Tensor::from_storage_buffer(buf, out_shape, tx.dtype()))
+        }
+        IrOp::MaxPool2d {
+            input,
+            kernel_size,
+            stride,
+            padding,
+        } => {
+            let tx = get_env(env, *input)?;
+            let params = Pool2dParams {
+                kernel_size: *kernel_size,
+                stride: *stride,
+                padding: *padding,
+                count_include_pad: false,
+            };
+            let (out_shape, val_buf, _idx_buf) =
+                tx.with_view(|vx| fire_backend::run_max_pool2d(vx, params))?;
+            Ok(Tensor::from_storage_buffer(val_buf, out_shape, tx.dtype()))
+        }
+        IrOp::AvgPool2d {
+            input,
+            kernel_size,
+            stride,
+            padding,
+        } => {
+            let tx = get_env(env, *input)?;
+            let params = Pool2dParams {
+                kernel_size: *kernel_size,
+                stride: *stride,
+                padding: *padding,
+                count_include_pad: true,
+            };
+            let (out_shape, buf) = tx.with_view(|vx| fire_backend::run_avg_pool2d(vx, params))?;
+            Ok(Tensor::from_storage_buffer(buf, out_shape, tx.dtype()))
+        }
+        IrOp::AdaptiveAvgPool2d { input, output_size } => {
+            run_adaptive_avg_pool2d_fwd(get_env(env, *input)?, *output_size)
+        }
+        IrOp::BatchNorm2d {
+            input,
+            weight,
+            bias,
+            running_mean,
+            running_var,
+            training,
+            momentum,
+            eps,
+        } => {
+            let tx = get_env(env, *input)?;
+            let tw = weight.map(|id| get_env(env, id)).transpose()?;
+            let tb = bias.map(|id| get_env(env, id)).transpose()?;
+            let trm = running_mean.map(|id| get_env(env, id)).transpose()?;
+            let trv = running_var.map(|id| get_env(env, id)).transpose()?;
+            run_batch_norm2d_fwd(tx, tw, tb, trm, trv, *training, *momentum, *eps)
+        }
+        IrOp::GroupNorm {
+            input,
+            weight,
+            bias,
+            num_groups,
+            eps,
+        } => {
+            let tx = get_env(env, *input)?;
+            let tw = weight.map(|id| get_env(env, id)).transpose()?;
+            let tb = bias.map(|id| get_env(env, id)).transpose()?;
+            run_group_norm_fwd(tx, tw, tb, *num_groups, *eps)
+        }
+        IrOp::Pad {
+            input,
+            pad,
+            mode,
+            value,
+        } => run_pad_fwd(get_env(env, *input)?, pad, *mode, *value),
+        IrOp::Clamp { input, min, max } => run_clamp_op(get_env(env, *input)?, *min, *max),
+        IrOp::Where { condition, x, y } => Tensor::where_cond(
+            get_env(env, *condition)?,
+            get_env(env, *x)?,
+            get_env(env, *y)?,
+        ),
+        IrOp::Gather { input, dim, index } => {
+            get_env(env, *input)?.gather(*dim, get_env(env, *index)?)
+        }
+        IrOp::IndexSelect { input, dim, index } => {
+            get_env(env, *input)?.index_select(*dim, get_env(env, *index)?)
+        }
+        IrOp::LeakyRelu { x, negative_slope } => {
+            let tx = get_env(env, *x)?;
+            let pos = tx.gt_scalar(0.0)?;
+            let slope = scalar_const_like(*negative_slope, tx)?;
+            let neg_part = run_binary_op(BinaryOp::Mul, tx, &slope)?;
+            Tensor::where_cond(&pos, tx, &neg_part)
+        }
+        IrOp::Elu { x, alpha } => {
+            let tx = get_env(env, *x)?;
+            let pos = tx.gt_scalar(0.0)?;
+            let zero = scalar_const_like(0.0, tx)?;
+            let x_neg = Tensor::where_cond(&pos, &zero, tx)?;
+            let alpha_t = scalar_const_like(*alpha, tx)?;
+            let expm1_neg = run_unary_op(UnaryOp::Expm1, &x_neg)?;
+            let neg_part = run_binary_op(BinaryOp::Mul, &alpha_t, &expm1_neg)?;
+            Tensor::where_cond(&pos, tx, &neg_part)
+        }
+        IrOp::Selu { x } => {
+            let tx = get_env(env, *x)?;
+            let pos = tx.gt_scalar(0.0)?;
+            let zero = scalar_const_like(0.0, tx)?;
+            let x_neg = Tensor::where_cond(&pos, &zero, tx)?;
+            let scale_t = scalar_const_like(SELU_SCALE, tx)?;
+            let sa_t = scalar_const_like(SELU_SCALE * SELU_ALPHA, tx)?;
+            let pos_part = run_binary_op(BinaryOp::Mul, tx, &scale_t)?;
+            let expm1_neg = run_unary_op(UnaryOp::Expm1, &x_neg)?;
+            let neg_part = run_binary_op(BinaryOp::Mul, &sa_t, &expm1_neg)?;
+            Tensor::where_cond(&pos, &pos_part, &neg_part)
+        }
+        IrOp::Mish { x } => {
+            let tx = get_env(env, *x)?;
+            let sp = run_softplus_fwd(tx, 1.0, 20.0)?;
+            let t = run_unary_op(UnaryOp::Tanh, &sp)?;
+            run_binary_op(BinaryOp::Mul, tx, &t)
+        }
+        IrOp::Hardswish { x } => {
+            let tx = get_env(env, *x)?;
+            let le_neg3 = tx.le_scalar(-3.0)?;
+            let ge_pos3 = tx.ge_scalar(3.0)?;
+            let zero = scalar_const_like(0.0, tx)?;
+            let three = scalar_const_like(3.0, tx)?;
+            let inv6 = scalar_const_like(1.0 / 6.0, tx)?;
+            let xp3 = run_binary_op(BinaryOp::Add, tx, &three)?;
+            let mid = run_binary_op(
+                BinaryOp::Mul,
+                &run_binary_op(BinaryOp::Mul, tx, &xp3)?,
+                &inv6,
+            )?;
+            let hi_or_mid = Tensor::where_cond(&ge_pos3, tx, &mid)?;
+            Tensor::where_cond(&le_neg3, &zero, &hi_or_mid)
+        }
+        IrOp::Hardsigmoid { x } => {
+            let tx = get_env(env, *x)?;
+            let le_neg3 = tx.le_scalar(-3.0)?;
+            let ge_pos3 = tx.ge_scalar(3.0)?;
+            let zero = scalar_const_like(0.0, tx)?;
+            let one = scalar_const_like(1.0, tx)?;
+            let three = scalar_const_like(3.0, tx)?;
+            let inv6 = scalar_const_like(1.0 / 6.0, tx)?;
+            let mid = run_binary_op(
+                BinaryOp::Mul,
+                &run_binary_op(BinaryOp::Add, tx, &three)?,
+                &inv6,
+            )?;
+            let hi_or_mid = Tensor::where_cond(&ge_pos3, &one, &mid)?;
+            Tensor::where_cond(&le_neg3, &zero, &hi_or_mid)
+        }
+        IrOp::Softplus { x, beta, threshold } => {
+            run_softplus_fwd(get_env(env, *x)?, *beta, *threshold)
+        }
+        IrOp::MseLoss { input, target } => {
+            let diff = run_binary_op(BinaryOp::Sub, get_env(env, *input)?, get_env(env, *target)?)?;
+            let sq = run_unary_op(UnaryOp::Square, &diff)?;
+            run_global_reduce(&sq, ReduceOp::Mean)
+        }
+        IrOp::BceWithLogitsLoss { input, target } => {
+            let ti = get_env(env, *input)?;
+            let tt = get_env(env, *target)?;
+            let dt = DType::promote(ti.dtype(), tt.dtype());
+            let x = cast_if_needed(ti, dt)?;
+            let t = cast_if_needed(tt, dt)?;
+            let relu_x = run_unary_op(UnaryOp::Relu, &x)?;
+            let xt = run_binary_op(BinaryOp::Mul, &x, &t)?;
+            let neg_abs_x = run_unary_op(UnaryOp::Neg, &run_unary_op(UnaryOp::Abs, &x)?)?;
+            let log_term = run_unary_op(UnaryOp::Log1p, &run_unary_op(UnaryOp::Exp, &neg_abs_x)?)?;
+            let elem = run_binary_op(
+                BinaryOp::Add,
+                &run_binary_op(BinaryOp::Sub, &relu_x, &xt)?,
+                &log_term,
+            )?;
+            run_global_reduce(&elem, ReduceOp::Mean)
+        }
+        IrOp::KlDivLoss {
+            input,
+            target,
+            batchmean,
+            log_target,
+        } => {
+            let ti = get_env(env, *input)?;
+            let tt = get_env(env, *target)?;
+            let dt = DType::promote(ti.dtype(), tt.dtype());
+            let x = cast_if_needed(ti, dt)?;
+            let t = cast_if_needed(tt, dt)?;
+            let elem = if *log_target {
+                let exp_t = run_unary_op(UnaryOp::Exp, &t)?;
+                let diff = run_binary_op(BinaryOp::Sub, &t, &x)?;
+                run_binary_op(BinaryOp::Mul, &exp_t, &diff)?
+            } else {
+                let is_zero = t.eq_scalar(0.0)?;
+                let one = scalar_const_like(1.0, &t)?;
+                let zero = scalar_const_like(0.0, &t)?;
+                let safe_t = Tensor::where_cond(&is_zero, &one, &t)?;
+                let log_t = run_unary_op(UnaryOp::Log, &safe_t)?;
+                let diff = run_binary_op(BinaryOp::Sub, &log_t, &x)?;
+                let prod = run_binary_op(BinaryOp::Mul, &t, &diff)?;
+                Tensor::where_cond(&is_zero, &zero, &prod)?
+            };
+            if *batchmean {
+                let Some(&batch) = ti.dims().first() else {
+                    return Err(FireError::InvalidArgument(
+                        "KlDivLoss with batchmean=true requires input rank >= 1".into(),
+                    ));
+                };
+                let total = run_global_reduce(&elem, ReduceOp::Sum)?;
+                let batch_t = scalar_const_like(batch as f64, &total)?;
+                run_binary_op(BinaryOp::Div, &total, &batch_t)
+            } else {
+                run_global_reduce(&elem, ReduceOp::Mean)
+            }
+        }
     }
 }
 
@@ -503,6 +780,377 @@ pub(crate) fn run_matmul_epilogue_parts(
     } else {
         Ok((pre_act, None))
     }
+}
+
+/// Exact PyTorch SELU constants (`Klambauer et al. 2017`).
+pub(crate) const SELU_ALPHA: f64 = 1.673_263_242_354_377_3;
+pub(crate) const SELU_SCALE: f64 = 1.050_700_987_355_480_5;
+
+#[inline]
+pub(crate) fn cast_if_needed(t: &Tensor, target_dtype: DType) -> FireResult<Tensor> {
+    if t.dtype() == target_dtype {
+        Ok(t.clone())
+    } else {
+        t.to_dtype(target_dtype)
+    }
+}
+
+pub(crate) fn scalar_const_like(val: f64, like: &Tensor) -> FireResult<Tensor> {
+    let shape: &[usize] = if like.rank() == 0 { &[] } else { &[1] };
+    Tensor::full_with_dtype(shape, val, like.dtype(), like.device())
+}
+
+pub(crate) fn run_clamp_op(x: &Tensor, min: Option<f64>, max: Option<f64>) -> FireResult<Tensor> {
+    let buf = x.with_view(|vx| fire_backend::run_clamp(vx, min, max))?;
+    Ok(Tensor::from_storage_buffer(
+        buf,
+        x.shape().clone(),
+        x.dtype(),
+    ))
+}
+
+pub(crate) fn run_global_reduce(x: &Tensor, op: ReduceOp) -> FireResult<Tensor> {
+    let (out_shape, buf) = x.with_view(|vx| fire_backend::run_reduce_dims(op, vx, &[], false))?;
+    Ok(Tensor::from_storage_buffer(buf, out_shape, x.dtype()))
+}
+
+pub(crate) fn run_softplus_fwd(x: &Tensor, beta: f64, threshold: f64) -> FireResult<Tensor> {
+    let beta_t = scalar_const_like(beta, x)?;
+    let bx = run_binary_op(BinaryOp::Mul, x, &beta_t)?;
+    let above = bx.gt_scalar(threshold)?;
+    let zero = scalar_const_like(0.0, x)?;
+    let safe_bx = Tensor::where_cond(&above, &zero, &bx)?;
+    let relu_bx = run_unary_op(UnaryOp::Relu, &safe_bx)?;
+    let neg_abs_bx = run_unary_op(UnaryOp::Neg, &run_unary_op(UnaryOp::Abs, &safe_bx)?)?;
+    let exp_neg_abs = run_unary_op(UnaryOp::Exp, &neg_abs_bx)?;
+    let log1p_exp = run_unary_op(UnaryOp::Log1p, &exp_neg_abs)?;
+    let numer = run_binary_op(BinaryOp::Add, &relu_bx, &log1p_exp)?;
+    let sp = run_binary_op(BinaryOp::Div, &numer, &beta_t)?;
+    Tensor::where_cond(&above, x, &sp)
+}
+
+/// Builds the 1D separable adaptive average pooling matrix matching PyTorch `adaptive_avg_pool2d`.
+///
+/// When `transpose == false`, returns `[out_size, in_size]` (`M_h`);
+/// when `transpose == true`, returns `[in_size, out_size]` (`M_w`).
+pub(crate) fn build_adaptive_pool_1d_matrix(
+    in_size: usize,
+    out_size: usize,
+    transpose: bool,
+    dtype: DType,
+    device: Device,
+) -> FireResult<Tensor> {
+    let (rows, cols) = if transpose {
+        (in_size, out_size)
+    } else {
+        (out_size, in_size)
+    };
+    if device == Device::Meta {
+        return Tensor::zeros(&[rows, cols], dtype, Device::Meta);
+    }
+    let mut vals = vec![0.0f64; rows * cols];
+    for o in 0..out_size {
+        let start = (o * in_size) / out_size;
+        let end = ((o + 1) * in_size).div_ceil(out_size);
+        let len = end.saturating_sub(start).max(1);
+        let w = 1.0 / len as f64;
+        for i in start..end {
+            if transpose {
+                vals[i * out_size + o] = w;
+            } else {
+                vals[o * in_size + i] = w;
+            }
+        }
+    }
+    if dtype == DType::F64 {
+        Tensor::from_f64(&vals, &[rows, cols], device)
+    } else {
+        let f32_vals: Vec<f32> = vals.iter().map(|&v| v as f32).collect();
+        let t = Tensor::from_f32(&f32_vals, &[rows, cols], device)?;
+        cast_if_needed(&t, dtype)
+    }
+}
+
+/// Executes 3D/4D `AdaptiveAvgPool2d` forward matching PyTorch `torch.nn.functional.adaptive_avg_pool2d`.
+pub(crate) fn run_adaptive_avg_pool2d_fwd(
+    x: &Tensor,
+    output_size: [usize; 2],
+) -> FireResult<Tensor> {
+    let out_shape = infer_adaptive_avg_pool2d_shape(x.shape(), output_size)?;
+    let rank = x.rank();
+    let dims = x.dims();
+    let (h_in, w_in) = (dims[rank - 2], dims[rank - 1]);
+    let [oh, ow] = output_size;
+
+    if out_shape.numel() == 0 || x.device() == Device::Meta {
+        return Tensor::zeros(out_shape.dims(), x.dtype(), x.device());
+    }
+    if oh == 1 && ow == 1 {
+        let (r_shape, buf) = x.with_view(|vx| {
+            fire_backend::run_reduce_dims(ReduceOp::Mean, vx, &[rank - 2, rank - 1], true)
+        })?;
+        return Ok(Tensor::from_storage_buffer(buf, r_shape, x.dtype()));
+    }
+    if h_in == oh && w_in == ow {
+        return x.contiguous();
+    }
+    if rank == 4 && h_in.is_multiple_of(oh) && w_in.is_multiple_of(ow) {
+        let params = Pool2dParams {
+            kernel_size: [h_in / oh, w_in / ow],
+            stride: [h_in / oh, w_in / ow],
+            padding: [0, 0],
+            count_include_pad: true,
+        };
+        let (p_shape, buf) = x.with_view(|vx| fire_backend::run_avg_pool2d(vx, params))?;
+        return Ok(Tensor::from_storage_buffer(buf, p_shape, x.dtype()));
+    }
+
+    let m_w = build_adaptive_pool_1d_matrix(w_in, ow, true, x.dtype(), x.device())?;
+    let m_h = build_adaptive_pool_1d_matrix(h_in, oh, false, x.dtype(), x.device())?;
+    let tmp = run_matmul_any(x, &m_w)?;
+    run_matmul_any(&m_h, &tmp)
+}
+
+/// Executes `BatchNorm2d` forward matching `torch.nn.functional.batch_norm`, updating optional
+/// `running_mean` and `running_var` in place when `training == true`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_batch_norm2d_fwd(
+    x: &Tensor,
+    weight: Option<&Tensor>,
+    bias: Option<&Tensor>,
+    running_mean: Option<&Tensor>,
+    running_var: Option<&Tensor>,
+    training: bool,
+    momentum: f32,
+    eps: f32,
+) -> FireResult<Tensor> {
+    if x.rank() != 4 {
+        return Err(FireError::ShapeMismatch(format!(
+            "BatchNorm2d expects 4D [N, C, H, W] input, got {}",
+            x.shape()
+        )));
+    }
+    let (n, c, h, w) = (x.dims()[0], x.dims()[1], x.dims()[2], x.dims()[3]);
+    let m = n.saturating_mul(h).saturating_mul(w);
+    if training && (c == 0 || m == 0 || (m <= 1 && running_var.is_some())) {
+        return Err(FireError::InvalidArgument(format!(
+            "BatchNorm2d requires C > 0 and N*H*W > 1 during training, got {}",
+            x.shape()
+        )));
+    }
+    if x.numel() == 0 {
+        return Ok(x.clone());
+    }
+
+    let x_dtype = x.dtype();
+    let acc_dtype = norm_acc_dtype(x_dtype);
+    let x_acc = cast_if_needed(x, acc_dtype)?;
+    let eps_t = Tensor::full_with_dtype(&[1], f64::from(eps), acc_dtype, x.device())?;
+
+    let (mean_4d, invstd_4d) = if training {
+        let x_ch = x_acc.permute(&[1, 0, 2, 3])?.reshape(&[c, m])?;
+        let mean_c = x_ch.mean_dim(1, false)?;
+        let centered = x_ch.sub(&mean_c.unsqueeze(1)?)?;
+        let biased_var_c = centered.mul(&centered)?.mean_dim(1, false)?;
+
+        if running_mean.is_some() || running_var.is_some() {
+            let mom_t = Tensor::full_with_dtype(&[1], f64::from(momentum), acc_dtype, x.device())?;
+            let keep_t =
+                Tensor::full_with_dtype(&[1], 1.0 - f64::from(momentum), acc_dtype, x.device())?;
+            if let Some(rm) = running_mean {
+                let rm_acc = cast_if_needed(&rm.detach(), acc_dtype)?;
+                let next_mean = rm_acc.mul(&keep_t)?.add(&mean_c.mul(&mom_t)?)?;
+                rm.copy_(&cast_if_needed(&next_mean, rm.dtype())?)?;
+            }
+            if let Some(rv) = running_var {
+                let bessel = (m as f64) / ((m - 1) as f64);
+                let bessel_t = Tensor::full_with_dtype(&[1], bessel, acc_dtype, x.device())?;
+                let unbiased_var = biased_var_c.mul(&bessel_t)?;
+                let rv_acc = cast_if_needed(&rv.detach(), acc_dtype)?;
+                let next_var = rv_acc.mul(&keep_t)?.add(&unbiased_var.mul(&mom_t)?)?;
+                rv.copy_(&cast_if_needed(&next_var, rv.dtype())?)?;
+            }
+        }
+
+        let invstd_c = biased_var_c.add(&eps_t)?.rsqrt()?;
+        (
+            mean_c.reshape(&[1, c, 1, 1])?,
+            invstd_c.reshape(&[1, c, 1, 1])?,
+        )
+    } else {
+        let rm = running_mean.ok_or_else(|| {
+            FireError::InvalidArgument(
+                "BatchNorm2d in eval mode (training=false) requires running_mean".into(),
+            )
+        })?;
+        let rv = running_var.ok_or_else(|| {
+            FireError::InvalidArgument(
+                "BatchNorm2d in eval mode (training=false) requires running_var".into(),
+            )
+        })?;
+        let rm_acc = cast_if_needed(&rm.detach(), acc_dtype)?;
+        let rv_acc = cast_if_needed(&rv.detach(), acc_dtype)?;
+        (
+            rm_acc.reshape(&[1, c, 1, 1])?,
+            rv_acc.add(&eps_t)?.rsqrt()?.reshape(&[1, c, 1, 1])?,
+        )
+    };
+
+    let mut out = x_acc.sub(&mean_4d)?.mul(&invstd_4d)?;
+    if let Some(wt) = weight {
+        let wt_acc = cast_if_needed(wt, acc_dtype)?;
+        out = out.mul(&wt_acc.reshape(&[1, c, 1, 1])?)?;
+    }
+    if let Some(bi) = bias {
+        let bi_acc = cast_if_needed(bi, acc_dtype)?;
+        out = out.add(&bi_acc.reshape(&[1, c, 1, 1])?)?;
+    }
+    cast_if_needed(&out, x_dtype)
+}
+
+/// Executes `GroupNorm` forward matching `torch.nn.functional.group_norm`.
+pub(crate) fn run_group_norm_fwd(
+    x: &Tensor,
+    weight: Option<&Tensor>,
+    bias: Option<&Tensor>,
+    num_groups: usize,
+    eps: f32,
+) -> FireResult<Tensor> {
+    if x.rank() < 2 {
+        return Err(FireError::ShapeMismatch(format!(
+            "GroupNorm expects rank >= 2 [N, C, ...], got {}",
+            x.shape()
+        )));
+    }
+    let (n, c) = (x.dims()[0], x.dims()[1]);
+    if num_groups == 0 || c == 0 || !c.is_multiple_of(num_groups) {
+        return Err(FireError::InvalidArgument(format!(
+            "GroupNorm requires C ({c}) > 0 divisible by num_groups ({num_groups}) > 0"
+        )));
+    }
+    if x.numel() == 0 {
+        return Ok(x.clone());
+    }
+
+    let x_dtype = x.dtype();
+    let acc_dtype = norm_acc_dtype(x_dtype);
+    let spatial: usize = x.dims()[2..].iter().copied().product();
+    let group_elems = (c / num_groups) * spatial;
+
+    let x_acc = cast_if_needed(x, acc_dtype)?;
+    let x_grouped = x_acc.reshape(&[n, num_groups, group_elems])?;
+    let mean = x_grouped.mean_dim(2, true)?;
+    let centered = x_grouped.sub(&mean)?;
+    let var = centered.mul(&centered)?.mean_dim(2, true)?;
+    let eps_t = Tensor::full_with_dtype(&[1], f64::from(eps), acc_dtype, x.device())?;
+    let invstd = var.add(&eps_t)?.rsqrt()?;
+    let mut out = centered.mul(&invstd)?.reshape(x.dims())?;
+
+    if weight.is_some() || bias.is_some() {
+        let mut affine_dims = vec![1usize; x.rank()];
+        affine_dims[1] = c;
+        if let Some(wt) = weight {
+            let wt_acc = cast_if_needed(wt, acc_dtype)?;
+            out = out.mul(&wt_acc.reshape(&affine_dims)?)?;
+        }
+        if let Some(bi) = bias {
+            let bi_acc = cast_if_needed(bi, acc_dtype)?;
+            out = out.add(&bi_acc.reshape(&affine_dims)?)?;
+        }
+    }
+    cast_if_needed(&out, x_dtype)
+}
+
+/// Builds the 1D source-index map for one axis padded with `Reflect`, `Replicate`, or `Circular`.
+pub(crate) fn build_pad_axis_indices(
+    in_len: usize,
+    left: isize,
+    right: isize,
+    mode: IrPadMode,
+) -> FireResult<Vec<i32>> {
+    let in_sz = in_len as i128;
+    let l = left as i128;
+    let r = right as i128;
+    let out_len_i = in_sz + l + r;
+    if out_len_i < 0 {
+        return Err(FireError::InvalidArgument(format!(
+            "Pad ({left}, {right}) produces negative size for dim length {in_len}"
+        )));
+    }
+    let out_len = out_len_i as usize;
+    if out_len == 0 {
+        return Ok(Vec::new());
+    }
+    if in_len == 0 {
+        return Err(FireError::InvalidArgument(format!(
+            "{mode:?} padding requires non-empty input dimension"
+        )));
+    }
+    let mut out = Vec::with_capacity(out_len);
+    for j in 0..out_len {
+        let s = j as i128 - l;
+        let mapped = match mode {
+            IrPadMode::Reflect => {
+                if s < 0 {
+                    -s
+                } else if s >= in_sz {
+                    2 * (in_sz - 1) - s
+                } else {
+                    s
+                }
+            }
+            IrPadMode::Replicate => s.clamp(0, in_sz - 1),
+            IrPadMode::Circular => s.rem_euclid(in_sz),
+            IrPadMode::Constant => {
+                return Err(FireError::InvalidArgument(
+                    "build_pad_axis_indices called for IrPadMode::Constant".into(),
+                ));
+            }
+        };
+        if mapped < 0 || mapped >= in_sz {
+            return Err(FireError::OutOfBounds(format!(
+                "{mode:?} pad index {mapped} out of bounds for dim length {in_len}"
+            )));
+        }
+        let idx_i32 = i32::try_from(mapped)
+            .map_err(|_| FireError::OutOfBounds(format!("Pad index {mapped} exceeds I32 range")))?;
+        out.push(idx_i32);
+    }
+    Ok(out)
+}
+
+/// Executes N-D padding for all four [`IrPadMode`] variants (`Constant`, `Reflect`, `Replicate`, `Circular`).
+pub(crate) fn run_pad_fwd(
+    x: &Tensor,
+    pad: &[isize],
+    mode: IrPadMode,
+    value: f64,
+) -> FireResult<Tensor> {
+    let out_shape = infer_pad_shape(x.shape(), pad, mode)?;
+    if mode == IrPadMode::Constant {
+        let (p_shape, buf) = x.with_view(|vx| fire_backend::run_pad(vx, pad, value))?;
+        return Ok(Tensor::from_storage_buffer(buf, p_shape, x.dtype()));
+    }
+    if out_shape.numel() == 0 || x.device() == Device::Meta {
+        return Tensor::zeros(out_shape.dims(), x.dtype(), x.device());
+    }
+    let rank = x.rank();
+    let l_pad = pad.len() / 2;
+    let mut cur = x.clone();
+    for k in 0..l_pad {
+        let left = pad[2 * k];
+        let right = pad[2 * k + 1];
+        if left == 0 && right == 0 {
+            continue;
+        }
+        let axis = rank - 1 - k;
+        let idx_vals = build_pad_axis_indices(cur.dims()[axis], left, right, mode)?;
+        let mut idx_shape = vec![1usize; rank];
+        idx_shape[axis] = idx_vals.len();
+        let idx_t = Tensor::from_i32(&idx_vals, &idx_shape, cur.device())?;
+        cur = cur.take_along_dim(&idx_t, axis as isize)?;
+    }
+    Ok(cur)
 }
 
 /// Coerces `I32` or `I64` index tensors to `I32` with strict bounds validation.

@@ -12,6 +12,6 @@ pub mod trace;
 pub use aot_autograd::{compile_training_graph, CompiledTrainingGraph, TrainingStepReport};
 pub use executor::{CompileReport, CompiledGraph};
 pub use fusion::optimize_graph;
-pub use ir::{GraphBuilder, IrGraph, IrNode, IrOp, SymDim, ValueId};
+pub use ir::{GraphBuilder, IrGraph, IrNode, IrOp, IrPadMode, SymDim, ValueId};
 pub use liveness::{plan_memory, BufferSlotId, MemoryPlan, MemoryPlanStats, ValueLiveness};
 pub use trace::{trace_fn, TracedTensor, Tracer};

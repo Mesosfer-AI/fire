@@ -12,11 +12,11 @@ use crate::storage::Storage;
 use crate::tensor::{checked_byte_len, next_tensor_id, Tensor, TensorInner};
 
 /// Encodes a scalar `f64` value into little-endian bytes for any supported `DType`.
-pub(crate) fn encode_scalar(val: f64, dtype: DType) -> ([u8; 8], usize) {
-    let mut buf = [0u8; 8];
+pub(crate) fn encode_scalar(val: f64, dtype: DType) -> ([u8; 16], usize) {
+    let mut buf = [0u8; 16];
     match dtype {
         DType::F64 => {
-            buf.copy_from_slice(&val.to_le_bytes());
+            buf[..8].copy_from_slice(&val.to_le_bytes());
             (buf, 8)
         }
         DType::F32 => {
@@ -40,7 +40,7 @@ pub(crate) fn encode_scalar(val: f64, dtype: DType) -> ([u8; 8], usize) {
             (buf, 1)
         }
         DType::I64 => {
-            buf.copy_from_slice(&(val as i64).to_le_bytes());
+            buf[..8].copy_from_slice(&(val as i64).to_le_bytes());
             (buf, 8)
         }
         DType::I32 => {
@@ -59,15 +59,23 @@ pub(crate) fn encode_scalar(val: f64, dtype: DType) -> ([u8; 8], usize) {
             buf[0] = u8::from(val != 0.0);
             (buf, 1)
         }
+        DType::Complex64 => {
+            buf[..4].copy_from_slice(&(val as f32).to_le_bytes());
+            (buf, 8)
+        }
+        DType::Complex128 => {
+            buf[..8].copy_from_slice(&val.to_le_bytes());
+            (buf, 16)
+        }
     }
 }
 
 /// Encodes an exact 64-bit signed integer scalar into little-endian bytes for any supported `DType`.
-pub(crate) fn encode_scalar_i64(val: i64, dtype: DType) -> ([u8; 8], usize) {
-    let mut buf = [0u8; 8];
+pub(crate) fn encode_scalar_i64(val: i64, dtype: DType) -> ([u8; 16], usize) {
+    let mut buf = [0u8; 16];
     match dtype {
         DType::I64 => {
-            buf.copy_from_slice(&val.to_le_bytes());
+            buf[..8].copy_from_slice(&val.to_le_bytes());
             (buf, 8)
         }
         DType::I32 => {
@@ -86,9 +94,14 @@ pub(crate) fn encode_scalar_i64(val: i64, dtype: DType) -> ([u8; 8], usize) {
             buf[0] = u8::from(val != 0);
             (buf, 1)
         }
-        DType::F64 | DType::F32 | DType::F16 | DType::BF16 | DType::F8E4M3Fn | DType::F8E5M2 => {
-            encode_scalar(val as f64, dtype)
-        }
+        DType::F64
+        | DType::F32
+        | DType::F16
+        | DType::BF16
+        | DType::F8E4M3Fn
+        | DType::F8E5M2
+        | DType::Complex64
+        | DType::Complex128 => encode_scalar(val as f64, dtype),
     }
 }
 
@@ -387,7 +400,7 @@ impl Tensor {
 
     fn full_pattern(
         shape: &[usize],
-        pat: [u8; 8],
+        pat: [u8; 16],
         width: usize,
         dtype: DType,
         device: Device,

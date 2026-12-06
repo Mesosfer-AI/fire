@@ -140,15 +140,18 @@ def _external_cpu_deleter(token: int) -> None:
 _EXTERNAL_DELETER_CB = _DL_DELETER_FN(_external_cpu_deleter)
 _EXTERNAL_DELETER_PTR = ctypes.cast(_EXTERNAL_DELETER_CB, c_void_p)
 
+K_DL_COMPLEX: int = 5
 _NATIVE_ENDIAN: str = "<" if sys.byteorder == "little" else ">"
 _FIRE_TO_NUMPY_TYPESTR: dict[str, str] = {
     "f32": f"{_NATIVE_ENDIAN}f4", "f64": f"{_NATIVE_ENDIAN}f8", "f16": f"{_NATIVE_ENDIAN}f2",
     "i32": f"{_NATIVE_ENDIAN}i4", "i64": f"{_NATIVE_ENDIAN}i8", "i8": "|i1", "u8": "|u1", "bool": "|b1",
+    "c64": f"{_NATIVE_ENDIAN}c8", "c128": f"{_NATIVE_ENDIAN}c16",
 }
 _NUMPY_KIND_BITS_TO_FIRE: dict[tuple[str, int], str] = {
     ("f", 4): "f32", ("f", 8): "f64", ("f", 2): "f16",
     ("i", 4): "i32", ("i", 8): "i64", ("i", 1): "i8",
     ("u", 1): "u8", ("b", 1): "bool",
+    ("c", 8): "c64", ("c", 16): "c128",
 }
 
 
@@ -392,7 +395,7 @@ def from_numpy(ndarray: Any) -> Tensor:
 
 
 __all__ = [
-    "DLPackVersion", "DLDevice", "DLDataType", "DLTensor",
+    "K_DL_COMPLEX", "DLPackVersion", "DLDevice", "DLDataType", "DLTensor",
     "DLManagedTensor", "DLManagedTensorVersioned",
     "to_dlpack", "to_dlpack_versioned", "from_dlpack",
     "tensor_dlpack", "tensor_dlpack_device", "tensor_data_ptr",

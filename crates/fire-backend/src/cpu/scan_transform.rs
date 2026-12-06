@@ -181,20 +181,22 @@ fn check_index_bounds(
 }
 
 #[inline]
-fn encode_scalar_f64(val: f64, dtype: DType) -> ([u8; 8], usize) {
-    let mut buf = [0u8; 8];
+fn encode_scalar_f64(val: f64, dtype: DType) -> ([u8; 16], usize) {
+    let mut buf = [0u8; 16];
     match dtype {
-        DType::F64 => buf.copy_from_slice(&val.to_le_bytes()),
+        DType::F64 => buf[..8].copy_from_slice(&val.to_le_bytes()),
         DType::F32 => buf[..4].copy_from_slice(&(val as f32).to_le_bytes()),
         DType::F16 => buf[..2].copy_from_slice(&DType::f32_to_f16_bits(val as f32).to_le_bytes()),
         DType::BF16 => buf[..2].copy_from_slice(&DType::f32_to_bf16_bits(val as f32).to_le_bytes()),
         DType::F8E4M3Fn => buf[0] = DType::f32_to_f8e4m3fn_bits(val as f32),
         DType::F8E5M2 => buf[0] = DType::f32_to_f8e5m2_bits(val as f32),
-        DType::I64 => buf.copy_from_slice(&(val as i64).to_le_bytes()),
+        DType::I64 => buf[..8].copy_from_slice(&(val as i64).to_le_bytes()),
         DType::I32 => buf[..4].copy_from_slice(&(val as i32).to_le_bytes()),
         DType::I8 => buf[0] = (val as i8) as u8,
         DType::U8 => buf[0] = val as u8,
         DType::Bool => buf[0] = u8::from(val != 0.0),
+        DType::Complex64 => buf[..4].copy_from_slice(&(val as f32).to_le_bytes()),
+        DType::Complex128 => buf[..8].copy_from_slice(&val.to_le_bytes()),
     }
     (buf, dtype.byte_size())
 }

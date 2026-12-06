@@ -11,9 +11,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 use fire_compile::{CompiledGraph, CompiledTrainingGraph, GraphBuilder};
 use fire_data::TokenBatchLoader;
 use fire_distributed::group::{ProcessGroup, WorkHandle};
+use fire_distributions::AnyDistribution;
+use fire_export::{ExportedProgram, ProfileSession};
 use fire_nn::fp8_linear::Float8Linear;
 use fire_nn::{Int8Linear, KVCache};
-use fire_optim::{AdamW, AdamW8bit, Muon, Sgd};
+use fire_optim::{
+    Adadelta, Adafactor, Adagrad, Adam, AdamW, AdamW8bit, AveragedModel, Muon, NAdam, RAdam,
+    RMSprop, Sgd,
+};
+use fire_sparse::{NestedTensor, SparseCooTensor, SparseCsrTensor};
 use fire_tensor::hooks::HookHandle;
 use fire_tensor::{GradScaler, Tensor};
 use fire_types::{DType, Device, FireError, FireResult, Generator};
@@ -49,6 +55,21 @@ struct Registry {
     process_groups: Mutex<HashMap<u64, Arc<ProcessGroup>>>,
     dist_works: Mutex<HashMap<u64, Arc<WorkHandle>>>,
     float8_linears: Mutex<HashMap<u64, Float8Linear>>,
+    adam: Mutex<HashMap<u64, Adam>>,
+    rmsprop: Mutex<HashMap<u64, RMSprop>>,
+    adagrad: Mutex<HashMap<u64, Adagrad>>,
+    adadelta: Mutex<HashMap<u64, Adadelta>>,
+    nadam: Mutex<HashMap<u64, NAdam>>,
+    radam: Mutex<HashMap<u64, RAdam>>,
+    adafactor: Mutex<HashMap<u64, Adafactor>>,
+    averaged_models: Mutex<HashMap<u64, AveragedModel>>,
+    distributions: Mutex<HashMap<u64, AnyDistribution>>,
+    sparse_coo: Mutex<HashMap<u64, SparseCooTensor>>,
+    sparse_csr: Mutex<HashMap<u64, SparseCsrTensor>>,
+    nested_tensors: Mutex<HashMap<u64, NestedTensor>>,
+    profiler_sessions: Mutex<HashMap<u64, ProfileSession>>,
+    exported_programs: Mutex<HashMap<u64, ExportedProgram>>,
+    blobs: Mutex<HashMap<u64, Vec<u8>>>,
 }
 
 static REGISTRY: OnceLock<Registry> = OnceLock::new();
@@ -72,6 +93,21 @@ fn registry() -> &'static Registry {
         process_groups: Mutex::new(HashMap::new()),
         dist_works: Mutex::new(HashMap::new()),
         float8_linears: Mutex::new(HashMap::new()),
+        adam: Mutex::new(HashMap::new()),
+        rmsprop: Mutex::new(HashMap::new()),
+        adagrad: Mutex::new(HashMap::new()),
+        adadelta: Mutex::new(HashMap::new()),
+        nadam: Mutex::new(HashMap::new()),
+        radam: Mutex::new(HashMap::new()),
+        adafactor: Mutex::new(HashMap::new()),
+        averaged_models: Mutex::new(HashMap::new()),
+        distributions: Mutex::new(HashMap::new()),
+        sparse_coo: Mutex::new(HashMap::new()),
+        sparse_csr: Mutex::new(HashMap::new()),
+        nested_tensors: Mutex::new(HashMap::new()),
+        profiler_sessions: Mutex::new(HashMap::new()),
+        exported_programs: Mutex::new(HashMap::new()),
+        blobs: Mutex::new(HashMap::new()),
     })
 }
 
@@ -269,6 +305,8 @@ pub(crate) fn decode_dtype(code: i32) -> FireResult<DType> {
         8 => Ok(DType::F64),
         9 => Ok(DType::F8E4M3Fn),
         10 => Ok(DType::F8E5M2),
+        11 => Ok(DType::Complex64),
+        12 => Ok(DType::Complex128),
         _ => Err(FireError::DTypeMismatch(format!(
             "Unknown dtype code {code}"
         ))),
@@ -966,4 +1004,241 @@ pub(crate) fn remove_float8_linear(id: u64) -> FireResult<()> {
             .remove(&id);
     }
     Ok(())
+}
+
+macro_rules! define_handle_ops {
+    (
+        field: $field:ident,
+        ty: $ty:ty,
+        label: $label:expr,
+        lock_name: $lock_name:expr,
+        insert: $insert_fn:ident,
+        with: $with_fn:ident,
+        with_mut: $with_mut_fn:ident,
+        remove: $remove_fn:ident $(,)?
+    ) => {
+        #[allow(dead_code)]
+        pub(crate) fn $insert_fn(val: $ty) -> FireResult<u64> {
+            let id = next_handle();
+            registry()
+                .$field
+                .lock()
+                .map_err(|_| lock_err($lock_name))?
+                .insert(id, val);
+            Ok(id)
+        }
+
+        #[allow(dead_code)]
+        pub(crate) fn $with_fn<F, R>(id: u64, f: F) -> FireResult<R>
+        where
+            F: FnOnce(&$ty) -> FireResult<R>,
+        {
+            if id == 0 {
+                return Err(FireError::InvalidArgument(format!(
+                    "Null {} handle (0)",
+                    $label
+                )));
+            }
+            let map = registry().$field.lock().map_err(|_| lock_err($lock_name))?;
+            let item = map.get(&id).ok_or_else(|| {
+                FireError::InvalidArgument(format!("Unknown {} handle {id}", $label))
+            })?;
+            f(item)
+        }
+
+        #[allow(dead_code)]
+        pub(crate) fn $with_mut_fn<F, R>(id: u64, f: F) -> FireResult<R>
+        where
+            F: FnOnce(&mut $ty) -> FireResult<R>,
+        {
+            if id == 0 {
+                return Err(FireError::InvalidArgument(format!(
+                    "Null {} handle (0)",
+                    $label
+                )));
+            }
+            let mut map = registry().$field.lock().map_err(|_| lock_err($lock_name))?;
+            let item = map.get_mut(&id).ok_or_else(|| {
+                FireError::InvalidArgument(format!("Unknown {} handle {id}", $label))
+            })?;
+            f(item)
+        }
+
+        #[allow(dead_code)]
+        pub(crate) fn $remove_fn(id: u64) -> FireResult<()> {
+            if id != 0 {
+                registry()
+                    .$field
+                    .lock()
+                    .map_err(|_| lock_err($lock_name))?
+                    .remove(&id);
+            }
+            Ok(())
+        }
+    };
+}
+
+define_handle_ops! {
+    field: adam,
+    ty: Adam,
+    label: "Adam",
+    lock_name: "adam",
+    insert: insert_adam,
+    with: with_adam,
+    with_mut: with_adam_mut,
+    remove: remove_adam,
+}
+
+define_handle_ops! {
+    field: rmsprop,
+    ty: RMSprop,
+    label: "RMSprop",
+    lock_name: "rmsprop",
+    insert: insert_rmsprop,
+    with: with_rmsprop,
+    with_mut: with_rmsprop_mut,
+    remove: remove_rmsprop,
+}
+
+define_handle_ops! {
+    field: adagrad,
+    ty: Adagrad,
+    label: "Adagrad",
+    lock_name: "adagrad",
+    insert: insert_adagrad,
+    with: with_adagrad,
+    with_mut: with_adagrad_mut,
+    remove: remove_adagrad,
+}
+
+define_handle_ops! {
+    field: adadelta,
+    ty: Adadelta,
+    label: "Adadelta",
+    lock_name: "adadelta",
+    insert: insert_adadelta,
+    with: with_adadelta,
+    with_mut: with_adadelta_mut,
+    remove: remove_adadelta,
+}
+
+define_handle_ops! {
+    field: nadam,
+    ty: NAdam,
+    label: "NAdam",
+    lock_name: "nadam",
+    insert: insert_nadam,
+    with: with_nadam,
+    with_mut: with_nadam_mut,
+    remove: remove_nadam,
+}
+
+define_handle_ops! {
+    field: radam,
+    ty: RAdam,
+    label: "RAdam",
+    lock_name: "radam",
+    insert: insert_radam,
+    with: with_radam,
+    with_mut: with_radam_mut,
+    remove: remove_radam,
+}
+
+define_handle_ops! {
+    field: adafactor,
+    ty: Adafactor,
+    label: "Adafactor",
+    lock_name: "adafactor",
+    insert: insert_adafactor,
+    with: with_adafactor,
+    with_mut: with_adafactor_mut,
+    remove: remove_adafactor,
+}
+
+define_handle_ops! {
+    field: averaged_models,
+    ty: AveragedModel,
+    label: "AveragedModel",
+    lock_name: "averaged_model",
+    insert: insert_averaged_model,
+    with: with_averaged_model,
+    with_mut: with_averaged_model_mut,
+    remove: remove_averaged_model,
+}
+
+define_handle_ops! {
+    field: distributions,
+    ty: AnyDistribution,
+    label: "Distribution",
+    lock_name: "distribution",
+    insert: insert_distribution,
+    with: with_distribution,
+    with_mut: with_distribution_mut,
+    remove: remove_distribution,
+}
+
+define_handle_ops! {
+    field: sparse_coo,
+    ty: SparseCooTensor,
+    label: "SparseCooTensor",
+    lock_name: "sparse_coo",
+    insert: insert_sparse_coo,
+    with: with_sparse_coo,
+    with_mut: with_sparse_coo_mut,
+    remove: remove_sparse_coo,
+}
+
+define_handle_ops! {
+    field: sparse_csr,
+    ty: SparseCsrTensor,
+    label: "SparseCsrTensor",
+    lock_name: "sparse_csr",
+    insert: insert_sparse_csr,
+    with: with_sparse_csr,
+    with_mut: with_sparse_csr_mut,
+    remove: remove_sparse_csr,
+}
+
+define_handle_ops! {
+    field: nested_tensors,
+    ty: NestedTensor,
+    label: "NestedTensor",
+    lock_name: "nested_tensor",
+    insert: insert_nested_tensor,
+    with: with_nested_tensor,
+    with_mut: with_nested_tensor_mut,
+    remove: remove_nested_tensor,
+}
+
+define_handle_ops! {
+    field: profiler_sessions,
+    ty: ProfileSession,
+    label: "ProfileSession",
+    lock_name: "profiler_session",
+    insert: insert_profiler_session,
+    with: with_profiler_session,
+    with_mut: with_profiler_session_mut,
+    remove: remove_profiler_session,
+}
+
+define_handle_ops! {
+    field: exported_programs,
+    ty: ExportedProgram,
+    label: "ExportedProgram",
+    lock_name: "exported_program",
+    insert: insert_exported_program,
+    with: with_exported_program,
+    with_mut: with_exported_program_mut,
+    remove: remove_exported_program,
+}
+
+define_handle_ops! {
+    field: blobs,
+    ty: Vec<u8>,
+    label: "Blob",
+    lock_name: "blob",
+    insert: insert_blob,
+    with: with_blob,
+    with_mut: with_blob_mut,
+    remove: remove_blob,
 }

@@ -405,7 +405,11 @@ pub(crate) fn convert_raw_bytes(src: &[u8], from: DType, to: DType) -> FireResul
     let mut out = Vec::with_capacity(checked_byte_len(count, to)?);
 
     // Preserve exact 64-bit integer precision when converting among integer/bool dtypes.
-    if !from.is_floating_point() && !to.is_floating_point() {
+    if !from.is_floating_point()
+        && !to.is_floating_point()
+        && !from.is_complex()
+        && !to.is_complex()
+    {
         for chunk in src.chunks_exact(src_size) {
             let v: i64 = match from {
                 DType::I64 => i64::from_le_bytes([
@@ -422,7 +426,9 @@ pub(crate) fn convert_raw_bytes(src: &[u8], from: DType, to: DType) -> FireResul
                 | DType::F16
                 | DType::BF16
                 | DType::F8E4M3Fn
-                | DType::F8E5M2 => unreachable!(),
+                | DType::F8E5M2
+                | DType::Complex64
+                | DType::Complex128 => unreachable!(),
             };
             match to {
                 DType::I64 => out.extend_from_slice(&v.to_le_bytes()),
@@ -435,7 +441,44 @@ pub(crate) fn convert_raw_bytes(src: &[u8], from: DType, to: DType) -> FireResul
                 | DType::F16
                 | DType::BF16
                 | DType::F8E4M3Fn
-                | DType::F8E5M2 => unreachable!(),
+                | DType::F8E5M2
+                | DType::Complex64
+                | DType::Complex128 => unreachable!(),
+            }
+        }
+        return Ok(out);
+    }
+
+    // Complex-to-complex cast preserves both real and imaginary parts.
+    if from.is_complex() && to.is_complex() {
+        for chunk in src.chunks_exact(src_size) {
+            let (re, im) = match from {
+                DType::Complex64 => (
+                    f64::from(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])),
+                    f64::from(f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]])),
+                ),
+                DType::Complex128 => (
+                    f64::from_le_bytes([
+                        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
+                        chunk[7],
+                    ]),
+                    f64::from_le_bytes([
+                        chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14],
+                        chunk[15],
+                    ]),
+                ),
+                _ => unreachable!(),
+            };
+            match to {
+                DType::Complex64 => {
+                    out.extend_from_slice(&(re as f32).to_le_bytes());
+                    out.extend_from_slice(&(im as f32).to_le_bytes());
+                }
+                DType::Complex128 => {
+                    out.extend_from_slice(&re.to_le_bytes());
+                    out.extend_from_slice(&im.to_le_bytes());
+                }
+                _ => unreachable!(),
             }
         }
         return Ok(out);
@@ -468,6 +511,12 @@ pub(crate) fn convert_raw_bytes(src: &[u8], from: DType, to: DType) -> FireResul
                     0.0
                 }
             }
+            DType::Complex64 => {
+                f64::from(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+            }
+            DType::Complex128 => f64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]),
         };
 
         match to {
@@ -482,6 +531,14 @@ pub(crate) fn convert_raw_bytes(src: &[u8], from: DType, to: DType) -> FireResul
             DType::I8 => out.push((v as i8) as u8),
             DType::U8 => out.push(v as u8),
             DType::Bool => out.push(u8::from(v != 0.0)),
+            DType::Complex64 => {
+                out.extend_from_slice(&(v as f32).to_le_bytes());
+                out.extend_from_slice(&0.0f32.to_le_bytes());
+            }
+            DType::Complex128 => {
+                out.extend_from_slice(&v.to_le_bytes());
+                out.extend_from_slice(&0.0f64.to_le_bytes());
+            }
         }
     }
 

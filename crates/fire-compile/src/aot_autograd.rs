@@ -5,17 +5,22 @@
 //! analysis, lowers explicit reverse-mode backward rules for every supported [`IrOp`], and
 //! computes joint forward+backward linear-scan memory planning statistics.
 
-use fire_backend::{BinaryOp, CrossEntropyOpts, FusedStep, ReduceOp, SdpaOpts, UnaryOp};
+use fire_backend::{
+    BinaryOp, Conv1dParams, Conv2dParams, CrossEntropyOpts, FusedStep, Pool2dParams, ReduceOp,
+    SdpaOpts, UnaryOp,
+};
 use fire_tensor::{no_grad, Tensor};
 use fire_types::{DType, Device, FireError, FireResult, Shape};
 
 use crate::executor::{
-    coerce_indices_to_i32, exec_ir_op, get_env, run_binary_op, run_matmul_any,
-    run_matmul_epilogue_parts, run_unary_op, with_tensor_views,
+    build_adaptive_pool_1d_matrix, build_pad_axis_indices, cast_if_needed, coerce_indices_to_i32,
+    exec_ir_op, get_env, run_binary_op, run_clamp_op, run_matmul_any, run_matmul_epilogue_parts,
+    run_softplus_fwd, run_unary_op, scalar_const_like, with_tensor_views, SELU_ALPHA, SELU_SCALE,
 };
 use crate::fusion::optimize_graph;
 use crate::ir::{
-    infer_reduce_shape, infer_sdpa_shape, validate_sym_binding, IrGraph, IrOp, ValueId,
+    infer_reduce_shape, infer_sdpa_shape, norm_acc_dtype, validate_sym_binding, IrGraph, IrOp,
+    IrPadMode, ValueId,
 };
 use crate::liveness::{plan_joint_intervals, JointInterval};
 
@@ -123,6 +128,23 @@ impl CompiledTrainingGraph {
                 }
                 IrOp::CrossEntropy { logits, .. } => {
                     val_needs_grad[*logits] && node.dtype.is_floating_point()
+                }
+                IrOp::BatchNorm2d {
+                    input,
+                    weight,
+                    bias,
+                    ..
+                } => {
+                    (val_needs_grad[*input]
+                        || weight.is_some_and(|w| val_needs_grad[w])
+                        || bias.is_some_and(|b| val_needs_grad[b]))
+                        && node.dtype.is_floating_point()
+                }
+                IrOp::Where { x, y, .. } => {
+                    (val_needs_grad[*x] || val_needs_grad[*y]) && node.dtype.is_floating_point()
+                }
+                IrOp::Gather { input, .. } | IrOp::IndexSelect { input, .. } => {
+                    val_needs_grad[*input] && node.dtype.is_floating_point()
                 }
                 _ => {
                     let mut any_diff = false;
@@ -462,6 +484,28 @@ impl CompiledTrainingGraph {
                         aux_saved[step_idx] =
                             Some(Tensor::from_storage_buffer(lse_buf, lse_shape, DType::F32));
                         Tensor::from_storage_buffer(out_buf, out_shape, tq.dtype())
+                    }
+                    IrOp::MaxPool2d {
+                        input,
+                        kernel_size,
+                        stride,
+                        padding,
+                    } if self.save_aux[step_idx] => {
+                        let tx = get_env(&fwd_env, *input)?;
+                        let params = Pool2dParams {
+                            kernel_size: *kernel_size,
+                            stride: *stride,
+                            padding: *padding,
+                            count_include_pad: false,
+                        };
+                        let (out_shape, val_buf, idx_buf) =
+                            tx.with_view(|vx| fire_backend::run_max_pool2d(vx, params))?;
+                        aux_saved[step_idx] = Some(Tensor::from_storage_buffer(
+                            idx_buf,
+                            out_shape.clone(),
+                            DType::I32,
+                        ));
+                        Tensor::from_storage_buffer(val_buf, out_shape, tx.dtype())
                     }
                     other => {
                         let target_shape = (!dynamic).then_some(&node.shape);
@@ -1052,6 +1096,847 @@ impl CompiledTrainingGraph {
                 let gl = Tensor::from_storage_buffer(gl_buf, tl.shape().clone(), tl.dtype());
                 self.accumulate_grad(grad_env, *logits, gl)
             }
+
+            IrOp::Conv1d {
+                input,
+                weight,
+                bias,
+                stride,
+                padding,
+                dilation,
+                groups,
+            } => {
+                let need_x = self.val_needs_grad[*input];
+                let need_w = self.val_needs_grad[*weight];
+                let need_b = bias.is_some_and(|b| self.val_needs_grad[b]);
+                if !need_x && !need_w && !need_b {
+                    return Ok(());
+                }
+                let tx = get_env(fwd_env, *input)?;
+                let tw = get_env(fwd_env, *weight)?;
+                let params = Conv1dParams {
+                    stride: *stride,
+                    padding: *padding,
+                    dilation: *dilation,
+                    groups: *groups,
+                };
+                let (gx_buf, gw_buf, gb_buf) = with_tensor_views(&[grad_out, tx, tw], |vs| {
+                    fire_backend::run_conv1d_backward(vs[0], vs[1], vs[2], need_b, params)
+                })?;
+                if need_x {
+                    let gx = Tensor::from_storage_buffer(gx_buf, tx.shape().clone(), tx.dtype());
+                    self.accumulate_grad(grad_env, *input, gx)?;
+                }
+                if need_w {
+                    let gw = Tensor::from_storage_buffer(gw_buf, tw.shape().clone(), tw.dtype());
+                    self.accumulate_grad(grad_env, *weight, gw)?;
+                }
+                if let (Some(b_id), true) = (*bias, need_b) {
+                    let buf = gb_buf.ok_or_else(|| {
+                        FireError::BackendError(
+                            "conv1d_backward omitted required bias gradient".into(),
+                        )
+                    })?;
+                    let gb =
+                        Tensor::from_storage_buffer(buf, runtime_shapes[b_id].clone(), tx.dtype());
+                    self.accumulate_grad(grad_env, b_id, gb)?;
+                }
+                Ok(())
+            }
+
+            IrOp::Conv2d {
+                input,
+                weight,
+                bias,
+                stride,
+                padding,
+                dilation,
+                groups,
+            } => {
+                let need_x = self.val_needs_grad[*input];
+                let need_w = self.val_needs_grad[*weight];
+                let need_b = bias.is_some_and(|b| self.val_needs_grad[b]);
+                if !need_x && !need_w && !need_b {
+                    return Ok(());
+                }
+                let tx = get_env(fwd_env, *input)?;
+                let tw = get_env(fwd_env, *weight)?;
+                let params = Conv2dParams {
+                    stride: *stride,
+                    padding: *padding,
+                    dilation: *dilation,
+                    groups: *groups,
+                };
+                let (gx_buf, gw_buf, gb_buf) = with_tensor_views(&[grad_out, tx, tw], |vs| {
+                    fire_backend::run_conv2d_backward(vs[0], vs[1], vs[2], need_b, params)
+                })?;
+                if need_x {
+                    let gx = Tensor::from_storage_buffer(gx_buf, tx.shape().clone(), tx.dtype());
+                    self.accumulate_grad(grad_env, *input, gx)?;
+                }
+                if need_w {
+                    let gw = Tensor::from_storage_buffer(gw_buf, tw.shape().clone(), tw.dtype());
+                    self.accumulate_grad(grad_env, *weight, gw)?;
+                }
+                if let (Some(b_id), true) = (*bias, need_b) {
+                    let buf = gb_buf.ok_or_else(|| {
+                        FireError::BackendError(
+                            "conv2d_backward omitted required bias gradient".into(),
+                        )
+                    })?;
+                    let gb =
+                        Tensor::from_storage_buffer(buf, runtime_shapes[b_id].clone(), tx.dtype());
+                    self.accumulate_grad(grad_env, b_id, gb)?;
+                }
+                Ok(())
+            }
+
+            IrOp::MaxPool2d { input, .. } => {
+                if !self.val_needs_grad[*input] {
+                    return Ok(());
+                }
+                let indices = aux_saved.ok_or_else(|| {
+                    FireError::BackendError(
+                        "Missing saved argmax indices for MaxPool2d backward".into(),
+                    )
+                })?;
+                let in_shape = &runtime_shapes[*input];
+                let gx_buf = with_tensor_views(&[grad_out, indices], |vs| {
+                    fire_backend::run_max_pool2d_backward(vs[0], vs[1], in_shape)
+                })?;
+                let gx = Tensor::from_storage_buffer(gx_buf, in_shape.clone(), grad_out.dtype());
+                self.accumulate_grad(grad_env, *input, gx)
+            }
+
+            IrOp::AvgPool2d {
+                input,
+                kernel_size,
+                stride,
+                padding,
+            } => {
+                if !self.val_needs_grad[*input] {
+                    return Ok(());
+                }
+                let in_shape = &runtime_shapes[*input];
+                let params = Pool2dParams {
+                    kernel_size: *kernel_size,
+                    stride: *stride,
+                    padding: *padding,
+                    count_include_pad: true,
+                };
+                let gx_buf = grad_out.with_view(|vgo| {
+                    fire_backend::run_avg_pool2d_backward(vgo, in_shape, params)
+                })?;
+                let gx = Tensor::from_storage_buffer(gx_buf, in_shape.clone(), grad_out.dtype());
+                self.accumulate_grad(grad_env, *input, gx)
+            }
+
+            IrOp::AdaptiveAvgPool2d { input, output_size } => {
+                if !self.val_needs_grad[*input] {
+                    return Ok(());
+                }
+                let in_shape = &runtime_shapes[*input];
+                let rank = in_shape.rank();
+                let (h_in, w_in) = (in_shape.dims()[rank - 2], in_shape.dims()[rank - 1]);
+                let [oh, ow] = *output_size;
+                let gx = if in_shape.numel() == 0 || grad_out.device() == Device::Meta {
+                    Tensor::zeros(in_shape.dims(), grad_out.dtype(), grad_out.device())?
+                } else if oh == 1 && ow == 1 {
+                    let expanded = grad_out.expand(in_shape.dims())?;
+                    let scale = scalar_const_like(1.0 / (h_in * w_in) as f64, grad_out)?;
+                    run_binary_op(BinaryOp::Mul, &expanded, &scale)?
+                } else if h_in == oh && w_in == ow {
+                    grad_out.clone()
+                } else if rank == 4 && h_in.is_multiple_of(oh) && w_in.is_multiple_of(ow) {
+                    let params = Pool2dParams {
+                        kernel_size: [h_in / oh, w_in / ow],
+                        stride: [h_in / oh, w_in / ow],
+                        padding: [0, 0],
+                        count_include_pad: true,
+                    };
+                    let gx_buf = grad_out.with_view(|vgo| {
+                        fire_backend::run_avg_pool2d_backward(vgo, in_shape, params)
+                    })?;
+                    Tensor::from_storage_buffer(gx_buf, in_shape.clone(), grad_out.dtype())
+                } else {
+                    let m_w_t = build_adaptive_pool_1d_matrix(
+                        w_in,
+                        ow,
+                        false,
+                        grad_out.dtype(),
+                        grad_out.device(),
+                    )?;
+                    let m_h_t = build_adaptive_pool_1d_matrix(
+                        h_in,
+                        oh,
+                        true,
+                        grad_out.dtype(),
+                        grad_out.device(),
+                    )?;
+                    let tmp = run_matmul_any(grad_out, &m_w_t)?;
+                    run_matmul_any(&m_h_t, &tmp)?
+                };
+                self.accumulate_grad(grad_env, *input, gx)
+            }
+
+            IrOp::BatchNorm2d {
+                input,
+                weight,
+                bias,
+                running_mean,
+                running_var,
+                training,
+                eps,
+                ..
+            } => {
+                let need_x = self.val_needs_grad[*input];
+                let need_w = weight.is_some_and(|w| self.val_needs_grad[w]);
+                let need_b = bias.is_some_and(|b| self.val_needs_grad[b]);
+                if !need_x && !need_w && !need_b {
+                    return Ok(());
+                }
+                let in_shape = &runtime_shapes[*input];
+                if in_shape.numel() == 0 {
+                    if need_x {
+                        let z =
+                            Tensor::zeros(in_shape.dims(), grad_out.dtype(), grad_out.device())?;
+                        self.accumulate_grad(grad_env, *input, z)?;
+                    }
+                    if let (Some(w_id), true) = (*weight, need_w) {
+                        let z = Tensor::zeros(
+                            runtime_shapes[w_id].dims(),
+                            grad_out.dtype(),
+                            grad_out.device(),
+                        )?;
+                        self.accumulate_grad(grad_env, w_id, z)?;
+                    }
+                    if let (Some(b_id), true) = (*bias, need_b) {
+                        let z = Tensor::zeros(
+                            runtime_shapes[b_id].dims(),
+                            grad_out.dtype(),
+                            grad_out.device(),
+                        )?;
+                        self.accumulate_grad(grad_env, b_id, z)?;
+                    }
+                    return Ok(());
+                }
+
+                let (n, c, h, w) = (
+                    in_shape.dims()[0],
+                    in_shape.dims()[1],
+                    in_shape.dims()[2],
+                    in_shape.dims()[3],
+                );
+                let m = n.saturating_mul(h).saturating_mul(w);
+                let acc_dtype = norm_acc_dtype(grad_out.dtype());
+                let g_acc = cast_if_needed(grad_out, acc_dtype)?;
+                let g_ch = g_acc.permute(&[1, 0, 2, 3])?.reshape(&[c, m])?;
+
+                if let (Some(b_id), true) = (*bias, need_b) {
+                    let gb = g_ch.sum_dim(1, false)?;
+                    self.accumulate_grad(grad_env, b_id, gb)?;
+                }
+
+                if need_x || need_w {
+                    let tx = get_env(fwd_env, *input)?;
+                    let x_acc = cast_if_needed(tx, acc_dtype)?;
+                    let x_ch = x_acc.permute(&[1, 0, 2, 3])?.reshape(&[c, m])?;
+                    let eps_t =
+                        Tensor::full_with_dtype(&[1], f64::from(*eps), acc_dtype, tx.device())?;
+
+                    let (invstd_c, x_hat) = if *training {
+                        let mean_c = x_ch.mean_dim(1, true)?;
+                        let centered = x_ch.sub(&mean_c)?;
+                        let var_c = centered.mul(&centered)?.mean_dim(1, true)?;
+                        let invstd = var_c.add(&eps_t)?.rsqrt()?;
+                        let x_hat = centered.mul(&invstd)?;
+                        (invstd, x_hat)
+                    } else {
+                        let rm_id = running_mean.ok_or_else(|| {
+                            FireError::BackendError(
+                                "Missing running_mean for eval BatchNorm2d backward".into(),
+                            )
+                        })?;
+                        let rv_id = running_var.ok_or_else(|| {
+                            FireError::BackendError(
+                                "Missing running_var for eval BatchNorm2d backward".into(),
+                            )
+                        })?;
+                        let rm = cast_if_needed(get_env(fwd_env, rm_id)?, acc_dtype)?
+                            .reshape(&[c, 1])?;
+                        let rv = cast_if_needed(get_env(fwd_env, rv_id)?, acc_dtype)?
+                            .reshape(&[c, 1])?;
+                        let invstd = rv.add(&eps_t)?.rsqrt()?;
+                        let x_hat = x_ch.sub(&rm)?.mul(&invstd)?;
+                        (invstd, x_hat)
+                    };
+
+                    if let (Some(w_id), true) = (*weight, need_w) {
+                        let gw = g_ch.mul(&x_hat)?.sum_dim(1, false)?;
+                        self.accumulate_grad(grad_env, w_id, gw)?;
+                    }
+
+                    if need_x {
+                        let dy = match weight {
+                            Some(w_id) => {
+                                let w_acc = cast_if_needed(get_env(fwd_env, *w_id)?, acc_dtype)?
+                                    .reshape(&[c, 1])?;
+                                g_ch.mul(&w_acc)?
+                            }
+                            None => g_ch,
+                        };
+                        let dx_ch = if *training {
+                            let dy_mean = dy.mean_dim(1, true)?;
+                            let dy_xhat_mean = dy.mul(&x_hat)?.mean_dim(1, true)?;
+                            invstd_c.mul(&dy.sub(&dy_mean)?.sub(&x_hat.mul(&dy_xhat_mean)?)?)?
+                        } else {
+                            dy.mul(&invstd_c)?
+                        };
+                        let dx = dx_ch
+                            .reshape(&[c, n, h, w])?
+                            .permute(&[1, 0, 2, 3])?
+                            .contiguous()?;
+                        self.accumulate_grad(grad_env, *input, dx)?;
+                    }
+                }
+                Ok(())
+            }
+
+            IrOp::GroupNorm {
+                input,
+                weight,
+                bias,
+                num_groups,
+                eps,
+            } => {
+                let need_x = self.val_needs_grad[*input];
+                let need_w = weight.is_some_and(|w| self.val_needs_grad[w]);
+                let need_b = bias.is_some_and(|b| self.val_needs_grad[b]);
+                if !need_x && !need_w && !need_b {
+                    return Ok(());
+                }
+                let in_shape = &runtime_shapes[*input];
+                if in_shape.numel() == 0 {
+                    if need_x {
+                        let z =
+                            Tensor::zeros(in_shape.dims(), grad_out.dtype(), grad_out.device())?;
+                        self.accumulate_grad(grad_env, *input, z)?;
+                    }
+                    if let (Some(w_id), true) = (*weight, need_w) {
+                        let z = Tensor::zeros(
+                            runtime_shapes[w_id].dims(),
+                            grad_out.dtype(),
+                            grad_out.device(),
+                        )?;
+                        self.accumulate_grad(grad_env, w_id, z)?;
+                    }
+                    if let (Some(b_id), true) = (*bias, need_b) {
+                        let z = Tensor::zeros(
+                            runtime_shapes[b_id].dims(),
+                            grad_out.dtype(),
+                            grad_out.device(),
+                        )?;
+                        self.accumulate_grad(grad_env, b_id, z)?;
+                    }
+                    return Ok(());
+                }
+
+                let rank = in_shape.rank();
+                let (n, c) = (in_shape.dims()[0], in_shape.dims()[1]);
+                let spatial: usize = in_shape.dims()[2..].iter().copied().product();
+                let group_elems = (c / *num_groups) * spatial;
+                let acc_dtype = norm_acc_dtype(grad_out.dtype());
+                let g_acc = cast_if_needed(grad_out, acc_dtype)?;
+                let reduce_axes: Vec<usize> = (0..rank).filter(|&ax| ax != 1).collect();
+
+                if let (Some(b_id), true) = (*bias, need_b) {
+                    let gb = reduce_sum_axes(&g_acc, &reduce_axes)?;
+                    self.accumulate_grad(grad_env, b_id, gb)?;
+                }
+
+                if need_x || need_w {
+                    let tx = get_env(fwd_env, *input)?;
+                    let x_acc = cast_if_needed(tx, acc_dtype)?;
+                    let x_grouped = x_acc.reshape(&[n, *num_groups, group_elems])?;
+                    let mean = x_grouped.mean_dim(2, true)?;
+                    let centered = x_grouped.sub(&mean)?;
+                    let var = centered.mul(&centered)?.mean_dim(2, true)?;
+                    let eps_t =
+                        Tensor::full_with_dtype(&[1], f64::from(*eps), acc_dtype, tx.device())?;
+                    let invstd = var.add(&eps_t)?.rsqrt()?;
+                    let x_hat_g = centered.mul(&invstd)?;
+
+                    if let (Some(w_id), true) = (*weight, need_w) {
+                        let x_hat_nd = x_hat_g.reshape(in_shape.dims())?;
+                        let gw = reduce_sum_axes(&g_acc.mul(&x_hat_nd)?, &reduce_axes)?;
+                        self.accumulate_grad(grad_env, w_id, gw)?;
+                    }
+
+                    if need_x {
+                        let dy_nd = match weight {
+                            Some(w_id) => {
+                                let mut aff = vec![1usize; rank];
+                                aff[1] = c;
+                                let w_acc = cast_if_needed(get_env(fwd_env, *w_id)?, acc_dtype)?
+                                    .reshape(&aff)?;
+                                g_acc.mul(&w_acc)?
+                            }
+                            None => g_acc,
+                        };
+                        let dy_g = dy_nd.reshape(&[n, *num_groups, group_elems])?;
+                        let dy_mean = dy_g.mean_dim(2, true)?;
+                        let dy_xhat_mean = dy_g.mul(&x_hat_g)?.mean_dim(2, true)?;
+                        let dx_g =
+                            invstd.mul(&dy_g.sub(&dy_mean)?.sub(&x_hat_g.mul(&dy_xhat_mean)?)?)?;
+                        let dx = dx_g.reshape(in_shape.dims())?;
+                        self.accumulate_grad(grad_env, *input, dx)?;
+                    }
+                }
+                Ok(())
+            }
+
+            IrOp::Pad {
+                input, pad, mode, ..
+            } => {
+                if !self.val_needs_grad[*input] {
+                    return Ok(());
+                }
+                let in_shape = &runtime_shapes[*input];
+                let gx = if *mode == IrPadMode::Constant {
+                    let pad_neg: Vec<isize> = pad
+                        .iter()
+                        .map(|&p| {
+                            p.checked_neg().ok_or_else(|| {
+                                FireError::InvalidArgument(format!(
+                                    "pad backward negation overflow for {p}"
+                                ))
+                            })
+                        })
+                        .collect::<FireResult<_>>()?;
+                    let (out_shape, buf) =
+                        grad_out.with_view(|vg| fire_backend::run_pad(vg, &pad_neg, 0.0))?;
+                    Tensor::from_storage_buffer(buf, out_shape, grad_out.dtype())
+                } else if in_shape.numel() == 0
+                    || grad_out.numel() == 0
+                    || grad_out.device() == Device::Meta
+                {
+                    Tensor::zeros(in_shape.dims(), grad_out.dtype(), grad_out.device())?
+                } else {
+                    let rank = in_shape.rank();
+                    let l_pad = pad.len() / 2;
+                    let mut cur = grad_out.clone();
+                    for k in (0..l_pad).rev() {
+                        let left = pad[2 * k];
+                        let right = pad[2 * k + 1];
+                        if left == 0 && right == 0 {
+                            continue;
+                        }
+                        let axis = rank - 1 - k;
+                        let in_len = in_shape.dims()[axis];
+                        let idx_vals = build_pad_axis_indices(in_len, left, right, *mode)?;
+                        let mut next_dims = cur.dims().to_vec();
+                        next_dims[axis] = in_len;
+                        let mut idx_shape = vec![1usize; rank];
+                        idx_shape[axis] = idx_vals.len();
+                        let idx_t = Tensor::from_i32(&idx_vals, &idx_shape, cur.device())?
+                            .expand(cur.dims())?;
+                        let zeros = Tensor::zeros(&next_dims, cur.dtype(), cur.device())?;
+                        cur = zeros.scatter_add(axis as isize, &idx_t, &cur)?;
+                    }
+                    cur
+                };
+                self.accumulate_grad(grad_env, *input, gx)
+            }
+
+            IrOp::Clamp { input, min, max } => {
+                if !self.val_needs_grad[*input] {
+                    return Ok(());
+                }
+                let tx = get_env(fwd_env, *input)?;
+                let gx_buf = with_tensor_views(&[grad_out, tx], |vs| {
+                    fire_backend::run_clamp_backward(vs[0], vs[1], *min, *max)
+                })?;
+                let gx = Tensor::from_storage_buffer(gx_buf, tx.shape().clone(), tx.dtype());
+                self.accumulate_grad(grad_env, *input, gx)
+            }
+
+            IrOp::Where { condition, x, y } => {
+                let need_x = self.val_needs_grad[*x];
+                let need_y = self.val_needs_grad[*y];
+                if !need_x && !need_y {
+                    return Ok(());
+                }
+                let cond = get_env(fwd_env, *condition)?;
+                let zeros = Tensor::zeros(grad_out.dims(), grad_out.dtype(), grad_out.device())?;
+                if need_x {
+                    let gx = reduce_grad_to_shape(
+                        &Tensor::where_cond(cond, grad_out, &zeros)?,
+                        &runtime_shapes[*x],
+                    )?;
+                    self.accumulate_grad(grad_env, *x, gx)?;
+                }
+                if need_y {
+                    let gy = reduce_grad_to_shape(
+                        &Tensor::where_cond(cond, &zeros, grad_out)?,
+                        &runtime_shapes[*y],
+                    )?;
+                    self.accumulate_grad(grad_env, *y, gy)?;
+                }
+                Ok(())
+            }
+
+            IrOp::Gather { input, dim, index } => {
+                if !self.val_needs_grad[*input] {
+                    return Ok(());
+                }
+                let in_shape = &runtime_shapes[*input];
+                let gx = if in_shape.rank() == 0 {
+                    grad_out.clone()
+                } else if in_shape.numel() == 0 || grad_out.numel() == 0 {
+                    Tensor::zeros(in_shape.dims(), grad_out.dtype(), grad_out.device())?
+                } else {
+                    let d = in_shape.resolve_dim(*dim)?;
+                    let ti = get_env(fwd_env, *index)?;
+                    let zeros =
+                        Tensor::zeros(in_shape.dims(), grad_out.dtype(), grad_out.device())?;
+                    zeros.scatter_add(d as isize, ti, grad_out)?
+                };
+                self.accumulate_grad(grad_env, *input, gx)
+            }
+
+            IrOp::IndexSelect { input, dim, index } => {
+                if !self.val_needs_grad[*input] {
+                    return Ok(());
+                }
+                let in_shape = &runtime_shapes[*input];
+                let gx = if in_shape.rank() == 0 {
+                    reduce_grad_to_shape(grad_out, in_shape)?
+                } else if in_shape.numel() == 0 || grad_out.numel() == 0 {
+                    Tensor::zeros(in_shape.dims(), grad_out.dtype(), grad_out.device())?
+                } else {
+                    let d = in_shape.resolve_dim(*dim)?;
+                    let ti = get_env(fwd_env, *index)?;
+                    let mut idx_shape = vec![1usize; in_shape.rank()];
+                    idx_shape[d] = ti.dims()[0];
+                    let idx_exp = ti.reshape(&idx_shape)?.expand(grad_out.dims())?;
+                    let zeros =
+                        Tensor::zeros(in_shape.dims(), grad_out.dtype(), grad_out.device())?;
+                    zeros.scatter_add(d as isize, &idx_exp, grad_out)?
+                };
+                self.accumulate_grad(grad_env, *input, gx)
+            }
+
+            IrOp::LeakyRelu { x, negative_slope } => {
+                if !self.val_needs_grad[*x] {
+                    return Ok(());
+                }
+                let tx = get_env(fwd_env, *x)?;
+                let pos = tx.gt_scalar(0.0)?;
+                let slope = scalar_const_like(*negative_slope, grad_out)?;
+                let neg_g = run_binary_op(BinaryOp::Mul, grad_out, &slope)?;
+                let gx = Tensor::where_cond(&pos, grad_out, &neg_g)?;
+                self.accumulate_grad(grad_env, *x, gx)
+            }
+
+            IrOp::Elu { x, alpha } => {
+                if !self.val_needs_grad[*x] {
+                    return Ok(());
+                }
+                let tx = get_env(fwd_env, *x)?;
+                let pos = tx.gt_scalar(0.0)?;
+                let zero = scalar_const_like(0.0, tx)?;
+                let x_neg = Tensor::where_cond(&pos, &zero, tx)?;
+                let alpha_t = scalar_const_like(*alpha, tx)?;
+                let neg_deriv = run_binary_op(
+                    BinaryOp::Mul,
+                    &alpha_t,
+                    &run_unary_op(UnaryOp::Exp, &x_neg)?,
+                )?;
+                let neg_g = run_binary_op(BinaryOp::Mul, grad_out, &neg_deriv)?;
+                let gx = Tensor::where_cond(&pos, grad_out, &neg_g)?;
+                self.accumulate_grad(grad_env, *x, gx)
+            }
+
+            IrOp::Selu { x } => {
+                if !self.val_needs_grad[*x] {
+                    return Ok(());
+                }
+                let tx = get_env(fwd_env, *x)?;
+                let pos = tx.gt_scalar(0.0)?;
+                let zero = scalar_const_like(0.0, tx)?;
+                let x_neg = Tensor::where_cond(&pos, &zero, tx)?;
+                let scale_t = scalar_const_like(SELU_SCALE, grad_out)?;
+                let sa_t = scalar_const_like(SELU_SCALE * SELU_ALPHA, tx)?;
+                let pos_g = run_binary_op(BinaryOp::Mul, grad_out, &scale_t)?;
+                let neg_deriv =
+                    run_binary_op(BinaryOp::Mul, &sa_t, &run_unary_op(UnaryOp::Exp, &x_neg)?)?;
+                let neg_g = run_binary_op(BinaryOp::Mul, grad_out, &neg_deriv)?;
+                let gx = Tensor::where_cond(&pos, &pos_g, &neg_g)?;
+                self.accumulate_grad(grad_env, *x, gx)
+            }
+
+            IrOp::Mish { x } => {
+                if !self.val_needs_grad[*x] {
+                    return Ok(());
+                }
+                let tx = get_env(fwd_env, *x)?;
+                let sp = run_softplus_fwd(tx, 1.0, 20.0)?;
+                let t = run_unary_op(UnaryOp::Tanh, &sp)?;
+                let s = run_unary_op(UnaryOp::Sigmoid, tx)?;
+                let one = scalar_const_like(1.0, tx)?;
+                let sech2 =
+                    run_binary_op(BinaryOp::Sub, &one, &run_unary_op(UnaryOp::Square, &t)?)?;
+                let x_sech2 = run_binary_op(BinaryOp::Mul, tx, &sech2)?;
+                let deriv = run_binary_op(
+                    BinaryOp::Add,
+                    &t,
+                    &run_binary_op(BinaryOp::Mul, &x_sech2, &s)?,
+                )?;
+                let gx = run_binary_op(BinaryOp::Mul, grad_out, &deriv)?;
+                self.accumulate_grad(grad_env, *x, gx)
+            }
+
+            IrOp::Hardswish { x } => {
+                if !self.val_needs_grad[*x] {
+                    return Ok(());
+                }
+                let tx = get_env(fwd_env, *x)?;
+                let le_neg3 = tx.le_scalar(-3.0)?;
+                let ge_pos3 = tx.ge_scalar(3.0)?;
+                let zero = scalar_const_like(0.0, grad_out)?;
+                let two = scalar_const_like(2.0, tx)?;
+                let three = scalar_const_like(3.0, tx)?;
+                let inv6 = scalar_const_like(1.0 / 6.0, tx)?;
+                let two_x_p3 = run_binary_op(
+                    BinaryOp::Add,
+                    &run_binary_op(BinaryOp::Mul, &two, tx)?,
+                    &three,
+                )?;
+                let mid_deriv = run_binary_op(BinaryOp::Mul, &two_x_p3, &inv6)?;
+                let mid_g = run_binary_op(BinaryOp::Mul, grad_out, &mid_deriv)?;
+                let hi_or_mid = Tensor::where_cond(&ge_pos3, grad_out, &mid_g)?;
+                let gx = Tensor::where_cond(&le_neg3, &zero, &hi_or_mid)?;
+                self.accumulate_grad(grad_env, *x, gx)
+            }
+
+            IrOp::Hardsigmoid { x } => {
+                if !self.val_needs_grad[*x] {
+                    return Ok(());
+                }
+                let tx = get_env(fwd_env, *x)?;
+                let in_range = tx.gt_scalar(-3.0)?.logical_and(&tx.lt_scalar(3.0)?)?;
+                let zero = scalar_const_like(0.0, grad_out)?;
+                let inv6 = scalar_const_like(1.0 / 6.0, grad_out)?;
+                let mid_g = run_binary_op(BinaryOp::Mul, grad_out, &inv6)?;
+                let gx = Tensor::where_cond(&in_range, &mid_g, &zero)?;
+                self.accumulate_grad(grad_env, *x, gx)
+            }
+
+            IrOp::Softplus { x, beta, threshold } => {
+                if !self.val_needs_grad[*x] {
+                    return Ok(());
+                }
+                let tx = get_env(fwd_env, *x)?;
+                let beta_t = scalar_const_like(*beta, tx)?;
+                let bx = run_binary_op(BinaryOp::Mul, tx, &beta_t)?;
+                let above = bx.gt_scalar(*threshold)?;
+                let sig_bx = run_unary_op(UnaryOp::Sigmoid, &bx)?;
+                let below_g = run_binary_op(BinaryOp::Mul, grad_out, &sig_bx)?;
+                let gx = Tensor::where_cond(&above, grad_out, &below_g)?;
+                self.accumulate_grad(grad_env, *x, gx)
+            }
+
+            IrOp::MseLoss { input, target } => {
+                let need_i = self.val_needs_grad[*input];
+                let need_t = self.val_needs_grad[*target];
+                if !need_i && !need_t {
+                    return Ok(());
+                }
+                let ti = get_env(fwd_env, *input)?;
+                let tt = get_env(fwd_env, *target)?;
+                let diff = run_binary_op(BinaryOp::Sub, ti, tt)?;
+                let numel = diff.numel();
+                if numel == 0 {
+                    if need_i {
+                        let z = Tensor::zeros(
+                            runtime_shapes[*input].dims(),
+                            grad_out.dtype(),
+                            grad_out.device(),
+                        )?;
+                        self.accumulate_grad(grad_env, *input, z)?;
+                    }
+                    if need_t {
+                        let z = Tensor::zeros(
+                            runtime_shapes[*target].dims(),
+                            grad_out.dtype(),
+                            grad_out.device(),
+                        )?;
+                        self.accumulate_grad(grad_env, *target, z)?;
+                    }
+                    return Ok(());
+                }
+                let scale = scalar_const_like(2.0 / numel as f64, &diff)?;
+                let g_scaled = run_binary_op(BinaryOp::Mul, grad_out, &scale)?;
+                let d_diff = run_binary_op(BinaryOp::Mul, &g_scaled, &diff)?;
+                if need_i {
+                    let gi = reduce_grad_to_shape(&d_diff, &runtime_shapes[*input])?;
+                    self.accumulate_grad(grad_env, *input, gi)?;
+                }
+                if need_t {
+                    let neg_d = run_unary_op(UnaryOp::Neg, &d_diff)?;
+                    let gt = reduce_grad_to_shape(&neg_d, &runtime_shapes[*target])?;
+                    self.accumulate_grad(grad_env, *target, gt)?;
+                }
+                Ok(())
+            }
+
+            IrOp::BceWithLogitsLoss { input, target } => {
+                let need_i = self.val_needs_grad[*input];
+                let need_t = self.val_needs_grad[*target];
+                if !need_i && !need_t {
+                    return Ok(());
+                }
+                let bcast_shape =
+                    Shape::broadcast(&runtime_shapes[*input], &runtime_shapes[*target])?;
+                let numel = bcast_shape.numel();
+                if numel == 0 {
+                    if need_i {
+                        let z = Tensor::zeros(
+                            runtime_shapes[*input].dims(),
+                            grad_out.dtype(),
+                            grad_out.device(),
+                        )?;
+                        self.accumulate_grad(grad_env, *input, z)?;
+                    }
+                    if need_t {
+                        let z = Tensor::zeros(
+                            runtime_shapes[*target].dims(),
+                            grad_out.dtype(),
+                            grad_out.device(),
+                        )?;
+                        self.accumulate_grad(grad_env, *target, z)?;
+                    }
+                    return Ok(());
+                }
+                let dt = grad_out.dtype();
+                let tx = cast_if_needed(get_env(fwd_env, *input)?, dt)?;
+                let inv_n = scalar_const_like(1.0 / numel as f64, grad_out)?;
+                let g_scaled = run_binary_op(BinaryOp::Mul, grad_out, &inv_n)?;
+                if need_i {
+                    let tt = cast_if_needed(get_env(fwd_env, *target)?, dt)?;
+                    let sig = run_unary_op(UnaryOp::Sigmoid, &tx)?;
+                    let diff = run_binary_op(BinaryOp::Sub, &sig, &tt)?;
+                    let raw = run_binary_op(BinaryOp::Mul, &g_scaled, &diff)?;
+                    let gi = reduce_grad_to_shape(&raw, &runtime_shapes[*input])?;
+                    self.accumulate_grad(grad_env, *input, gi)?;
+                }
+                if need_t {
+                    let neg_x = run_unary_op(UnaryOp::Neg, &tx)?.expand(bcast_shape.dims())?;
+                    let raw = run_binary_op(BinaryOp::Mul, &g_scaled, &neg_x)?;
+                    let gt = reduce_grad_to_shape(&raw, &runtime_shapes[*target])?;
+                    self.accumulate_grad(grad_env, *target, gt)?;
+                }
+                Ok(())
+            }
+
+            IrOp::KlDivLoss {
+                input,
+                target,
+                batchmean,
+                log_target,
+            } => {
+                let need_i = self.val_needs_grad[*input];
+                let need_t = self.val_needs_grad[*target];
+                if !need_i && !need_t {
+                    return Ok(());
+                }
+                let bcast_shape =
+                    Shape::broadcast(&runtime_shapes[*input], &runtime_shapes[*target])?;
+                let denom = if *batchmean {
+                    let Some(&batch) = runtime_shapes[*input].dims().first() else {
+                        return Err(FireError::InvalidArgument(
+                            "KlDivLoss with batchmean=true requires input rank >= 1".into(),
+                        ));
+                    };
+                    batch
+                } else {
+                    bcast_shape.numel()
+                };
+                if denom == 0 || bcast_shape.numel() == 0 {
+                    if need_i {
+                        let z = Tensor::zeros(
+                            runtime_shapes[*input].dims(),
+                            grad_out.dtype(),
+                            grad_out.device(),
+                        )?;
+                        self.accumulate_grad(grad_env, *input, z)?;
+                    }
+                    if need_t {
+                        let z = Tensor::zeros(
+                            runtime_shapes[*target].dims(),
+                            grad_out.dtype(),
+                            grad_out.device(),
+                        )?;
+                        self.accumulate_grad(grad_env, *target, z)?;
+                    }
+                    return Ok(());
+                }
+                let dt = grad_out.dtype();
+                let denom_t = scalar_const_like(denom as f64, grad_out)?;
+                let g_scaled = run_binary_op(BinaryOp::Div, grad_out, &denom_t)?;
+                let tt = cast_if_needed(get_env(fwd_env, *target)?, dt)?;
+
+                if *log_target {
+                    let exp_t = run_unary_op(UnaryOp::Exp, &tt)?;
+                    if need_i {
+                        let neg_exp =
+                            run_unary_op(UnaryOp::Neg, &exp_t)?.expand(bcast_shape.dims())?;
+                        let raw = run_binary_op(BinaryOp::Mul, &g_scaled, &neg_exp)?;
+                        let gi = reduce_grad_to_shape(&raw, &runtime_shapes[*input])?;
+                        self.accumulate_grad(grad_env, *input, gi)?;
+                    }
+                    if need_t {
+                        let tx = cast_if_needed(get_env(fwd_env, *input)?, dt)?;
+                        let one = scalar_const_like(1.0, &tt)?;
+                        let inner = run_binary_op(
+                            BinaryOp::Add,
+                            &run_binary_op(BinaryOp::Sub, &tt, &tx)?,
+                            &one,
+                        )?;
+                        let deriv = run_binary_op(BinaryOp::Mul, &exp_t, &inner)?;
+                        let raw = run_binary_op(BinaryOp::Mul, &g_scaled, &deriv)?;
+                        let gt = reduce_grad_to_shape(&raw, &runtime_shapes[*target])?;
+                        self.accumulate_grad(grad_env, *target, gt)?;
+                    }
+                } else {
+                    let is_zero = tt.eq_scalar(0.0)?;
+                    let zero = scalar_const_like(0.0, &tt)?;
+                    if need_i {
+                        let neg_t = run_unary_op(UnaryOp::Neg, &tt)?;
+                        let masked = Tensor::where_cond(&is_zero, &zero, &neg_t)?
+                            .expand(bcast_shape.dims())?;
+                        let raw = run_binary_op(BinaryOp::Mul, &g_scaled, &masked)?;
+                        let gi = reduce_grad_to_shape(&raw, &runtime_shapes[*input])?;
+                        self.accumulate_grad(grad_env, *input, gi)?;
+                    }
+                    if need_t {
+                        let tx = cast_if_needed(get_env(fwd_env, *input)?, dt)?;
+                        let one = scalar_const_like(1.0, &tt)?;
+                        let safe_t = Tensor::where_cond(&is_zero, &one, &tt)?;
+                        let log_t = run_unary_op(UnaryOp::Log, &safe_t)?;
+                        let deriv = run_binary_op(
+                            BinaryOp::Sub,
+                            &run_binary_op(BinaryOp::Add, &log_t, &one)?,
+                            &tx,
+                        )?;
+                        let masked = Tensor::where_cond(&is_zero, &zero, &deriv)?;
+                        let raw = run_binary_op(BinaryOp::Mul, &g_scaled, &masked)?;
+                        let gt = reduce_grad_to_shape(&raw, &runtime_shapes[*target])?;
+                        self.accumulate_grad(grad_env, *target, gt)?;
+                    }
+                }
+                Ok(())
+            }
         }
     }
 
@@ -1186,6 +2071,99 @@ fn required_saved_for_op(
             }
             (saved, false)
         }
+        IrOp::Conv1d { input, weight, .. } | IrOp::Conv2d { input, weight, .. } => {
+            let mut saved = vec![*input];
+            if !saved.contains(weight) {
+                saved.push(*weight);
+            }
+            (saved, false)
+        }
+        IrOp::MaxPool2d { .. } => (Vec::new(), true),
+        IrOp::AvgPool2d { .. } | IrOp::AdaptiveAvgPool2d { .. } | IrOp::Pad { .. } => {
+            (Vec::new(), false)
+        }
+        IrOp::BatchNorm2d {
+            input,
+            weight,
+            running_mean,
+            running_var,
+            training,
+            ..
+        } => {
+            let need_x = val_needs_grad[*input];
+            let need_w = weight.is_some_and(|w| val_needs_grad[w]);
+            let mut saved = Vec::new();
+            if need_x || need_w {
+                saved.push(*input);
+                if need_x {
+                    if let Some(w) = *weight {
+                        if !saved.contains(&w) {
+                            saved.push(w);
+                        }
+                    }
+                }
+                if !*training {
+                    if let Some(rm) = *running_mean {
+                        if !saved.contains(&rm) {
+                            saved.push(rm);
+                        }
+                    }
+                    if let Some(rv) = *running_var {
+                        if !saved.contains(&rv) {
+                            saved.push(rv);
+                        }
+                    }
+                }
+            }
+            (saved, false)
+        }
+        IrOp::GroupNorm { input, weight, .. } => {
+            let need_x = val_needs_grad[*input];
+            let need_w = weight.is_some_and(|w| val_needs_grad[w]);
+            let mut saved = Vec::new();
+            if need_x || need_w {
+                saved.push(*input);
+                if need_x {
+                    if let Some(w) = *weight {
+                        if !saved.contains(&w) {
+                            saved.push(w);
+                        }
+                    }
+                }
+            }
+            (saved, false)
+        }
+        IrOp::Clamp { input, .. } => (vec![*input], false),
+        IrOp::Where { condition, .. } => (vec![*condition], false),
+        IrOp::Gather { index, .. } | IrOp::IndexSelect { index, .. } => (vec![*index], false),
+        IrOp::LeakyRelu { x, .. }
+        | IrOp::Elu { x, .. }
+        | IrOp::Selu { x }
+        | IrOp::Mish { x }
+        | IrOp::Hardswish { x }
+        | IrOp::Hardsigmoid { x }
+        | IrOp::Softplus { x, .. } => (vec![*x], false),
+        IrOp::MseLoss { input, target } => {
+            let mut saved = vec![*input];
+            if !saved.contains(target) {
+                saved.push(*target);
+            }
+            (saved, false)
+        }
+        IrOp::BceWithLogitsLoss { input, target } => {
+            let mut saved = vec![*input];
+            if val_needs_grad[*input] && !saved.contains(target) {
+                saved.push(*target);
+            }
+            (saved, false)
+        }
+        IrOp::KlDivLoss { input, target, .. } => {
+            let mut saved = vec![*target];
+            if val_needs_grad[*target] && !saved.contains(input) {
+                saved.push(*input);
+            }
+            (saved, false)
+        }
     }
 }
 
@@ -1200,6 +2178,7 @@ fn aux_buffer_spec(node: &crate::ir::IrNode) -> (Shape, DType) {
             ]),
             DType::F32,
         ),
+        IrOp::MaxPool2d { .. } => (node.shape.clone(), DType::I32),
         _ => (node.shape.clone(), node.dtype),
     }
 }
@@ -1229,6 +2208,15 @@ fn unary_saves_input(op: UnaryOp) -> bool {
             | UnaryOp::Sin
             | UnaryOp::Cos
             | UnaryOp::Square
+            | UnaryOp::Asin
+            | UnaryOp::Acos
+            | UnaryOp::Atan
+            | UnaryOp::Sinh
+            | UnaryOp::Cosh
+            | UnaryOp::Erf
+            | UnaryOp::Erfc
+            | UnaryOp::Expm1
+            | UnaryOp::Log1p
     )
 }
 
@@ -1251,21 +2239,19 @@ fn binary_needs_b(op: BinaryOp, need_a: bool, need_b: bool) -> bool {
     }
 }
 
-fn scalar_const_like(val: f64, like: &Tensor) -> FireResult<Tensor> {
-    let shape: &[usize] = if like.rank() == 0 { &[] } else { &[1] };
-    Tensor::full_with_dtype(shape, val, like.dtype(), like.device())
+fn reduce_sum_axes(t: &Tensor, axes: &[usize]) -> FireResult<Tensor> {
+    if axes.is_empty() {
+        return Ok(t.clone());
+    }
+    let (out_shape, buf) = if axes.len() == 1 {
+        t.with_view(|vt| fire_backend::run_reduce(ReduceOp::Sum, vt, axes[0], false))?
+    } else {
+        t.with_view(|vt| fire_backend::run_reduce_dims(ReduceOp::Sum, vt, axes, false))?
+    };
+    Ok(Tensor::from_storage_buffer(buf, out_shape, t.dtype()))
 }
 
-fn run_clamp_op(x: &Tensor, min: Option<f64>, max: Option<f64>) -> FireResult<Tensor> {
-    let buf = x.with_view(|vx| fire_backend::run_clamp(vx, min, max))?;
-    Ok(Tensor::from_storage_buffer(
-        buf,
-        x.shape().clone(),
-        x.dtype(),
-    ))
-}
-
-/// 100% device-native reverse-mode VJP for all 15 `UnaryOp` variants (zero CPU fallback on iGPU).
+/// 100% device-native reverse-mode VJP for all 29 `UnaryOp` variants (zero CPU fallback on iGPU).
 fn unary_backward(op: UnaryOp, grad_out: &Tensor, saved: Option<&Tensor>) -> FireResult<Tensor> {
     let req = || {
         saved.ok_or_else(|| {
@@ -1349,9 +2335,28 @@ fn unary_backward(op: UnaryOp, grad_out: &Tensor, saved: Option<&Tensor>) -> Fir
             let neg_y2 = run_unary_op(UnaryOp::Neg, &run_unary_op(UnaryOp::Square, y)?)?;
             run_binary_op(BinaryOp::Mul, grad_out, &neg_y2)
         }
-        other => Err(FireError::BackendError(format!(
-            "AOT unary_backward not implemented for {other:?}"
-        ))),
+        UnaryOp::Asin
+        | UnaryOp::Acos
+        | UnaryOp::Atan
+        | UnaryOp::Sinh
+        | UnaryOp::Cosh
+        | UnaryOp::Erf
+        | UnaryOp::Erfc
+        | UnaryOp::Expm1
+        | UnaryOp::Log1p => {
+            let x = req()?;
+            let buf = with_tensor_views(&[grad_out, x], |vs| {
+                fire_backend::run_unary_backward_hp(op, vs[0], vs[1])
+            })?;
+            Ok(Tensor::from_storage_buffer(
+                buf,
+                x.shape().clone(),
+                x.dtype(),
+            ))
+        }
+        UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::Round | UnaryOp::Trunc | UnaryOp::Sign => {
+            Tensor::zeros(grad_out.dims(), grad_out.dtype(), grad_out.device())
+        }
     }
 }
 
@@ -1657,7 +2662,7 @@ mod tests {
     use crate::executor::CompiledGraph;
     use crate::ir::{GraphBuilder, SymDim};
     use crate::liveness::{plan_joint_memory, plan_memory};
-    use crate::trace::{trace_fn, trace_fn_sym};
+    use crate::trace::{trace_fn, trace_fn_sym, TracedTensor};
 
     fn assert_close(label: &str, got: &[f32], want: &[f32], tol: f32) {
         assert_eq!(got.len(), want.len(), "{label}: length mismatch");
@@ -1894,5 +2899,1240 @@ mod tests {
         let gy = gb.unary(UnaryOp::Relu, gx);
         let built = gb.build(gy).unwrap();
         assert_eq!(built.outputs(), &[gy]);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eager_batch_norm2d(
+        x: &Tensor,
+        w: Option<&Tensor>,
+        b: Option<&Tensor>,
+        rm: Option<&Tensor>,
+        rv: Option<&Tensor>,
+        training: bool,
+        momentum: f32,
+        eps: f32,
+    ) -> Tensor {
+        let (n, c, h, wd) = (x.dims()[0], x.dims()[1], x.dims()[2], x.dims()[3]);
+        let m = n * h * wd;
+        let eps_t = Tensor::full(&[1], eps, x.device()).unwrap();
+        let (mean_4d, invstd_4d) = if training {
+            let x_ch = x.permute(&[1, 0, 2, 3]).unwrap().reshape(&[c, m]).unwrap();
+            let mean_c = x_ch.mean_dim(1, false).unwrap();
+            let centered = x_ch.sub(&mean_c.unsqueeze(1).unwrap()).unwrap();
+            let var_c = centered.mul(&centered).unwrap().mean_dim(1, false).unwrap();
+            no_grad(|| {
+                let mom = Tensor::full(&[1], momentum, x.device()).unwrap();
+                let keep = Tensor::full(&[1], 1.0 - momentum, x.device()).unwrap();
+                if let Some(rm_t) = rm {
+                    let next = rm_t
+                        .detach()
+                        .mul(&keep)
+                        .unwrap()
+                        .add(&mean_c.detach().mul(&mom).unwrap())
+                        .unwrap();
+                    rm_t.copy_(&next).unwrap();
+                }
+                if let Some(rv_t) = rv {
+                    let bessel = Tensor::full(&[1], m as f32 / (m - 1) as f32, x.device()).unwrap();
+                    let unb = var_c.detach().mul(&bessel).unwrap();
+                    let next = rv_t
+                        .detach()
+                        .mul(&keep)
+                        .unwrap()
+                        .add(&unb.mul(&mom).unwrap())
+                        .unwrap();
+                    rv_t.copy_(&next).unwrap();
+                }
+            });
+            let invstd_c = var_c.add(&eps_t).unwrap().rsqrt().unwrap();
+            (
+                mean_c.reshape(&[1, c, 1, 1]).unwrap(),
+                invstd_c.reshape(&[1, c, 1, 1]).unwrap(),
+            )
+        } else {
+            let rm_t = rm.unwrap().detach();
+            let rv_t = rv.unwrap().detach();
+            (
+                rm_t.reshape(&[1, c, 1, 1]).unwrap(),
+                rv_t.add(&eps_t)
+                    .unwrap()
+                    .rsqrt()
+                    .unwrap()
+                    .reshape(&[1, c, 1, 1])
+                    .unwrap(),
+            )
+        };
+        let mut out = x.sub(&mean_4d).unwrap().mul(&invstd_4d).unwrap();
+        if let Some(wt) = w {
+            out = out.mul(&wt.reshape(&[1, c, 1, 1]).unwrap()).unwrap();
+        }
+        if let Some(bi) = b {
+            out = out.add(&bi.reshape(&[1, c, 1, 1]).unwrap()).unwrap();
+        }
+        out
+    }
+
+    fn eager_leaky_relu(x: &Tensor, negative_slope: f64) -> Tensor {
+        let pos = x.gt_scalar(0.0).unwrap();
+        let slope = Tensor::full_with_dtype(&[1], negative_slope, x.dtype(), x.device()).unwrap();
+        let neg_part = x.mul(&slope).unwrap();
+        Tensor::where_cond(&pos, x, &neg_part).unwrap()
+    }
+
+    fn eager_softplus(x: &Tensor, beta: f64, threshold: f64) -> Tensor {
+        let beta_t = Tensor::full_with_dtype(&[1], beta, x.dtype(), x.device()).unwrap();
+        let bx = x.mul(&beta_t).unwrap();
+        let above = bx.gt_scalar(threshold).unwrap();
+        let zero = Tensor::full_with_dtype(&[1], 0.0, x.dtype(), x.device()).unwrap();
+        let safe_bx = Tensor::where_cond(&above, &zero, &bx).unwrap();
+        let sp = safe_bx
+            .exp()
+            .unwrap()
+            .log1p()
+            .unwrap()
+            .div(&beta_t)
+            .unwrap();
+        Tensor::where_cond(&above, x, &sp).unwrap()
+    }
+
+    fn eager_pad_reflect_2d(x: &Tensor, pad: &[isize]) -> Tensor {
+        let rank = x.rank();
+        let l_pad = pad.len() / 2;
+        let mut cur = x.clone();
+        for k in 0..l_pad {
+            let left = pad[2 * k];
+            let right = pad[2 * k + 1];
+            if left == 0 && right == 0 {
+                continue;
+            }
+            let axis = rank - 1 - k;
+            let idxs =
+                build_pad_axis_indices(cur.dims()[axis], left, right, IrPadMode::Reflect).unwrap();
+            let idx_t = Tensor::from_i32(&idxs, &[idxs.len()], cur.device()).unwrap();
+            cur = cur.index_select(axis as isize, &idx_t).unwrap();
+        }
+        cur
+    }
+
+    fn eager_mse_loss(input: &Tensor, target: &Tensor) -> Tensor {
+        let diff = input.sub(target).unwrap();
+        diff.square().unwrap().mean_dims(&[], false).unwrap()
+    }
+
+    #[test]
+    fn cnn_conv2d_bn_leaky_relu_maxpool_clamp_mse_fwd_and_bwd_parity() {
+        let x = Tensor::deterministic_sin(&[2, 3, 6, 6], 101.0, 0.8, Device::Cpu).unwrap();
+        let w = Tensor::deterministic_sin(&[4, 3, 3, 3], 102.0, 0.4, Device::Cpu).unwrap();
+        let b = Tensor::deterministic_sin(&[4], 103.0, 0.2, Device::Cpu).unwrap();
+        let bn_w = Tensor::deterministic_sin(&[4], 104.0, 0.5, Device::Cpu)
+            .unwrap()
+            .add(&Tensor::ones(&[4], DType::F32, Device::Cpu).unwrap())
+            .unwrap();
+        let bn_b = Tensor::deterministic_sin(&[4], 105.0, 0.2, Device::Cpu).unwrap();
+        let target = Tensor::deterministic_sin(&[2, 4, 3, 3], 106.0, 0.5, Device::Cpu).unwrap();
+
+        let rm_eager = Tensor::zeros(&[4], DType::F32, Device::Cpu).unwrap();
+        let rv_eager = Tensor::ones(&[4], DType::F32, Device::Cpu).unwrap();
+        let rm_fwd = Tensor::zeros(&[4], DType::F32, Device::Cpu).unwrap();
+        let rv_fwd = Tensor::ones(&[4], DType::F32, Device::Cpu).unwrap();
+        let rm_train = Tensor::zeros(&[4], DType::F32, Device::Cpu).unwrap();
+        let rv_train = Tensor::ones(&[4], DType::F32, Device::Cpu).unwrap();
+
+        // Eager forward + backward reference.
+        let ex = x.with_requires_grad(true);
+        let ew = w.with_requires_grad(true);
+        let eb = b.with_requires_grad(true);
+        let ebn_w = bn_w.with_requires_grad(true);
+        let ebn_b = bn_b.with_requires_grad(true);
+
+        let ec = ex
+            .conv2d(&ew, Some(&eb), [1, 1], [1, 1], [1, 1], 1)
+            .unwrap();
+        let ebn = eager_batch_norm2d(
+            &ec,
+            Some(&ebn_w),
+            Some(&ebn_b),
+            Some(&rm_eager),
+            Some(&rv_eager),
+            true,
+            0.1,
+            1e-5,
+        );
+        let eact = eager_leaky_relu(&ebn, 0.2);
+        let (epool, _) = eact.max_pool2d([2, 2], [2, 2], [0, 0]).unwrap();
+        let eclamped = epool.clamp(Some(-1.25), Some(1.25)).unwrap();
+        let eloss = eager_mse_loss(&eclamped, &target);
+        eloss.backward().unwrap();
+
+        // Traced IR graph.
+        let ir = trace_fn(
+            &[&x, &w, &b, &bn_w, &bn_b, &rm_train, &rv_train, &target],
+            |ins| {
+                let c = ins[0].conv2d(&ins[1], Some(&ins[2]), [1, 1], [1, 1], [1, 1], 1)?;
+                let bn = c.batch_norm2d(
+                    Some(&ins[3]),
+                    Some(&ins[4]),
+                    Some(&ins[5]),
+                    Some(&ins[6]),
+                    true,
+                    0.1,
+                    1e-5,
+                )?;
+                let act = bn.leaky_relu(0.2)?;
+                let pool = act.max_pool2d([2, 2], [2, 2], [0, 0])?;
+                let clamped = pool.clamp(Some(-1.25), Some(1.25))?;
+                let loss = clamped.mse_loss(&ins[7])?;
+                Ok(vec![loss])
+            },
+        )
+        .unwrap();
+
+        // 1. CompiledGraph forward parity + liveness stats.
+        let compiled_fwd = CompiledGraph::compile(ir.clone(), Device::Cpu).unwrap();
+        assert!(
+            compiled_fwd.report().memory_plan.planned_peak_bytes
+                < compiled_fwd.report().memory_plan.unplanned_bytes
+        );
+        let fwd_loss = compiled_fwd
+            .run(&[&x, &w, &b, &bn_w, &bn_b, &rm_fwd, &rv_fwd, &target])
+            .unwrap();
+        assert_close(
+            "cnn_fwd_loss",
+            &[fwd_loss.item_f32().unwrap()],
+            &[eloss.item_f32().unwrap()],
+            1e-5,
+        );
+
+        // 2. CompiledTrainingGraph forward + backward parity.
+        let compiled_train = compile_training_graph(ir, vec![0, 1, 2, 3, 4]).unwrap();
+        assert!(compiled_train.report().bwd_nodes >= 6);
+        assert!(compiled_train.report().peak_planned_bytes <= compiled_train.report().naive_bytes);
+        let (loss, grads, _) = compiled_train
+            .run_step(&[&x, &w, &b, &bn_w, &bn_b, &rm_train, &rv_train, &target])
+            .unwrap();
+        assert!(grads[5].is_none());
+        assert!(grads[6].is_none());
+        assert!(grads[7].is_none());
+
+        assert_close(
+            "cnn_train_loss",
+            &[loss.item_f32().unwrap()],
+            &[eloss.item_f32().unwrap()],
+            1e-5,
+        );
+        assert_close(
+            "cnn_running_mean",
+            &rm_train.to_f32_vec().unwrap(),
+            &rm_eager.to_f32_vec().unwrap(),
+            1e-5,
+        );
+        assert_close(
+            "cnn_running_var",
+            &rv_train.to_f32_vec().unwrap(),
+            &rv_eager.to_f32_vec().unwrap(),
+            1e-5,
+        );
+        assert_close(
+            "cnn_grad_x",
+            &grads[0].as_ref().unwrap().to_f32_vec().unwrap(),
+            &ex.grad().unwrap().to_f32_vec().unwrap(),
+            1e-4,
+        );
+        assert_close(
+            "cnn_grad_w",
+            &grads[1].as_ref().unwrap().to_f32_vec().unwrap(),
+            &ew.grad().unwrap().to_f32_vec().unwrap(),
+            1e-4,
+        );
+        assert_close(
+            "cnn_grad_b",
+            &grads[2].as_ref().unwrap().to_f32_vec().unwrap(),
+            &eb.grad().unwrap().to_f32_vec().unwrap(),
+            1e-4,
+        );
+        assert_close(
+            "cnn_grad_bn_w",
+            &grads[3].as_ref().unwrap().to_f32_vec().unwrap(),
+            &ebn_w.grad().unwrap().to_f32_vec().unwrap(),
+            1e-4,
+        );
+        assert_close(
+            "cnn_grad_bn_b",
+            &grads[4].as_ref().unwrap().to_f32_vec().unwrap(),
+            &ebn_b.grad().unwrap().to_f32_vec().unwrap(),
+            1e-4,
+        );
+
+        // 3. BatchNorm2d eval mode (`training=false`) forward + backward parity.
+        let ex_ev = x.with_requires_grad(true);
+        let ew_ev = w.with_requires_grad(true);
+        let ebn_w_ev = bn_w.with_requires_grad(true);
+        let ebn_b_ev = bn_b.with_requires_grad(true);
+        let ec_ev = ex_ev
+            .conv2d(&ew_ev, None, [1, 1], [1, 1], [1, 1], 1)
+            .unwrap();
+        let ebn_ev = eager_batch_norm2d(
+            &ec_ev,
+            Some(&ebn_w_ev),
+            Some(&ebn_b_ev),
+            Some(&rm_eager),
+            Some(&rv_eager),
+            false,
+            0.1,
+            1e-5,
+        );
+        let eloss_ev = ebn_ev.mean_dims(&[], false).unwrap();
+        eloss_ev.backward().unwrap();
+
+        let ir_ev = trace_fn(&[&x, &w, &bn_w, &bn_b, &rm_eager, &rv_eager], |ins| {
+            let c = ins[0].conv2d(&ins[1], None, [1, 1], [1, 1], [1, 1], 1)?;
+            let bn = c.batch_norm2d(
+                Some(&ins[2]),
+                Some(&ins[3]),
+                Some(&ins[4]),
+                Some(&ins[5]),
+                false,
+                0.1,
+                1e-5,
+            )?;
+            Ok(vec![bn.mean_dims(&[], false)?])
+        })
+        .unwrap();
+        let compiled_ev = compile_training_graph(ir_ev, vec![0, 1, 2, 3]).unwrap();
+        let (loss_ev, grads_ev, _) = compiled_ev
+            .run_step(&[&x, &w, &bn_w, &bn_b, &rm_eager, &rv_eager])
+            .unwrap();
+        assert_close(
+            "bn_eval_loss",
+            &[loss_ev.item_f32().unwrap()],
+            &[eloss_ev.item_f32().unwrap()],
+            1e-5,
+        );
+        assert_close(
+            "bn_eval_grad_x",
+            &grads_ev[0].as_ref().unwrap().to_f32_vec().unwrap(),
+            &ex_ev.grad().unwrap().to_f32_vec().unwrap(),
+            1e-4,
+        );
+        assert_close(
+            "bn_eval_grad_bn_w",
+            &grads_ev[2].as_ref().unwrap().to_f32_vec().unwrap(),
+            &ebn_w_ev.grad().unwrap().to_f32_vec().unwrap(),
+            1e-4,
+        );
+        assert_close(
+            "bn_eval_grad_bn_b",
+            &grads_ev[3].as_ref().unwrap().to_f32_vec().unwrap(),
+            &ebn_b_ev.grad().unwrap().to_f32_vec().unwrap(),
+            1e-4,
+        );
+    }
+
+    #[test]
+    fn pad_reflect_where_index_select_softplus_fwd_and_bwd_parity() {
+        let x = Tensor::deterministic_sin(&[2, 4, 4], 201.0, 1.2, Device::Cpu).unwrap();
+        let alt = Tensor::deterministic_sin(&[2, 6, 6], 202.0, 0.9, Device::Cpu).unwrap();
+        let cond = alt.gt_scalar(0.0).unwrap();
+        let idx = Tensor::from_i32(&[0, 2, 5, 2], &[4], Device::Cpu).unwrap();
+
+        // Eager reference.
+        let ex = x.with_requires_grad(true);
+        let ealt = alt.with_requires_grad(true);
+        let epadded = eager_pad_reflect_2d(&ex, &[1, 1, 1, 1]);
+        let ewhere = Tensor::where_cond(&cond, &epadded, &ealt).unwrap();
+        let esel = ewhere.index_select(1, &idx).unwrap();
+        let esp = eager_softplus(&esel, 1.5, 20.0);
+        let eloss = esp.mean_dims(&[], false).unwrap();
+        eloss.backward().unwrap();
+
+        // Traced + CompiledGraph + CompiledTrainingGraph.
+        let ir = trace_fn(&[&x, &alt, &cond, &idx], |ins| {
+            let p = ins[0].pad_with_mode(&[1, 1, 1, 1], IrPadMode::Reflect, 0.0)?;
+            let w = ins[2].where_cond(&p, &ins[1])?;
+            let s = w.index_select(1, &ins[3])?;
+            let sp = s.softplus(1.5, 20.0)?;
+            Ok(vec![sp.mean_dims(&[], false)?])
+        })
+        .unwrap();
+
+        let compiled_fwd = CompiledGraph::compile(ir.clone(), Device::Cpu).unwrap();
+        let fwd_out = compiled_fwd.run(&[&x, &alt, &cond, &idx]).unwrap();
+        assert_close(
+            "pad_where_sel_sp_fwd",
+            &[fwd_out.item_f32().unwrap()],
+            &[eloss.item_f32().unwrap()],
+            1e-5,
+        );
+
+        let compiled_train = compile_training_graph(ir, vec![0, 1]).unwrap();
+        let (loss, grads, _) = compiled_train.run_step(&[&x, &alt, &cond, &idx]).unwrap();
+        assert!(grads[2].is_none());
+        assert!(grads[3].is_none());
+
+        assert_close(
+            "pad_where_sel_sp_loss",
+            &[loss.item_f32().unwrap()],
+            &[eloss.item_f32().unwrap()],
+            1e-5,
+        );
+        assert_close(
+            "pad_where_sel_sp_grad_x",
+            &grads[0].as_ref().unwrap().to_f32_vec().unwrap(),
+            &ex.grad().unwrap().to_f32_vec().unwrap(),
+            1e-5,
+        );
+        assert_close(
+            "pad_where_sel_sp_grad_alt",
+            &grads[1].as_ref().unwrap().to_f32_vec().unwrap(),
+            &ealt.grad().unwrap().to_f32_vec().unwrap(),
+            1e-5,
+        );
+    }
+
+    #[test]
+    fn symbolic_batch_resizing_for_cnn_and_pad_where_index_select_softplus() {
+        // 1. Symbolic CNN (`B` traced at 2, executed dynamically at B=4).
+        let x2 = Tensor::deterministic_sin(&[2, 3, 6, 6], 301.0, 0.7, Device::Cpu).unwrap();
+        let w = Tensor::deterministic_sin(&[4, 3, 3, 3], 302.0, 0.4, Device::Cpu).unwrap();
+        let b = Tensor::deterministic_sin(&[4], 303.0, 0.2, Device::Cpu).unwrap();
+        let bn_w = Tensor::ones(&[4], DType::F32, Device::Cpu).unwrap();
+        let bn_b = Tensor::zeros(&[4], DType::F32, Device::Cpu).unwrap();
+        let t2 = Tensor::deterministic_sin(&[2, 4, 3, 3], 304.0, 0.5, Device::Cpu).unwrap();
+
+        let sym_x = vec![
+            SymDim::Symbolic("B".into()),
+            SymDim::Static(3),
+            SymDim::Static(6),
+            SymDim::Static(6),
+        ];
+        let sym_t = vec![
+            SymDim::Symbolic("B".into()),
+            SymDim::Static(4),
+            SymDim::Static(3),
+            SymDim::Static(3),
+        ];
+
+        let cnn_ir = trace_fn_sym(
+            &[
+                (&x2, Some(&sym_x)),
+                (&w, None),
+                (&b, None),
+                (&bn_w, None),
+                (&bn_b, None),
+                (&t2, Some(&sym_t)),
+            ],
+            |ins| {
+                let c = ins[0].conv2d(&ins[1], Some(&ins[2]), [1, 1], [1, 1], [1, 1], 1)?;
+                let bn =
+                    c.batch_norm2d(Some(&ins[3]), Some(&ins[4]), None, None, true, 0.1, 1e-5)?;
+                let act = bn.leaky_relu(0.1)?;
+                let pool = act.max_pool2d([2, 2], [2, 2], [0, 0])?;
+                let cl = pool.clamp(Some(-1.0), Some(1.0))?;
+                Ok(vec![cl.mse_loss(&ins[5])?])
+            },
+        )
+        .unwrap();
+
+        let compiled_cnn_fwd = CompiledGraph::compile(cnn_ir.clone(), Device::Cpu).unwrap();
+        let compiled_cnn_train = compile_training_graph(cnn_ir, vec![0, 1, 2, 3, 4]).unwrap();
+
+        // Resize batch B: 2 -> 4 without recompiling.
+        let x4 = Tensor::deterministic_sin(&[4, 3, 6, 6], 311.0, 0.7, Device::Cpu).unwrap();
+        let t4 = Tensor::deterministic_sin(&[4, 4, 3, 3], 312.0, 0.5, Device::Cpu).unwrap();
+
+        let ex4 = x4.with_requires_grad(true);
+        let ew = w.with_requires_grad(true);
+        let eb = b.with_requires_grad(true);
+        let ebn_w = bn_w.with_requires_grad(true);
+        let ebn_b = bn_b.with_requires_grad(true);
+        let ec = ex4
+            .conv2d(&ew, Some(&eb), [1, 1], [1, 1], [1, 1], 1)
+            .unwrap();
+        let ebn = eager_batch_norm2d(&ec, Some(&ebn_w), Some(&ebn_b), None, None, true, 0.1, 1e-5);
+        let (epool, _) = eager_leaky_relu(&ebn, 0.1)
+            .max_pool2d([2, 2], [2, 2], [0, 0])
+            .unwrap();
+        let eloss = eager_mse_loss(&epool.clamp(Some(-1.0), Some(1.0)).unwrap(), &t4);
+        eloss.backward().unwrap();
+
+        let dyn_outs = compiled_cnn_fwd
+            .run_dynamic(&[&x4, &w, &b, &bn_w, &bn_b, &t4])
+            .unwrap();
+        assert_close(
+            "sym_cnn_fwd",
+            &[dyn_outs[0].item_f32().unwrap()],
+            &[eloss.item_f32().unwrap()],
+            1e-5,
+        );
+
+        let (loss4, grads4, _) = compiled_cnn_train
+            .run_step(&[&x4, &w, &b, &bn_w, &bn_b, &t4])
+            .unwrap();
+        assert_close(
+            "sym_cnn_loss",
+            &[loss4.item_f32().unwrap()],
+            &[eloss.item_f32().unwrap()],
+            1e-5,
+        );
+        assert_close(
+            "sym_cnn_grad_x4",
+            &grads4[0].as_ref().unwrap().to_f32_vec().unwrap(),
+            &ex4.grad().unwrap().to_f32_vec().unwrap(),
+            1e-4,
+        );
+        assert_close(
+            "sym_cnn_grad_w",
+            &grads4[1].as_ref().unwrap().to_f32_vec().unwrap(),
+            &ew.grad().unwrap().to_f32_vec().unwrap(),
+            1e-4,
+        );
+
+        // 2. Symbolic `Pad(Reflect) -> Where -> IndexSelect -> Softplus` resized B: 2 -> 5.
+        let px2 = Tensor::deterministic_sin(&[2, 4, 4], 320.0, 1.0, Device::Cpu).unwrap();
+        let palt2 = Tensor::deterministic_sin(&[2, 6, 6], 321.0, 1.0, Device::Cpu).unwrap();
+        let pcond2 = palt2.gt_scalar(0.0).unwrap();
+        let pidx = Tensor::from_i32(&[1, 4, 2], &[3], Device::Cpu).unwrap();
+        let sym_px = vec![
+            SymDim::Symbolic("B".into()),
+            SymDim::Static(4),
+            SymDim::Static(4),
+        ];
+        let sym_pa = vec![
+            SymDim::Symbolic("B".into()),
+            SymDim::Static(6),
+            SymDim::Static(6),
+        ];
+
+        let pad_ir = trace_fn_sym(
+            &[
+                (&px2, Some(&sym_px)),
+                (&palt2, Some(&sym_pa)),
+                (&pcond2, Some(&sym_pa)),
+                (&pidx, None),
+            ],
+            |ins| {
+                let p = ins[0].pad_with_mode(&[1, 1, 1, 1], IrPadMode::Reflect, 0.0)?;
+                let wh = ins[2].where_cond(&p, &ins[1])?;
+                let sel = wh.index_select(1, &ins[3])?;
+                Ok(vec![sel.softplus(1.0, 20.0)?.mean_dims(&[], false)?])
+            },
+        )
+        .unwrap();
+
+        let compiled_pad_fwd = CompiledGraph::compile(pad_ir.clone(), Device::Cpu).unwrap();
+        let compiled_pad_train = compile_training_graph(pad_ir, vec![0, 1]).unwrap();
+
+        let px5 = Tensor::deterministic_sin(&[5, 4, 4], 330.0, 1.0, Device::Cpu).unwrap();
+        let palt5 = Tensor::deterministic_sin(&[5, 6, 6], 331.0, 1.0, Device::Cpu).unwrap();
+        let pcond5 = palt5.gt_scalar(0.0).unwrap();
+
+        let epx5 = px5.with_requires_grad(true);
+        let epalt5 = palt5.with_requires_grad(true);
+        let ep_loss = eager_softplus(
+            &Tensor::where_cond(
+                &pcond5,
+                &eager_pad_reflect_2d(&epx5, &[1, 1, 1, 1]),
+                &epalt5,
+            )
+            .unwrap()
+            .index_select(1, &pidx)
+            .unwrap(),
+            1.0,
+            20.0,
+        )
+        .mean_dims(&[], false)
+        .unwrap();
+        ep_loss.backward().unwrap();
+
+        let dyn_pad = compiled_pad_fwd
+            .run_dynamic(&[&px5, &palt5, &pcond5, &pidx])
+            .unwrap();
+        assert_close(
+            "sym_pad_fwd",
+            &[dyn_pad[0].item_f32().unwrap()],
+            &[ep_loss.item_f32().unwrap()],
+            1e-5,
+        );
+        let (ploss5, pgrads5, _) = compiled_pad_train
+            .run_step(&[&px5, &palt5, &pcond5, &pidx])
+            .unwrap();
+        assert_close(
+            "sym_pad_loss",
+            &[ploss5.item_f32().unwrap()],
+            &[ep_loss.item_f32().unwrap()],
+            1e-5,
+        );
+        assert_close(
+            "sym_pad_grad_x5",
+            &pgrads5[0].as_ref().unwrap().to_f32_vec().unwrap(),
+            &epx5.grad().unwrap().to_f32_vec().unwrap(),
+            1e-5,
+        );
+        assert_close(
+            "sym_pad_grad_alt5",
+            &pgrads5[1].as_ref().unwrap().to_f32_vec().unwrap(),
+            &epalt5.grad().unwrap().to_f32_vec().unwrap(),
+            1e-5,
+        );
+    }
+
+    #[test]
+    fn conv1d_avg_adaptive_pool_group_norm_pad_modes_and_gather_parity() {
+        // 1. Conv1d (groups=2, dilation=2) + GroupNorm + Gather.
+        let x1 = Tensor::deterministic_sin(&[2, 4, 10], 401.0, 0.7, Device::Cpu).unwrap();
+        let w1 = Tensor::deterministic_sin(&[6, 2, 3], 402.0, 0.4, Device::Cpu).unwrap();
+        let b1 = Tensor::deterministic_sin(&[6], 403.0, 0.2, Device::Cpu).unwrap();
+        let gn_w = Tensor::deterministic_sin(&[6], 404.0, 0.5, Device::Cpu)
+            .unwrap()
+            .add(&Tensor::ones(&[6], DType::F32, Device::Cpu).unwrap())
+            .unwrap();
+        let gn_b = Tensor::deterministic_sin(&[6], 405.0, 0.2, Device::Cpu).unwrap();
+        let g_idx = Tensor::from_i32(
+            &[
+                0, 2, 1, 3, 2, 0, 1, 2, 0, 3, 1, 0, 2, 1, 3, 0, 1, 2, 0, 1, 3, 2, 0, 1,
+            ],
+            &[2, 6, 2],
+            Device::Cpu,
+        )
+        .unwrap();
+
+        let ex1 = x1.with_requires_grad(true);
+        let ew1 = w1.with_requires_grad(true);
+        let eb1 = b1.with_requires_grad(true);
+        let egn_w = gn_w.with_requires_grad(true);
+        let egn_b = gn_b.with_requires_grad(true);
+        let ec1 = ex1.conv1d(&ew1, Some(&eb1), 2, 1, 2, 2).unwrap();
+        // Eager GroupNorm (2 groups over 6 channels).
+        let (n, c, l) = (ec1.dims()[0], ec1.dims()[1], ec1.dims()[2]);
+        let g_t = ec1.reshape(&[n, 2, (c / 2) * l]).unwrap();
+        let gm = g_t.mean_dim(2, true).unwrap();
+        let gc = g_t.sub(&gm).unwrap();
+        let gv = gc.mul(&gc).unwrap().mean_dim(2, true).unwrap();
+        let eps_t = Tensor::full(&[1], 1e-5, Device::Cpu).unwrap();
+        let egn = gc
+            .mul(&gv.add(&eps_t).unwrap().rsqrt().unwrap())
+            .unwrap()
+            .reshape(&[n, c, l])
+            .unwrap()
+            .mul(&egn_w.reshape(&[1, c, 1]).unwrap())
+            .unwrap()
+            .add(&egn_b.reshape(&[1, c, 1]).unwrap())
+            .unwrap();
+        let egath = egn.gather(2, &g_idx).unwrap();
+        let eloss1 = egath.sum_dims(&[], false).unwrap();
+        eloss1.backward().unwrap();
+
+        let ir1 = trace_fn(&[&x1, &w1, &b1, &gn_w, &gn_b, &g_idx], |ins| {
+            let c = ins[0].conv1d(&ins[1], Some(&ins[2]), 2, 1, 2, 2)?;
+            let gn = c.group_norm(2, Some(&ins[3]), Some(&ins[4]), 1e-5)?;
+            let g = gn.gather(2, &ins[5])?;
+            Ok(vec![g.sum_dims(&[], false)?])
+        })
+        .unwrap();
+        let compiled1 = compile_training_graph(ir1, vec![0, 1, 2, 3, 4]).unwrap();
+        let (loss1, grads1, _) = compiled1
+            .run_step(&[&x1, &w1, &b1, &gn_w, &gn_b, &g_idx])
+            .unwrap();
+        assert_close(
+            "conv1d_gn_gather_loss",
+            &[loss1.item_f32().unwrap()],
+            &[eloss1.item_f32().unwrap()],
+            1e-4,
+        );
+        assert_close(
+            "conv1d_grad_x",
+            &grads1[0].as_ref().unwrap().to_f32_vec().unwrap(),
+            &ex1.grad().unwrap().to_f32_vec().unwrap(),
+            1e-4,
+        );
+        assert_close(
+            "conv1d_grad_w",
+            &grads1[1].as_ref().unwrap().to_f32_vec().unwrap(),
+            &ew1.grad().unwrap().to_f32_vec().unwrap(),
+            1e-4,
+        );
+        assert_close(
+            "conv1d_grad_b",
+            &grads1[2].as_ref().unwrap().to_f32_vec().unwrap(),
+            &eb1.grad().unwrap().to_f32_vec().unwrap(),
+            1e-4,
+        );
+        assert_close(
+            "gn_grad_w",
+            &grads1[3].as_ref().unwrap().to_f32_vec().unwrap(),
+            &egn_w.grad().unwrap().to_f32_vec().unwrap(),
+            1e-4,
+        );
+        assert_close(
+            "gn_grad_b",
+            &grads1[4].as_ref().unwrap().to_f32_vec().unwrap(),
+            &egn_b.grad().unwrap().to_f32_vec().unwrap(),
+            1e-4,
+        );
+
+        // 2. AvgPool2d + AdaptiveAvgPool2d (non-divisible [5,5] -> [2,3] + global [1,1]) + Pad (Constant/Replicate/Circular).
+        let x2 = Tensor::deterministic_sin(&[2, 2, 5, 5], 410.0, 0.8, Device::Cpu).unwrap();
+        let wt2 = Tensor::deterministic_sin(&[2, 2, 2, 3], 411.0, 0.6, Device::Cpu).unwrap();
+
+        let ir_adapt = trace_fn(&[&x2, &wt2], |ins| {
+            let p1 = ins[0].pad_with_mode(&[1, 1, 1, 1], IrPadMode::Replicate, 0.0)?;
+            let p2 = p1.pad_with_mode(&[-1, -1, -1, -1], IrPadMode::Constant, 0.0)?;
+            let p3 = p2.pad_with_mode(&[1, 0, 0, 1], IrPadMode::Circular, 0.0)?;
+            let ap = p3.avg_pool2d([2, 2], [1, 1], [0, 0])?;
+            let ad = ap.adaptive_avg_pool2d([2, 3])?;
+            let weighted = ad.mul(&ins[1])?;
+            let gpool = weighted.adaptive_avg_pool2d([1, 1])?;
+            Ok(vec![gpool.sum_dims(&[], false)?])
+        })
+        .unwrap();
+        let compiled_adapt = compile_training_graph(ir_adapt.clone(), vec![0]).unwrap();
+        let (loss_a, grads_a, _) = compiled_adapt.run_step(&[&x2, &wt2]).unwrap();
+        let gx_a = grads_a[0].as_ref().unwrap().to_f32_vec().unwrap();
+
+        // Finite-difference check against compiled forward graph (f64-like precision at eps=1e-3).
+        let compiled_adapt_fwd = CompiledGraph::compile(ir_adapt, Device::Cpu).unwrap();
+        let fwd_base = compiled_adapt_fwd
+            .run(&[&x2, &wt2])
+            .unwrap()
+            .item_f32()
+            .unwrap();
+        assert_close(
+            "adapt_loss_fwd_match",
+            &[loss_a.item_f32().unwrap()],
+            &[fwd_base],
+            1e-5,
+        );
+        let x2_data = x2.to_f32_vec().unwrap();
+        let eps = 1e-3_f32;
+        for idx_i in [0usize, 7, 19, 31, 49] {
+            let mut plus = x2_data.clone();
+            let mut minus = x2_data.clone();
+            plus[idx_i] += eps;
+            minus[idx_i] -= eps;
+            let tp = Tensor::from_f32(&plus, x2.dims(), Device::Cpu).unwrap();
+            let tm = Tensor::from_f32(&minus, x2.dims(), Device::Cpu).unwrap();
+            let lp = compiled_adapt_fwd
+                .run(&[&tp, &wt2])
+                .unwrap()
+                .item_f32()
+                .unwrap();
+            let lm = compiled_adapt_fwd
+                .run(&[&tm, &wt2])
+                .unwrap()
+                .item_f32()
+                .unwrap();
+            let fd = (lp - lm) / (2.0 * eps);
+            assert!(
+                (gx_a[idx_i] - fd).abs() < 2e-3,
+                "finite-diff mismatch at idx {idx_i}: aot={}, fd={fd}",
+                gx_a[idx_i]
+            );
+        }
+    }
+
+    #[test]
+    fn extended_activations_losses_fusion_remapping_and_meta_parity() {
+        let x = Tensor::from_f32(&[-4.0, -1.5, -0.2, 0.3, 1.8, 4.2], &[2, 3], Device::Cpu).unwrap();
+        let w = Tensor::deterministic_sin(&[2, 3], 501.0, 0.7, Device::Cpu).unwrap();
+
+        // Verify all 7 extended activations via finite-diff on AOT gradients.
+        type ActBuilder = fn(&TracedTensor) -> FireResult<TracedTensor>;
+        let cases: &[(&str, ActBuilder)] = &[
+            ("leaky_relu", |t| t.leaky_relu(0.15)),
+            ("elu", |t| t.elu(1.2)),
+            ("selu", |t| t.selu()),
+            ("mish", |t| t.mish()),
+            ("hardswish", |t| t.hardswish()),
+            ("hardsigmoid", |t| t.hardsigmoid()),
+            ("softplus", |t| t.softplus(1.3, 20.0)),
+        ];
+        let x_vec = x.to_f32_vec().unwrap();
+        let eps = 1e-3_f32;
+        for &(name, act_fn) in cases {
+            let ir = trace_fn(&[&x, &w], |ins| {
+                let y = act_fn(&ins[0])?;
+                Ok(vec![y.mul(&ins[1])?.sum_dims(&[], false)?])
+            })
+            .unwrap();
+            let fwd = CompiledGraph::compile(ir.clone(), Device::Cpu).unwrap();
+            let train = compile_training_graph(ir, vec![0]).unwrap();
+            let (loss, grads, _) = train.run_step(&[&x, &w]).unwrap();
+            let fwd_val = fwd.run(&[&x, &w]).unwrap().item_f32().unwrap();
+            assert_close(name, &[loss.item_f32().unwrap()], &[fwd_val], 1e-5);
+            let gx = grads[0].as_ref().unwrap().to_f32_vec().unwrap();
+            for i in 0..x_vec.len() {
+                let mut plus = x_vec.clone();
+                let mut minus = x_vec.clone();
+                plus[i] += eps;
+                minus[i] -= eps;
+                let tp = Tensor::from_f32(&plus, x.dims(), Device::Cpu).unwrap();
+                let tm = Tensor::from_f32(&minus, x.dims(), Device::Cpu).unwrap();
+                let lp = fwd.run(&[&tp, &w]).unwrap().item_f32().unwrap();
+                let lm = fwd.run(&[&tm, &w]).unwrap().item_f32().unwrap();
+                let fd = (lp - lm) / (2.0 * eps);
+                assert!(
+                    (gx[i] - fd).abs() < 3e-3,
+                    "{name}[{i}] grad mismatch: aot={}, fd={fd}",
+                    gx[i]
+                );
+            }
+        }
+
+        // Verify BceWithLogitsLoss & KlDivLoss (both batchmean/mean and log_target=false/true, including target==0).
+        let logits =
+            Tensor::from_f32(&[-2.0, -0.3, 0.7, 2.5, -0.8, 1.1], &[2, 3], Device::Cpu).unwrap();
+        let probs_t =
+            Tensor::from_f32(&[0.0, 0.3, 0.7, 0.2, 0.5, 0.3], &[2, 3], Device::Cpu).unwrap();
+        let log_q = logits.log_softmax(-1).unwrap();
+        let log_p =
+            Tensor::from_f32(&[-1.2, -0.9, -1.3, -0.5, -1.5, -1.6], &[2, 3], Device::Cpu).unwrap();
+
+        // 1) BCE with logits (both input and target grads).
+        let el = logits.with_requires_grad(true);
+        let et = probs_t.with_requires_grad(true);
+        let e_bce = el
+            .relu()
+            .unwrap()
+            .sub(&el.mul(&et).unwrap())
+            .unwrap()
+            .add(
+                &el.abs()
+                    .unwrap()
+                    .neg()
+                    .unwrap()
+                    .exp()
+                    .unwrap()
+                    .log1p()
+                    .unwrap(),
+            )
+            .unwrap()
+            .mean_dims(&[], false)
+            .unwrap();
+        e_bce.backward().unwrap();
+
+        let bce_ir = trace_fn(&[&logits, &probs_t], |ins| {
+            Ok(vec![ins[0].bce_with_logits_loss(&ins[1])?])
+        })
+        .unwrap();
+        let bce_train = compile_training_graph(bce_ir, vec![0, 1]).unwrap();
+        let (bce_loss, bce_grads, _) = bce_train.run_step(&[&logits, &probs_t]).unwrap();
+        assert_close(
+            "bce_loss",
+            &[bce_loss.item_f32().unwrap()],
+            &[e_bce.item_f32().unwrap()],
+            1e-5,
+        );
+        assert_close(
+            "bce_grad_input",
+            &bce_grads[0].as_ref().unwrap().to_f32_vec().unwrap(),
+            &el.grad().unwrap().to_f32_vec().unwrap(),
+            1e-5,
+        );
+        assert_close(
+            "bce_grad_target",
+            &bce_grads[1].as_ref().unwrap().to_f32_vec().unwrap(),
+            &et.grad().unwrap().to_f32_vec().unwrap(),
+            1e-5,
+        );
+
+        // 2) KL Div (batchmean=true, log_target=false with zero target entries) + (batchmean=false, log_target=true).
+        let kl_ir_prob = trace_fn(&[&log_q, &probs_t], |ins| {
+            Ok(vec![ins[0].kl_div_loss(&ins[1], true, false)?])
+        })
+        .unwrap();
+        let kl_train_prob = compile_training_graph(kl_ir_prob, vec![0]).unwrap();
+        let (kl_loss_p, kl_grads_p, _) = kl_train_prob.run_step(&[&log_q, &probs_t]).unwrap();
+        let expected_kl_gi: Vec<f32> = probs_t
+            .to_f32_vec()
+            .unwrap()
+            .iter()
+            .map(|&p| -p / 2.0)
+            .collect();
+        assert!(kl_loss_p.item_f32().unwrap().is_finite());
+        assert_close(
+            "kl_prob_batchmean_grad_input",
+            &kl_grads_p[0].as_ref().unwrap().to_f32_vec().unwrap(),
+            &expected_kl_gi,
+            1e-5,
+        );
+
+        let elq = log_q.with_requires_grad(true);
+        let elp = log_p.with_requires_grad(true);
+        let e_kl_log = elp
+            .exp()
+            .unwrap()
+            .mul(&elp.sub(&elq).unwrap())
+            .unwrap()
+            .mean_dims(&[], false)
+            .unwrap();
+        e_kl_log.backward().unwrap();
+        let kl_ir_log = trace_fn(&[&log_q, &log_p], |ins| {
+            Ok(vec![ins[0].kl_div_loss(&ins[1], false, true)?])
+        })
+        .unwrap();
+        let kl_train_log = compile_training_graph(kl_ir_log, vec![0, 1]).unwrap();
+        let (kl_loss_l, kl_grads_l, _) = kl_train_log.run_step(&[&log_q, &log_p]).unwrap();
+        assert_close(
+            "kl_log_target_loss",
+            &[kl_loss_l.item_f32().unwrap()],
+            &[e_kl_log.item_f32().unwrap()],
+            1e-5,
+        );
+        assert_close(
+            "kl_log_target_grad_input",
+            &kl_grads_l[0].as_ref().unwrap().to_f32_vec().unwrap(),
+            &elq.grad().unwrap().to_f32_vec().unwrap(),
+            1e-5,
+        );
+        assert_close(
+            "kl_log_target_grad_target",
+            &kl_grads_l[1].as_ref().unwrap().to_f32_vec().unwrap(),
+            &elp.grad().unwrap().to_f32_vec().unwrap(),
+            1e-5,
+        );
+
+        // 3) Fusion remapping: MatmulEpilogue + FusedChain feeding into Clamp -> Softplus -> MseLoss.
+        let fx = Tensor::deterministic_sin(&[3, 4], 510.0, 0.7, Device::Cpu).unwrap();
+        let fw = Tensor::deterministic_sin(&[5, 4], 511.0, 0.5, Device::Cpu).unwrap();
+        let fb = Tensor::deterministic_sin(&[5], 512.0, 0.2, Device::Cpu).unwrap();
+        let fres = Tensor::deterministic_sin(&[3, 5], 513.0, 0.4, Device::Cpu).unwrap();
+        let ftgt = Tensor::deterministic_sin(&[3, 5], 514.0, 0.4, Device::Cpu).unwrap();
+
+        let efx = fx.with_requires_grad(true);
+        let efw = fw.with_requires_grad(true);
+        let efb = fb.with_requires_grad(true);
+        let efres = fres.with_requires_grad(true);
+        let eh = efx
+            .matmul(&efw.transpose(0, 1).unwrap())
+            .unwrap()
+            .add(&efb)
+            .unwrap()
+            .silu()
+            .unwrap();
+        let echain = eh.add(&efres).unwrap().relu().unwrap();
+        let eout = eager_mse_loss(
+            &eager_softplus(&echain.clamp(Some(-2.0), Some(2.0)).unwrap(), 1.0, 20.0),
+            &ftgt,
+        );
+        eout.backward().unwrap();
+
+        let fuse_ir = trace_fn(&[&fx, &fw, &fb, &fres, &ftgt], |ins| {
+            let h = ins[0].linear(&ins[1], Some(&ins[2]))?.silu()?;
+            let c = h.add(&ins[3])?.relu()?;
+            let cl = c.clamp(Some(-2.0), Some(2.0))?.softplus(1.0, 20.0)?;
+            Ok(vec![cl.mse_loss(&ins[4])?])
+        })
+        .unwrap();
+        let fuse_train = compile_training_graph(fuse_ir, vec![0, 1, 2, 3]).unwrap();
+        assert!(
+            fuse_train.report().fused_ops >= 2,
+            "expected both MatmulEpilogue and FusedChain fusions: {:?}",
+            fuse_train.report()
+        );
+        let (floss, fgrads, _) = fuse_train.run_step(&[&fx, &fw, &fb, &fres, &ftgt]).unwrap();
+        assert_close(
+            "fusion_remap_loss",
+            &[floss.item_f32().unwrap()],
+            &[eout.item_f32().unwrap()],
+            1e-5,
+        );
+        assert_close(
+            "fusion_remap_grad_x",
+            &fgrads[0].as_ref().unwrap().to_f32_vec().unwrap(),
+            &efx.grad().unwrap().to_f32_vec().unwrap(),
+            1e-5,
+        );
+        assert_close(
+            "fusion_remap_grad_res",
+            &fgrads[3].as_ref().unwrap().to_f32_vec().unwrap(),
+            &efres.grad().unwrap().to_f32_vec().unwrap(),
+            1e-5,
+        );
+
+        // 4) Zero-byte Device::Meta dry-run through expanded IR ops.
+        let mx = Tensor::zeros(&[2, 3, 6, 6], DType::F32, Device::Meta).unwrap();
+        let mw = Tensor::zeros(&[4, 3, 3, 3], DType::F32, Device::Meta).unwrap();
+        let mt = Tensor::zeros(&[2, 4, 3, 3], DType::F32, Device::Meta).unwrap();
+        let meta_ir = trace_fn(&[&mx, &mw, &mt], |ins| {
+            let p = ins[0].pad_with_mode(&[1, 1, 1, 1], IrPadMode::Reflect, 0.0)?;
+            let c = p.conv2d(&ins[1], None, [1, 1], [0, 0], [1, 1], 1)?;
+            let mp = c.max_pool2d([2, 2], [2, 2], [0, 0])?;
+            let sp = mp.softplus(1.0, 20.0)?;
+            Ok(vec![sp.mse_loss(&ins[2])?])
+        })
+        .unwrap();
+        let meta_train = compile_training_graph(meta_ir, vec![0, 1]).unwrap();
+        let (mloss, mgrads, _) = meta_train.run_step(&[&mx, &mw, &mt]).unwrap();
+        assert_eq!(mloss.device(), Device::Meta);
+        assert_eq!(mloss.dims(), &[] as &[usize]);
+        assert_eq!(mgrads[0].as_ref().unwrap().dims(), &[2, 3, 6, 6]);
+        assert_eq!(mgrads[1].as_ref().unwrap().dims(), &[4, 3, 3, 3]);
+    }
+
+    #[test]
+    fn softplus_and_mish_f16_high_x_no_overflow() {
+        let x_f32 = Tensor::from_f32(&[-15.0, -1.5, 0.5, 15.0], &[4], Device::Cpu).unwrap();
+        let x_f16 = x_f32.to_dtype(DType::F16).unwrap();
+
+        // 1) Softplus forward + AOT backward on F16 with x = 15.0 (beta=1.0, threshold=20.0)
+        let ex_sp = x_f16.with_requires_grad(true);
+        let eager_sp = ex_sp.softplus(1.0, 20.0).unwrap();
+        let eager_sp_loss = eager_sp.sum_dims(&[], false).unwrap();
+        eager_sp_loss.backward().unwrap();
+
+        let sp_ir = trace_fn(&[&x_f16], |ins| Ok(vec![ins[0].softplus(1.0, 20.0)?])).unwrap();
+        let sp_compiled = CompiledGraph::compile(sp_ir, Device::Cpu).unwrap();
+        let sp_out = sp_compiled.run(&[&x_f16]).unwrap();
+        let sp_vals = sp_out.to_f32_vec().unwrap();
+        assert!(
+            sp_vals.iter().all(|v| v.is_finite()),
+            "compiled F16 softplus overflowed: {sp_vals:?}"
+        );
+        assert_close(
+            "f16_softplus_fwd",
+            &sp_vals,
+            &eager_sp.to_f32_vec().unwrap(),
+            2e-2,
+        );
+
+        let sp_train_ir = trace_fn(&[&x_f16], |ins| {
+            Ok(vec![ins[0].softplus(1.0, 20.0)?.sum_dims(&[], false)?])
+        })
+        .unwrap();
+        let sp_train = compile_training_graph(sp_train_ir, vec![0]).unwrap();
+        let (sp_loss, sp_grads, _) = sp_train.run_step(&[&x_f16]).unwrap();
+        assert!(sp_loss.item_f32().unwrap().is_finite());
+        let sp_gx = sp_grads[0].as_ref().unwrap().to_f32_vec().unwrap();
+        assert!(
+            sp_gx.iter().all(|v| v.is_finite()),
+            "compiled F16 softplus grad overflowed: {sp_gx:?}"
+        );
+        assert_close(
+            "f16_softplus_grad",
+            &sp_gx,
+            &ex_sp.grad().unwrap().to_f32_vec().unwrap(),
+            2e-2,
+        );
+
+        // 2) Mish forward + AOT backward on F16 with x = 15.0
+        let ex_mish = x_f16.with_requires_grad(true);
+        let eager_mish = ex_mish.mish().unwrap();
+        let eager_mish_loss = eager_mish.sum_dims(&[], false).unwrap();
+        eager_mish_loss.backward().unwrap();
+
+        let mish_ir = trace_fn(&[&x_f16], |ins| Ok(vec![ins[0].mish()?])).unwrap();
+        let mish_compiled = CompiledGraph::compile(mish_ir, Device::Cpu).unwrap();
+        let mish_out = mish_compiled.run(&[&x_f16]).unwrap();
+        let mish_vals = mish_out.to_f32_vec().unwrap();
+        assert!(
+            mish_vals.iter().all(|v| v.is_finite()),
+            "compiled F16 mish overflowed: {mish_vals:?}"
+        );
+        assert_close(
+            "f16_mish_fwd",
+            &mish_vals,
+            &eager_mish.to_f32_vec().unwrap(),
+            2e-2,
+        );
+
+        let mish_train_ir = trace_fn(&[&x_f16], |ins| {
+            Ok(vec![ins[0].mish()?.sum_dims(&[], false)?])
+        })
+        .unwrap();
+        let mish_train = compile_training_graph(mish_train_ir, vec![0]).unwrap();
+        let (mish_loss, mish_grads, _) = mish_train.run_step(&[&x_f16]).unwrap();
+        assert!(mish_loss.item_f32().unwrap().is_finite());
+        let mish_gx = mish_grads[0].as_ref().unwrap().to_f32_vec().unwrap();
+        assert!(
+            mish_gx.iter().all(|v| v.is_finite()),
+            "compiled F16 mish grad overflowed: {mish_gx:?}"
+        );
+        assert_close(
+            "f16_mish_grad",
+            &mish_gx,
+            &ex_mish.grad().unwrap().to_f32_vec().unwrap(),
+            2e-2,
+        );
+    }
+
+    #[test]
+    fn kl_div_batchmean_broadcast_zero_batch_0d_and_neg_target() {
+        use fire_tensor::ops::losses_ext::{kl_div, LossReduction};
+
+        // 1) Broadcast case: input [1, 4], target [3, 4] -> BatchMean divides by input.dims()[0] == 1!
+        let inp = Tensor::from_f32(&[-1.2, -0.7, -1.8, -0.5], &[1, 4], Device::Cpu).unwrap();
+        let tgt = Tensor::from_f32(
+            &[
+                0.2, 0.3, 0.0, 0.5, //
+                0.1, 0.4, 0.3, 0.2, //
+                0.25, 0.25, 0.25, 0.25,
+            ],
+            &[3, 4],
+            Device::Cpu,
+        )
+        .unwrap();
+
+        let ei = inp.with_requires_grad(true);
+        let et = tgt.with_requires_grad(true);
+        let eager_loss = kl_div(&ei, &et, LossReduction::BatchMean, false).unwrap();
+        eager_loss.backward().unwrap();
+
+        let ir = trace_fn(&[&inp, &tgt], |ins| {
+            Ok(vec![ins[0].kl_div_loss(&ins[1], true, false)?])
+        })
+        .unwrap();
+        let train = compile_training_graph(ir, vec![0, 1]).unwrap();
+        let (c_loss, c_grads, _) = train.run_step(&[&inp, &tgt]).unwrap();
+
+        assert_close(
+            "kl_bcast_batchmean_loss",
+            &[c_loss.item_f32().unwrap()],
+            &[eager_loss.item_f32().unwrap()],
+            1e-5,
+        );
+        assert_close(
+            "kl_bcast_batchmean_gi",
+            &c_grads[0].as_ref().unwrap().to_f32_vec().unwrap(),
+            &ei.grad().unwrap().to_f32_vec().unwrap(),
+            1e-5,
+        );
+        assert_close(
+            "kl_bcast_batchmean_gt",
+            &c_grads[1].as_ref().unwrap().to_f32_vec().unwrap(),
+            &et.grad().unwrap().to_f32_vec().unwrap(),
+            1e-5,
+        );
+
+        // 2) Reject 0-D input with batchmean=true.
+        let mut gb = GraphBuilder::new();
+        let s0 = gb.input(Shape::scalar(), DType::F32);
+        let s1 = gb.input(Shape::scalar(), DType::F32);
+        assert!(matches!(
+            gb.kl_div_loss(s0, s1, true, false),
+            Err(FireError::InvalidArgument(_))
+        ));
+
+        // 3) Empty batch [0, 4] with batchmean=true produces NaN (0.0 / 0.0), matching eager & PyTorch.
+        let empty_in = Tensor::zeros(&[0, 4], DType::F32, Device::Cpu).unwrap();
+        let empty_t = Tensor::zeros(&[0, 4], DType::F32, Device::Cpu).unwrap();
+        let empty_ir = trace_fn(&[&empty_in, &empty_t], |ins| {
+            Ok(vec![ins[0].kl_div_loss(&ins[1], true, false)?])
+        })
+        .unwrap();
+        let empty_compiled = CompiledGraph::compile(empty_ir, Device::Cpu).unwrap();
+        let empty_out = empty_compiled.run(&[&empty_in, &empty_t]).unwrap();
+        assert!(empty_out.item_f32().unwrap().is_nan());
+
+        // 4) Negative target (log_target=false) yields NaN in forward and grad_target.
+        let x_neg = Tensor::from_f32(&[-1.0, -0.5], &[1, 2], Device::Cpu).unwrap();
+        let t_neg = Tensor::from_f32(&[0.0, -0.2], &[1, 2], Device::Cpu).unwrap();
+        let neg_ir = trace_fn(&[&x_neg, &t_neg], |ins| {
+            Ok(vec![ins[0].kl_div_loss(&ins[1], true, false)?])
+        })
+        .unwrap();
+        let neg_train = compile_training_graph(neg_ir, vec![0, 1]).unwrap();
+        let (neg_loss, neg_grads, _) = neg_train.run_step(&[&x_neg, &t_neg]).unwrap();
+        assert!(neg_loss.item_f32().unwrap().is_nan());
+        let neg_gt = neg_grads[1].as_ref().unwrap().to_f32_vec().unwrap();
+        assert_eq!(neg_gt[0], 0.0);
+        assert!(neg_gt[1].is_nan());
+    }
+
+    #[test]
+    fn pad_validation_parity_and_remaining_14_unary_aot_backwards() {
+        // 1) IrOp::Pad validation parity: float dtype for all modes, ndim_pad in 1..=3, Circular <= in_sz.
+        for mode in [
+            IrPadMode::Reflect,
+            IrPadMode::Replicate,
+            IrPadMode::Circular,
+        ] {
+            let mut gb_int = GraphBuilder::new();
+            let xi = gb_int.input(Shape::new(&[2, 4]), DType::I32);
+            assert!(
+                matches!(
+                    gb_int.pad(xi, vec![1, 1], mode, 0.0),
+                    Err(FireError::DTypeMismatch(_))
+                ),
+                "Pad({mode:?}) must reject integer dtype"
+            );
+
+            let mut gb_empty_pad = GraphBuilder::new();
+            let xf = gb_empty_pad.input(Shape::new(&[2, 4]), DType::F32);
+            assert!(
+                matches!(
+                    gb_empty_pad.pad(xf, vec![], mode, 0.0),
+                    Err(FireError::InvalidArgument(_))
+                ),
+                "Pad({mode:?}) must reject 0-dim pad"
+            );
+
+            let mut gb_4d_pad = GraphBuilder::new();
+            let x4 = gb_4d_pad.input(Shape::new(&[2, 3, 4, 5]), DType::F32);
+            assert!(
+                matches!(
+                    gb_4d_pad.pad(x4, vec![1, 1, 1, 1, 1, 1, 1, 1], mode, 0.0),
+                    Err(FireError::InvalidArgument(_))
+                ),
+                "Pad({mode:?}) must reject 4D pad"
+            );
+        }
+
+        let mut gb_circ = GraphBuilder::new();
+        let xc = gb_circ.input(Shape::new(&[1, 3]), DType::F32);
+        assert!(matches!(
+            gb_circ.pad(xc, vec![4, 0], IrPadMode::Circular, 0.0),
+            Err(FireError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            gb_circ.pad(xc, vec![0, 4], IrPadMode::Circular, 0.0),
+            Err(FireError::InvalidArgument(_))
+        ));
+
+        // 2) All 14 remaining UnaryOp variants compile and match eager autograd in AOT backward.
+        let x = Tensor::from_f32(&[-0.6, -0.25, 0.15, 0.7], &[4], Device::Cpu).unwrap();
+        type EagerUnaryFn = fn(&Tensor) -> FireResult<Tensor>;
+        let ops: [(UnaryOp, EagerUnaryFn); 14] = [
+            (UnaryOp::Asin, Tensor::asin),
+            (UnaryOp::Acos, Tensor::acos),
+            (UnaryOp::Atan, Tensor::atan),
+            (UnaryOp::Sinh, Tensor::sinh),
+            (UnaryOp::Cosh, Tensor::cosh),
+            (UnaryOp::Erf, Tensor::erf),
+            (UnaryOp::Erfc, Tensor::erfc),
+            (UnaryOp::Expm1, Tensor::expm1),
+            (UnaryOp::Log1p, Tensor::log1p),
+            (UnaryOp::Floor, Tensor::floor),
+            (UnaryOp::Ceil, Tensor::ceil),
+            (UnaryOp::Round, Tensor::round),
+            (UnaryOp::Trunc, Tensor::trunc),
+            (UnaryOp::Sign, Tensor::sign),
+        ];
+
+        for (uop, eager_fn) in ops {
+            let ex = x.with_requires_grad(true);
+            let ey = eager_fn(&ex).unwrap().sum_dims(&[], false).unwrap();
+            ey.backward().unwrap();
+
+            let mut gb = GraphBuilder::new();
+            let ix = gb.input(x.shape().clone(), x.dtype());
+            let uy = gb.unary(uop, ix);
+            let loss = gb.reduce(ReduceOp::Sum, uy, vec![], false).unwrap();
+            let ir = gb.finish(loss).unwrap();
+            let train = compile_training_graph(ir, vec![0]).unwrap();
+            let (c_loss, c_grads, _) = train.run_step(&[&x]).unwrap();
+
+            assert_close(
+                &format!("aot_unary_{uop:?}_loss"),
+                &[c_loss.item_f32().unwrap()],
+                &[ey.item_f32().unwrap()],
+                1e-5,
+            );
+            assert_close(
+                &format!("aot_unary_{uop:?}_grad"),
+                &c_grads[0].as_ref().unwrap().to_f32_vec().unwrap(),
+                &ex.grad().unwrap().to_f32_vec().unwrap(),
+                1e-5,
+            );
+        }
     }
 }

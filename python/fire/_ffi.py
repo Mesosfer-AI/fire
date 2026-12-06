@@ -36,16 +36,19 @@ DTYPE_TO_CODE: dict[str, int] = {
     "i64": 7, "int64": 7, "long": 7, "f64": 8, "float64": 8, "double": 8,
     "f8e4m3fn": 9, "float8_e4m3fn": 9, "f8_e4m3": 9,
     "f8e5m2": 10, "float8_e5m2": 10, "f8_e5m2": 10,
+    "c64": 11, "complex64": 11, "cfloat": 11,
+    "c128": 12, "complex128": 12, "cdouble": 12,
 }
 CODE_TO_DTYPE: dict[int, str] = {
     0: "f32", 1: "f16", 2: "bf16", 3: "i32", 4: "i8", 5: "u8", 6: "bool", 7: "i64", 8: "f64",
-    9: "f8e4m3fn", 10: "f8e5m2",
+    9: "f8e4m3fn", 10: "f8e5m2", 11: "c64", 12: "c128",
 }
 DTYPE_BYTE_SIZE: dict[str, int] = {
     "f32": 4, "f16": 2, "bf16": 2, "i32": 4, "i8": 1, "u8": 1, "bool": 1, "i64": 8, "f64": 8,
-    "f8e4m3fn": 1, "f8e5m2": 1,
+    "f8e4m3fn": 1, "f8e5m2": 1, "c64": 8, "c128": 16,
 }
 INT_DTYPES: frozenset[str] = frozenset({"i64", "i32", "i8", "u8"})
+COMPLEX_DTYPES: frozenset[str] = frozenset({"c64", "c128"})
 _I64_MIN: int = -(1 << 63)
 _I64_MAX: int = (1 << 63) - 1
 _MAX_SIZE_T: int = (1 << (ctypes.sizeof(c_size_t) * 8)) - 1
@@ -305,9 +308,10 @@ def _configure_signatures(lib: CDLL) -> CDLL:
         fn = getattr(lib, name)
         fn.argtypes = argtypes
         fn.restype = restype
-    from . import _ffi_hp
+    from . import _ffi_hp, _ffi_med
 
     _ffi_hp.configure_hp_signatures(lib)
+    _ffi_med.configure_med_signatures(lib)
     return lib
 
 
@@ -364,16 +368,20 @@ def check_nonneg(val: int) -> int:
     return int(val)
 
 
-def take_json_string(ptr: int | None) -> Any:
-    """Reads a heap-allocated JSON string returned by FFI and frees it safely."""
+def take_owned_string(ptr: int | None) -> str:
+    """Reads a heap-allocated UTF-8 C string returned by FFI and frees it safely."""
     if not ptr:
         raise_last_error()
     lib = get_lib()
     try:
-        raw = ctypes.string_at(ptr).decode("utf-8")
+        return ctypes.string_at(ptr).decode("utf-8")
     finally:
         lib.fire_string_free(ptr)
-    return json.loads(raw)
+
+
+def take_json_string(ptr: int | None) -> Any:
+    """Reads a heap-allocated JSON string returned by FFI, parses it, and frees it safely."""
+    return json.loads(take_owned_string(ptr))
 
 
 def shape_array(shape: Sequence[int]) -> tuple[Any, int]:

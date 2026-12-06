@@ -1,20 +1,25 @@
 //! Differentiable tensor operations delegating kernel execution to `fire-backend`.
 
+pub mod activations;
 pub mod adv_indexing;
 pub mod amp;
 mod binary;
 mod compare;
+pub mod complex_fft;
 pub mod conv;
 pub mod foreach;
 pub mod fp8_ops;
 pub mod gradcheck;
 mod indexing;
 mod linalg;
+pub mod linalg_full;
 mod loss_embed;
+pub mod losses_ext;
 mod norm;
 mod reduce;
 pub mod scan_einsum;
 mod sdpa;
+pub mod spatial_ext;
 mod unary;
 
 pub use compare::CompareOp;

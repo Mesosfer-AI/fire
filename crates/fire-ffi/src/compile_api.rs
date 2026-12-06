@@ -8,7 +8,7 @@ use fire_backend::{
     clear_kernel_cache, device_name, empty_cache, execution_stats, igpu_is_available, memory_stats,
     reset_execution_stats, reset_peak_memory, synchronize, BinaryOp, UnaryOp,
 };
-use fire_compile::{compile_training_graph, CompiledGraph, GraphBuilder};
+use fire_compile::{compile_training_graph, CompiledGraph, GraphBuilder, IrPadMode};
 use fire_types::{FireError, Shape};
 use serde_json::json;
 
@@ -486,4 +486,427 @@ pub unsafe extern "C" fn fire_string_free(ptr: *mut c_char) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         drop(CString::from_raw(ptr));
     }));
+}
+
+// ---------------------------------------------------------------------------
+// Wave 8 Extended GraphBuilder Operations (Group 10)
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn decode_opt_value_id(id: i64) -> Option<usize> {
+    if id < 0 {
+        None
+    } else {
+        Some(id as usize)
+    }
+}
+
+fn decode_ir_pad_mode(code: i32) -> Result<IrPadMode, FireError> {
+    match code {
+        0 => Ok(IrPadMode::Constant),
+        1 => Ok(IrPadMode::Reflect),
+        2 => Ok(IrPadMode::Replicate),
+        3 => Ok(IrPadMode::Circular),
+        _ => Err(FireError::InvalidArgument(format!(
+            "Unknown graph pad mode code {code} (expected 0=Constant, 1=Reflect, 2=Replicate, 3=Circular)"
+        ))),
+    }
+}
+
+/// Appends a 1D convolution node (`bias < 0` indicates no bias) and returns its `ValueId`, or `-1`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn fire_graph_conv1d(
+    graph: u64,
+    input: usize,
+    weight: usize,
+    bias: i64,
+    stride: usize,
+    padding: usize,
+    dilation: usize,
+    groups: usize,
+) -> i64 {
+    catch_i64(|| {
+        with_graph_mut(graph, |g| {
+            Ok(g.conv1d(
+                input,
+                weight,
+                decode_opt_value_id(bias),
+                stride,
+                padding,
+                dilation,
+                groups,
+            )? as i64)
+        })
+    })
+}
+
+/// Appends a 2D convolution node (`bias < 0` indicates no bias) and returns its `ValueId`, or `-1`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn fire_graph_conv2d(
+    graph: u64,
+    input: usize,
+    weight: usize,
+    bias: i64,
+    stride_h: usize,
+    stride_w: usize,
+    pad_h: usize,
+    pad_w: usize,
+    dil_h: usize,
+    dil_w: usize,
+    groups: usize,
+) -> i64 {
+    catch_i64(|| {
+        with_graph_mut(graph, |g| {
+            Ok(g.conv2d(
+                input,
+                weight,
+                decode_opt_value_id(bias),
+                [stride_h, stride_w],
+                [pad_h, pad_w],
+                [dil_h, dil_w],
+                groups,
+            )? as i64)
+        })
+    })
+}
+
+/// Appends a 2D max pooling node and returns its `ValueId`, or `-1`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn fire_graph_max_pool2d(
+    graph: u64,
+    input: usize,
+    kh: usize,
+    kw: usize,
+    sh: usize,
+    sw: usize,
+    ph: usize,
+    pw: usize,
+) -> i64 {
+    catch_i64(|| {
+        with_graph_mut(graph, |g| {
+            Ok(g.max_pool2d(input, [kh, kw], [sh, sw], [ph, pw])? as i64)
+        })
+    })
+}
+
+/// Appends a 2D average pooling node and returns its `ValueId`, or `-1`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn fire_graph_avg_pool2d(
+    graph: u64,
+    input: usize,
+    kh: usize,
+    kw: usize,
+    sh: usize,
+    sw: usize,
+    ph: usize,
+    pw: usize,
+) -> i64 {
+    catch_i64(|| {
+        with_graph_mut(graph, |g| {
+            Ok(g.avg_pool2d(input, [kh, kw], [sh, sw], [ph, pw])? as i64)
+        })
+    })
+}
+
+/// Appends a 2D adaptive average pooling node and returns its `ValueId`, or `-1`.
+#[no_mangle]
+pub extern "C" fn fire_graph_adaptive_avg_pool2d(
+    graph: u64,
+    input: usize,
+    out_h: usize,
+    out_w: usize,
+) -> i64 {
+    catch_i64(|| {
+        with_graph_mut(graph, |g| {
+            Ok(g.adaptive_avg_pool2d(input, [out_h, out_w])? as i64)
+        })
+    })
+}
+
+/// Appends a 2D batch normalization node (negative optional ids mean `None`) and returns its `ValueId`, or `-1`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn fire_graph_batch_norm2d(
+    graph: u64,
+    input: usize,
+    weight: i64,
+    bias: i64,
+    rmean: i64,
+    rvar: i64,
+    training: i32,
+    momentum: f32,
+    eps: f32,
+) -> i64 {
+    catch_i64(|| {
+        with_graph_mut(graph, |g| {
+            Ok(g.batch_norm2d(
+                input,
+                decode_opt_value_id(weight),
+                decode_opt_value_id(bias),
+                decode_opt_value_id(rmean),
+                decode_opt_value_id(rvar),
+                training != 0,
+                momentum,
+                eps,
+            )? as i64)
+        })
+    })
+}
+
+/// Appends a group normalization node (negative optional ids mean `None`) and returns its `ValueId`, or `-1`.
+#[no_mangle]
+pub extern "C" fn fire_graph_group_norm(
+    graph: u64,
+    input: usize,
+    weight: i64,
+    bias: i64,
+    num_groups: usize,
+    eps: f32,
+) -> i64 {
+    catch_i64(|| {
+        with_graph_mut(graph, |g| {
+            Ok(g.group_norm(
+                input,
+                decode_opt_value_id(weight),
+                decode_opt_value_id(bias),
+                num_groups,
+                eps,
+            )? as i64)
+        })
+    })
+}
+
+/// Appends an N-D padding node with configurable boundary mode (`0=Constant, 1=Reflect, 2=Replicate, 3=Circular`).
+///
+/// # Safety
+/// `pad` must be valid for reads of `pad_len` elements when `pad_len > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn fire_graph_pad(
+    graph: u64,
+    input: usize,
+    pad: *const isize,
+    pad_len: usize,
+    mode_code: i32,
+    value: f64,
+) -> i64 {
+    catch_i64(|| {
+        let pad_slice = unsafe { read_slice(pad, pad_len, "pad")? };
+        let mode = decode_ir_pad_mode(mode_code)?;
+        with_graph_mut(graph, |g| {
+            Ok(g.pad(input, pad_slice.to_vec(), mode, value)? as i64)
+        })
+    })
+}
+
+/// Appends an elementwise clamp node restricting values to `[min_v, max_v]`.
+#[no_mangle]
+pub extern "C" fn fire_graph_clamp(
+    graph: u64,
+    input: usize,
+    has_min: i32,
+    min_v: f64,
+    has_max: i32,
+    max_v: f64,
+) -> i64 {
+    catch_i64(|| {
+        let min = (has_min != 0).then_some(min_v);
+        let max = (has_max != 0).then_some(max_v);
+        with_graph_mut(graph, |g| Ok(g.clamp(input, min, max)? as i64))
+    })
+}
+
+/// Appends a broadcasted ternary selection node `cond ? x : y`.
+#[no_mangle]
+pub extern "C" fn fire_graph_where(graph: u64, cond: usize, x: usize, y: usize) -> i64 {
+    catch_i64(|| with_graph_mut(graph, |g| Ok(g.where_cond(cond, x, y)? as i64)))
+}
+
+/// Appends a gather node along `dim` using same-rank integer `index`.
+#[no_mangle]
+pub extern "C" fn fire_graph_gather(graph: u64, input: usize, dim: isize, index: usize) -> i64 {
+    catch_i64(|| with_graph_mut(graph, |g| Ok(g.gather(input, dim, index)? as i64)))
+}
+
+/// Appends an `index_select` node along `dim` using 1-D integer `index`.
+#[no_mangle]
+pub extern "C" fn fire_graph_index_select(
+    graph: u64,
+    input: usize,
+    dim: isize,
+    index: usize,
+) -> i64 {
+    catch_i64(|| with_graph_mut(graph, |g| Ok(g.index_select(input, dim, index)? as i64)))
+}
+
+/// Appends a Wave 8 extended activation node (`0=leaky_relu, 1=elu, 2=selu, 3=mish, 4=hardswish, 5=hardsigmoid, 6=softplus`).
+#[no_mangle]
+pub extern "C" fn fire_graph_ext_activation(
+    graph: u64,
+    op_code: i32,
+    x: usize,
+    p0: f64,
+    p1: f64,
+) -> i64 {
+    catch_i64(|| {
+        with_graph_mut(graph, |g| {
+            let vid = match op_code {
+                0 => g.leaky_relu(x, p0)?,
+                1 => g.elu(x, p0)?,
+                2 => g.selu(x)?,
+                3 => g.mish(x)?,
+                4 => g.hardswish(x)?,
+                5 => g.hardsigmoid(x)?,
+                6 => g.softplus(x, p0, p1)?,
+                _ => {
+                    return Err(FireError::InvalidArgument(format!(
+                        "Unknown graph ext_activation op_code {op_code} (expected 0..=6)"
+                    )));
+                }
+            };
+            Ok(vid as i64)
+        })
+    })
+}
+
+/// Appends a mean squared error loss node `mean((input - target)^2)`.
+#[no_mangle]
+pub extern "C" fn fire_graph_mse_loss(graph: u64, input: usize, target: usize) -> i64 {
+    catch_i64(|| with_graph_mut(graph, |g| Ok(g.mse_loss(input, target)? as i64)))
+}
+
+/// Appends a numerically stable binary cross-entropy with logits loss node (mean reduction).
+#[no_mangle]
+pub extern "C" fn fire_graph_bce_with_logits_loss(graph: u64, input: usize, target: usize) -> i64 {
+    catch_i64(|| with_graph_mut(graph, |g| Ok(g.bce_with_logits_loss(input, target)? as i64)))
+}
+
+/// Appends a Kullback-Leibler divergence loss node (`batchmean` or elementwise `mean`, optional `log_target`).
+#[no_mangle]
+pub extern "C" fn fire_graph_kl_div_loss(
+    graph: u64,
+    input: usize,
+    target: usize,
+    batchmean: i32,
+    log_target: i32,
+) -> i64 {
+    catch_i64(|| {
+        with_graph_mut(graph, |g| {
+            Ok(g.kl_div_loss(input, target, batchmean != 0, log_target != 0)? as i64)
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fire_tensor::Tensor;
+    use fire_types::Device;
+
+    #[test]
+    fn test_wave8_graph_ops_compile_and_run() {
+        // Conv2d -> BatchNorm2d(eval) -> LeakyReLU -> MaxPool2d -> Clamp -> MseLoss
+        let g = fire_graph_new();
+        let x_sh = [1usize, 2, 4, 4];
+        let w_sh = [2usize, 2, 3, 3];
+        let c_sh = [2usize];
+        let t_sh = [1usize, 2, 2, 2];
+
+        let x = unsafe { fire_graph_input(g, x_sh.as_ptr(), 4, 0) } as usize;
+        let w = unsafe { fire_graph_input(g, w_sh.as_ptr(), 4, 0) } as usize;
+        let b = unsafe { fire_graph_input(g, c_sh.as_ptr(), 1, 0) } as usize;
+        let rm = unsafe { fire_graph_input(g, c_sh.as_ptr(), 1, 0) } as usize;
+        let rv = unsafe { fire_graph_input(g, c_sh.as_ptr(), 1, 0) } as usize;
+        let tgt = unsafe { fire_graph_input(g, t_sh.as_ptr(), 4, 0) } as usize;
+
+        let c = fire_graph_conv2d(g, x, w, b as i64, 1, 1, 1, 1, 1, 1, 1);
+        assert!(c >= 0);
+        let bn = fire_graph_batch_norm2d(g, c as usize, -1, -1, rm as i64, rv as i64, 0, 0.1, 1e-5);
+        assert!(bn >= 0);
+        let act = fire_graph_ext_activation(g, 0, bn as usize, 0.1, 0.0);
+        assert!(act >= 0);
+        let pool = fire_graph_max_pool2d(g, act as usize, 2, 2, 2, 2, 0, 0);
+        assert!(pool >= 0);
+        let cl = fire_graph_clamp(g, pool as usize, 1, -10.0, 1, 10.0);
+        assert!(cl >= 0);
+        let loss = fire_graph_mse_loss(g, cl as usize, tgt);
+        assert!(loss >= 0);
+
+        let compiled = fire_graph_compile(g, loss as usize, 0);
+        assert_ne!(compiled, 0);
+
+        let tx = insert_tensor(Tensor::ones(&x_sh, fire_types::DType::F32, Device::Cpu).unwrap())
+            .unwrap();
+        let tw = insert_tensor(Tensor::ones(&w_sh, fire_types::DType::F32, Device::Cpu).unwrap())
+            .unwrap();
+        let tb = insert_tensor(Tensor::zeros(&c_sh, fire_types::DType::F32, Device::Cpu).unwrap())
+            .unwrap();
+        let trm = insert_tensor(Tensor::zeros(&c_sh, fire_types::DType::F32, Device::Cpu).unwrap())
+            .unwrap();
+        let trv = insert_tensor(Tensor::ones(&c_sh, fire_types::DType::F32, Device::Cpu).unwrap())
+            .unwrap();
+        let ttgt =
+            insert_tensor(Tensor::zeros(&t_sh, fire_types::DType::F32, Device::Cpu).unwrap())
+                .unwrap();
+        let ins = [tx, tw, tb, trm, trv, ttgt];
+        let out = unsafe { fire_compiled_run(compiled, ins.as_ptr(), ins.len()) };
+        assert_ne!(out, 0);
+        let val = get_tensor(out).unwrap().to_f32_vec().unwrap();
+        assert_eq!(val.len(), 1);
+        assert!(val[0].is_finite() && val[0] > 0.0);
+
+        let _ = fire_compiled_free(compiled);
+        for h in [tx, tw, tb, trm, trv, ttgt, out] {
+            let _ = remove_tensor(h);
+        }
+
+        // Verify remaining Wave 8 graph builder ops build validly
+        let g2 = fire_graph_new();
+        let s1d = [1usize, 2, 5];
+        let w1d = [2usize, 2, 3];
+        let x1 = unsafe { fire_graph_input(g2, s1d.as_ptr(), 3, 0) } as usize;
+        let w1 = unsafe { fire_graph_input(g2, w1d.as_ptr(), 3, 0) } as usize;
+        let c1 = fire_graph_conv1d(g2, x1, w1, -1, 1, 1, 1, 1);
+        assert!(c1 >= 0);
+        let gn = fire_graph_group_norm(g2, c1 as usize, -1, -1, 1, 1e-5);
+        assert!(gn >= 0);
+        let pad_spec = [1isize, 1];
+        let pd = unsafe { fire_graph_pad(g2, gn as usize, pad_spec.as_ptr(), 2, 1, 0.0) };
+        assert!(pd >= 0);
+        let sp = fire_graph_ext_activation(g2, 6, pd as usize, 1.0, 20.0);
+        assert!(sp >= 0);
+        let bce = fire_graph_bce_with_logits_loss(g2, sp as usize, sp as usize);
+        assert!(bce >= 0);
+        let kl = fire_graph_kl_div_loss(g2, sp as usize, sp as usize, 1, 1);
+        assert!(kl >= 0);
+        let _ = fire_graph_free(g2);
+
+        let g3 = fire_graph_new();
+        let s2d = [2usize, 3];
+        let c_in = unsafe { fire_graph_input(g3, s2d.as_ptr(), 2, 6) } as usize; // Bool
+        let a_in = unsafe { fire_graph_input(g3, s2d.as_ptr(), 2, 0) } as usize;
+        let b_in = unsafe { fire_graph_input(g3, s2d.as_ptr(), 2, 0) } as usize;
+        let idx_2d = unsafe { fire_graph_input(g3, s2d.as_ptr(), 2, 3) } as usize; // I32
+        let idx_1d_sh = [2usize];
+        let idx_1d = unsafe { fire_graph_input(g3, idx_1d_sh.as_ptr(), 1, 3) } as usize;
+        let wh = fire_graph_where(g3, c_in, a_in, b_in);
+        assert!(wh >= 0);
+        let ga = fire_graph_gather(g3, wh as usize, 1, idx_2d);
+        assert!(ga >= 0);
+        let isel = fire_graph_index_select(g3, ga as usize, 0, idx_1d);
+        assert!(isel >= 0);
+        let _ = fire_graph_free(g3);
+
+        let g4 = fire_graph_new();
+        let s4d = [1usize, 2, 4, 4];
+        let x4 = unsafe { fire_graph_input(g4, s4d.as_ptr(), 4, 0) } as usize;
+        let ap = fire_graph_avg_pool2d(g4, x4, 2, 2, 2, 2, 0, 0);
+        assert!(ap >= 0);
+        let aap = fire_graph_adaptive_avg_pool2d(g4, ap as usize, 1, 1);
+        assert!(aap >= 0);
+        let _ = fire_graph_free(g4);
+    }
 }

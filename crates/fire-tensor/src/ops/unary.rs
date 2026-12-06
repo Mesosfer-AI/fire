@@ -305,7 +305,11 @@ impl GradNode for ClampBackward {
                 (Some(lo), Some(hi)) => inp.gt_scalar(lo)?.logical_and(&inp.lt_scalar(hi)?)?,
                 (Some(lo), None) => inp.gt_scalar(lo)?,
                 (None, Some(hi)) => inp.lt_scalar(hi)?,
-                (None, None) => unreachable!("clamp requires min or max"),
+                (None, None) => {
+                    return Err(FireError::InvalidArgument(
+                        "clamp requires at least one of min or max".into(),
+                    ));
+                }
             };
             let zero = Tensor::zeros_like(grad_output)?;
             return Ok(vec![Some(Tensor::where_cond(&mask, grad_output, &zero)?)]);
@@ -564,11 +568,17 @@ impl Tensor {
 
     /// Elementwise negation `-self`.
     pub fn neg(&self) -> FireResult<Self> {
+        if self.dtype().is_complex() {
+            return crate::ops::complex_fft::complex_neg(self);
+        }
         self.unary_op(UnaryOp::Neg, "neg")
     }
 
     /// Elementwise absolute value `|self|`.
     pub fn abs(&self) -> FireResult<Self> {
+        if self.dtype().is_complex() {
+            return crate::ops::complex_fft::complex_abs(self);
+        }
         self.unary_op(UnaryOp::Abs, "abs")
     }
 

@@ -217,7 +217,7 @@ impl Tensor {
         Ok(())
     }
 
-    fn fill_pattern_(&self, pat: [u8; 8], width: usize) -> FireResult<()> {
+    fn fill_pattern_(&self, pat: [u8; 16], width: usize) -> FireResult<()> {
         self.storage().ensure_writable()?;
         if self.device() == Device::Meta || self.numel() == 0 {
             self.storage().bump_version();

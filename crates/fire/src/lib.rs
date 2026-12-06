@@ -10,8 +10,11 @@ pub use fire_backend as backend;
 pub use fire_compile as compile;
 pub use fire_data as data;
 pub use fire_distributed as distributed;
+pub use fire_distributions as distributions;
+pub use fire_export as export;
 pub use fire_nn as nn;
 pub use fire_optim as optim;
+pub use fire_sparse as sparse;
 pub use fire_tensor as tensor;
 pub use fire_types as types;
 

@@ -1034,6 +1034,18 @@ fn write_cast_from_f64(bytes: &mut [u8], dtype: DType, idx: usize, v: f64) -> Fi
             bytes[idx] = u8::from(v != 0.0);
             Ok(())
         }
+        DType::Complex64 => {
+            let s = idx * 8;
+            bytes[s..s + 4].copy_from_slice(&(v as f32).to_le_bytes());
+            bytes[s + 4..s + 8].copy_from_slice(&0.0f32.to_le_bytes());
+            Ok(())
+        }
+        DType::Complex128 => {
+            let s = idx * 16;
+            bytes[s..s + 8].copy_from_slice(&v.to_le_bytes());
+            bytes[s + 8..s + 16].copy_from_slice(&0.0f64.to_le_bytes());
+            Ok(())
+        }
     }
 }
 
@@ -1063,6 +1075,18 @@ fn write_cast_from_i64(bytes: &mut [u8], dtype: DType, idx: usize, v: i64) -> Fi
         }
         DType::Bool => {
             bytes[idx] = u8::from(v != 0);
+            Ok(())
+        }
+        DType::Complex64 => {
+            let s = idx * 8;
+            bytes[s..s + 4].copy_from_slice(&(v as f32).to_le_bytes());
+            bytes[s + 4..s + 8].copy_from_slice(&0.0f32.to_le_bytes());
+            Ok(())
+        }
+        DType::Complex128 => {
+            let s = idx * 16;
+            bytes[s..s + 8].copy_from_slice(&(v as f64).to_le_bytes());
+            bytes[s + 8..s + 16].copy_from_slice(&0.0f64.to_le_bytes());
             Ok(())
         }
     }

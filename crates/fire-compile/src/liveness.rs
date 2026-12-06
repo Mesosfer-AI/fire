@@ -321,3 +321,77 @@ pub(crate) fn plan_joint_intervals(intervals: &[JointInterval]) -> MemoryPlanSta
         bytes_saved_pct,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{GraphBuilder, IrPadMode};
+
+    #[test]
+    fn liveness_tracks_exact_lifetimes_and_reuses_slots_for_cnn_pipeline() {
+        let mut gb = GraphBuilder::new();
+        let x = gb.input(Shape::new(&[2, 3, 8, 8]), DType::F32);
+        let w = gb.input(Shape::new(&[4, 3, 3, 3]), DType::F32);
+        let b = gb.input(Shape::new(&[4]), DType::F32);
+        let bn_w = gb.input(Shape::new(&[4]), DType::F32);
+        let bn_b = gb.input(Shape::new(&[4]), DType::F32);
+        let target = gb.input(Shape::new(&[2, 4, 4, 4]), DType::F32);
+
+        let conv = gb.conv2d(x, w, Some(b), [1, 1], [1, 1], [1, 1], 1).unwrap();
+        let bn = gb
+            .batch_norm2d(conv, Some(bn_w), Some(bn_b), None, None, true, 0.1, 1e-5)
+            .unwrap();
+        let act = gb.leaky_relu(bn, 0.1).unwrap();
+        let pool = gb.max_pool2d(act, [2, 2], [2, 2], [0, 0]).unwrap();
+        let clamped = gb.clamp(pool, Some(-1.0), Some(1.0)).unwrap();
+        let loss = gb.mse_loss(clamped, target).unwrap();
+        let graph = gb.finish(loss).unwrap();
+
+        let plan = plan_memory(&graph);
+        assert_eq!(plan.stats.num_ssa_intermediates, 6);
+        assert!(
+            plan.stats.num_allocated_slots < plan.stats.num_ssa_intermediates,
+            "expected slot reuse across sequential CNN intermediates: {:?}",
+            plan.stats
+        );
+        assert!(
+            plan.stats.planned_peak_bytes < plan.stats.unplanned_bytes,
+            "expected peak memory reduction: {:?}",
+            plan.stats
+        );
+
+        // `conv` is consumed only by `bn`, so it is released immediately after `bn`
+        // and `act` (same [2, 4, 8, 8] F32 shape) reuses `conv`'s exact slot.
+        assert!(plan.release_after_step[bn].contains(&conv));
+        assert!(plan.release_after_step[act].contains(&bn));
+        assert!(plan.release_after_step[pool].contains(&act));
+        assert!(plan.release_after_step[clamped].contains(&pool));
+        assert!(plan.release_after_step[loss].contains(&clamped));
+        assert_eq!(plan.value_to_slot[conv], plan.value_to_slot[act]);
+
+        let joint = plan_joint_memory(&graph, &[conv, bn, act], 6);
+        assert!(joint.planned_peak_bytes <= joint.unplanned_bytes);
+    }
+
+    #[test]
+    fn liveness_tracks_pad_where_index_select_softplus_lifetimes() {
+        let mut gb = GraphBuilder::new();
+        let x = gb.input(Shape::new(&[2, 4, 4]), DType::F32);
+        let alt = gb.input(Shape::new(&[2, 4, 6]), DType::F32);
+        let cond = gb.input(Shape::new(&[2, 4, 6]), DType::Bool);
+        let idx = gb.input(Shape::new(&[3]), DType::I32);
+
+        let padded = gb.pad(x, vec![1, 1], IrPadMode::Reflect, 0.0).unwrap();
+        let selected = gb.where_cond(cond, padded, alt).unwrap();
+        let indexed = gb.index_select(selected, 1, idx).unwrap();
+        let sp = gb.softplus(indexed, 1.0, 20.0).unwrap();
+        let graph = gb.finish(sp).unwrap();
+
+        let plan = plan_memory(&graph);
+        assert_eq!(plan.stats.num_ssa_intermediates, 4);
+        assert!(plan.release_after_step[selected].contains(&padded));
+        assert!(plan.release_after_step[indexed].contains(&selected));
+        assert!(plan.release_after_step[sp].contains(&indexed));
+        assert!(plan.stats.planned_peak_bytes < plan.stats.unplanned_bytes);
+    }
+}

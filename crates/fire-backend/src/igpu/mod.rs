@@ -4,7 +4,10 @@ pub mod cache;
 pub mod ffi;
 pub mod kernels;
 pub mod kernels_ext;
+pub mod kernels_fft;
 pub mod kernels_hp;
+pub mod kernels_losses_act;
+pub mod kernels_spatial;
 pub mod pool;
 
 use std::mem::size_of;

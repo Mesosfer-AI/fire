@@ -4,6 +4,8 @@
 mod eval_full;
 #[path = "eval_hp.rs"]
 mod eval_hp;
+#[path = "eval_med.rs"]
+mod eval_med;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -810,6 +812,19 @@ fn run_op(op: &str, payload: &Value, device: Device) -> FireResult<(Value, f64)>
         | "hp_autograd_higher_hooks_ops"
         | "hp_fp8_dlpack_meta_ops"
         | "hp_foreach_dist_ops" => Ok((eval_hp::dispatch_hp_op(op, payload, device)?, 0.0)),
+        "med_losses_ops"
+        | "med_activations_pad_ops"
+        | "med_spatial_vision_ops"
+        | "med_rnn_transformer_ops"
+        | "med_optim_sched_ops"
+        | "med_linalg_ops"
+        | "med_compile_aot_ops"
+        | "med_distributions_ops"
+        | "med_complex_fft_ops"
+        | "med_sparse_nested_ops"
+        | "med_profiler_export_onnx_ops" => {
+            Ok((eval_med::dispatch_med_op(op, payload, device)?, 0.0))
+        }
         other => Err(FireError::UnknownOp(format!("Unknown op: {other}"))),
     }
 }

@@ -416,6 +416,19 @@ fn promote_non_bool_pair(op: &str, a: &Tensor, b: &Tensor) -> FireResult<(Tensor
 
 impl Tensor {
     fn binary_op(&self, other: &Tensor, op: BinaryOp, name: &str) -> FireResult<Self> {
+        if self.dtype().is_complex() || other.dtype().is_complex() {
+            return match op {
+                BinaryOp::Add => crate::ops::complex_fft::complex_add(self, other),
+                BinaryOp::Sub => crate::ops::complex_fft::complex_sub(self, other),
+                BinaryOp::Mul => crate::ops::complex_fft::complex_mul(self, other),
+                BinaryOp::Div => crate::ops::complex_fft::complex_div(self, other),
+                BinaryOp::Maximum | BinaryOp::Minimum => Err(FireError::DTypeMismatch(format!(
+                    "{name} does not support complex dtypes ({}, {})",
+                    self.dtype(),
+                    other.dtype()
+                ))),
+            };
+        }
         validate_same_device(name, self, other)?;
         let (lhs, rhs) = if crate::ops::amp::is_autocast_enabled()
             && self.dtype() != other.dtype()

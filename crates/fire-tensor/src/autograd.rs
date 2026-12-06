@@ -878,9 +878,9 @@ fn grad_impl(
                 "grad(): element {i} of outputs does not require grad and does not have a grad_fn"
             )));
         }
-        if !out.dtype().is_floating_point() {
+        if !out.dtype().supports_autograd() {
             return Err(FireError::DTypeMismatch(format!(
-                "grad(): element {i} of outputs must be floating-point, got {}",
+                "grad(): element {i} of outputs must be floating-point or complex, got {}",
                 out.dtype()
             )));
         }
@@ -900,11 +900,12 @@ fn grad_impl(
         None => {
             let mut v = Vec::with_capacity(outputs.len());
             for (i, out) in outputs.iter().enumerate() {
-                if out.numel() != 1 {
+                if out.numel() != 1 || out.dtype().is_complex() {
                     return Err(FireError::InvalidArgument(format!(
-                        "grad can be implicitly created only for scalar outputs \
-                         (output {i} has shape {})",
-                        out.shape()
+                        "grad can be implicitly created only for real scalar outputs \
+                         (output {i} has shape {} and dtype {})",
+                        out.shape(),
+                        out.dtype()
                     )));
                 }
                 v.push(Tensor::ones(out.dims(), out.dtype(), out.device())?);
@@ -1211,6 +1212,11 @@ impl Tensor {
                         "backward() requires a scalar (1-element) tensor, got shape {}",
                         self.shape()
                     )));
+                }
+                if self.dtype().is_complex() {
+                    return Err(FireError::InvalidArgument(
+                        "grad can be implicitly created only for real scalar outputs".into(),
+                    ));
                 }
                 if !self.dtype().is_floating_point() {
                     return Err(FireError::DTypeMismatch(format!(

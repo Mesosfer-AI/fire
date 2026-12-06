@@ -156,6 +156,177 @@ class Graph:
     def cross_entropy(self, logits: int, targets: int) -> int:
         return self._record(_ffi.get_lib().fire_graph_add_cross_entropy(self._handle, int(logits), int(targets)))
 
+    @staticmethod
+    def _pair(val: int | Sequence[int], name: str) -> tuple[int, int]:
+        if isinstance(val, int) and not isinstance(val, bool):
+            return (int(val), int(val))
+        if isinstance(val, (list, tuple)) and len(val) == 2:
+            return (int(val[0]), int(val[1]))
+        raise _ffi.FireError(f"'{name}' must be an int or 2-element sequence", code="INVALID_ARGUMENT")
+
+    @staticmethod
+    def _opt_id(node: int | None) -> int:
+        return -1 if node is None else int(node)
+
+    def conv1d(
+        self,
+        input: int,
+        weight: int,
+        bias: int | None = None,
+        stride: int = 1,
+        padding: int = 0,
+        dilation: int = 1,
+        groups: int = 1,
+    ) -> int:
+        return self._record(
+            _ffi.get_lib().fire_graph_conv1d(
+                self._handle, int(input), int(weight), self._opt_id(bias),
+                int(stride), int(padding), int(dilation), int(groups),
+            )
+        )
+
+    def conv2d(
+        self,
+        input: int,
+        weight: int,
+        bias: int | None = None,
+        stride: int | Sequence[int] = 1,
+        padding: int | Sequence[int] = 0,
+        dilation: int | Sequence[int] = 1,
+        groups: int = 1,
+    ) -> int:
+        sh, sw = self._pair(stride, "stride")
+        ph, pw = self._pair(padding, "padding")
+        dh, dw = self._pair(dilation, "dilation")
+        return self._record(
+            _ffi.get_lib().fire_graph_conv2d(
+                self._handle, int(input), int(weight), self._opt_id(bias),
+                sh, sw, ph, pw, dh, dw, int(groups),
+            )
+        )
+
+    def max_pool2d(
+        self,
+        input: int,
+        kernel_size: int | Sequence[int],
+        stride: int | Sequence[int] | None = None,
+        padding: int | Sequence[int] = 0,
+    ) -> int:
+        kh, kw = self._pair(kernel_size, "kernel_size")
+        sh, sw = (kh, kw) if stride is None else self._pair(stride, "stride")
+        ph, pw = self._pair(padding, "padding")
+        return self._record(_ffi.get_lib().fire_graph_max_pool2d(self._handle, int(input), kh, kw, sh, sw, ph, pw))
+
+    def avg_pool2d(
+        self,
+        input: int,
+        kernel_size: int | Sequence[int],
+        stride: int | Sequence[int] | None = None,
+        padding: int | Sequence[int] = 0,
+    ) -> int:
+        kh, kw = self._pair(kernel_size, "kernel_size")
+        sh, sw = (kh, kw) if stride is None else self._pair(stride, "stride")
+        ph, pw = self._pair(padding, "padding")
+        return self._record(_ffi.get_lib().fire_graph_avg_pool2d(self._handle, int(input), kh, kw, sh, sw, ph, pw))
+
+    def adaptive_avg_pool2d(self, input: int, output_size: int | Sequence[int]) -> int:
+        oh, ow = self._pair(output_size, "output_size")
+        return self._record(_ffi.get_lib().fire_graph_adaptive_avg_pool2d(self._handle, int(input), oh, ow))
+
+    def batch_norm2d(
+        self,
+        input: int,
+        weight: int | None = None,
+        bias: int | None = None,
+        running_mean: int | None = None,
+        running_var: int | None = None,
+        training: bool = False,
+        momentum: float = 0.1,
+        eps: float = 1e-5,
+    ) -> int:
+        return self._record(
+            _ffi.get_lib().fire_graph_batch_norm2d(
+                self._handle, int(input), self._opt_id(weight), self._opt_id(bias),
+                self._opt_id(running_mean), self._opt_id(running_var),
+                int(bool(training)), float(momentum), float(eps),
+            )
+        )
+
+    def group_norm(
+        self,
+        input: int,
+        num_groups: int,
+        weight: int | None = None,
+        bias: int | None = None,
+        eps: float = 1e-5,
+    ) -> int:
+        return self._record(
+            _ffi.get_lib().fire_graph_group_norm(
+                self._handle, int(input), self._opt_id(weight), self._opt_id(bias), int(num_groups), float(eps)
+            )
+        )
+
+    def pad(self, input: int, pad: Sequence[int], mode: str = "constant", value: float = 0.0) -> int:
+        from . import _ffi_med
+
+        key = mode.strip().lower()
+        if key not in _ffi_med.PAD_MODE_CODES:
+            raise _ffi.FireError(f"Unknown graph pad mode '{mode}'", code="INVALID_ARGUMENT")
+        arr, n = _ffi.signed_shape_array(list(pad))
+        return self._record(
+            _ffi.get_lib().fire_graph_pad(self._handle, int(input), arr, n, _ffi_med.PAD_MODE_CODES[key], float(value))
+        )
+
+    def clamp(self, input: int, min: float | None = None, max: float | None = None) -> int:
+        has_lo, lo = (0, 0.0) if min is None else (1, float(min))
+        has_hi, hi = (0, 0.0) if max is None else (1, float(max))
+        return self._record(_ffi.get_lib().fire_graph_clamp(self._handle, int(input), has_lo, lo, has_hi, hi))
+
+    def where(self, condition: int, x: int, y: int) -> int:
+        return self._record(_ffi.get_lib().fire_graph_where(self._handle, int(condition), int(x), int(y)))
+
+    def gather(self, input: int, dim: int, index: int) -> int:
+        return self._record(_ffi.get_lib().fire_graph_gather(self._handle, int(input), int(dim), int(index)))
+
+    def index_select(self, input: int, dim: int, index: int) -> int:
+        return self._record(_ffi.get_lib().fire_graph_index_select(self._handle, int(input), int(dim), int(index)))
+
+    def leaky_relu(self, x: int, negative_slope: float = 0.01) -> int:
+        return self._record(_ffi.get_lib().fire_graph_ext_activation(self._handle, 0, int(x), float(negative_slope), 0.0))
+
+    def elu(self, x: int, alpha: float = 1.0) -> int:
+        return self._record(_ffi.get_lib().fire_graph_ext_activation(self._handle, 1, int(x), float(alpha), 0.0))
+
+    def selu(self, x: int) -> int:
+        return self._record(_ffi.get_lib().fire_graph_ext_activation(self._handle, 2, int(x), 0.0, 0.0))
+
+    def mish(self, x: int) -> int:
+        return self._record(_ffi.get_lib().fire_graph_ext_activation(self._handle, 3, int(x), 0.0, 0.0))
+
+    def hardswish(self, x: int) -> int:
+        return self._record(_ffi.get_lib().fire_graph_ext_activation(self._handle, 4, int(x), 0.0, 0.0))
+
+    def hardsigmoid(self, x: int) -> int:
+        return self._record(_ffi.get_lib().fire_graph_ext_activation(self._handle, 5, int(x), 0.0, 0.0))
+
+    def softplus(self, x: int, beta: float = 1.0, threshold: float = 20.0) -> int:
+        return self._record(
+            _ffi.get_lib().fire_graph_ext_activation(self._handle, 6, int(x), float(beta), float(threshold))
+        )
+
+    def mse_loss(self, input: int, target: int) -> int:
+        return self._record(_ffi.get_lib().fire_graph_mse_loss(self._handle, int(input), int(target)))
+
+    def bce_with_logits_loss(self, input: int, target: int) -> int:
+        return self._record(_ffi.get_lib().fire_graph_bce_with_logits_loss(self._handle, int(input), int(target)))
+
+    def kl_div_loss(self, input: int, target: int, *, batchmean: bool = True, log_target: bool = False) -> int:
+        return self._record(
+            _ffi.get_lib().fire_graph_kl_div_loss(
+                self._handle, int(input), int(target), int(bool(batchmean)), int(bool(log_target))
+            )
+        )
+
     def compile(self, output: int | str | None = None, *, device: str = "cpu") -> CompiledGraph:
         """Consumes this graph builder and compiles a forward `CompiledGraph` for `device`."""
         if self._handle == 0:

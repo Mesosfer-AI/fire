@@ -1,0 +1,11 @@
+{
+  "total": 204,
+  "passed": 204,
+  "failed": 0,
+  "concurrency": 4,
+  "original_avg_ms": 16.02,
+  "original_p95_ms": 29.19,
+  "rust_avg_ms": 6.04,
+  "rust_p95_ms": 10.242,
+  "failures": []
+}

@@ -193,7 +193,7 @@ impl Tensor {
     /// [`Self::with_requires_grad_checked`] when invalid requests should return `Err`).
     pub fn with_requires_grad(&self, req: bool) -> Self {
         let is_inf = self.inner.is_inference || crate::autograd::is_inference_mode();
-        let effective_req = req && !is_inf && self.inner.dtype.is_floating_point();
+        let effective_req = req && !is_inf && self.inner.dtype.supports_autograd();
         let inner = Arc::new(TensorInner {
             id: next_tensor_id(),
             storage: self.inner.storage.clone(),
@@ -229,9 +229,9 @@ impl Tensor {
                     "Cannot set requires_grad=true on an inference tensor; call clone_tensor() outside inference_mode first".into(),
                 ));
             }
-            if !self.dtype().is_floating_point() {
+            if !self.dtype().supports_autograd() {
                 return Err(FireError::DTypeMismatch(
-                    "Only floating-point tensors can require gradients".into(),
+                    "Only floating-point or complex tensors can require gradients".into(),
                 ));
             }
         }
