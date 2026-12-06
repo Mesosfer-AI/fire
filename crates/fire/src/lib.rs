@@ -17,10 +17,36 @@ pub use fire_nn as nn;
 pub use fire_optim as optim;
 pub use fire_sparse as sparse;
 pub use fire_tensor as tensor;
+pub use fire_tensor::masked;
 pub use fire_types as types;
+
+/// PyTorch-compatible `fire::special` special mathematical functions.
+pub mod special {
+    pub use fire_tensor::ops::special_windows::{
+        bessel_j0, bessel_j1, bessel_y0, bessel_y1, chebyshev_polynomial_t, chebyshev_polynomial_u,
+        digamma, entr, erf, erfc, erfcx, exp2, expit, gammainc, gammaincc, hermite_polynomial_h,
+        hermite_polynomial_he, i0, i0e, i1, i1e, laguerre_polynomial_l, legendre_polynomial_p,
+        lgamma, log_ndtr, logit, multigammaln, ndtr, polygamma, sinc, xlog1py, xlogy, zeta,
+    };
+}
+
+/// PyTorch-compatible `fire::signal::windows` spectral window generators.
+pub mod signal {
+    pub mod windows {
+        pub use fire_tensor::ops::special_windows::{
+            signal_window_cosine as cosine, signal_window_exponential as exponential,
+            signal_window_gaussian as gaussian, signal_window_kaiser as kaiser,
+        };
+    }
+}
 
 /// Curated re-exports for everyday tensor, compilation, neural network, optimizer, AMP, and data usage.
 pub mod prelude {
+    pub use fire_backend::cuda::{cuda_kernel_names, full_kernel_catalog as cuda_kernel_catalog};
+    pub use fire_backend::rocm::kernels::{
+        full_kernel_catalog as rocm_kernel_catalog, rocm_kernel_names,
+    };
+    pub use fire_backend::rocm::{rocm_device_count, rocm_driver_version, rocm_is_available};
     pub use fire_backend::{
         cuda_device_count, cuda_is_available, CrossEntropyOpts, ReductionMode, SdpaOpts,
     };

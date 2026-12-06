@@ -494,9 +494,16 @@ fn contract_pair(
     let b_perm = permute_if_needed(b, &lb, &b_target)?;
 
     let b_dims: Vec<usize> = batch.iter().map(|&l| size_of(l)).collect();
-    let m: usize = left_only.iter().map(|&l| size_of(l)).product();
-    let k: usize = contracted.iter().map(|&l| size_of(l)).product();
-    let n: usize = right_only.iter().map(|&l| size_of(l)).product();
+    let checked_prod = |lbls: &[AxisLabel]| -> FireResult<usize> {
+        lbls.iter().map(|&l| size_of(l)).try_fold(1usize, |acc, v| {
+            acc.checked_mul(v).ok_or_else(|| {
+                FireError::InvalidArgument("einsum dimension product overflow".into())
+            })
+        })
+    };
+    let m = checked_prod(&left_only)?;
+    let k = checked_prod(&contracted)?;
+    let n = checked_prod(&right_only)?;
 
     let res = if batch.is_empty() && left_only.is_empty() && right_only.is_empty() {
         let a_vec = a_perm.reshape(&[k])?;
@@ -524,14 +531,33 @@ fn contract_pair(
     Ok((res, out_labels))
 }
 
-/// Evaluates general differentiable Einstein summation matching `torch.einsum`.
-///
-/// Supports explicit (`->`) and implicit alphabetical output subscripts, ellipsis (`...`) with
-/// NumPy/PyTorch batch broadcasting, repeated labels within an operand (trace / diagonal
-/// extraction), and N-operand contraction via differentiable `Tensor` operations (`diagonal`,
-/// `permute`, `reshape`, `sum_dims`, `matmul`, `mul`), preserving full first- and higher-order
-/// autograd across CPU and iGPU.
-pub fn einsum(equation: &str, operands: &[&Tensor]) -> FireResult<Tensor> {
+/// Planned pairwise contraction schedule and cost statistics returned by [`einsum_path`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EinsumPath {
+    /// Ordered `(i, j)` (`i < j`) pairwise contraction indices applied to the active operand list
+    /// (removing `j`, then `i`, and pushing the contracted result to the end of the active list).
+    pub pairs: Vec<(usize, usize)>,
+    /// FLOPs required by a naive simultaneous multi-operand contraction loop.
+    pub naive_flops: u128,
+    /// Total FLOPs of the greedy optimized contraction schedule.
+    pub optimized_flops: u128,
+    /// Element count of the largest intermediate (or final) tensor produced along the schedule.
+    pub largest_intermediate: usize,
+}
+
+struct ParsedEinsum {
+    device: Device,
+    common_dtype: DType,
+    lhs_specs: Vec<SubscriptSpec>,
+    ell_ranks: Vec<usize>,
+    ell_ndim: usize,
+    label_sizes: HashMap<AxisLabel, usize>,
+    op_labels_list: Vec<Vec<AxisLabel>>,
+    output_labels: Vec<AxisLabel>,
+    output_set: HashSet<AxisLabel>,
+}
+
+fn parse_einsum(equation: &str, operands: &[&Tensor]) -> FireResult<ParsedEinsum> {
     if operands.is_empty() {
         return Err(FireError::InvalidArgument(
             "einsum(): must specify at least one operand".into(),
@@ -622,9 +648,10 @@ pub fn einsum(equation: &str, operands: &[&Tensor]) -> FireResult<Tensor> {
         let dims = op.dims();
         let erank = ell_ranks[idx];
         let ell_pad = ell_ndim.saturating_sub(erank);
-        let mut labels = Vec::with_capacity(
-            spec.left.len() + (if spec.has_ellipsis { ell_ndim } else { 0 }) + spec.right.len(),
-        );
+        let cap =
+            spec.left.len() + (if spec.has_ellipsis { ell_ndim } else { 0 }) + spec.right.len();
+        let mut labels = Vec::with_capacity(cap);
+        let mut raw_sizes = Vec::with_capacity(cap);
 
         for (i, &c) in spec.left.iter().enumerate() {
             let lbl = AxisLabel::Char(c);
@@ -647,6 +674,7 @@ pub fn einsum(equation: &str, operands: &[&Tensor]) -> FireResult<Tensor> {
             }
             *char_counts.entry(c).or_insert(0) += 1;
             labels.push(lbl);
+            raw_sizes.push(sz);
         }
 
         if spec.has_ellipsis {
@@ -664,6 +692,7 @@ pub fn einsum(equation: &str, operands: &[&Tensor]) -> FireResult<Tensor> {
                     )));
                 }
                 labels.push(lbl);
+                raw_sizes.push(sz);
             }
         }
 
@@ -689,6 +718,19 @@ pub fn einsum(equation: &str, operands: &[&Tensor]) -> FireResult<Tensor> {
             }
             *char_counts.entry(c).or_insert(0) += 1;
             labels.push(lbl);
+            raw_sizes.push(sz);
+        }
+
+        // PyTorch requires repeated labels within the same operand to have identical sizes.
+        for p1 in 0..labels.len() {
+            for p2 in (p1 + 1)..labels.len() {
+                if labels[p1] == labels[p2] && raw_sizes[p1] != raw_sizes[p2] {
+                    return Err(FireError::ShapeMismatch(format!(
+                        "einsum(): repeated subscript in operand {idx} has mismatched sizes ({} vs {})",
+                        raw_sizes[p1], raw_sizes[p2]
+                    )));
+                }
+            }
         }
 
         op_labels_list.push(labels);
@@ -747,6 +789,257 @@ pub fn einsum(equation: &str, operands: &[&Tensor]) -> FireResult<Tensor> {
 
     let output_set: HashSet<AxisLabel> = output_labels.iter().copied().collect();
 
+    Ok(ParsedEinsum {
+        device,
+        common_dtype,
+        lhs_specs,
+        ell_ranks,
+        ell_ndim,
+        label_sizes,
+        op_labels_list,
+        output_labels,
+        output_set,
+    })
+}
+
+fn labels_product(labels: &[AxisLabel], label_sizes: &HashMap<AxisLabel, usize>) -> u128 {
+    labels
+        .iter()
+        .map(|l| *label_sizes.get(l).unwrap_or(&1) as u128)
+        .fold(1u128, u128::saturating_mul)
+}
+
+fn deduplicate_operand_labels(mut labels: Vec<AxisLabel>) -> Vec<AxisLabel> {
+    loop {
+        let mut dup_pair: Option<(usize, usize)> = None;
+        'outer: for p1 in 0..labels.len() {
+            for p2 in (p1 + 1)..labels.len() {
+                if labels[p1] == labels[p2] {
+                    dup_pair = Some((p1, p2));
+                    break 'outer;
+                }
+            }
+        }
+        let Some((p1, p2)) = dup_pair else {
+            break;
+        };
+        let lbl = labels[p1];
+        labels.remove(p2);
+        labels.remove(p1);
+        labels.push(lbl);
+    }
+    labels
+}
+
+/// Plans a greedy FLOP- and memory-minimizing pairwise contraction path (matching `opt_einsum`
+/// greedy heuristic: prefer pairs sharing contracted indices, then minimize `(mem_delta, flops)`).
+fn plan_contraction_path(parsed: &ParsedEinsum) -> EinsumPath {
+    let label_sizes = &parsed.label_sizes;
+    let output_set = &parsed.output_set;
+
+    // Naive simultaneous contraction cost over the union of all input indices.
+    let mut all_labels: HashSet<AxisLabel> = HashSet::new();
+    for labels in &parsed.op_labels_list {
+        all_labels.extend(labels.iter().copied());
+    }
+    let all_prod: u128 = all_labels
+        .iter()
+        .map(|l| *label_sizes.get(l).unwrap_or(&1) as u128)
+        .fold(1u128, u128::saturating_mul);
+    let has_contraction = all_labels.iter().any(|l| !output_set.contains(l));
+    let num_operands = parsed.op_labels_list.len();
+    let naive_flops = if num_operands <= 1 {
+        if has_contraction {
+            all_prod
+        } else {
+            0
+        }
+    } else {
+        let op_factor = (num_operands as u128 - 1) + u128::from(has_contraction);
+        all_prod.saturating_mul(op_factor)
+    };
+
+    // Apply per-operand diagonal deduplication and unique dead-label reductions to mirror Step 1.
+    let mut active_labels: Vec<Vec<AxisLabel>> = parsed
+        .op_labels_list
+        .iter()
+        .cloned()
+        .map(deduplicate_operand_labels)
+        .collect();
+
+    let mut total_occurrences: HashMap<AxisLabel, usize> = HashMap::new();
+    for labels in &active_labels {
+        for &lbl in labels {
+            *total_occurrences.entry(lbl).or_insert(0) += 1;
+        }
+    }
+
+    let mut optimized_flops = 0u128;
+    let mut largest_intermediate = 0usize;
+
+    for labels in &mut active_labels {
+        let has_dead = labels
+            .iter()
+            .any(|lbl| !output_set.contains(lbl) && total_occurrences.get(lbl).copied() == Some(1));
+        if has_dead {
+            let before_prod = labels_product(labels, label_sizes);
+            optimized_flops = optimized_flops.saturating_add(before_prod);
+            labels.retain(|lbl| {
+                output_set.contains(lbl) || total_occurrences.get(lbl).copied() != Some(1)
+            });
+            let after_size =
+                usize::try_from(labels_product(labels, label_sizes)).unwrap_or(usize::MAX);
+            largest_intermediate = largest_intermediate.max(after_size);
+        }
+    }
+
+    if active_labels.len() == 1 {
+        let out_size =
+            usize::try_from(labels_product(&active_labels[0], label_sizes)).unwrap_or(usize::MAX);
+        largest_intermediate = largest_intermediate.max(out_size);
+        return EinsumPath {
+            pairs: Vec::new(),
+            naive_flops,
+            optimized_flops,
+            largest_intermediate,
+        };
+    }
+
+    let to_i128 = |v: u128| -> i128 { i128::try_from(v).unwrap_or(i128::MAX) };
+    let mut pairs = Vec::with_capacity(active_labels.len().saturating_sub(1));
+
+    while active_labels.len() > 1 {
+        let mut best_pair = (0usize, 1usize);
+        let mut best_key: Option<(u8, i128, u128)> = None;
+        let mut best_step_flops = 0u128;
+        let mut best_out_size = 0u128;
+        let mut best_out_labels: Vec<AxisLabel> = Vec::new();
+
+        for i in 0..active_labels.len() {
+            for j in (i + 1)..active_labels.len() {
+                let la = &active_labels[i];
+                let lb = &active_labels[j];
+
+                let mut needed: HashSet<AxisLabel> = output_set.clone();
+                for (k, lk) in active_labels.iter().enumerate() {
+                    if k != i && k != j {
+                        needed.extend(lk.iter().copied());
+                    }
+                }
+
+                let la_set: HashSet<AxisLabel> = la.iter().copied().collect();
+                let lb_set: HashSet<AxisLabel> = lb.iter().copied().collect();
+
+                let mut batch = Vec::new();
+                let mut contracted = Vec::new();
+                let mut left_only = Vec::new();
+                let mut right_only = Vec::new();
+
+                for &lbl in la {
+                    if lb_set.contains(&lbl) {
+                        if needed.contains(&lbl) {
+                            batch.push(lbl);
+                        } else {
+                            contracted.push(lbl);
+                        }
+                    } else {
+                        left_only.push(lbl);
+                    }
+                }
+                for &lbl in lb {
+                    if !la_set.contains(&lbl) {
+                        right_only.push(lbl);
+                    }
+                }
+
+                let mut out_labels =
+                    Vec::with_capacity(batch.len() + left_only.len() + right_only.len());
+                out_labels.extend_from_slice(&batch);
+                out_labels.extend_from_slice(&left_only);
+                out_labels.extend_from_slice(&right_only);
+
+                let size_i = labels_product(la, label_sizes);
+                let size_j = labels_product(lb, label_sizes);
+                let out_size = labels_product(&out_labels, label_sizes);
+                let contracted_prod = labels_product(&contracted, label_sizes);
+                let all_pair_prod = out_size.saturating_mul(contracted_prod);
+                let step_flops = if contracted.is_empty() {
+                    all_pair_prod
+                } else {
+                    all_pair_prod.saturating_mul(2)
+                };
+
+                // Tier 0: contracts at least one shared index; Tier 1: shares batch/Hadamard
+                // indices; Tier 2: pure outer product with no shared indices.
+                let tier = if !contracted.is_empty() {
+                    0u8
+                } else if !batch.is_empty() {
+                    1u8
+                } else {
+                    2u8
+                };
+                let mem_delta =
+                    to_i128(out_size).saturating_sub(to_i128(size_i.saturating_add(size_j)));
+                let key = (tier, mem_delta, step_flops);
+
+                if best_key.is_none_or(|bk| key < bk) {
+                    best_key = Some(key);
+                    best_pair = (i, j);
+                    best_step_flops = step_flops;
+                    best_out_size = out_size;
+                    best_out_labels = out_labels;
+                }
+            }
+        }
+
+        pairs.push(best_pair);
+        optimized_flops = optimized_flops.saturating_add(best_step_flops);
+        let out_size_usize = usize::try_from(best_out_size).unwrap_or(usize::MAX);
+        largest_intermediate = largest_intermediate.max(out_size_usize);
+
+        let (i, j) = best_pair;
+        active_labels.remove(j);
+        active_labels.remove(i);
+        active_labels.push(best_out_labels);
+    }
+
+    EinsumPath {
+        pairs,
+        naive_flops,
+        optimized_flops,
+        largest_intermediate,
+    }
+}
+
+/// Computes the greedy FLOP- and memory-minimizing pairwise contraction path for an Einstein
+/// summation without executing tensor kernels, returning [`EinsumPath`] statistics.
+pub fn einsum_path(equation: &str, operands: &[&Tensor]) -> FireResult<EinsumPath> {
+    let parsed = parse_einsum(equation, operands)?;
+    Ok(plan_contraction_path(&parsed))
+}
+
+/// Evaluates general differentiable Einstein summation matching `torch.einsum`.
+///
+/// Supports explicit (`->`) and implicit alphabetical output subscripts, ellipsis (`...`) with
+/// NumPy/PyTorch batch broadcasting, repeated labels within an operand (trace / diagonal
+/// extraction), and N-operand contraction via a greedy FLOP/memory-minimizing pairwise path
+/// using differentiable `Tensor` operations (`diagonal`, `permute`, `reshape`, `sum_dims`,
+/// `matmul`, `mul`), preserving full first- and higher-order autograd across CPU and iGPU.
+pub fn einsum(equation: &str, operands: &[&Tensor]) -> FireResult<Tensor> {
+    let parsed = parse_einsum(equation, operands)?;
+    let path = plan_contraction_path(&parsed);
+    let ParsedEinsum {
+        device,
+        common_dtype,
+        lhs_specs,
+        ell_ranks,
+        ell_ndim,
+        label_sizes,
+        op_labels_list,
+        output_labels,
+        output_set,
+    } = parsed;
+
     // Step 1: Promote dtypes, insert leading ellipsis dims, expand broadcast axes,
     // and extract diagonals for repeated labels within each operand.
     let mut active: Vec<(Tensor, Vec<AxisLabel>)> = Vec::with_capacity(operands.len());
@@ -768,19 +1061,6 @@ pub fn einsum(equation: &str, operands: &[&Tensor]) -> FireResult<Tensor> {
             let insert_at = spec.left.len() as isize;
             for _ in 0..ell_pad {
                 t = t.unsqueeze(insert_at)?;
-            }
-        }
-
-        // PyTorch requires repeated labels within the same operand to have identical sizes.
-        let op_dims = t.dims();
-        for p1 in 0..labels.len() {
-            for p2 in (p1 + 1)..labels.len() {
-                if labels[p1] == labels[p2] && op_dims[p1] != op_dims[p2] {
-                    return Err(FireError::ShapeMismatch(format!(
-                        "einsum(): repeated subscript in operand {idx} has mismatched sizes ({} vs {})",
-                        op_dims[p1], op_dims[p2]
-                    )));
-                }
             }
         }
 
@@ -822,70 +1102,36 @@ pub fn einsum(equation: &str, operands: &[&Tensor]) -> FireResult<Tensor> {
         active.push((t, labels));
     }
 
-    // Helper: sum out any labels appearing ONLY in operand `idx` and NOT in `output_set`.
-    let reduce_unique_dead = |active: &mut [(Tensor, Vec<AxisLabel>)]| -> FireResult<()> {
-        let mut total_occurrences: HashMap<AxisLabel, usize> = HashMap::new();
-        for (_, labels) in active.iter() {
-            for &lbl in labels {
-                *total_occurrences.entry(lbl).or_insert(0) += 1;
+    // Sum out any labels appearing ONLY in a single operand and NOT in `output_set`.
+    let mut total_occurrences: HashMap<AxisLabel, usize> = HashMap::new();
+    for (_, labels) in &active {
+        for &lbl in labels {
+            *total_occurrences.entry(lbl).or_insert(0) += 1;
+        }
+    }
+    for (t, labels) in &mut active {
+        let mut sum_axes = Vec::new();
+        let mut kept_labels = Vec::with_capacity(labels.len());
+        for (ax, &lbl) in labels.iter().enumerate() {
+            if !output_set.contains(&lbl) && total_occurrences.get(&lbl).copied() == Some(1) {
+                sum_axes.push(ax as isize);
+            } else {
+                kept_labels.push(lbl);
             }
         }
-        for (t, labels) in active.iter_mut() {
-            let mut sum_axes = Vec::new();
-            let mut kept_labels = Vec::with_capacity(labels.len());
-            for (ax, &lbl) in labels.iter().enumerate() {
-                if !output_set.contains(&lbl) && total_occurrences.get(&lbl).copied() == Some(1) {
-                    sum_axes.push(ax as isize);
-                } else {
-                    kept_labels.push(lbl);
-                }
-            }
-            if !sum_axes.is_empty() {
-                *t = t.sum_dims(&sum_axes, false)?;
-                *labels = kept_labels;
-            }
+        if !sum_axes.is_empty() {
+            *t = t.sum_dims(&sum_axes, false)?;
+            *labels = kept_labels;
         }
-        Ok(())
-    };
+    }
 
-    reduce_unique_dead(&mut active)?;
-
-    // Step 2: Greedy pairwise contraction minimizing intermediate tensor size.
-    while active.len() > 1 {
-        let mut best_pair = (0usize, 1usize);
-        let mut best_cost = u128::MAX;
-
-        if active.len() > 2 {
-            for i in 0..active.len() {
-                for j in (i + 1)..active.len() {
-                    let mut needed: HashSet<AxisLabel> = output_set.clone();
-                    for (k, (_, lk)) in active.iter().enumerate() {
-                        if k != i && k != j {
-                            needed.extend(lk.iter().copied());
-                        }
-                    }
-                    let mut union_kept: HashSet<AxisLabel> = HashSet::new();
-                    let li_set: HashSet<AxisLabel> = active[i].1.iter().copied().collect();
-                    let lj_set: HashSet<AxisLabel> = active[j].1.iter().copied().collect();
-                    for &l in li_set.union(&lj_set) {
-                        let shared = li_set.contains(&l) && lj_set.contains(&l);
-                        if !shared || needed.contains(&l) {
-                            union_kept.insert(l);
-                        }
-                    }
-                    let cost: u128 = union_kept
-                        .iter()
-                        .map(|l| *label_sizes.get(l).unwrap_or(&1) as u128)
-                        .fold(1u128, u128::saturating_mul);
-                    if cost < best_cost {
-                        best_cost = cost;
-                        best_pair = (i, j);
-                    }
-                }
-            }
+    // Step 2: Execute the planned greedy FLOP/memory-minimizing pairwise contraction path.
+    for (i, j) in path.pairs {
+        if i >= j || j >= active.len() {
+            return Err(FireError::InvalidArgument(
+                "einsum(): internal contraction path index out of bounds".into(),
+            ));
         }
-
-        let (i, j) = best_pair;
         let (b, lb) = active.remove(j);
         let (a, la) = active.remove(i);
 
@@ -895,7 +1141,7 @@ pub fn einsum(equation: &str, operands: &[&Tensor]) -> FireResult<Tensor> {
         }
 
         let (res, res_labels) = contract_pair(a, la, b, lb, &needed_later, &label_sizes)?;
-        active.insert(i, (res, res_labels));
+        active.push((res, res_labels));
     }
 
     // Step 3: Permute final tensor to match `output_labels`.
@@ -1344,6 +1590,11 @@ impl Tensor {
         einsum(equation, operands)
     }
 
+    /// Computes the greedy FLOP- and memory-minimizing pairwise contraction path for [`Self::einsum`].
+    pub fn einsum_path(equation: &str, operands: &[&Tensor]) -> FireResult<EinsumPath> {
+        einsum_path(equation, operands)
+    }
+
     /// Encodes integer `I32`/`I64` class indices into an `I64` one-hot tensor of shape
     /// `[...self.shape, num_classes]`, matching `torch.nn.functional.one_hot`.
     ///
@@ -1378,7 +1629,11 @@ impl Tensor {
                         .map(i64::from)
                         .collect::<Vec<_>>(),
                     DType::I64 => self.to_i64_vec()?,
-                    _ => unreachable!(),
+                    other => {
+                        return Err(FireError::DTypeMismatch(format!(
+                            "one_hot() requires I32 or I64 indices, got {other}"
+                        )));
+                    }
                 };
                 let mut max_v = -1i64;
                 for &v in &vals {
@@ -1889,6 +2144,220 @@ mod tests {
             &x_flat.grad().expect("gx_flat").to_f32_vec()?,
             &expected_gx,
             1e-5,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn einsum_path_greedy_chooses_optimal_chain_order_and_reduces_flops() -> FireResult<()> {
+        // Chain `ab,bc,cd->ad`: [50, 100] x [100, 100] x [100, 2]
+        // Left-to-right (0, 1) then (0, 1): 2*50*100*100 + 2*50*100*2 = 1,020,000 FLOPs (intermediate 5000).
+        // Optimal (1, 2) then (0, 1):       2*100*100*2  + 2*50*100*2 =    60,000 FLOPs (intermediate 200).
+        let a = Tensor::zeros(&[50, 100], DType::F32, Device::Meta)?;
+        let b = Tensor::zeros(&[100, 100], DType::F32, Device::Meta)?;
+        let c = Tensor::zeros(&[100, 2], DType::F32, Device::Meta)?;
+        let path = super::einsum_path("ab,bc,cd->ad", &[&a, &b, &c])?;
+        assert_eq!(path.pairs, vec![(1, 2), (0, 1)]);
+        assert_eq!(path.largest_intermediate, 200);
+        assert_eq!(path.optimized_flops, 60_000);
+        assert!(path.optimized_flops * 10 < path.naive_flops);
+
+        // Symmetric bottleneck chain [2, 100] x [100, 100] x [100, 2]:
+        // Avoids outer product (0, 2), keeps largest_intermediate == 200, beats naive_flops.
+        let sa = Tensor::zeros(&[2, 100], DType::F32, Device::Meta)?;
+        let sb = Tensor::zeros(&[100, 100], DType::F32, Device::Meta)?;
+        let sc = Tensor::zeros(&[100, 2], DType::F32, Device::Meta)?;
+        let spath = super::einsum_path("ab,bc,cd->ad", &[&sa, &sb, &sc])?;
+        assert_ne!(spath.pairs[0], (0, 2));
+        assert_eq!(spath.largest_intermediate, 200);
+        assert_eq!(spath.optimized_flops, 40_800);
+        assert!(spath.optimized_flops < spath.naive_flops);
+
+        // 4-operand chain `ab,bc,cd,de->ae`: [32, 64] x [64, 64] x [64, 8] x [8, 2]
+        // Greedy (mem_delta, flops) contracts (1, 2) first (mem_delta=-4096, flops=65_536 vs
+        // (0, 1) mem_delta=-4096, flops=262_144), achieving >80x FLOP reduction vs naive.
+        let m0 = Tensor::zeros(&[32, 64], DType::F32, Device::Meta)?;
+        let m1 = Tensor::zeros(&[64, 64], DType::F32, Device::Meta)?;
+        let m2 = Tensor::zeros(&[64, 8], DType::F32, Device::Meta)?;
+        let m3 = Tensor::zeros(&[8, 2], DType::F32, Device::Meta)?;
+        let p4 = super::einsum_path("ab,bc,cd,de->ae", &[&m0, &m1, &m2, &m3])?;
+        assert_eq!(p4.pairs[0], (1, 2));
+        assert_eq!(p4.largest_intermediate, 512);
+        assert_eq!(p4.optimized_flops, 99_328);
+        assert!(p4.optimized_flops * 50 < p4.naive_flops);
+
+        // Tail-bottleneck 4-operand chain `[4, 8] x [8, 16] x [16, 64] x [64, 2]`:
+        // Greedy contracts (2, 3) first (mem_delta=-1120), keeping largest_intermediate == 32.
+        let t0 = Tensor::zeros(&[4, 8], DType::F32, Device::Meta)?;
+        let t1 = Tensor::zeros(&[8, 16], DType::F32, Device::Meta)?;
+        let t2 = Tensor::zeros(&[16, 64], DType::F32, Device::Meta)?;
+        let t3 = Tensor::zeros(&[64, 2], DType::F32, Device::Meta)?;
+        let pt = super::einsum_path("ab,bc,cd,de->ae", &[&t0, &t1, &t2, &t3])?;
+        assert_eq!(pt.pairs[0], (2, 3));
+        assert_eq!(pt.largest_intermediate, 32);
+        assert_eq!(pt.optimized_flops, 4_736);
+        assert!(pt.optimized_flops * 50 < pt.naive_flops);
+
+        // Prefers contracting shared indices over outer product for `i,j,ij->`.
+        let vi = Tensor::zeros(&[10], DType::F32, Device::Meta)?;
+        let vj = Tensor::zeros(&[10], DType::F32, Device::Meta)?;
+        let mij = Tensor::zeros(&[10, 10], DType::F32, Device::Meta)?;
+        let p_outer = super::einsum_path("i,j,ij->", &[&vi, &vj, &mij])?;
+        assert_ne!(p_outer.pairs[0], (0, 1));
+        assert_eq!(p_outer.largest_intermediate, 10);
+
+        // Single-operand reduction and 2-operand matmul.
+        let p1 = super::einsum_path("ij->i", &[&mij])?;
+        assert!(p1.pairs.is_empty());
+        assert_eq!(p1.optimized_flops, 100);
+        let p2 = super::einsum_path("ab,bc->ac", &[&a, &b])?;
+        assert_eq!(p2.pairs, vec![(0, 1)]);
+        assert_eq!(p2.optimized_flops, p2.naive_flops);
+        Ok(())
+    }
+
+    #[test]
+    fn einsum_multi_operand_greedy_parity_gradcheck_and_igpu_zero_fallback() -> FireResult<()> {
+        use crate::ops::gradcheck::{gradcheck, GradcheckConfig};
+
+        // 4-operand chain with asymmetric dims forcing non-left-to-right contraction order.
+        let a = Tensor::from_f64(
+            &(0..20).map(|i| (i as f64) * 0.11 - 0.9).collect::<Vec<_>>(),
+            &[4, 5],
+            Device::Cpu,
+        )?
+        .with_requires_grad(true);
+        let b = Tensor::from_f64(
+            &(0..30).map(|i| (i as f64) * 0.07 - 1.0).collect::<Vec<_>>(),
+            &[5, 6],
+            Device::Cpu,
+        )?
+        .with_requires_grad(true);
+        let c = Tensor::from_f64(
+            &(0..18).map(|i| (i as f64) * 0.13 - 0.6).collect::<Vec<_>>(),
+            &[6, 3],
+            Device::Cpu,
+        )?
+        .with_requires_grad(true);
+        let d = Tensor::from_f64(
+            &(0..6).map(|i| (i as f64) * 0.21 - 0.4).collect::<Vec<_>>(),
+            &[3, 2],
+            Device::Cpu,
+        )?
+        .with_requires_grad(true);
+
+        let path = super::einsum_path("ab,bc,cd,de->ae", &[&a, &b, &c, &d])?;
+        assert_eq!(path.pairs[0], (1, 2));
+        assert!(path.optimized_flops < path.naive_flops);
+
+        let out = super::einsum("ab,bc,cd,de->ae", &[&a, &b, &c, &d])?;
+        let manual = a.matmul(&b)?.matmul(&c)?.matmul(&d)?;
+        assert_eq!(out.dims(), &[4, 2]);
+        for (i, (&got, &exp)) in out
+            .to_f64_vec()?
+            .iter()
+            .zip(&manual.to_f64_vec()?)
+            .enumerate()
+        {
+            assert!(
+                (got - exp).abs() < 1e-11,
+                "einsum 4-chain[{i}]: got {got}, expected {exp}"
+            );
+        }
+
+        gradcheck(
+            |ins| super::einsum("ab,bc,cd,de->ae", &[&ins[0], &ins[1], &ins[2], &ins[3]]),
+            &[&a, &b, &c, &d],
+            GradcheckConfig::default(),
+        )?;
+
+        // Hadamard + contraction: `ab,ab,bc->ac`.
+        let h1 = Tensor::from_f64(&[0.5, -1.0, 2.0, 0.3, -0.7, 1.2], &[2, 3], Device::Cpu)?
+            .with_requires_grad(true);
+        let h2 = Tensor::from_f64(&[1.1, 0.4, -0.6, 0.8, -0.2, 1.5], &[2, 3], Device::Cpu)?
+            .with_requires_grad(true);
+        let h3 = Tensor::from_f64(&[0.2, -0.5, 1.3, 0.7, -1.1, 0.9], &[3, 2], Device::Cpu)?
+            .with_requires_grad(true);
+        let h_out = super::einsum("ab,ab,bc->ac", &[&h1, &h2, &h3])?;
+        let h_ref = h1.mul(&h2)?.matmul(&h3)?;
+        for (&got, &exp) in h_out.to_f64_vec()?.iter().zip(&h_ref.to_f64_vec()?) {
+            assert!((got - exp).abs() < 1e-11);
+        }
+        gradcheck(
+            |ins| super::einsum("ab,ab,bc->ac", &[&ins[0], &ins[1], &ins[2]]),
+            &[&h1, &h2, &h3],
+            GradcheckConfig::default(),
+        )?;
+
+        // Live OpenCL iGPU zero-fallback parity check.
+        if fire_backend::igpu_is_available() {
+            let ga = a
+                .to_dtype(DType::F32)?
+                .to_device(Device::Igpu)?
+                .with_requires_grad(true);
+            let gb = b
+                .to_dtype(DType::F32)?
+                .to_device(Device::Igpu)?
+                .with_requires_grad(true);
+            let gc = c
+                .to_dtype(DType::F32)?
+                .to_device(Device::Igpu)?
+                .with_requires_grad(true);
+            let gd = d
+                .to_dtype(DType::F32)?
+                .to_device(Device::Igpu)?
+                .with_requires_grad(true);
+
+            let fb_before = fire_backend::execution_stats().cpu_fallback_ops;
+            let gout = super::einsum("ab,bc,cd,de->ae", &[&ga, &gb, &gc, &gd])?;
+            gout.sum_dims(&[], false)?.backward()?;
+            let fb_after = fire_backend::execution_stats().cpu_fallback_ops;
+            assert_eq!(
+                fb_after - fb_before,
+                0,
+                "multi-operand einsum forward+backward on iGPU must have cpu_fallback_ops == 0"
+            );
+
+            let expected_f32: Vec<f32> =
+                manual.to_f64_vec()?.into_iter().map(|v| v as f32).collect();
+            assert_close(
+                "igpu.einsum.4chain",
+                &gout.to_f32_vec()?,
+                &expected_f32,
+                1e-3,
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn einsum_contract_pair_overflow_returns_err() -> FireResult<()> {
+        let huge = (1usize << (usize::BITS / 2)) + 1;
+        let a_zero = Tensor::empty(&[0, huge, huge], DType::F32, Device::Meta)?;
+        let b_small = Tensor::empty(&[0, 2], DType::F32, Device::Meta)?;
+
+        // Overflows `m` (left_only = i * j).
+        let err_m = super::einsum("kij,kl->ijl", &[&a_zero, &b_small])
+            .expect_err("overflow in m must return InvalidArgument");
+        assert!(
+            matches!(err_m, fire_types::FireError::InvalidArgument(ref s) if s.contains("overflow")),
+            "unexpected m overflow error: {err_m:?}"
+        );
+
+        // Overflows `n` (right_only = j * l).
+        let err_n = super::einsum("ki,kjl->ijl", &[&b_small, &a_zero])
+            .expect_err("overflow in n must return InvalidArgument");
+        assert!(
+            matches!(err_n, fire_types::FireError::InvalidArgument(ref s) if s.contains("overflow")),
+            "unexpected n overflow error: {err_n:?}"
+        );
+
+        // Overflows `k` (contracted = j * k).
+        let err_k = super::einsum("ijk,ljk->il", &[&a_zero, &a_zero])
+            .expect_err("overflow in k must return InvalidArgument");
+        assert!(
+            matches!(err_k, fire_types::FireError::InvalidArgument(ref s) if s.contains("overflow")),
+            "unexpected k overflow error: {err_k:?}"
         );
         Ok(())
     }

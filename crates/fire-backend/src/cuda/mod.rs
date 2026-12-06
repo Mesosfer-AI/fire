@@ -4,13 +4,20 @@
 
 pub mod driver;
 pub mod kernels;
+pub mod kernels_wave10;
 pub mod nvrtc;
+pub mod ops_dispatch;
 pub mod pool;
 
 pub use driver::{
     CublasSymbols, CudaRuntimeSymbols, LoadedCublas, LoadedCudaDriver, CUBLAS_OP_N, CUBLAS_OP_T,
 };
+pub use kernels_wave10::{
+    cuda_int_dtype_code, cuda_kernel_names, extended_kernel_catalog, full_kernel_catalog,
+    CudaBitwiseOp, CudaMaskedReduceOp, CudaReduceOp, CudaSpecialBinaryOp, CudaSpecialUnaryOp,
+};
 pub use nvrtc::{NvrtcCompiler, NvrtcSymbols, PtxCache, PtxCacheHit};
+pub use ops_dispatch::{cuda_context_for_ordinal, existing_cuda_context, existing_cuda_contexts};
 pub use pool::{CudaBuffer, CudaSlabPool};
 
 use std::collections::HashMap;

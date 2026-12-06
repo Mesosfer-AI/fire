@@ -4,6 +4,8 @@ pub mod cpu;
 pub mod cuda;
 pub mod dispatch_adv_quant;
 pub mod dispatch_adv_vision;
+pub mod dispatch_comp_special;
+pub mod dispatch_comp_tensor;
 mod dispatch_ext;
 mod dispatch_hp;
 pub mod dispatch_med;
@@ -13,6 +15,8 @@ pub mod rocm;
 
 pub use dispatch_adv_quant::*;
 pub use dispatch_adv_vision::*;
+pub use dispatch_comp_special::*;
+pub use dispatch_comp_tensor::*;
 pub use dispatch_ext::*;
 pub use dispatch_hp::*;
 pub use dispatch_med::*;
@@ -60,6 +64,7 @@ use fire_types::{DType, Device, FireError, FireResult, Shape, Strides};
 pub use fire_alloc::MemoryStatsSnapshot;
 pub use igpu::pool::IgpuBuffer;
 pub use igpu::IgpuContext;
+pub use rocm::{RocmBuffer, RocmContext};
 
 /// Elementwise unary operation codes supported across CPU, OpenCL iGPU, and Meta backends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -289,7 +294,7 @@ pub fn device_name(device: Device) -> String {
     }
 }
 
-/// Returns allocator telemetry for `device` (`Cpu` and `Igpu` tracked independently).
+/// Returns allocator telemetry for `device` (`Cpu`, `Igpu`, `Cuda`, `Rocm` tracked independently).
 pub fn memory_stats(device: Device) -> MemoryStatsSnapshot {
     match device {
         Device::Cpu => cpu_pool().stats(),
@@ -297,7 +302,13 @@ pub fn memory_stats(device: Device) -> MemoryStatsSnapshot {
             Some(ctx) => ctx.memory_stats(),
             None => MemoryStatsSnapshot::default(),
         },
-        Device::Meta | Device::Cuda(_) | Device::Rocm(_) => MemoryStatsSnapshot::default(),
+        Device::Cuda(ord) => cuda::existing_cuda_context(ord)
+            .map(|ctx| ctx.memory_stats())
+            .unwrap_or_default(),
+        Device::Rocm(ord) => rocm::existing_rocm_context(ord)
+            .map(|ctx| ctx.memory_stats())
+            .unwrap_or_default(),
+        Device::Meta => MemoryStatsSnapshot::default(),
     }
 }
 
@@ -310,7 +321,17 @@ pub fn reset_peak_memory(device: Device) {
                 ctx.reset_peak_memory();
             }
         }
-        Device::Meta | Device::Cuda(_) | Device::Rocm(_) => {}
+        Device::Cuda(ord) => {
+            if let Some(ctx) = cuda::existing_cuda_context(ord) {
+                ctx.reset_peak_memory();
+            }
+        }
+        Device::Rocm(ord) => {
+            if let Some(ctx) = rocm::existing_rocm_context(ord) {
+                ctx.reset_peak_memory();
+            }
+        }
+        Device::Meta => {}
     }
 }
 
@@ -323,25 +344,52 @@ pub fn empty_cache(device: Device) {
                 ctx.empty_cache();
             }
         }
-        Device::Meta | Device::Cuda(_) | Device::Rocm(_) => {}
+        Device::Cuda(ord) => {
+            if let Some(ctx) = cuda::existing_cuda_context(ord) {
+                ctx.empty_cache();
+            }
+        }
+        Device::Rocm(ord) => {
+            if let Some(ctx) = rocm::existing_rocm_context(ord) {
+                ctx.empty_cache();
+            }
+        }
+        Device::Meta => {}
     }
 }
 
-/// Clears both the in-memory OpenCL kernel cache and `.fire_cache/opencl/` disk binaries.
+/// Clears in-memory and on-disk compiled kernel caches across OpenCL, CUDA PTX, and ROCm HSACO.
 pub fn clear_kernel_cache() {
     if let Some(ctx) = IGPU_CTX.get().and_then(Option::as_ref) {
         ctx.clear_kernel_cache();
     } else {
         igpu::cache::clear_disk_cache_dir();
     }
+    let cuda_ctxs = cuda::existing_cuda_contexts();
+    if cuda_ctxs.is_empty() {
+        cuda::nvrtc::clear_disk_cache_dir();
+    } else {
+        for ctx in cuda_ctxs {
+            ctx.clear_kernel_cache();
+        }
+    }
+    let rocm_ctxs = rocm::existing_rocm_contexts();
+    if rocm_ctxs.is_empty() {
+        rocm::hiprtc::clear_disk_cache_dir();
+    } else {
+        for ctx in rocm_ctxs {
+            ctx.clear_kernel_cache();
+        }
+    }
 }
 
-/// Synchronizes all pending commands on `device` (`clFinish` on `Igpu`, no-op on `Cpu`/`Meta`).
+/// Synchronizes all pending commands on `device` (`clFinish`/`cuStreamSynchronize`/`hipStreamSynchronize`, no-op on `Cpu`/`Meta`).
 pub fn synchronize(device: Device) -> FireResult<()> {
     match device {
         Device::Cpu | Device::Meta => Ok(()),
         Device::Igpu => require_igpu()?.synchronize(),
-        Device::Cuda(_) | Device::Rocm(_) => Err(unsupported_device_err(device)),
+        Device::Cuda(ord) => cuda::cuda_context_for_ordinal(ord)?.synchronize(),
+        Device::Rocm(ord) => rocm::rocm_context_for_ordinal(ord)?.synchronize(),
     }
 }
 
@@ -351,6 +399,7 @@ pub enum StorageBuffer {
     Cpu(PooledCpuBuffer),
     Igpu(IgpuBuffer),
     Cuda(cuda::CudaBuffer),
+    Rocm(rocm::RocmBuffer),
     Meta { byte_len: usize },
 }
 
@@ -360,8 +409,13 @@ impl StorageBuffer {
         match device {
             Device::Cpu => Ok(Self::Cpu(cpu_pool().alloc_zeroed(byte_len)?)),
             Device::Igpu => Ok(Self::Igpu(require_igpu()?.alloc_zeroed(byte_len)?)),
+            Device::Cuda(ord) => Ok(Self::Cuda(
+                cuda::cuda_context_for_ordinal(ord)?.alloc_zeroed(byte_len)?,
+            )),
+            Device::Rocm(ord) => Ok(Self::Rocm(
+                rocm::rocm_context_for_ordinal(ord)?.alloc_zeroed(byte_len)?,
+            )),
             Device::Meta => Ok(meta::alloc_zeroed(byte_len)),
-            Device::Cuda(_) | Device::Rocm(_) => Err(unsupported_device_err(device)),
         }
     }
 
@@ -370,8 +424,13 @@ impl StorageBuffer {
         match device {
             Device::Cpu => Ok(Self::Cpu(cpu_pool().alloc_from_bytes(bytes)?)),
             Device::Igpu => Ok(Self::Igpu(require_igpu()?.alloc_from_bytes(bytes)?)),
+            Device::Cuda(ord) => Ok(Self::Cuda(
+                cuda::cuda_context_for_ordinal(ord)?.alloc_from_bytes(bytes)?,
+            )),
+            Device::Rocm(ord) => Ok(Self::Rocm(
+                rocm::rocm_context_for_ordinal(ord)?.alloc_from_bytes(bytes)?,
+            )),
             Device::Meta => Ok(meta::alloc_zeroed(bytes.len())),
-            Device::Cuda(_) | Device::Rocm(_) => Err(unsupported_device_err(device)),
         }
     }
 
@@ -381,6 +440,7 @@ impl StorageBuffer {
             Self::Cpu(_) => Device::Cpu,
             Self::Igpu(_) => Device::Igpu,
             Self::Cuda(b) => Device::Cuda(b.ordinal()),
+            Self::Rocm(b) => Device::Rocm(b.ordinal()),
             Self::Meta { .. } => Device::Meta,
         }
     }
@@ -391,6 +451,7 @@ impl StorageBuffer {
             Self::Cpu(b) => b.len(),
             Self::Igpu(b) => b.len(),
             Self::Cuda(b) => b.len(),
+            Self::Rocm(b) => b.len(),
             Self::Meta { byte_len } => *byte_len,
         }
     }
@@ -400,7 +461,8 @@ impl StorageBuffer {
         match self {
             Self::Cpu(b) => Ok(b.as_slice().to_vec()),
             Self::Igpu(b) => b.read_to_host_bytes(),
-            Self::Cuda(b) => Err(unsupported_device_err(Device::Cuda(b.ordinal()))),
+            Self::Cuda(b) => b.read_to_host_bytes(),
+            Self::Rocm(b) => b.read_to_host_bytes(),
             Self::Meta { .. } => Err(FireError::InvalidArgument(
                 "Cannot copy bytes from a zero-byte Meta tensor".into(),
             )),
@@ -424,7 +486,8 @@ impl StorageBuffer {
                 }
             }
             Self::Igpu(b) => cpu::bytes_to_f32_vec(&b.read_to_host_bytes()?),
-            Self::Cuda(b) => Err(unsupported_device_err(Device::Cuda(b.ordinal()))),
+            Self::Cuda(b) => cpu::bytes_to_f32_vec(&b.read_to_host_bytes()?),
+            Self::Rocm(b) => cpu::bytes_to_f32_vec(&b.read_to_host_bytes()?),
             Self::Meta { .. } => Err(FireError::InvalidArgument(
                 "Cannot read f32 values from a zero-byte Meta tensor".into(),
             )),
@@ -448,7 +511,8 @@ impl StorageBuffer {
                 }
             }
             Self::Igpu(b) => cpu::bytes_to_i32_vec(&b.read_to_host_bytes()?),
-            Self::Cuda(b) => Err(unsupported_device_err(Device::Cuda(b.ordinal()))),
+            Self::Cuda(b) => cpu::bytes_to_i32_vec(&b.read_to_host_bytes()?),
+            Self::Rocm(b) => cpu::bytes_to_i32_vec(&b.read_to_host_bytes()?),
             Self::Meta { .. } => Err(FireError::InvalidArgument(
                 "Cannot read i32 values from a zero-byte Meta tensor".into(),
             )),
@@ -464,7 +528,16 @@ impl StorageBuffer {
                 .into_iter()
                 .map(|byte| byte as i8)
                 .collect()),
-            Self::Cuda(b) => Err(unsupported_device_err(Device::Cuda(b.ordinal()))),
+            Self::Cuda(b) => Ok(b
+                .read_to_host_bytes()?
+                .into_iter()
+                .map(|byte| byte as i8)
+                .collect()),
+            Self::Rocm(b) => Ok(b
+                .read_to_host_bytes()?
+                .into_iter()
+                .map(|byte| byte as i8)
+                .collect()),
             Self::Meta { .. } => Err(FireError::InvalidArgument(
                 "Cannot read i8 values from a zero-byte Meta tensor".into(),
             )),
@@ -476,7 +549,8 @@ impl StorageBuffer {
         match self {
             Self::Cpu(b) => cpu::bytes_to_i64_vec(b.as_slice()),
             Self::Igpu(b) => cpu::bytes_to_i64_vec(&b.read_to_host_bytes()?),
-            Self::Cuda(b) => Err(unsupported_device_err(Device::Cuda(b.ordinal()))),
+            Self::Cuda(b) => cpu::bytes_to_i64_vec(&b.read_to_host_bytes()?),
+            Self::Rocm(b) => cpu::bytes_to_i64_vec(&b.read_to_host_bytes()?),
             Self::Meta { .. } => Err(FireError::InvalidArgument(
                 "Cannot read i64 values from a zero-byte Meta tensor".into(),
             )),
@@ -488,7 +562,8 @@ impl StorageBuffer {
         match self {
             Self::Cpu(b) => cpu::bytes_to_f64_vec(b.as_slice()),
             Self::Igpu(b) => cpu::bytes_to_f64_vec(&b.read_to_host_bytes()?),
-            Self::Cuda(b) => Err(unsupported_device_err(Device::Cuda(b.ordinal()))),
+            Self::Cuda(b) => cpu::bytes_to_f64_vec(&b.read_to_host_bytes()?),
+            Self::Rocm(b) => cpu::bytes_to_f64_vec(&b.read_to_host_bytes()?),
             Self::Meta { .. } => Err(FireError::InvalidArgument(
                 "Cannot read f64 values from a zero-byte Meta tensor".into(),
             )),
@@ -504,7 +579,16 @@ impl StorageBuffer {
                 .into_iter()
                 .map(|byte| byte != 0)
                 .collect()),
-            Self::Cuda(b) => Err(unsupported_device_err(Device::Cuda(b.ordinal()))),
+            Self::Cuda(b) => Ok(b
+                .read_to_host_bytes()?
+                .into_iter()
+                .map(|byte| byte != 0)
+                .collect()),
+            Self::Rocm(b) => Ok(b
+                .read_to_host_bytes()?
+                .into_iter()
+                .map(|byte| byte != 0)
+                .collect()),
             Self::Meta { .. } => Err(FireError::InvalidArgument(
                 "Cannot read bool values from a zero-byte Meta tensor".into(),
             )),
@@ -548,12 +632,13 @@ impl StorageBuffer {
                 Ok(())
             }
             Self::Igpu(b) => b.write_from_host_bytes(bytes),
-            Self::Cuda(b) => Err(unsupported_device_err(Device::Cuda(b.ordinal()))),
+            Self::Cuda(b) => b.write_from_host_bytes(bytes),
+            Self::Rocm(b) => b.write_from_host_bytes(bytes),
             Self::Meta { .. } => Ok(()),
         }
     }
 
-    /// Copies bytes directly from another `StorageBuffer` on the same device (zero host copy on iGPU).
+    /// Copies bytes directly from another `StorageBuffer` on the same device (zero host copy on GPU).
     pub fn copy_from_device(&mut self, src: &StorageBuffer) -> FireResult<()> {
         if self.byte_len() != src.byte_len() {
             return Err(FireError::ShapeMismatch(format!(
@@ -568,6 +653,8 @@ impl StorageBuffer {
                 Ok(())
             }
             (Self::Igpu(dst), Self::Igpu(s)) => require_igpu()?.copy_buffer(s, dst),
+            (Self::Cuda(dst), Self::Cuda(s)) => dst.copy_from_device(s),
+            (Self::Rocm(dst), Self::Rocm(s)) => dst.copy_from_device(s),
             (Self::Meta { .. }, Self::Meta { .. }) => Ok(()),
             (d, s) => Err(FireError::DeviceMismatch(format!(
                 "copy_from_device device mismatch: {} vs {}",
@@ -1517,5 +1604,99 @@ mod tests {
 
         set_profiler_hook(None);
         assert!(!PROFILER_ACTIVE.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn storage_buffer_rocm_mock_roundtrip_and_unavailable_guards() {
+        let drv = rocm::pool::mock_vram::mock_driver();
+        let ctx = rocm::RocmContext::from_parts(0, drv, None, None, None).expect("mock rocm ctx");
+
+        let f_vals = [1.5f32, -2.25, 3.0, 4.75];
+        let mut sb_f = StorageBuffer::Rocm(
+            ctx.alloc_from_bytes(&f32_bytes(&f_vals))
+                .expect("alloc f32 rocm"),
+        );
+        assert_eq!(sb_f.device(), Device::Rocm(0));
+        assert_eq!(sb_f.byte_len(), 16);
+        assert_eq!(sb_f.copy_to_host_f32().expect("d2h f32"), f_vals);
+
+        let f_vals2 = [9.0f32, -8.5, 7.25, 6.0];
+        sb_f.write_from_host_bytes(&f32_bytes(&f_vals2))
+            .expect("h2d f32");
+        assert_eq!(sb_f.copy_to_host_f32().expect("d2h f32 updated"), f_vals2);
+
+        let mut sb_dst = StorageBuffer::Rocm(ctx.alloc_zeroed(16).expect("alloc dst rocm"));
+        sb_dst.copy_from_device(&sb_f).expect("d2d rocm");
+        assert_eq!(sb_dst.copy_to_host_f32().expect("d2h dst"), f_vals2);
+
+        let i32_vals = [-10i32, 0, 42, i32::MAX];
+        let sb_i32 = StorageBuffer::Rocm(
+            ctx.alloc_from_bytes(&i32_bytes(&i32_vals))
+                .expect("alloc i32 rocm"),
+        );
+        assert_eq!(sb_i32.copy_to_host_i32().expect("d2h i32"), i32_vals);
+
+        let i8_bytes = [0u8, 1u8, 0xFFu8, 0x80u8];
+        let sb_i8 = StorageBuffer::Rocm(ctx.alloc_from_bytes(&i8_bytes).expect("alloc i8 rocm"));
+        assert_eq!(
+            sb_i8.copy_to_host_i8().expect("d2h i8"),
+            vec![0i8, 1, -1, -128]
+        );
+        assert_eq!(
+            sb_i8.copy_to_host_bool().expect("d2h bool"),
+            vec![false, true, true, true]
+        );
+
+        let i64_vals = [-9_000_000_000i64, 123_456_789_012i64];
+        let mut i64_bytes = Vec::with_capacity(16);
+        for v in i64_vals {
+            i64_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let sb_i64 = StorageBuffer::Rocm(ctx.alloc_from_bytes(&i64_bytes).expect("alloc i64 rocm"));
+        assert_eq!(sb_i64.copy_to_host_i64().expect("d2h i64"), i64_vals);
+
+        let f64_vals = [1.25f64, -3.5f64];
+        let mut f64_bytes = Vec::with_capacity(16);
+        for v in f64_vals {
+            f64_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let sb_f64 = StorageBuffer::Rocm(ctx.alloc_from_bytes(&f64_bytes).expect("alloc f64 rocm"));
+        assert_eq!(sb_f64.copy_to_host_f64().expect("d2h f64"), f64_vals);
+
+        // Unavailable CUDA / ROCm devices must return BackendUnavailable cleanly (never panic).
+        if !cuda::cuda_is_available() {
+            assert!(matches!(
+                StorageBuffer::alloc_zeroed(Device::Cuda(0), 16),
+                Err(FireError::BackendUnavailable(_))
+            ));
+            assert!(matches!(
+                StorageBuffer::from_bytes(Device::Cuda(0), &[1, 2, 3, 4]),
+                Err(FireError::BackendUnavailable(_))
+            ));
+            assert!(matches!(
+                synchronize(Device::Cuda(0)),
+                Err(FireError::BackendUnavailable(_))
+            ));
+            assert_eq!(memory_stats(Device::Cuda(0)).active_bytes, 0);
+            reset_peak_memory(Device::Cuda(0));
+            empty_cache(Device::Cuda(0));
+        }
+        if !rocm::rocm_is_available() {
+            assert!(matches!(
+                StorageBuffer::alloc_zeroed(Device::Rocm(0), 16),
+                Err(FireError::BackendUnavailable(_))
+            ));
+            assert!(matches!(
+                StorageBuffer::from_bytes(Device::Rocm(0), &[1, 2, 3, 4]),
+                Err(FireError::BackendUnavailable(_))
+            ));
+            assert!(matches!(
+                synchronize(Device::Rocm(0)),
+                Err(FireError::BackendUnavailable(_))
+            ));
+            assert_eq!(memory_stats(Device::Rocm(0)).active_bytes, 0);
+            reset_peak_memory(Device::Rocm(0));
+            empty_cache(Device::Rocm(0));
+        }
     }
 }

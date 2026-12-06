@@ -6,6 +6,7 @@ use fire_types::{FireError, FireResult, Shape};
 
 use crate::autograd::{is_grad_enabled, reduce_grad_to_shape, GradNode, SavedSlot, SavedTensor};
 use crate::ops::amp::autocast_low_precision;
+use crate::ops::linalg_complex::reduce_complex_grad_to_shape;
 use crate::ops::{
     scalar_const_f64_like, validate_float_dtype, validate_same_device, validate_same_dtype,
 };
@@ -28,6 +29,131 @@ impl GradNode for MatmulBackward {
         let rb = b.rank();
         let need_a = a.requires_grad();
         let need_b = b.requires_grad();
+
+        if a.dtype().is_complex() {
+            return match (ra, rb) {
+                (1, 1) => {
+                    let ga = if need_a {
+                        Some(saved_b.check_and_get()?.conj()?.mul(grad_output)?)
+                    } else {
+                        None
+                    };
+                    let gb = if need_b {
+                        Some(saved_a.check_and_get()?.conj()?.mul(grad_output)?)
+                    } else {
+                        None
+                    };
+                    Ok(vec![ga, gb])
+                }
+                (1, 2) => {
+                    let ga = if need_a {
+                        let b_val = saved_b.check_and_get()?;
+                        Some(
+                            b_val
+                                .conj()?
+                                .matmul(&grad_output.unsqueeze(-1)?)?
+                                .squeeze_dim(-1)?,
+                        )
+                    } else {
+                        None
+                    };
+                    let gb = if need_b {
+                        let a_val = saved_a.check_and_get()?;
+                        Some(
+                            a_val
+                                .conj()?
+                                .unsqueeze(-1)?
+                                .matmul(&grad_output.unsqueeze(0)?)?,
+                        )
+                    } else {
+                        None
+                    };
+                    Ok(vec![ga, gb])
+                }
+                (2, 1) => {
+                    let ga = if need_a {
+                        let b_val = saved_b.check_and_get()?;
+                        Some(
+                            grad_output
+                                .unsqueeze(-1)?
+                                .matmul(&b_val.conj()?.unsqueeze(0)?)?,
+                        )
+                    } else {
+                        None
+                    };
+                    let gb = if need_b {
+                        let a_val = saved_a.check_and_get()?;
+                        Some(
+                            a_val
+                                .conj()?
+                                .transpose(0, 1)?
+                                .matmul(&grad_output.unsqueeze(-1)?)?
+                                .squeeze_dim(-1)?,
+                        )
+                    } else {
+                        None
+                    };
+                    Ok(vec![ga, gb])
+                }
+                _ => {
+                    let go_p = if ra == 1 {
+                        grad_output.unsqueeze(-2)?
+                    } else if rb == 1 {
+                        grad_output.unsqueeze(-1)?
+                    } else {
+                        grad_output.clone()
+                    };
+
+                    let ga = if need_a {
+                        let b_val = saved_b.check_and_get()?;
+                        let b_p = if rb == 1 {
+                            b_val.unsqueeze(-1)?
+                        } else {
+                            b_val.clone()
+                        };
+                        let da_full = go_p.matmul(&b_p.conj()?.transpose(-2, -1)?)?;
+                        let target_a = if ra == 1 {
+                            Shape::new(&[1, a.dims()[0]])
+                        } else {
+                            a.shape().clone()
+                        };
+                        let da_reduced = reduce_complex_grad_to_shape(&da_full, &target_a)?;
+                        Some(if ra == 1 {
+                            da_reduced.squeeze_dim(-2)?
+                        } else {
+                            da_reduced
+                        })
+                    } else {
+                        None
+                    };
+
+                    let gb = if need_b {
+                        let a_val = saved_a.check_and_get()?;
+                        let a_p = if ra == 1 {
+                            a_val.unsqueeze(0)?
+                        } else {
+                            a_val.clone()
+                        };
+                        let db_full = a_p.conj()?.transpose(-2, -1)?.matmul(&go_p)?;
+                        let target_b = if rb == 1 {
+                            Shape::new(&[b.dims()[0], 1])
+                        } else {
+                            b.shape().clone()
+                        };
+                        let db_reduced = reduce_complex_grad_to_shape(&db_full, &target_b)?;
+                        Some(if rb == 1 {
+                            db_reduced.squeeze_dim(-1)?
+                        } else {
+                            db_reduced
+                        })
+                    } else {
+                        None
+                    };
+
+                    Ok(vec![ga, gb])
+                }
+            };
+        }
 
         match (ra, rb) {
             (1, 1) => {
@@ -245,6 +371,37 @@ impl Tensor {
     /// General N-D broadcasting matrix multiplication matching PyTorch `torch.matmul` (`1D..N-D`).
     pub fn matmul(&self, other: &Tensor) -> FireResult<Self> {
         validate_same_device("matmul", self, other)?;
+        if self.dtype().is_complex() || other.dtype().is_complex() {
+            validate_same_dtype("matmul", self, other)?;
+            if self.rank() == 0 || other.rank() == 0 {
+                return Err(FireError::ShapeMismatch(format!(
+                    "matmul requires both operands to be at least 1D, got {} and {}",
+                    self.shape(),
+                    other.shape()
+                )));
+            }
+            let (out_shape, out_buf) = Tensor::with_two_views(
+                self,
+                other,
+                fire_backend::cpu::linalg_complex::run_complex_matmul,
+            )?;
+            let grad_fn: Option<Arc<dyn GradNode>> =
+                if is_grad_enabled() && (self.requires_grad() || other.requires_grad()) {
+                    let saved_a = SavedTensor::save(self)?;
+                    let saved_b = SavedTensor::save(other)?;
+                    Some(Arc::new(MatmulBackward {
+                        state: SavedSlot::new((self.clone(), other.clone(), saved_a, saved_b)),
+                    }))
+                } else {
+                    None
+                };
+            return Ok(Self::from_buffer_with_grad(
+                out_buf,
+                out_shape,
+                self.dtype(),
+                grad_fn,
+            ));
+        }
         let a = autocast_low_precision(self)?;
         let b = autocast_low_precision(other)?;
         validate_same_dtype("matmul", &a, &b)?;

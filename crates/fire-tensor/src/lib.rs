@@ -6,6 +6,7 @@ pub mod autograd;
 pub mod checkpoint;
 pub mod custom_fn;
 pub mod hooks;
+pub mod masked;
 pub mod ops;
 pub mod storage;
 pub mod tensor;

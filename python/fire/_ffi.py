@@ -11,7 +11,7 @@ import json
 import os
 from pathlib import Path
 import sys
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 
 class FireError(RuntimeError):
@@ -308,11 +308,12 @@ def _configure_signatures(lib: CDLL) -> CDLL:
         fn = getattr(lib, name)
         fn.argtypes = argtypes
         fn.restype = restype
-    from . import _ffi_adv, _ffi_hp, _ffi_med
+    from . import _ffi_adv, _ffi_comp, _ffi_hp, _ffi_med
 
     _ffi_hp.configure_hp_signatures(lib)
     _ffi_med.configure_med_signatures(lib)
     _ffi_adv.configure_adv_signatures(lib)
+    _ffi_comp.configure_comp_signatures(lib)
     return lib
 
 
@@ -408,3 +409,32 @@ def handle_array(handles: Sequence[int]) -> tuple[Any, int]:
     if not vals:
         return (None, 0)
     return ((c_uint64 * len(vals))(*vals), len(vals))
+
+
+def check_size_t(val: Any, name: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0 or val > _MAX_SIZE_T:
+        raise FireError(f"'{name}' must be an int in [0, {_MAX_SIZE_T}], got {val!r}", code="INVALID_ARGUMENT")
+    return val
+
+def check_ssize_t(val: Any, name: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < _MIN_SSIZE_T or val > _MAX_SSIZE_T:
+        raise FireError(f"'{name}' must be an int in c_ssize_t range, got {val!r}", code="INVALID_ARGUMENT")
+    return val
+
+def wrap_handles_safe(handles: Sequence[int], ctor: Callable[[int], Any]) -> list[Any]:
+    raw, out, wrapped = [int(h) for h in handles], [], 0
+    try:
+        for h in raw:
+            if h == 0:
+                raise_last_error("Fire FFI returned a null tensor handle")
+            item = ctor(h)
+            wrapped += 1
+            out.append(item)
+        return out
+    except BaseException:
+        lib = get_lib()
+        for rem in raw[wrapped:]:
+            if rem:
+                try: lib.fire_tensor_free(rem)
+                except Exception: pass
+        raise

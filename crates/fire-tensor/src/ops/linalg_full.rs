@@ -20,6 +20,8 @@ use crate::ops::{
 };
 use crate::tensor::Tensor;
 
+pub use crate::ops::linalg_complex::{eig, eigvals};
+
 /// Matrix norm order selector for [`matrix_norm`] and [`cond`], matching `torch.linalg.matrix_norm`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MatrixNormOrd {
@@ -1044,6 +1046,7 @@ impl GradNode for SolveTriangularBackward {
 
 struct InvBackward {
     state: SavedSlot<(Tensor, SavedTensor, SavedTensor)>,
+    is_ex: bool,
 }
 
 impl GradNode for InvBackward {
@@ -1059,7 +1062,11 @@ impl GradNode for InvBackward {
             return Ok(vec![Some(Tensor::zeros_like(&a)?)]);
         }
         let inv_val = if is_grad_enabled() && a.requires_grad() {
-            inv(saved_a.check_and_get()?)?
+            if self.is_ex {
+                inv_ex(saved_a.check_and_get()?)?.0
+            } else {
+                inv(saved_a.check_and_get()?)?
+            }
         } else {
             saved_inv.check_and_get()?.clone()
         };
@@ -1554,6 +1561,9 @@ impl GradNode for LstsqBackward {
 /// Computes the QR decomposition `A = Q @ R` using Householder reflections with LAPACK `geqrf`
 /// sign convention, matching `torch.linalg.qr`.
 pub fn qr(a: &Tensor, mode: QrMode) -> FireResult<(Tensor, Tensor)> {
+    if a.dtype().is_complex() {
+        return crate::ops::linalg_complex::complex_qr(a, mode);
+    }
     validate_linalg_float("qr", a)?;
     let (q_shape, q_buf, r_shape, r_buf) = a.with_view(|va| run_qr(va, mode))?;
     let raw_q = Tensor::from_storage_buffer(q_buf, q_shape, a.dtype());
@@ -1596,6 +1606,9 @@ pub fn qr(a: &Tensor, mode: QrMode) -> FireResult<(Tensor, Tensor)> {
 /// Computes the singular value decomposition `A = U @ diag(S) @ Vh` with singular values `S >= 0`
 /// sorted in descending order, matching `torch.linalg.svd`.
 pub fn svd(a: &Tensor, full_matrices: bool) -> FireResult<(Tensor, Tensor, Tensor)> {
+    if a.dtype().is_complex() {
+        return crate::ops::linalg_complex::complex_svd(a, full_matrices);
+    }
     validate_linalg_float("svd", a)?;
     let out = a.with_view(|va| run_svd(va, full_matrices, true))?;
     let raw_u = Tensor::from_storage_buffer(out.u.1, out.u.0, a.dtype());
@@ -1641,6 +1654,9 @@ pub fn svd(a: &Tensor, full_matrices: bool) -> FireResult<(Tensor, Tensor, Tenso
 
 /// Computes only the singular values `S` in descending order, matching `torch.linalg.svdvals`.
 pub fn svdvals(a: &Tensor) -> FireResult<Tensor> {
+    if a.dtype().is_complex() {
+        return crate::ops::linalg_complex::complex_svdvals(a);
+    }
     validate_linalg_float("svdvals", a)?;
     let need_grad = is_grad_enabled() && a.requires_grad();
     let out = a.with_view(|va| run_svd(va, false, need_grad))?;
@@ -1665,6 +1681,9 @@ pub fn svdvals(a: &Tensor) -> FireResult<Tensor> {
 /// (`U^T @ U = A`, `upper=true`), rejecting non-positive-definite matrices, matching
 /// `torch.linalg.cholesky`.
 pub fn cholesky(a: &Tensor, upper: bool) -> FireResult<Tensor> {
+    if a.dtype().is_complex() {
+        return crate::ops::linalg_complex::complex_cholesky(a, upper);
+    }
     validate_linalg_float("cholesky", a)?;
     let (out_shape, out_buf) = a.with_view(|va| run_cholesky(va, upper))?;
     let raw_l = Tensor::from_storage_buffer(out_buf, out_shape, a.dtype());
@@ -1682,6 +1701,9 @@ pub fn cholesky(a: &Tensor, upper: bool) -> FireResult<Tensor> {
 /// Computes compact partial-pivoting LU factorization `(LU, pivots)` with 1-based `I32` pivots,
 /// matching `torch.linalg.lu_factor`.
 pub fn lu_factor(a: &Tensor) -> FireResult<(Tensor, Tensor)> {
+    if a.dtype().is_complex() {
+        return crate::ops::linalg_complex::complex_lu_factor(a);
+    }
     validate_linalg_float("lu_factor", a)?;
     let (lu_shape, lu_buf, piv_shape, piv_buf) = a.with_view(run_lu_factor)?;
     let raw_lu = Tensor::from_storage_buffer(lu_buf, lu_shape, a.dtype());
@@ -1703,6 +1725,9 @@ pub fn lu_factor(a: &Tensor) -> FireResult<(Tensor, Tensor)> {
 /// Computes unpacked partial-pivoting LU decomposition `(P, L, U)` satisfying `P @ L @ U = A`,
 /// matching `torch.linalg.lu`.
 pub fn lu(a: &Tensor) -> FireResult<(Tensor, Tensor, Tensor)> {
+    if a.dtype().is_complex() {
+        return crate::ops::linalg_complex::complex_lu(a);
+    }
     validate_linalg_float("lu", a)?;
     let out = a.with_view(run_lu)?;
     let raw_p = Tensor::from_storage_buffer(out.p.1, out.p.0, a.dtype());
@@ -1754,6 +1779,9 @@ pub fn lu_solve(
     left: bool,
     adjoint: bool,
 ) -> FireResult<Tensor> {
+    if lu.dtype().is_complex() || b.dtype().is_complex() {
+        return crate::ops::linalg_complex::complex_lu_solve(lu, pivots, b, left, adjoint);
+    }
     validate_same_device("lu_solve", lu, pivots)?;
     validate_same_device("lu_solve", lu, b)?;
     validate_linalg_float("lu_solve", lu)?;
@@ -1785,6 +1813,9 @@ pub fn lu_solve(
 /// Solves the linear system `A @ X = B` for square `A` and matrix or vector `B` (with batch
 /// broadcasting), rejecting singular `A`, matching `torch.linalg.solve`.
 pub fn solve(a: &Tensor, b: &Tensor) -> FireResult<Tensor> {
+    if a.dtype().is_complex() || b.dtype().is_complex() {
+        return crate::ops::linalg_complex::complex_solve(a, b);
+    }
     validate_same_device("solve", a, b)?;
     validate_linalg_float("solve", a)?;
     validate_same_dtype("solve", a, b)?;
@@ -1824,6 +1855,15 @@ pub fn solve_triangular(
     left: bool,
     unitriangular: bool,
 ) -> FireResult<Tensor> {
+    if a.dtype().is_complex() || b.dtype().is_complex() {
+        return crate::ops::linalg_complex::complex_solve_triangular(
+            a,
+            b,
+            upper,
+            left,
+            unitriangular,
+        );
+    }
     validate_same_device("solve_triangular", a, b)?;
     validate_linalg_float("solve_triangular", a)?;
     validate_same_dtype("solve_triangular", a, b)?;
@@ -1855,6 +1895,9 @@ pub fn solve_triangular(
 /// Computes the matrix inverse `A^{-1}` via partial-pivoting LU, rejecting singular matrices,
 /// matching `torch.linalg.inv`.
 pub fn inv(a: &Tensor) -> FireResult<Tensor> {
+    if a.dtype().is_complex() {
+        return crate::ops::linalg_complex::complex_inv(a);
+    }
     validate_linalg_float("inv", a)?;
     let (out_shape, out_buf) = a.with_view(run_inv)?;
     let raw_inv = Tensor::from_storage_buffer(out_buf, out_shape, a.dtype());
@@ -1869,8 +1912,35 @@ pub fn inv(a: &Tensor) -> FireResult<Tensor> {
             SavedTensor::save(a)?,
             SavedTensor::save(&raw_inv)?,
         )),
+        is_ex: false,
     };
     Ok(raw_inv.attach_grad_fn(Arc::new(node)))
+}
+
+/// Computes the matrix inverse `(A^{-1}, info)` without erroring on singular slices (where
+/// `info > 0`), matching `torch.linalg.inv_ex`.
+pub fn inv_ex(a: &Tensor) -> FireResult<(Tensor, Tensor)> {
+    if a.dtype().is_complex() {
+        return crate::ops::linalg_complex::complex_inv_ex(a);
+    }
+    validate_linalg_float("inv_ex", a)?;
+    let (inv_shape, inv_buf, info_shape, info_buf) = a.with_view(run_inv_ex)?;
+    let raw_inv = Tensor::from_storage_buffer(inv_buf, inv_shape, a.dtype());
+    let info = Tensor::from_storage_buffer(info_buf, info_shape, DType::I32);
+
+    if !is_grad_enabled() || !a.requires_grad() {
+        return Ok((raw_inv, info));
+    }
+    check_non_inference_outputs("inv_ex", &[&raw_inv])?;
+    let node = InvBackward {
+        state: SavedSlot::new((
+            a.clone(),
+            SavedTensor::save(a)?,
+            SavedTensor::save(&raw_inv)?,
+        )),
+        is_ex: true,
+    };
+    Ok((raw_inv.attach_grad_fn(Arc::new(node)), info))
 }
 
 /// Computes the SVD-based Moore-Penrose pseudoinverse `A^+`, matching `torch.linalg.pinv`.
@@ -1885,6 +1955,9 @@ pub fn pinv(
     atol: Option<f64>,
     rtol: Option<f64>,
 ) -> FireResult<Tensor> {
+    if a.dtype().is_complex() {
+        return crate::ops::linalg_complex::complex_pinv(a, rcond, atol, rtol);
+    }
     validate_linalg_float("pinv", a)?;
     if a.rank() < 2 {
         return Err(FireError::ShapeMismatch(format!(
@@ -1964,6 +2037,9 @@ pub fn pinv(
 /// (`'L'`) or upper (`'U'`) triangle, with eigenvalues `w` in ascending order, matching
 /// `torch.linalg.eigh`.
 pub fn eigh(a: &Tensor, uplo: char) -> FireResult<(Tensor, Tensor)> {
+    if a.dtype().is_complex() {
+        return crate::ops::linalg_complex::complex_eigh(a, uplo);
+    }
     validate_linalg_float("eigh", a)?;
     let (w_shape, w_buf, v_shape, v_buf) = a.with_view(|va| run_eigh(va, uplo, true))?;
     let raw_w = Tensor::from_storage_buffer(w_buf, w_shape, a.dtype());
@@ -2001,6 +2077,9 @@ pub fn eigh(a: &Tensor, uplo: char) -> FireResult<(Tensor, Tensor)> {
 /// Computes only the ascending eigenvalues `w` of a symmetric matrix reading ONLY `'L'` or `'U'`,
 /// matching `torch.linalg.eigvalsh`.
 pub fn eigvalsh(a: &Tensor, uplo: char) -> FireResult<Tensor> {
+    if a.dtype().is_complex() {
+        return crate::ops::linalg_complex::complex_eigvalsh(a, uplo);
+    }
     validate_linalg_float("eigvalsh", a)?;
     let need_grad = is_grad_enabled() && a.requires_grad();
     let (w_shape, w_buf, v_shape, v_buf) = a.with_view(|va| run_eigh(va, uplo, need_grad))?;
@@ -2018,6 +2097,9 @@ pub fn eigvalsh(a: &Tensor, uplo: char) -> FireResult<Tensor> {
 
 /// Computes the determinant `det(A)` via partial-pivoting LU, matching `torch.linalg.det`.
 pub fn det(a: &Tensor) -> FireResult<Tensor> {
+    if a.dtype().is_complex() {
+        return crate::ops::linalg_complex::complex_det(a);
+    }
     validate_linalg_float("det", a)?;
     let out = a.with_view(run_det)?;
     let raw_det = Tensor::from_storage_buffer(out.det.1, out.det.0, a.dtype());
@@ -2042,6 +2124,9 @@ pub fn det(a: &Tensor) -> FireResult<Tensor> {
 /// Computes `(sign, logabsdet)` of square matrices (returning `(0, -inf)` for singular inputs),
 /// matching `torch.linalg.slogdet`.
 pub fn slogdet(a: &Tensor) -> FireResult<(Tensor, Tensor)> {
+    if a.dtype().is_complex() {
+        return crate::ops::linalg_complex::complex_slogdet(a);
+    }
     validate_linalg_float("slogdet", a)?;
     let out = a.with_view(run_slogdet)?;
     let raw_sign = Tensor::from_storage_buffer(out.sign.1, out.sign.0, a.dtype());
@@ -2087,6 +2172,9 @@ pub fn matrix_norm(
     dims: (isize, isize),
     keepdim: bool,
 ) -> FireResult<Tensor> {
+    if a.dtype().is_complex() {
+        return crate::ops::linalg_complex::complex_matrix_norm(a, ord, dims, keepdim);
+    }
     if a.rank() < 2 {
         return Err(FireError::ShapeMismatch(format!(
             "matrix_norm: expected tensor with at least 2 dimensions, got shape {}",
@@ -2201,6 +2289,9 @@ pub fn matrix_norm(
 /// Computes the condition number of matrices in `a` wrt norm `p` (defaults to 2-norm `s_max / s_min`),
 /// matching `torch.linalg.cond`.
 pub fn cond(a: &Tensor, p: Option<MatrixNormOrd>) -> FireResult<Tensor> {
+    if a.dtype().is_complex() {
+        return crate::ops::linalg_complex::complex_cond(a, p);
+    }
     validate_linalg_float("cond", a)?;
     if a.rank() < 2 {
         return Err(FireError::ShapeMismatch(format!(
@@ -2278,6 +2369,9 @@ pub fn cond(a: &Tensor, p: Option<MatrixNormOrd>) -> FireResult<Tensor> {
 /// (`gelsd`-equivalent), handling overdetermined, underdetermined, and rank-deficient systems,
 /// matching `torch.linalg.lstsq`.
 pub fn lstsq(a: &Tensor, b: &Tensor, rcond: Option<f64>) -> FireResult<LstsqResult> {
+    if a.dtype().is_complex() || b.dtype().is_complex() {
+        return crate::ops::linalg_complex::complex_lstsq(a, b, rcond);
+    }
     validate_same_device("lstsq", a, b)?;
     validate_linalg_float("lstsq", a)?;
     validate_same_dtype("lstsq", a, b)?;
@@ -2481,6 +2575,21 @@ impl Tensor {
     /// Matrix inverse `self^{-1}` (see [`inv`]).
     pub fn inv(&self) -> FireResult<Tensor> {
         inv(self)
+    }
+
+    /// Matrix inverse `(self^{-1}, info)` without erroring on singular slices (see [`inv_ex`]).
+    pub fn inv_ex(&self) -> FireResult<(Tensor, Tensor)> {
+        inv_ex(self)
+    }
+
+    /// General non-symmetric eigendecomposition `(W, V)` (see [`eig`]).
+    pub fn eig(&self) -> FireResult<(Tensor, Tensor)> {
+        eig(self)
+    }
+
+    /// General non-symmetric eigenvalues `W` (see [`eigvals`]).
+    pub fn eigvals(&self) -> FireResult<Tensor> {
+        eigvals(self)
     }
 
     /// Moore-Penrose pseudoinverse `self^+` (see [`pinv`]).
@@ -4012,6 +4121,88 @@ mod tests {
                 .to_f64_vec()?,
             1e-12,
         );
+        Ok(())
+    }
+
+    #[test]
+    fn inv_ex_create_graph_with_singular_batch_slice() -> FireResult<()> {
+        // Batch 0: well-conditioned invertible 2x2 matrix.
+        // Batch 1: singular 2x2 matrix (row 1 = 2 * row 0).
+        let vals = [2.0f64, 0.5, -0.3, 1.8, 1.0, 2.0, 2.0, 4.0];
+        let w = Tensor::from_f64(&[0.6, -0.4, 0.9, 1.2], &[1, 2, 2], Device::Cpu)?;
+        let v = Tensor::from_f64(&[0.5, 0.8, -0.7, 0.3], &[1, 2, 2], Device::Cpu)?;
+
+        let a = Tensor::from_f64(&vals, &[2, 2, 2], Device::Cpu)?.with_requires_grad(true);
+        let (ainv, info) = inv_ex(&a)?;
+        assert_eq!(info.to_i32_vec()?[0], 0);
+        assert!(info.to_i32_vec()?[1] > 0);
+
+        let y = ainv.narrow(0, 0, 1)?.mul(&w)?.sum_dims(&[], false)?;
+        let g1 = grad_ext(&[y], std::slice::from_ref(&a), None, false, true, false)?[0]
+            .clone()
+            .ok_or_else(|| FireError::InvalidArgument("missing inv_ex g1".into()))?;
+        assert!(g1.requires_grad());
+
+        let g2 = grad_ext(
+            &[g1.narrow(0, 0, 1)?.mul(&v)?.sum_dims(&[], false)?],
+            std::slice::from_ref(&a),
+            None,
+            false,
+            false,
+            false,
+        )?[0]
+            .clone()
+            .ok_or_else(|| FireError::InvalidArgument("missing inv_ex g2".into()))?
+            .narrow(0, 0, 1)?
+            .to_f64_vec()?;
+
+        let eps = 1e-6_f64;
+        let mut expected = vec![0.0_f64; 4];
+        let v_vec = v.to_f64_vec()?;
+        for i in 0..4 {
+            let mut xp = vals;
+            let mut xm = vals;
+            xp[i] += eps;
+            xm[i] -= eps;
+            let ap = Tensor::from_f64(&xp, &[2, 2, 2], Device::Cpu)?.with_requires_grad(true);
+            let am = Tensor::from_f64(&xm, &[2, 2, 2], Device::Cpu)?.with_requires_grad(true);
+            let gp = grad_ext(
+                &[inv_ex(&ap)?
+                    .0
+                    .narrow(0, 0, 1)?
+                    .mul(&w)?
+                    .sum_dims(&[], false)?],
+                &[ap],
+                None,
+                false,
+                false,
+                false,
+            )?[0]
+                .clone()
+                .ok_or_else(|| FireError::InvalidArgument("missing inv_ex gp".into()))?
+                .narrow(0, 0, 1)?
+                .to_f64_vec()?;
+            let gm = grad_ext(
+                &[inv_ex(&am)?
+                    .0
+                    .narrow(0, 0, 1)?
+                    .mul(&w)?
+                    .sum_dims(&[], false)?],
+                &[am],
+                None,
+                false,
+                false,
+                false,
+            )?[0]
+                .clone()
+                .ok_or_else(|| FireError::InvalidArgument("missing inv_ex gm".into()))?
+                .narrow(0, 0, 1)?
+                .to_f64_vec()?;
+            let fp: f64 = gp.iter().zip(&v_vec).map(|(p, vi)| p * vi).sum();
+            let fm: f64 = gm.iter().zip(&v_vec).map(|(m, vi)| m * vi).sum();
+            expected[i] = (fp - fm) / (2.0 * eps);
+        }
+        assert_close_f64("inv_ex.g2.slice0", &g2, &expected, 1e-5);
         Ok(())
     }
 }

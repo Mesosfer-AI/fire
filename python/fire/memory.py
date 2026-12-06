@@ -73,3 +73,24 @@ def no_grad() -> Iterator[None]:
         yield
     finally:
         set_grad_enabled(prev)
+
+
+def cuda_kernel_names() -> list[str]:
+    """Returns all standalone CUDA NVRTC kernel names registered in `fire-backend`."""
+    return list(_ffi.take_json_string(_ffi.get_lib().fire_cuda_kernel_names_json()))
+
+
+def rocm_kernel_names() -> list[str]:
+    """Returns all standalone ROCm HIPRTC kernel names registered in `fire-backend`."""
+    return list(_ffi.take_json_string(_ffi.get_lib().fire_rocm_kernel_names_json()))
+
+
+def rocm_driver_version() -> int | None:
+    """Returns the discovered ROCm HIP driver version integer, or `None` if unavailable."""
+    ver = int(_ffi.get_lib().fire_rocm_driver_version())
+    if ver < 0:
+        _, msg = _ffi.last_error()
+        if msg:
+            _ffi.raise_last_error()
+        return None
+    return ver

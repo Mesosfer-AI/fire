@@ -1,11 +1,13 @@
 //! CPU compute kernels and safe typed-view helpers.
 
+pub mod comp_tensor_ops;
 pub mod conv_pool;
 pub mod elementwise;
 pub mod fft;
 pub mod fp8_gemm;
 pub mod fused;
 pub mod grid_pool_adv;
+pub mod linalg_complex;
 pub mod linalg_decomp;
 pub mod losses_act;
 pub mod matmul;
@@ -13,6 +15,7 @@ pub mod quant_adv;
 pub mod reduce;
 pub mod scan_transform;
 pub mod spatial_ext;
+pub mod special_ops;
 
 use std::sync::Arc;
 

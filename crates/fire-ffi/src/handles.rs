@@ -235,6 +235,25 @@ where
     }
 }
 
+/// Executes a fallible FFI closure returning `isize`, returning `-1` on error.
+pub(crate) fn catch_isize<F>(f: F) -> isize
+where
+    F: FnOnce() -> FireResult<isize>,
+{
+    clear_last_error();
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(Ok(v)) => v,
+        Ok(Err(err)) => {
+            set_last_error(&err);
+            -1
+        }
+        Err(_) => {
+            set_last_error_raw("BACKEND_ERROR", "Internal panic caught at FFI boundary");
+            -1
+        }
+    }
+}
+
 /// Executes a fallible FFI closure returning an owned heap C string (null on error).
 pub(crate) fn catch_cstring<F>(f: F) -> *mut c_char
 where

@@ -37,6 +37,16 @@ class EighResult(NamedTuple):
     eigenvectors: Tensor
 
 
+class EigResult(NamedTuple):
+    eigenvalues: Tensor
+    eigenvectors: Tensor
+
+
+class InvExResult(NamedTuple):
+    inverse: Tensor
+    info: Tensor
+
+
 class SlogdetResult(NamedTuple):
     sign: Tensor
     logabsdet: Tensor
@@ -72,7 +82,7 @@ def qr(A: Tensor, mode: str = "reduced") -> QRResult:
     _ffi.check_status(
         _ffi.get_lib().fire_linalg_qr(A.handle, _ffi_med.QR_MODE_CODES[key], byref(q_h), byref(r_h))
     )
-    return QRResult(Tensor(int(q_h.value)), Tensor(int(r_h.value)))
+    return QRResult(*_ffi.wrap_handles_safe((q_h.value, r_h.value), Tensor._from_handle))
 
 
 def svd(A: Tensor, full_matrices: bool = True) -> SVDResult:
@@ -80,7 +90,7 @@ def svd(A: Tensor, full_matrices: bool = True) -> SVDResult:
     _ffi.check_status(
         _ffi.get_lib().fire_linalg_svd(A.handle, int(bool(full_matrices)), byref(u_h), byref(s_h), byref(vh_h))
     )
-    return SVDResult(Tensor(int(u_h.value)), Tensor(int(s_h.value)), Tensor(int(vh_h.value)))
+    return SVDResult(*_ffi.wrap_handles_safe((u_h.value, s_h.value, vh_h.value), Tensor._from_handle))
 
 
 def svdvals(A: Tensor) -> Tensor:
@@ -94,13 +104,13 @@ def cholesky(A: Tensor, *, upper: bool = False) -> Tensor:
 def lu_factor(A: Tensor) -> LUFactorResult:
     lu_h, piv_h = c_uint64(0), c_uint64(0)
     _ffi.check_status(_ffi.get_lib().fire_linalg_lu_factor(A.handle, byref(lu_h), byref(piv_h)))
-    return LUFactorResult(Tensor(int(lu_h.value)), Tensor(int(piv_h.value)))
+    return LUFactorResult(*_ffi.wrap_handles_safe((lu_h.value, piv_h.value), Tensor._from_handle))
 
 
 def lu(A: Tensor) -> LUResult:
     p_h, l_h, u_h = c_uint64(0), c_uint64(0), c_uint64(0)
     _ffi.check_status(_ffi.get_lib().fire_linalg_lu(A.handle, byref(p_h), byref(l_h), byref(u_h)))
-    return LUResult(Tensor(int(p_h.value)), Tensor(int(l_h.value)), Tensor(int(u_h.value)))
+    return LUResult(*_ffi.wrap_handles_safe((p_h.value, l_h.value, u_h.value), Tensor._from_handle))
 
 
 def lu_solve(LU: Tensor, pivots: Tensor, B: Tensor, *, left: bool = True, adjoint: bool = False) -> Tensor:
@@ -129,6 +139,15 @@ def inv(A: Tensor) -> Tensor:
     return Tensor._from_handle(_ffi.get_lib().fire_linalg_inv(A.handle))
 
 
+def inv_ex(A: Tensor, *, check_errors: bool = False) -> InvExResult:
+    info_h = c_uint64(0)
+    inv_h = _ffi.get_lib().fire_linalg_inv_ex(A.handle, byref(info_h))
+    inv_t, info_t = _ffi.wrap_handles_safe((inv_h, info_h.value), Tensor._from_handle)
+    if check_errors and info_t.device != "meta" and bool((info_t != 0).any().item()):
+        raise _ffi.FireError("linalg.inv_ex: matrix is singular", code="INVALID_ARGUMENT")
+    return InvExResult(inv_t, info_t)
+
+
 def pinv(A: Tensor, rcond: float | None = None, *, hermitian: bool = False) -> Tensor:
     has_r, r_val = (0, 0.0) if rcond is None else (1, float(rcond))
     return Tensor._from_handle(
@@ -139,11 +158,21 @@ def pinv(A: Tensor, rcond: float | None = None, *, hermitian: bool = False) -> T
 def eigh(A: Tensor, UPLO: str = "L") -> EighResult:
     w_h, v_h = c_uint64(0), c_uint64(0)
     _ffi.check_status(_ffi.get_lib().fire_linalg_eigh(A.handle, _parse_uplo(UPLO), byref(w_h), byref(v_h)))
-    return EighResult(Tensor(int(w_h.value)), Tensor(int(v_h.value)))
+    return EighResult(*_ffi.wrap_handles_safe((w_h.value, v_h.value), Tensor._from_handle))
 
 
 def eigvalsh(A: Tensor, UPLO: str = "L") -> Tensor:
     return Tensor._from_handle(_ffi.get_lib().fire_linalg_eigvalsh(A.handle, _parse_uplo(UPLO)))
+
+
+def eig(A: Tensor) -> EigResult:
+    v_h = c_uint64(0)
+    w_h = _ffi.get_lib().fire_linalg_eig(A.handle, byref(v_h))
+    return EigResult(*_ffi.wrap_handles_safe((w_h, v_h.value), Tensor._from_handle))
+
+
+def eigvals(A: Tensor) -> Tensor:
+    return Tensor._from_handle(_ffi.get_lib().fire_linalg_eig(A.handle, None))
 
 
 def det(A: Tensor) -> Tensor:
@@ -153,7 +182,7 @@ def det(A: Tensor) -> Tensor:
 def slogdet(A: Tensor) -> SlogdetResult:
     s_h, lad_h = c_uint64(0), c_uint64(0)
     _ffi.check_status(_ffi.get_lib().fire_linalg_slogdet(A.handle, byref(s_h), byref(lad_h)))
-    return SlogdetResult(Tensor(int(s_h.value)), Tensor(int(lad_h.value)))
+    return SlogdetResult(*_ffi.wrap_handles_safe((s_h.value, lad_h.value), Tensor._from_handle))
 
 
 def matrix_norm(
@@ -168,9 +197,10 @@ def matrix_norm(
     dims = list(dim)
     if len(dims) != 2:
         raise _ffi.FireError("matrix_norm dim must have length 2", code="INVALID_ARGUMENT")
+    d0, d1 = _ffi.check_ssize_t(dims[0], "dim[0]"), _ffi.check_ssize_t(dims[1], "dim[1]")
     return Tensor._from_handle(
         _ffi.get_lib().fire_linalg_matrix_norm(
-            A.handle, _ffi_med.MATRIX_NORM_ORD_CODES[key], int(dims[0]), int(dims[1]), int(bool(keepdim))
+            A.handle, _ffi_med.MATRIX_NORM_ORD_CODES[key], d0, d1, int(bool(keepdim))
         )
     )
 
@@ -190,10 +220,7 @@ def lstsq(A: Tensor, B: Tensor, rcond: float | None = None) -> LstsqResult:
             A.handle, B.handle, has_r, r_val, byref(sol_h), byref(res_h), byref(rnk_h), byref(sv_h)
         )
     )
-    return LstsqResult(
-        Tensor(int(sol_h.value)), Tensor(int(res_h.value)),
-        Tensor(int(rnk_h.value)), Tensor(int(sv_h.value)),
-    )
+    return LstsqResult(*_ffi.wrap_handles_safe((sol_h.value, res_h.value, rnk_h.value, sv_h.value), Tensor._from_handle))
 
 
 def kron(input: Tensor, other: Tensor) -> Tensor:
@@ -201,12 +228,13 @@ def kron(input: Tensor, other: Tensor) -> Tensor:
 
 
 def cross(input: Tensor, other: Tensor, *, dim: int = -1) -> Tensor:
-    return Tensor._from_handle(_ffi.get_lib().fire_linalg_cross(input.handle, other.handle, int(dim)))
+    return Tensor._from_handle(_ffi.get_lib().fire_linalg_cross(input.handle, other.handle, _ffi.check_ssize_t(dim, "dim")))
 
 
 __all__ = [
-    "QRResult", "SVDResult", "LUFactorResult", "LUResult", "EighResult", "SlogdetResult", "LstsqResult",
+    "QRResult", "SVDResult", "LUFactorResult", "LUResult", "EighResult", "EigResult", "InvExResult",
+    "SlogdetResult", "LstsqResult",
     "qr", "svd", "svdvals", "cholesky", "lu_factor", "lu", "lu_solve", "solve", "solve_triangular",
-    "inv", "pinv", "eigh", "eigvalsh", "det", "slogdet", "matrix_norm", "cond", "lstsq",
-    "cross", "vector_norm", "kron",
+    "inv", "inv_ex", "pinv", "eig", "eigvals", "eigh", "eigvalsh", "det", "slogdet",
+    "matrix_norm", "cond", "lstsq", "cross", "vector_norm", "kron",
 ]

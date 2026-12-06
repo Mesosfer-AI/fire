@@ -84,6 +84,21 @@ fn reduced_count(input_shape: &Shape, reduced_axes: &[usize]) -> usize {
         .product()
 }
 
+/// Native OpenCL-iGPU-safe `base^exp` for non-negative `base >= 0` (zero CPU fallback).
+/// At `base == 0.0`, evaluates cleanly to `zero_val` without taking `log(0)`.
+fn nonneg_pow_native(base: &Tensor, exp: f64, zero_val: f64) -> FireResult<Tensor> {
+    if exp == 1.0 && zero_val == 0.0 {
+        return Ok(base.clone());
+    }
+    let is_zero = base.eq_scalar(0.0)?;
+    let one = scalar_const_f64_like(1.0, base)?;
+    let safe_base = Tensor::where_cond(&is_zero, &one, base)?;
+    let exp_t = scalar_const_f64_like(exp, base)?;
+    let powered = safe_base.log()?.mul(&exp_t)?.exp()?;
+    let z_fill = scalar_const_f64_like(zero_val, base)?;
+    Tensor::where_cond(&is_zero, &z_fill, &powered)
+}
+
 /// Elementwise sign (`-1`, `0`, `+1`, preserving `NaN`) across all float dtypes and devices.
 fn tensor_sign(x: &Tensor) -> FireResult<Tensor> {
     let pos = x.gt_scalar(0.0)?;
@@ -309,6 +324,10 @@ impl GradNode for VarExtBackward {
         if x.device() == Device::Meta || x.numel() == 0 {
             return Ok(vec![Some(Tensor::zeros(x.dims(), x.dtype(), x.device())?)]);
         }
+        let count = reduced_count(x.shape(), &self.reduced_axes);
+        if self.correction >= count {
+            return Ok(vec![Some(Tensor::full_like(x, f64::NAN)?)]);
+        }
         let mean_dims: Vec<isize> = if self.reduce_all {
             Vec::new()
         } else {
@@ -316,14 +335,6 @@ impl GradNode for VarExtBackward {
         };
         let mean = x.mean_dims(&mean_dims, true)?;
         let g = reshape_to_keepdim(grad_output, x.shape(), &self.reduced_axes)?;
-        let count = reduced_count(x.shape(), &self.reduced_axes);
-        if (self.reduce_all || x.rank() == 0) && self.correction >= count {
-            let eq_mean = x.eq_tensor(&mean)?;
-            let nan_t = Tensor::full_like(x, f64::NAN)?;
-            let inf_t = Tensor::full_like(x, f64::INFINITY)?;
-            let factor = Tensor::where_cond(&eq_mean, &nan_t, &inf_t)?;
-            return Ok(vec![Some(factor.mul(&g)?)]);
-        }
         let centered = x.sub(&mean)?;
         let denom = (count as f64) - (self.correction as f64);
         let scale = scalar_const_f64_like(2.0 / denom, x)?;
@@ -400,32 +411,26 @@ impl GradNode for VectorNormBackward {
             let safe_count = count.masked_fill(&count_is_zero, 1.0)?;
             let sgn = tensor_sign(x)?;
             sgn.mul(&g.div(&safe_count)?.mul(&mask_f)?)?
-        } else if p < 1.0 {
-            let x_is_zero = x.eq_scalar(0.0)?;
-            let abs_safe = x.abs()?.masked_fill(&x_is_zero, 1.0)?;
-            let pow_x = abs_safe.pow_scalar(p - 1.0)?.masked_fill(&x_is_zero, 0.0)?;
+        } else if p < 2.0 {
+            // Covers finite p < 1.0 (negative p and 0 < p < 1) and 1.0 < p < 2.0 via native
+            // log/exp powers so Device::Igpu runs with zero CPU fallback.
+            let abs_x = x.abs()?;
+            let pow_x = nonneg_pow_native(&abs_x, p - 1.0, 0.0)?;
             let self_scaled = tensor_sign(x)?.mul(&pow_x)?;
             let norm_is_zero = n.eq_scalar(0.0)?;
-            let n_safe = n.masked_fill(&norm_is_zero, 1.0)?;
-            let pow_n = n_safe
-                .pow_scalar(1.0 - p)?
-                .masked_fill(&norm_is_zero, 0.0)?;
-            self_scaled.mul(&g)?.mul(&pow_n)?
-        } else if p < 2.0 {
-            let self_scaled = tensor_sign(x)?.mul(&x.abs()?.pow_scalar(p - 1.0)?)?;
-            let norm_is_zero = n.eq_scalar(0.0)?;
-            let n_safe = n.masked_fill(&norm_is_zero, 1.0)?;
-            let scale_v = g
-                .div(&n_safe.pow_scalar(p - 1.0)?)?
-                .masked_fill(&norm_is_zero, 0.0)?;
+            let pow_n = nonneg_pow_native(&n, 1.0 - p, 0.0)?;
+            let zero_n = scalar_const_f64_like(0.0, &n)?;
+            let scale_v = Tensor::where_cond(&norm_is_zero, &zero_n, &g.mul(&pow_n)?)?;
             self_scaled.mul(&scale_v)?
         } else {
-            let self_scaled = x.mul(&x.abs()?.pow_scalar(p - 2.0)?)?;
+            // Smooth form for p > 2.0: x * |x|^(p - 2) * n^(1 - p) * g (zero CPU fallback on iGPU).
+            let abs_x = x.abs()?;
+            let pow_x = nonneg_pow_native(&abs_x, p - 2.0, 0.0)?;
+            let self_scaled = x.mul(&pow_x)?;
             let norm_is_zero = n.eq_scalar(0.0)?;
-            let n_safe = n.masked_fill(&norm_is_zero, 1.0)?;
-            let scale_v = g
-                .div(&n_safe.pow_scalar(p - 1.0)?)?
-                .masked_fill(&norm_is_zero, 0.0)?;
+            let pow_n = nonneg_pow_native(&n, 1.0 - p, 0.0)?;
+            let zero_n = scalar_const_f64_like(0.0, &n)?;
+            let scale_v = Tensor::where_cond(&norm_is_zero, &zero_n, &g.mul(&pow_n)?)?;
             self_scaled.mul(&scale_v)?
         };
 
@@ -910,6 +915,119 @@ mod create_graph_tests {
             let err = grad_ext(&[loss], &[x], None, false, true, false)
                 .expect_err("expected VersionMismatch on mutated softmax input");
             assert!(matches!(err, FireError::VersionMismatch(_)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn var_ext_partial_reduction_count_le_correction_returns_nan_grad() -> FireResult<()> {
+        // count == correction (2 == 2) and count < correction (2 < 3) on partial dim=1:
+        // both rows (x != mean and x == mean) must return NaN gradients, never finite/inf.
+        for correction in [2usize, 3usize] {
+            let x = Tensor::from_f32(&[1.0, 3.0, 2.0, 2.0], &[2, 2], Device::Cpu)?
+                .with_requires_grad(true);
+            let y = x.var_ext(&[1], correction, false)?;
+            assert!(y.to_f32_vec()?.iter().all(|v| v.is_nan()));
+            y.sum_dims(&[], false)?.backward()?;
+            let gx = x.grad().expect("var_ext grad").to_f32_vec()?;
+            assert!(
+                gx.iter().all(|v| v.is_nan()),
+                "partial var_ext(dim=1, correction={correction}) expected all-NaN grad, got {gx:?}"
+            );
+        }
+
+        // Size-1 reduced axis with correction=1 and correction=2.
+        for correction in [1usize, 2usize] {
+            let x = Tensor::from_f32(&[3.0, 5.0], &[2, 1], Device::Cpu)?.with_requires_grad(true);
+            x.var_ext(&[1], correction, false)?
+                .sum_dims(&[], false)?
+                .backward()?;
+            let gx = x.grad().expect("var_ext size-1 grad").to_f32_vec()?;
+            assert!(
+                gx.iter().all(|v| v.is_nan()),
+                "size-1 partial var_ext(correction={correction}) expected all-NaN grad, got {gx:?}"
+            );
+        }
+
+        // Explicit all-axes partial list (`reduce_all == false`) with count <= correction.
+        let x_all =
+            Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[2, 2], Device::Cpu)?.with_requires_grad(true);
+        x_all
+            .var_ext(&[0, 1], 5, false)?
+            .sum_dims(&[], false)?
+            .backward()?;
+        let gx_all = x_all.grad().expect("explicit all-axes grad").to_f32_vec()?;
+        assert!(
+            gx_all.iter().all(|v| v.is_nan()),
+            "explicit dims=[0,1] correction=5 expected all-NaN grad, got {gx_all:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn vector_norm_native_pow_gradcheck_and_igpu_zero_fallback() -> FireResult<()> {
+        use crate::autograd::grad;
+        use crate::ops::gradcheck::{gradcheck, GradcheckConfig};
+
+        // F64 finite-difference gradcheck for all non-1/2 finite p branches.
+        let x64 = Tensor::from_f64(&[1.3, -0.7, 2.1, -1.5, 0.8, 1.9], &[2, 3], Device::Cpu)?
+            .with_requires_grad(true);
+        let cfg = GradcheckConfig::default();
+        for ord in [-1.0, 0.5, 1.5, 3.0] {
+            gradcheck(|xs| xs[0].vector_norm(ord, &[1], false), &[&x64], cfg)?;
+        }
+        // Also verify zero elements do not produce NaN for ord = 1.5 and 3.0.
+        let x_zero = Tensor::from_f64(&[0.0, -1.2, 2.4, 0.0, 0.0, 0.0], &[2, 3], Device::Cpu)?
+            .with_requires_grad(true);
+        for ord in [0.5, 1.5, 3.0] {
+            let y = x_zero.vector_norm(ord, &[1], false)?.sum_dims(&[], false)?;
+            let gx = grad(&[&y], &[&x_zero], None, false, false)?[0]
+                .as_ref()
+                .expect("gx")
+                .to_f64_vec()?;
+            assert!(
+                gx.iter().all(|v| v.is_finite()),
+                "vector_norm(ord={ord}) with zeros produced non-finite grad: {gx:?}"
+            );
+        }
+
+        // Live OpenCL iGPU verification: zero CPU fallback across all ord (0.5, 1.5, 3.0).
+        if !fire_backend::igpu_is_available() {
+            return Ok(());
+        }
+        let vals = [1.3f32, -0.7, 2.1, 0.0, 0.8, -1.9];
+        for ord in [0.5f64, 1.5, 3.0] {
+            let x_cpu = Tensor::from_f32(&vals, &[2, 3], Device::Cpu)?.with_requires_grad(true);
+            let y_cpu = x_cpu.vector_norm(ord, &[1], false)?.sum_dims(&[], false)?;
+            let g_cpu = grad(&[&y_cpu], &[&x_cpu], None, false, false)?[0]
+                .as_ref()
+                .expect("cpu grad")
+                .to_f32_vec()?;
+
+            let x_gpu = Tensor::from_f32(&vals, &[2, 3], Device::Igpu)?.with_requires_grad(true);
+            let before = fire_backend::execution_stats();
+            let y_gpu = x_gpu.vector_norm(ord, &[1], false)?.sum_dims(&[], false)?;
+            let g_gpu = grad(&[&y_gpu], &[&x_gpu], None, false, false)?[0]
+                .as_ref()
+                .expect("igpu grad")
+                .clone();
+            let after = fire_backend::execution_stats();
+
+            assert_eq!(
+                after.cpu_fallback_ops - before.cpu_fallback_ops,
+                0,
+                "vector_norm(ord={ord}) backward triggered CPU fallback on Device::Igpu"
+            );
+            assert!(
+                after.igpu_ops > before.igpu_ops,
+                "vector_norm(ord={ord}) expected native iGPU execution"
+            );
+            assert_close(
+                &format!("vector_norm_igpu_ord_{ord}"),
+                &g_gpu.to_f32_vec()?,
+                &g_cpu,
+                1e-4,
+            );
         }
         Ok(())
     }

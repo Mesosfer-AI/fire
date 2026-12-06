@@ -6,11 +6,11 @@ import sys
 from types import ModuleType
 
 from . import (
-    _func_dual, _tensor_ext, amp, autograd_fn, compile, data, distributed, distributed_adv,
-    distributions, dlpack, factories, fft, foreach, fp8, func, functional, functional_spatial,
-    grid_metric_ops, linalg, memory, nn, nn_adv_layers, nn_losses_act, nn_rnn_prune, nn_seq,
-    nn_vision, ops, ops_ext, optim, optim_ext, profiler_export, quantization, safetensors,
-    schedulers_ext, sparse,
+    _func_dual, _tensor_comp, _tensor_ext, amp, autograd_fn, compile, data, distributed,
+    distributed_adv, distributions, dlpack, factories, fft, foreach, fp8, func, functional,
+    functional_spatial, grid_metric_ops, linalg, masked, memory, nn, nn_adv_layers, nn_losses_act,
+    nn_rnn_prune, nn_seq, nn_vision, ops, ops_comp, ops_ext, optim, optim_ext, profiler_export,
+    quantization, safetensors, schedulers_ext, signal_windows, sparse, special,
 )
 from ._ffi import FireError
 from .amp import GradScaler, autocast, is_autocast_enabled
@@ -45,9 +45,21 @@ from .grid_metric_ops import (
 from .linalg import kron
 from .quantization import fake_quantize_per_channel_affine, fake_quantize_per_tensor_affine
 from .memory import (
-    clear_kernel_cache, device_name, empty_cache, execution_stats, igpu_is_available,
-    is_grad_enabled, memory_stats, no_grad, reset_execution_stats, reset_peak_memory,
-    set_grad_enabled, synchronize,
+    clear_kernel_cache, cuda_kernel_names, device_name, empty_cache, execution_stats,
+    igpu_is_available, is_grad_enabled, memory_stats, no_grad, reset_execution_stats,
+    reset_peak_memory, rocm_driver_version, rocm_kernel_names, set_grad_enabled, synchronize,
+)
+from .ops_comp import (
+    bitwise_and, bitwise_left_shift, bitwise_not, bitwise_or, bitwise_right_shift, bitwise_xor,
+    block_diag, broadcast_tensors, bucketize, cartesian_prod, cdist, column_stack, copysign,
+    cummax, cummin, cumulative_trapezoid, diff, dstack, einsum_path, frexp, gcd, heaviside,
+    histc, histogram, hstack, hypot, isin, lcm, ldexp, logcumsumexp, meshgrid, nextafter, rot90,
+    row_stack, searchsorted, tensor_split, tensordot, trapezoid, vander, vstack,
+)
+from .signal_windows import kaiser_window
+from .special import (
+    digamma, erfcx, erfinv, exp2, expit, gammainc, gammaincc, i0, lgamma, logit, multigammaln,
+    polygamma, sinc, xlog1py, xlogy, zeta,
 )
 from .ops import (
     abs, acos, add, addmm, all, any, apply_rope, arccos, arcsin, arctan, arctan2, argmax,
@@ -71,8 +83,9 @@ from .tensor import (
     full_like, linspace, ones, ones_like, rand, randint, randn, zeros, zeros_like,
 )
 
-# Install Wave 8 Complex64/Complex128 interop & Wave 9 DualTensor / packed RNN dispatch.
+# Install Wave 8 Complex64/Complex128 interop, Wave 9 DualTensor / packed RNN, and Wave 10 Tensor methods.
 _tensor_ext.install_wave8_tensor_interop()
+_tensor_comp.install_wave10_tensor_methods()
 _func_dual.install_dual_dispatch(sys.modules[__name__])
 nn_rnn_prune.install_packed_rnn_dispatch()
 tensor = factories.tensor
@@ -139,6 +152,11 @@ if not hasattr(distributed, "__path__"):
 sys.modules["fire.nn.functional"] = functional
 sys.modules["fire.func"] = func
 sys.modules["fire.quantization"] = quantization
+sys.modules["fire.special"] = special
+sys.modules["fire.masked"] = masked
+signal = _make_submodule("fire.signal", windows=signal_windows)
+signal.__path__ = []  # type: ignore[attr-defined]
+sys.modules["fire.signal.windows"] = signal_windows
 ao = _make_submodule("fire.ao", quantization=quantization)
 ao.__path__ = []  # type: ignore[attr-defined]
 sys.modules["fire.ao.quantization"] = quantization
@@ -259,10 +277,10 @@ __all__ = [
     "from_bytes", "from_torch", "from_numpy", "from_dlpack", "to_dlpack",
     "amp", "ao", "autograd", "autograd_fn", "compile", "data", "distributed", "distributed_adv",
     "distributions", "dlpack", "export", "F", "fft", "foreach", "fp8", "func", "functional",
-    "functional_spatial", "grid_metric_ops", "linalg", "memory", "nn", "nn_adv_layers",
-    "nn_losses_act", "nn_rnn_prune", "nn_seq", "nn_vision", "onnx", "ops", "ops_ext", "optim",
-    "optim_ext", "profiler", "profiler_export", "quantization", "safetensors", "schedulers_ext",
-    "sparse", "utils",
+    "functional_spatial", "grid_metric_ops", "linalg", "masked", "memory", "nn", "nn_adv_layers",
+    "nn_losses_act", "nn_rnn_prune", "nn_seq", "nn_vision", "onnx", "ops", "ops_comp", "ops_ext",
+    "optim", "optim_ext", "profiler", "profiler_export", "quantization", "safetensors",
+    "schedulers_ext", "signal", "signal_windows", "sparse", "special", "utils",
     "fake_quantize_per_tensor_affine", "fake_quantize_per_channel_affine",
     "affine_grid", "grid_sample", "cosine_similarity", "pairwise_distance",
     "triplet_margin_loss", "margin_ranking_loss", "hinge_embedding_loss",
@@ -273,7 +291,8 @@ __all__ = [
     "no_grad", "is_grad_enabled", "set_grad_enabled", "inference_mode", "is_inference_mode",
     "memory_stats", "reset_peak_memory", "empty_cache", "clear_kernel_cache", "synchronize",
     "execution_stats", "reset_execution_stats", "igpu_is_available", "cuda_is_available",
-    "cuda_device_count", "rocm_is_available", "rocm_device_count", "device_name",
+    "cuda_device_count", "cuda_kernel_names", "rocm_is_available", "rocm_device_count",
+    "rocm_kernel_names", "rocm_driver_version", "device_name",
     "add", "sub", "mul", "div", "maximum", "minimum", "neg", "abs", "exp", "log", "sqrt", "rsqrt",
     "silu", "gelu", "relu", "tanh", "sigmoid", "sin", "cos", "square", "reciprocal", "clamp",
     "asin", "arcsin", "acos", "arccos", "atan", "arctan", "sinh", "cosh",
@@ -283,6 +302,17 @@ __all__ = [
     "movedim", "moveaxis", "diag", "diagonal", "trace", "einsum", "kron",
     "complex", "polar", "view_as_real", "view_as_complex", "real", "imag", "conj", "angle",
     "stft", "istft", "hann_window", "hamming_window", "blackman_window", "bartlett_window",
+    "kaiser_window",
+    "lgamma", "digamma", "polygamma", "multigammaln", "erfinv", "logit", "expit", "exp2", "erfcx",
+    "sinc", "i0", "xlogy", "xlog1py", "gammainc", "gammaincc", "zeta",
+    "cdist", "tensordot", "einsum_path", "searchsorted", "bucketize", "histc", "histogram", "isin",
+    "meshgrid", "cartesian_prod", "block_diag", "vander",
+    "cummax", "cummin", "logcumsumexp", "diff", "trapezoid", "cumulative_trapezoid",
+    "hypot", "copysign", "nextafter", "heaviside", "frexp", "ldexp",
+    "gcd", "lcm", "bitwise_and", "bitwise_or", "bitwise_xor", "bitwise_not",
+    "bitwise_left_shift", "bitwise_right_shift",
+    "hstack", "vstack", "row_stack", "dstack", "column_stack",
+    "tensor_split", "rot90", "broadcast_tensors",
     "gumbel_softmax", "sparse_coo_tensor", "sparse_csr_tensor", "nested_tensor",
     "one_hot", "nonzero", "unique", "bincount",
     "sum", "mean", "var", "max", "min", "argmax", "argmin", "vector_norm", "softmax", "log_softmax",

@@ -5,6 +5,8 @@
 
 pub mod adv_dist_vision_api;
 pub mod adv_func_quant_api;
+pub mod comp_special_api;
+pub mod comp_tensor_linalg_api;
 pub mod compile_api;
 pub mod data_amp_api;
 pub mod dist_api;

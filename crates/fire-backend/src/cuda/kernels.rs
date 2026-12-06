@@ -228,6 +228,8 @@ __device__ __forceinline__ void fire_store_elem(unsigned char* buf, unsigned lon
     };
 }
 
+pub(crate) use cuda_dtype_header_str;
+
 /// Self-contained IEEE-754 F32/F16/BF16/F8E4M3Fn/F8E5M2 conversion preamble for NVRTC.
 pub const CUDA_DTYPE_HEADER: &str = cuda_dtype_header_str!();
 

@@ -2,6 +2,8 @@
 
 #[path = "eval_adv.rs"]
 mod eval_adv;
+#[path = "eval_comp.rs"]
+mod eval_comp;
 #[path = "eval_full.rs"]
 mod eval_full;
 #[path = "eval_hp.rs"]
@@ -835,6 +837,13 @@ fn run_op(op: &str, payload: &Value, device: Device) -> FireResult<(Value, f64)>
         | "adv_pipeline_ckpt_ops"
         | "adv_grid_sample_ops"
         | "adv_vision_metric_rnn_ops" => Ok((eval_adv::dispatch_adv_op(op, payload, device)?, 0.0)),
+        "comp_special_ops"
+        | "comp_windows_ops"
+        | "comp_distance_search_grid_ops"
+        | "comp_scan_calc_ops"
+        | "comp_bitwise_layout_ops"
+        | "comp_complex_linalg_ops"
+        | "comp_masked_ops" => Ok((eval_comp::dispatch_comp_op(op, payload, device)?, 0.0)),
         other => Err(FireError::UnknownOp(format!("Unknown op: {other}"))),
     }
 }
