@@ -6,10 +6,11 @@ import sys
 from types import ModuleType
 
 from . import (
-    _tensor_ext, amp, autograd_fn, compile, data, distributed, distributions, dlpack,
-    factories, fft, foreach, fp8, functional, functional_spatial, linalg, memory, nn,
-    nn_losses_act, nn_seq, nn_vision, ops, ops_ext, optim, optim_ext, profiler_export,
-    safetensors, schedulers_ext, sparse,
+    _func_dual, _tensor_ext, amp, autograd_fn, compile, data, distributed, distributed_adv,
+    distributions, dlpack, factories, fft, foreach, fp8, func, functional, functional_spatial,
+    grid_metric_ops, linalg, memory, nn, nn_adv_layers, nn_losses_act, nn_rnn_prune, nn_seq,
+    nn_vision, ops, ops_ext, optim, optim_ext, profiler_export, quantization, safetensors,
+    schedulers_ext, sparse,
 )
 from ._ffi import FireError
 from .amp import GradScaler, autocast, is_autocast_enabled
@@ -34,7 +35,15 @@ from .fp8 import (
     convert_to_float8_training, finfo, float8_e4m3fn, float8_e5m2, iinfo, scaled_mm,
 )
 from .functional import pad
+from .grid_metric_ops import (
+    adaptive_avg_pool1d, adaptive_avg_pool3d, adaptive_max_pool1d, adaptive_max_pool3d,
+    affine_grid, avg_pool1d, avg_pool3d, batch_norm3d, bilinear, channel_shuffle,
+    cosine_similarity, gaussian_nll_loss, grid_sample, hinge_embedding_loss, instance_norm3d,
+    local_response_norm, margin_ranking_loss, max_pool1d, max_pool3d, max_unpool2d,
+    pairwise_distance, poisson_nll_loss, triplet_margin_loss,
+)
 from .linalg import kron
+from .quantization import fake_quantize_per_channel_affine, fake_quantize_per_tensor_affine
 from .memory import (
     clear_kernel_cache, device_name, empty_cache, execution_stats, igpu_is_available,
     is_grad_enabled, memory_stats, no_grad, reset_execution_stats, reset_peak_memory,
@@ -62,8 +71,10 @@ from .tensor import (
     full_like, linspace, ones, ones_like, rand, randint, randn, zeros, zeros_like,
 )
 
-# Install Wave 8 Complex64/Complex128 & padded-mode interop before binding `fire.tensor`.
+# Install Wave 8 Complex64/Complex128 interop & Wave 9 DualTensor / packed RNN dispatch.
 _tensor_ext.install_wave8_tensor_interop()
+_func_dual.install_dual_dispatch(sys.modules[__name__])
+nn_rnn_prune.install_packed_rnn_dispatch()
 tensor = factories.tensor
 
 # Dtype aliases
@@ -77,11 +88,32 @@ nn.Float8LinearConfig = Float8LinearConfig  # type: ignore[attr-defined]
 nn.convert_to_float8_training = convert_to_float8_training  # type: ignore[attr-defined]
 nn.functional = functional  # type: ignore[attr-defined]
 nn.F = functional  # type: ignore[attr-defined]
-for _mod in (nn_losses_act, nn_vision, nn_seq):
+for _mod in (nn_losses_act, nn_vision, nn_seq, nn_adv_layers):
     for _name in _mod.__all__:
         setattr(nn, _name, getattr(_mod, _name))
         if _name not in nn.__all__:
             nn.__all__.append(_name)
+
+for _name in (
+    "Int4Linear", "Nf4Linear", "LoRALinear", "DoRALinear", "FakeQuantize", "DynamicQuantizedLinear",
+):
+    setattr(nn, _name, getattr(quantization, _name))
+    if _name not in nn.__all__:
+        nn.__all__.append(_name)
+nn.SyncBatchNorm = distributed_adv.SyncBatchNorm  # type: ignore[attr-defined]
+if "SyncBatchNorm" not in nn.__all__:
+    nn.__all__.append("SyncBatchNorm")
+
+for _name in (*grid_metric_ops.__all__, "fake_quantize_per_tensor_affine", "fake_quantize_per_channel_affine"):
+    _val = getattr(grid_metric_ops, _name, None) or getattr(quantization, _name)
+    setattr(functional, _name, _val)
+    if _name not in functional.__all__:
+        functional.__all__.append(_name)
+
+for _name in distributed_adv.__all__:
+    setattr(distributed, _name, getattr(distributed_adv, _name))
+    if _name not in distributed.__all__:
+        distributed.__all__.append(_name)
 
 for _mod in (optim_ext, schedulers_ext):
     for _name in _mod.__all__:
@@ -102,13 +134,72 @@ if not hasattr(nn, "__path__"):
     nn.__path__ = []  # type: ignore[attr-defined]
 if not hasattr(optim, "__path__"):
     optim.__path__ = []  # type: ignore[attr-defined]
+if not hasattr(distributed, "__path__"):
+    distributed.__path__ = []  # type: ignore[attr-defined]
 sys.modules["fire.nn.functional"] = functional
+sys.modules["fire.func"] = func
+sys.modules["fire.quantization"] = quantization
+ao = _make_submodule("fire.ao", quantization=quantization)
+ao.__path__ = []  # type: ignore[attr-defined]
+sys.modules["fire.ao.quantization"] = quantization
+
+_nn_utils_rnn = _make_submodule(
+    "fire.nn.utils.rnn",
+    PackedSequence=nn_rnn_prune.PackedSequence,
+    pad_sequence=nn_rnn_prune.pad_sequence,
+    pack_padded_sequence=nn_rnn_prune.pack_padded_sequence,
+    pad_packed_sequence=nn_rnn_prune.pad_packed_sequence,
+    rnn_forward_packed=nn_rnn_prune.rnn_forward_packed,
+    lstm_forward_packed=nn_rnn_prune.lstm_forward_packed,
+    gru_forward_packed=nn_rnn_prune.gru_forward_packed,
+)
+_nn_utils_prune = _make_submodule(
+    "fire.nn.utils.prune",
+    PruningState=nn_rnn_prune.PruningState,
+    l1_unstructured=nn_rnn_prune.l1_unstructured,
+    ln_structured=nn_rnn_prune.ln_structured,
+    random_unstructured=nn_rnn_prune.random_unstructured,
+    remove=nn_rnn_prune.remove,
+    remove_prune=nn_rnn_prune.remove_prune,
+)
 nn.utils = _make_submodule(  # type: ignore[attr-defined]
     "fire.nn.utils",
     clip_grad_norm_=optim.clip_grad_norm_,
     clip_grad_value_=optim_ext.clip_grad_value_,
     weight_norm=nn_vision.weight_norm,
     spectral_norm=nn_vision.spectral_norm,
+    rnn=_nn_utils_rnn,
+    prune=_nn_utils_prune,
+)
+nn.utils.__path__ = []  # type: ignore[attr-defined]
+
+distributed.checkpoint = _make_submodule(  # type: ignore[attr-defined]
+    "fire.distributed.checkpoint",
+    save_sharded_checkpoint=distributed_adv.save_sharded_checkpoint,
+    load_sharded_checkpoint=distributed_adv.load_sharded_checkpoint,
+    consolidate_sharded_checkpoint=distributed_adv.consolidate_sharded_checkpoint,
+)
+distributed.fsdp = _make_submodule(  # type: ignore[attr-defined]
+    "fire.distributed.fsdp",
+    ShardingStrategy=distributed_adv.ShardingStrategy,
+    FullyShardedDataParallel=distributed_adv.FullyShardedDataParallel,
+)
+distributed.tensor = _make_submodule(  # type: ignore[attr-defined]
+    "fire.distributed.tensor",
+    DeviceMesh=distributed_adv.DeviceMesh,
+    Placement=distributed_adv.Placement,
+    Shard=distributed_adv.Shard,
+    Replicate=distributed_adv.Replicate,
+    Partial=distributed_adv.Partial,
+    DTensor=distributed_adv.DTensor,
+    distribute_tensor=distributed_adv.distribute_tensor,
+)
+distributed.pipelining = _make_submodule(  # type: ignore[attr-defined]
+    "fire.distributed.pipelining",
+    PipelineStage=distributed_adv.PipelineStage,
+    PipelineStepOutput=distributed_adv.PipelineStepOutput,
+    ScheduleGPipe=distributed_adv.ScheduleGPipe,
+    Schedule1F1B=distributed_adv.Schedule1F1B,
 )
 optim.lr_scheduler = _make_submodule(  # type: ignore[attr-defined]
     "fire.optim.lr_scheduler",
@@ -166,10 +257,19 @@ __all__ = [
     "tensor", "empty", "empty_like", "zeros", "zeros_like", "ones", "ones_like", "full", "full_like",
     "arange", "linspace", "rand", "randn", "randint", "bernoulli",
     "from_bytes", "from_torch", "from_numpy", "from_dlpack", "to_dlpack",
-    "amp", "autograd", "autograd_fn", "compile", "data", "distributed", "distributions", "dlpack",
-    "export", "F", "fft", "foreach", "fp8", "functional", "functional_spatial", "linalg", "memory",
-    "nn", "nn_losses_act", "nn_seq", "nn_vision", "onnx", "ops", "ops_ext", "optim", "optim_ext",
-    "profiler", "profiler_export", "safetensors", "schedulers_ext", "sparse", "utils",
+    "amp", "ao", "autograd", "autograd_fn", "compile", "data", "distributed", "distributed_adv",
+    "distributions", "dlpack", "export", "F", "fft", "foreach", "fp8", "func", "functional",
+    "functional_spatial", "grid_metric_ops", "linalg", "memory", "nn", "nn_adv_layers",
+    "nn_losses_act", "nn_rnn_prune", "nn_seq", "nn_vision", "onnx", "ops", "ops_ext", "optim",
+    "optim_ext", "profiler", "profiler_export", "quantization", "safetensors", "schedulers_ext",
+    "sparse", "utils",
+    "fake_quantize_per_tensor_affine", "fake_quantize_per_channel_affine",
+    "affine_grid", "grid_sample", "cosine_similarity", "pairwise_distance",
+    "triplet_margin_loss", "margin_ranking_loss", "hinge_embedding_loss",
+    "poisson_nll_loss", "gaussian_nll_loss",
+    "max_pool1d", "avg_pool1d", "adaptive_avg_pool1d", "adaptive_max_pool1d",
+    "max_pool3d", "avg_pool3d", "adaptive_avg_pool3d", "adaptive_max_pool3d", "max_unpool2d",
+    "batch_norm3d", "instance_norm3d", "local_response_norm", "channel_shuffle", "bilinear",
     "no_grad", "is_grad_enabled", "set_grad_enabled", "inference_mode", "is_inference_mode",
     "memory_stats", "reset_peak_memory", "empty_cache", "clear_kernel_cache", "synchronize",
     "execution_stats", "reset_execution_stats", "igpu_is_available", "cuda_is_available",

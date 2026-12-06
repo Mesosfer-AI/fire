@@ -1,0 +1,15 @@
+[package]
+name = "fire-func"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Composable functional transformations (jvp, vjp, grad, vmap, jacrev, jacfwd, hessian, functional_call) for Fire"
+
+[dependencies]
+fire-backend.workspace = true
+fire-nn.workspace = true
+fire-tensor.workspace = true
+fire-types.workspace = true
+
+[lints]
+workspace = true

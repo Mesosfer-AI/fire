@@ -3,6 +3,8 @@
 //! All `extern "C"` entrypoints trap Rust panics at the FFI boundary via `catch_unwind` and
 //! surface structured error diagnostics via `fire_last_error` / `fire_last_error_code`.
 
+pub mod adv_dist_vision_api;
+pub mod adv_func_quant_api;
 pub mod compile_api;
 pub mod data_amp_api;
 pub mod dist_api;

@@ -19,6 +19,7 @@ dependencies = [
  "fire-distributed",
  "fire-distributions",
  "fire-export",
+ "fire-func",
  "fire-nn",
  "fire-optim",
  "fire-sparse",
@@ -53,6 +54,7 @@ dependencies = [
  "fire-distributed",
  "fire-distributions",
  "fire-export",
+ "fire-func",
  "fire-nn",
  "fire-optim",
  "fire-sparse",
@@ -120,12 +122,23 @@ dependencies = [
  "fire-distributed",
  "fire-distributions",
  "fire-export",
+ "fire-func",
  "fire-nn",
  "fire-optim",
  "fire-sparse",
  "fire-tensor",
  "fire-types",
  "serde_json",
+]
+
+[[package]]
+name = "fire-func"
+version = "0.1.0"
+dependencies = [
+ "fire-backend",
+ "fire-nn",
+ "fire-tensor",
+ "fire-types",
 ]
 
 [[package]]

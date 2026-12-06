@@ -8,26 +8,33 @@ pub mod embedding;
 pub mod fp8_linear;
 pub mod init;
 pub mod linear;
+pub mod lora_dora;
 pub mod losses_act_layers;
 pub mod mlp_drop;
 pub mod module;
 pub mod norm;
 pub mod quant;
+pub mod quant_adv;
+pub mod rnn_pack_prune;
 pub mod rnn_transformer;
 pub mod rope_kv;
 pub mod safetensors;
 pub mod spatial_layers;
+pub mod vision_metric_layers;
 
 pub use attention::{CausalSelfAttention, GPTConfig, TransformerBlock, GPT};
 pub use containers::{ModuleDict, ModuleList, Sequential};
 pub use conv_norm::{BatchNorm2d, Conv1d, Conv2d, GroupNorm};
 pub use embedding::Embedding;
 pub use linear::Linear;
+pub use lora_dora::*;
 pub use losses_act_layers::*;
 pub use mlp_drop::{Dropout, MlpActivation, MLP};
 pub use module::{LoadStateDictReport, Module};
 pub use norm::{LayerNorm, RMSNorm};
 pub use quant::Int8Linear;
+pub use quant_adv::*;
+pub use rnn_pack_prune::*;
 pub use rnn_transformer::*;
 pub use rope_kv::{KVCache, RotaryEmbedding};
 pub use safetensors::{
@@ -35,3 +42,4 @@ pub use safetensors::{
     save_safetensors_with_metadata,
 };
 pub use spatial_layers::*;
+pub use vision_metric_layers::*;

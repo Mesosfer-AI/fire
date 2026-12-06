@@ -16,6 +16,7 @@ fire-data.workspace = true
 fire-distributed.workspace = true
 fire-distributions.workspace = true
 fire-export.workspace = true
+fire-func.workspace = true
 fire-nn.workspace = true
 fire-optim.workspace = true
 fire-sparse.workspace = true

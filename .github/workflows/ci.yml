@@ -75,7 +75,7 @@ jobs:
           PYTHONPATH: python
         run: python -m unittest discover -s python/tests -v
 
-      - name: Phase 8 frozen SHA-256 verify & Phase 10 live-compare (38 foundation + 34 Wave 1 + 57 full + 77 high-priority + 102 medium-subsystems cases)
+      - name: Phase 8 frozen SHA-256 verify & Phase 10 live-compare (38 foundation + 34 Wave 1 + 57 full + 77 high-priority + 102 medium-subsystems + 81 advanced-research cases)
         run: |
           python scripts/traffic_diff.py self-test
           python scripts/pytorch_oracle_driver.py serve --port 18000 &
@@ -122,6 +122,13 @@ jobs:
             --ignore-fields timestamp,request_id,backend_meta \
             --report /tmp/verify-medium-subsystems.json
 
+          python scripts/traffic_diff.py verify \
+            --mode http \
+            --baseline .migration/advanced_research/baseline.jsonl \
+            --base-url http://127.0.0.1:18080 \
+            --ignore-fields timestamp,request_id,backend_meta \
+            --report /tmp/verify-advanced-research.json
+
           python scripts/traffic_diff.py live-compare \
             --cases .migration/foundation/real-traffic-cases.jsonl \
             --original-url http://127.0.0.1:18000 \
@@ -161,6 +168,14 @@ jobs:
             --ignore-fields timestamp,request_id,backend_meta \
             --concurrency 4 \
             --report /tmp/live-medium-subsystems.json
+
+          python scripts/traffic_diff.py live-compare \
+            --cases .migration/advanced_research/real-traffic-cases.jsonl \
+            --original-url http://127.0.0.1:18000 \
+            --rust-url http://127.0.0.1:18080 \
+            --ignore-fields timestamp,request_id,backend_meta \
+            --concurrency 4 \
+            --report /tmp/live-advanced-research.json
 
   windows-parity:
     name: Windows MSVC Rust + Python Parity
@@ -223,7 +238,7 @@ jobs:
           python -m unittest discover -s python/tests -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Phase 8 frozen SHA-256 verify & Phase 10 live-compare (38 foundation + 34 Wave 1 + 57 full + 77 high-priority + 102 medium-subsystems cases)
+      - name: Phase 8 frozen SHA-256 verify & Phase 10 live-compare (38 foundation + 34 Wave 1 + 57 full + 77 high-priority + 102 medium-subsystems + 81 advanced-research cases)
         shell: pwsh
         run: |
           python scripts/traffic_diff.py self-test
@@ -274,6 +289,14 @@ jobs:
               --report "$env:RUNNER_TEMP\verify-medium-subsystems.json"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+            python scripts/traffic_diff.py verify `
+              --mode http `
+              --baseline .migration/advanced_research/baseline.jsonl `
+              --base-url http://127.0.0.1:18080 `
+              --ignore-fields timestamp,request_id,backend_meta `
+              --report "$env:RUNNER_TEMP\verify-advanced-research.json"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
             python scripts/traffic_diff.py live-compare `
               --cases .migration/foundation/real-traffic-cases.jsonl `
               --original-url http://127.0.0.1:18000 `
@@ -317,6 +340,15 @@ jobs:
               --ignore-fields timestamp,request_id,backend_meta `
               --concurrency 4 `
               --report "$env:RUNNER_TEMP\live-medium-subsystems.json"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            python scripts/traffic_diff.py live-compare `
+              --cases .migration/advanced_research/real-traffic-cases.jsonl `
+              --original-url http://127.0.0.1:18000 `
+              --rust-url http://127.0.0.1:18080 `
+              --ignore-fields timestamp,request_id,backend_meta `
+              --concurrency 4 `
+              --report "$env:RUNNER_TEMP\live-advanced-research.json"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             if ($pyProc -and -not $pyProc.HasExited) { Stop-Process -Id $pyProc.Id -Force -ErrorAction SilentlyContinue }

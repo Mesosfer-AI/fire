@@ -1602,7 +1602,7 @@ mod tests {
                 .with_requires_grad(true);
             let ctc_tg = ctc_t_cpu.to_device(Device::Igpu)?;
 
-            fire_backend::reset_execution_stats();
+            let before = fire_backend::execution_stats();
 
             // 1. MSE
             let l_c = mse_loss(&x_cpu, &t_cpu, LossReduction::Mean)?;
@@ -1749,14 +1749,15 @@ mod tests {
                 false,
             )?;
 
-            let stats = fire_backend::execution_stats();
+            let after = fire_backend::execution_stats();
             assert_eq!(
-                stats.cpu_fallback_ops, 0,
-                "Expected zero CPU fallback ops on iGPU for {dtype}, got {stats:?}"
+                after.cpu_fallback_ops - before.cpu_fallback_ops,
+                0,
+                "Expected zero CPU fallback ops on iGPU for {dtype}, got before={before:?} after={after:?}"
             );
             assert!(
-                stats.igpu_ops > 0,
-                "Expected native iGPU ops > 0 for {dtype}, got {stats:?}"
+                after.igpu_ops > before.igpu_ops,
+                "Expected native iGPU ops > 0 for {dtype}, got before={before:?} after={after:?}"
             );
         }
         Ok(())

@@ -260,6 +260,70 @@ impl Tensor {
         self.set_grad(None);
     }
 
+    /// Releases this tensor's backing storage allocation to a zero-byte `Device::Meta` buffer,
+    /// freeing physical host or device memory while preserving shape, dtype, `requires_grad`, and
+    /// `storage_id` (matching PyTorch FSDP `untyped_storage().resize_(0)`).
+    ///
+    /// Rejects read-only external storage and bumps `storage_version` so any live autograd
+    /// `SavedTensor` referencing this storage detects the mutation.
+    pub fn release_to_meta_(&self) -> FireResult<()> {
+        self.inner.storage.release_to_meta()
+    }
+
+    /// Materializes this tensor's backing storage in place from `src` (moving `self` from
+    /// `Device::Meta` or another device onto `src.device()`), preserving `requires_grad`,
+    /// `storage_id`, and shared handles (such as tied parameters).
+    ///
+    /// Validates writable dense-packed destination storage, matching `dtype` and `numel`/byte
+    /// length, and non-`Meta` source storage, and bumps `storage_version`.
+    pub fn materialize_from_(&self, src: &Tensor) -> FireResult<()> {
+        self.ensure_writable()?;
+        if !self.is_dense_packed() {
+            return Err(FireError::InvalidArgument(
+                "materialize_from_: destination tensor must be contiguous and dense-packed".into(),
+            ));
+        }
+        if self.dtype() != src.dtype() {
+            return Err(FireError::DTypeMismatch(format!(
+                "materialize_from_: dtype mismatch ({} vs {})",
+                self.dtype(),
+                src.dtype()
+            )));
+        }
+        if self.numel() != src.numel() {
+            return Err(FireError::ShapeMismatch(format!(
+                "materialize_from_: numel mismatch ({} for {} vs {} for {})",
+                self.numel(),
+                self.shape(),
+                src.numel(),
+                src.shape()
+            )));
+        }
+        let expected_bytes = checked_byte_len(self.numel(), self.dtype())?;
+        if expected_bytes != self.inner.storage.byte_len() {
+            return Err(FireError::ShapeMismatch(format!(
+                "materialize_from_: storage byte length mismatch (expected {expected_bytes}, got {})",
+                self.inner.storage.byte_len()
+            )));
+        }
+        if src.device() == Device::Meta {
+            return Err(FireError::InvalidArgument(
+                "materialize_from_: cannot materialize from a Meta tensor".into(),
+            ));
+        }
+        if self.storage_id() == src.storage_id() && src.is_dense_packed() {
+            self.inner.storage.bump_version();
+            return Ok(());
+        }
+        let new_buf = src.with_view(fire_backend::materialize_contiguous)?;
+        if new_buf.device() == Device::Meta {
+            return Err(FireError::InvalidArgument(
+                "materialize_from_: cannot materialize from a Meta tensor".into(),
+            ));
+        }
+        self.inner.storage.replace_buffer(new_buf)
+    }
+
     /// Exposes a read-only `TensorView` for backend or compiler kernel execution.
     pub fn with_view<F, R>(&self, f: F) -> FireResult<R>
     where

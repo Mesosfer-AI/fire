@@ -2,6 +2,8 @@
 
 pub mod cpu;
 pub mod cuda;
+pub mod dispatch_adv_quant;
+pub mod dispatch_adv_vision;
 mod dispatch_ext;
 mod dispatch_hp;
 pub mod dispatch_med;
@@ -9,6 +11,8 @@ pub mod igpu;
 pub mod meta;
 pub mod rocm;
 
+pub use dispatch_adv_quant::*;
+pub use dispatch_adv_vision::*;
 pub use dispatch_ext::*;
 pub use dispatch_hp::*;
 pub use dispatch_med::*;

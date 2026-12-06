@@ -14,7 +14,7 @@ use fire_distributed::group::{ProcessGroup, WorkHandle};
 use fire_distributions::AnyDistribution;
 use fire_export::{ExportedProgram, ProfileSession};
 use fire_nn::fp8_linear::Float8Linear;
-use fire_nn::{Int8Linear, KVCache};
+use fire_nn::{Int4Linear, Int8Linear, KVCache, Nf4Linear};
 use fire_optim::{
     Adadelta, Adafactor, Adagrad, Adam, AdamW, AdamW8bit, AveragedModel, Muon, NAdam, RAdam,
     RMSprop, Sgd,
@@ -70,6 +70,8 @@ struct Registry {
     profiler_sessions: Mutex<HashMap<u64, ProfileSession>>,
     exported_programs: Mutex<HashMap<u64, ExportedProgram>>,
     blobs: Mutex<HashMap<u64, Vec<u8>>>,
+    int4_linears: Mutex<HashMap<u64, Int4Linear>>,
+    nf4_linears: Mutex<HashMap<u64, Nf4Linear>>,
 }
 
 static REGISTRY: OnceLock<Registry> = OnceLock::new();
@@ -108,6 +110,8 @@ fn registry() -> &'static Registry {
         profiler_sessions: Mutex::new(HashMap::new()),
         exported_programs: Mutex::new(HashMap::new()),
         blobs: Mutex::new(HashMap::new()),
+        int4_linears: Mutex::new(HashMap::new()),
+        nf4_linears: Mutex::new(HashMap::new()),
     })
 }
 
@@ -1241,4 +1245,26 @@ define_handle_ops! {
     with: with_blob,
     with_mut: with_blob_mut,
     remove: remove_blob,
+}
+
+define_handle_ops! {
+    field: int4_linears,
+    ty: Int4Linear,
+    label: "Int4Linear",
+    lock_name: "int4_linear",
+    insert: insert_int4_linear,
+    with: with_int4_linear,
+    with_mut: with_int4_linear_mut,
+    remove: remove_int4_linear,
+}
+
+define_handle_ops! {
+    field: nf4_linears,
+    ty: Nf4Linear,
+    label: "Nf4Linear",
+    lock_name: "nf4_linear",
+    insert: insert_nf4_linear,
+    with: with_nf4_linear,
+    with_mut: with_nf4_linear_mut,
+    remove: remove_nf4_linear,
 }

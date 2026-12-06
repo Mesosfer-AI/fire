@@ -1348,8 +1348,7 @@ class FireMediumSubsystemsParityTest(unittest.TestCase):
         #    (including macro-expanded optimizer lifecycle exports).
         sym_re = re.compile(r"^fire_[a-z][a-z0-9_]*$")
         bound_symbols: set[str] = set()
-        for ffi_name in ("_ffi.py", "_ffi_hp.py", "_ffi_med.py"):
-            ffi_file = fire_pkg_dir / ffi_name
+        for ffi_file in sorted(fire_pkg_dir.glob("_ffi*.py")):
             tree = ast.parse(ffi_file.read_text(encoding="utf-8"), filename=str(ffi_file))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Constant) and isinstance(node.value, str):

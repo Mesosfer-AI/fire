@@ -327,7 +327,7 @@ pub struct RNN {
     pub bidirectional: bool,
     pub fwd_cells: Vec<RNNCell>,
     pub rev_cells: Vec<RNNCell>,
-    layer_dropout: Dropout,
+    pub(crate) layer_dropout: Dropout,
     training: bool,
 }
 
@@ -693,7 +693,7 @@ pub struct LSTM {
     pub bidirectional: bool,
     pub fwd_cells: Vec<LSTMCell>,
     pub rev_cells: Vec<LSTMCell>,
-    layer_dropout: Dropout,
+    pub(crate) layer_dropout: Dropout,
     training: bool,
 }
 
@@ -1074,7 +1074,7 @@ pub struct GRU {
     pub bidirectional: bool,
     pub fwd_cells: Vec<GRUCell>,
     pub rev_cells: Vec<GRUCell>,
-    layer_dropout: Dropout,
+    pub(crate) layer_dropout: Dropout,
     training: bool,
 }
 

@@ -1151,7 +1151,7 @@ mod tests {
                 .to_device(Device::Igpu)?
                 .with_requires_grad(true);
 
-            fire_backend::reset_execution_stats();
+            let before = fire_backend::execution_stats();
 
             // Padding modes forward + backward on iGPU
             for mode in [PadMode::Reflect, PadMode::Replicate, PadMode::Circular] {
@@ -1226,14 +1226,15 @@ mod tests {
                 )?;
             }
 
-            let stats = fire_backend::execution_stats();
+            let after = fire_backend::execution_stats();
             assert_eq!(
-                stats.cpu_fallback_ops, 0,
-                "Expected zero CPU fallback ops on iGPU for {dtype}, got {stats:?}"
+                after.cpu_fallback_ops - before.cpu_fallback_ops,
+                0,
+                "Expected zero CPU fallback ops on iGPU for {dtype}, got before={before:?} after={after:?}"
             );
             assert!(
-                stats.igpu_ops > 0,
-                "Expected native iGPU ops > 0 for {dtype}, got {stats:?}"
+                after.igpu_ops > before.igpu_ops,
+                "Expected native iGPU ops > 0 for {dtype}, got before={before:?} after={after:?}"
             );
         }
         Ok(())

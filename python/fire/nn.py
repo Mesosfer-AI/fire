@@ -31,7 +31,7 @@ class Module:
         if name.startswith("_") or not hasattr(self, "__dict__"):
             return
         bufs = self.__dict__.get("_buffers_set")
-        if bufs is not None and name in bufs:
+        if (bufs is not None and name in bufs) or name in getattr(self, "_pruned_attrs", ()):
             return
         params = self.__dict__.get("_param_names")
         if isinstance(value, Tensor):
@@ -85,11 +85,11 @@ class Module:
     def eval(self) -> Module: return self.train(False)
 
     def named_parameters(self, prefix: str = "") -> list[tuple[str, Tensor]]:
-        buf_names = self._buffer_names()
+        buf_names, pruned = self._buffer_names(), getattr(self, "_pruned_attrs", ())
         param_names = self._registered_param_names()
         params: list[tuple[str, Tensor]] = []
         for name, value in getattr(self, "__dict__", {}).items():
-            if name.startswith("_") or name in buf_names:
+            if name.startswith("_") or name in buf_names or name in pruned:
                 continue
             full = f"{prefix}.{name}" if prefix else name
             if isinstance(value, Tensor) and (name in param_names or value.requires_grad):
@@ -154,15 +154,19 @@ class Module:
             p.zero_grad()
 
     def to(self, device_or_dtype: str | None = None, *, device: str | None = None, dtype: str | None = None) -> Module:
-        buf_names = self._buffer_names()
+        buf_names, pruned = self._buffer_names(), getattr(self, "_pruned_attrs", ())
         with memory.no_grad():
             for name, value in list(getattr(self, "__dict__", {}).items()):
-                if not name.startswith("_") and isinstance(value, Tensor):
+                if not name.startswith("_") and name not in pruned and isinstance(value, Tensor):
                     req = value.requires_grad and name not in buf_names
                     moved = value.detach().to(device_or_dtype, device=device, dtype=dtype)
                     setattr(self, name, moved.requires_grad_(True) if req else moved)
             for _, child in self._iter_children():
                 child.to(device_or_dtype, device=device, dtype=dtype)
+        for name in pruned:
+            orig, mask = getattr(self, f"{name}_orig", None), getattr(self, f"{name}_mask", None)
+            if isinstance(orig, Tensor) and isinstance(mask, Tensor):
+                object.__setattr__(self, name, orig * mask.detach())
         return self
 
 

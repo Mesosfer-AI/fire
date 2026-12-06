@@ -1,5 +1,7 @@
 //! Parity evaluation engine implementing all 22 contract operations on the real Fire runtime.
 
+#[path = "eval_adv.rs"]
+mod eval_adv;
 #[path = "eval_full.rs"]
 mod eval_full;
 #[path = "eval_hp.rs"]
@@ -825,6 +827,14 @@ fn run_op(op: &str, payload: &Value, device: Device) -> FireResult<(Value, f64)>
         | "med_profiler_export_onnx_ops" => {
             Ok((eval_med::dispatch_med_op(op, payload, device)?, 0.0))
         }
+        "adv_func_transforms_ops"
+        | "adv_quant_lora_ops"
+        | "adv_fake_quant_ptq_ops"
+        | "adv_fsdp_zero3_ops"
+        | "adv_dtensor_tp_sp_ops"
+        | "adv_pipeline_ckpt_ops"
+        | "adv_grid_sample_ops"
+        | "adv_vision_metric_rnn_ops" => Ok((eval_adv::dispatch_adv_op(op, payload, device)?, 0.0)),
         other => Err(FireError::UnknownOp(format!("Unknown op: {other}"))),
     }
 }

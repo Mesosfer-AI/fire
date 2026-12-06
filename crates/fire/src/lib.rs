@@ -12,6 +12,7 @@ pub use fire_data as data;
 pub use fire_distributed as distributed;
 pub use fire_distributions as distributions;
 pub use fire_export as export;
+pub use fire_func as func;
 pub use fire_nn as nn;
 pub use fire_optim as optim;
 pub use fire_sparse as sparse;
@@ -31,14 +32,18 @@ pub mod prelude {
         BatchSampler, DataLoader, DataLoaderConfig, Dataset, RandomSampler, Sampler,
         SequentialSampler, TensorDataset, TokenBatchLoader, TokenFileFormat, TokenStreamDataset,
     };
+    pub use fire_distributed::{
+        DTensor, DeviceMesh, FullyShardedDataParallel, PipelineStage, SyncBatchNorm,
+    };
     pub use fire_nn::safetensors::{
         load_safetensors, load_safetensors_with_metadata, save_safetensors,
         save_safetensors_with_metadata,
     };
     pub use fire_nn::{
-        BatchNorm2d, CausalSelfAttention, Conv1d, Conv2d, Dropout, Embedding, GPTConfig, GroupNorm,
-        Int8Linear, KVCache, LayerNorm, Linear, LoadStateDictReport, MlpActivation, Module,
-        ModuleDict, ModuleList, RMSNorm, RotaryEmbedding, Sequential, TransformerBlock, GPT, MLP,
+        BatchNorm2d, CausalSelfAttention, Conv1d, Conv2d, DoRALinear, Dropout, Embedding,
+        FakeQuantize, GPTConfig, GroupNorm, Int4Linear, Int8Linear, KVCache, LayerNorm, Linear,
+        LoRALinear, LoadStateDictReport, MlpActivation, Module, ModuleDict, ModuleList, Nf4Linear,
+        PackedSequence, RMSNorm, RotaryEmbedding, Sequential, TransformerBlock, GPT, MLP,
     };
     pub use fire_optim::{
         clip_grad_norm, clip_grad_norm_, clip_grad_value_, AdamW, AdamW8bit, AdamWConfig,

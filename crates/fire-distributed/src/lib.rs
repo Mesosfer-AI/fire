@@ -4,8 +4,11 @@
 
 pub mod collectives;
 pub mod ddp;
+pub mod dtensor_tp;
+pub mod fsdp;
 pub mod group;
 pub mod inproc;
+pub mod pipeline_ckpt;
 pub mod sharded_optim;
 pub mod tcp_ring;
 
@@ -14,7 +17,10 @@ pub use collectives::{
     reduce_scatter_tensor, send,
 };
 pub use ddp::DistributedDataParallel;
+pub use dtensor_tp::*;
+pub use fsdp::*;
 pub use group::{DistBackend, DistReduceOp, ProcessGroup, WorkHandle};
+pub use pipeline_ckpt::*;
 pub use sharded_optim::DistributedMuonAdamW;
 
 #[cfg(test)]
