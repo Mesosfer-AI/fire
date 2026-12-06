@@ -6,6 +6,8 @@ pub mod dispatch_adv_quant;
 pub mod dispatch_adv_vision;
 pub mod dispatch_comp_special;
 pub mod dispatch_comp_tensor;
+pub mod dispatch_cuda_rocm;
+pub mod dispatch_dropin;
 mod dispatch_ext;
 mod dispatch_hp;
 pub mod dispatch_med;
@@ -17,6 +19,7 @@ pub use dispatch_adv_quant::*;
 pub use dispatch_adv_vision::*;
 pub use dispatch_comp_special::*;
 pub use dispatch_comp_tensor::*;
+pub use dispatch_dropin::*;
 pub use dispatch_ext::*;
 pub use dispatch_hp::*;
 pub use dispatch_med::*;
@@ -178,6 +181,8 @@ impl Hash for FusedStep {
 pub struct BackendExecutionStats {
     pub cpu_ops: u64,
     pub igpu_ops: u64,
+    pub cuda_ops: u64,
+    pub rocm_ops: u64,
     pub meta_ops: u64,
     pub cpu_fallback_ops: u64,
     pub last_kernel_compile_us: u64,
@@ -186,6 +191,8 @@ pub struct BackendExecutionStats {
 
 static CPU_OPS: AtomicU64 = AtomicU64::new(0);
 static IGPU_OPS: AtomicU64 = AtomicU64::new(0);
+static CUDA_OPS: AtomicU64 = AtomicU64::new(0);
+static ROCM_OPS: AtomicU64 = AtomicU64::new(0);
 static META_OPS: AtomicU64 = AtomicU64::new(0);
 static CPU_FALLBACK_OPS: AtomicU64 = AtomicU64::new(0);
 static LAST_KERNEL_COMPILE_US: AtomicU64 = AtomicU64::new(0);
@@ -231,6 +238,18 @@ fn record_igpu_op(compile_us: u64, cache_hit: bool) {
 }
 
 #[inline]
+pub(crate) fn record_cuda_op(ordinal: usize) {
+    CUDA_OPS.fetch_add(1, Ordering::Relaxed);
+    emit_profiler_event("cuda_op", Device::Cuda(ordinal), 0, 0);
+}
+
+#[inline]
+pub(crate) fn record_rocm_op(ordinal: usize) {
+    ROCM_OPS.fetch_add(1, Ordering::Relaxed);
+    emit_profiler_event("rocm_op", Device::Rocm(ordinal), 0, 0);
+}
+
+#[inline]
 fn record_kernel_compile(compile_us: u64, cache_hit: bool) {
     LAST_KERNEL_COMPILE_US.store(compile_us, Ordering::Relaxed);
     LAST_KERNEL_CACHE_HIT.store(cache_hit, Ordering::Relaxed);
@@ -258,6 +277,8 @@ pub fn execution_stats() -> BackendExecutionStats {
     BackendExecutionStats {
         cpu_ops: CPU_OPS.load(Ordering::Relaxed),
         igpu_ops: IGPU_OPS.load(Ordering::Relaxed),
+        cuda_ops: CUDA_OPS.load(Ordering::Relaxed),
+        rocm_ops: ROCM_OPS.load(Ordering::Relaxed),
         meta_ops: META_OPS.load(Ordering::Relaxed),
         cpu_fallback_ops: CPU_FALLBACK_OPS.load(Ordering::Relaxed),
         last_kernel_compile_us: LAST_KERNEL_COMPILE_US.load(Ordering::Relaxed),
@@ -269,6 +290,8 @@ pub fn execution_stats() -> BackendExecutionStats {
 pub fn reset_execution_stats() {
     CPU_OPS.store(0, Ordering::Relaxed);
     IGPU_OPS.store(0, Ordering::Relaxed);
+    CUDA_OPS.store(0, Ordering::Relaxed);
+    ROCM_OPS.store(0, Ordering::Relaxed);
     META_OPS.store(0, Ordering::Relaxed);
     CPU_FALLBACK_OPS.store(0, Ordering::Relaxed);
     LAST_KERNEL_COMPILE_US.store(0, Ordering::Relaxed);
@@ -745,7 +768,7 @@ pub fn materialize_contiguous(view: TensorView<'_>) -> FireResult<StorageBuffer>
             record_meta_op();
             Ok(meta::empty_output(view.shape, view.dtype))
         }
-        dev => Err(unsupported_device_err(dev)),
+        Device::Cuda(_) | Device::Rocm(_) => dispatch_cuda_rocm::run_cuda_or_rocm_materialize(view),
     }
 }
 
@@ -774,7 +797,7 @@ pub fn run_unary(op: UnaryOp, x: TensorView<'_>) -> FireResult<StorageBuffer> {
             record_meta_op();
             Ok(meta::empty_output(x.shape, x.dtype))
         }
-        dev => Err(unsupported_device_err(dev)),
+        Device::Cuda(_) | Device::Rocm(_) => dispatch_cuda_rocm::run_cuda_or_rocm_unary(op, x),
     }
 }
 
@@ -824,7 +847,9 @@ pub fn run_binary(
             record_meta_op();
             Ok(meta::empty_output(out_shape, a.dtype))
         }
-        dev => Err(unsupported_device_err(dev)),
+        Device::Cuda(_) | Device::Rocm(_) => {
+            dispatch_cuda_rocm::run_cuda_or_rocm_binary(op, a, b, out_shape)
+        }
     }
 }
 
@@ -867,7 +892,9 @@ pub fn run_reduce(
             let buf = meta::empty_output(&out_shape, x.dtype);
             Ok((out_shape, buf))
         }
-        dev => Err(unsupported_device_err(dev)),
+        Device::Cuda(_) | Device::Rocm(_) => {
+            dispatch_cuda_rocm::run_cuda_or_rocm_reduce(op, x, dim, keepdim)
+        }
     }
 }
 
@@ -909,7 +936,9 @@ pub fn run_argmax(
             let buf = meta::empty_output(&out_shape, DType::I32);
             Ok((out_shape, buf))
         }
-        dev => Err(unsupported_device_err(dev)),
+        Device::Cuda(_) | Device::Rocm(_) => {
+            dispatch_cuda_rocm::run_cuda_or_rocm_argmax(x, dim, keepdim)
+        }
     }
 }
 
@@ -944,7 +973,9 @@ pub fn run_softmax(x: TensorView<'_>, dim: usize, log: bool) -> FireResult<Stora
             record_meta_op();
             Ok(meta::empty_output(x.shape, x.dtype))
         }
-        dev => Err(unsupported_device_err(dev)),
+        Device::Cuda(_) | Device::Rocm(_) => {
+            dispatch_cuda_rocm::run_cuda_or_rocm_softmax(x, dim, log)
+        }
     }
 }
 
@@ -985,7 +1016,7 @@ pub fn run_matmul(a: TensorView<'_>, b: TensorView<'_>) -> FireResult<(Shape, St
             let buf = meta::empty_output(&out_shape, a.dtype);
             Ok((out_shape, buf))
         }
-        dev => Err(unsupported_device_err(dev)),
+        Device::Cuda(_) | Device::Rocm(_) => dispatch_cuda_rocm::run_cuda_or_rocm_matmul(a, b),
     }
 }
 
@@ -1042,7 +1073,9 @@ pub fn run_rms_norm(
             record_meta_op();
             Ok(meta::empty_output(x.shape, x.dtype))
         }
-        dev => Err(unsupported_device_err(dev)),
+        Device::Cuda(_) | Device::Rocm(_) => {
+            dispatch_cuda_rocm::run_cuda_or_rocm_rms_norm(x, weight, eps)
+        }
     }
 }
 
@@ -1103,7 +1136,9 @@ pub fn run_layer_norm(
             record_meta_op();
             Ok(meta::empty_output(x.shape, x.dtype))
         }
-        dev => Err(unsupported_device_err(dev)),
+        Device::Cuda(_) | Device::Rocm(_) => {
+            dispatch_cuda_rocm::run_cuda_or_rocm_layer_norm(x, weight, bias, eps)
+        }
     }
 }
 
@@ -1135,7 +1170,9 @@ pub fn run_cross_entropy(logits: TensorView<'_>, targets: TensorView<'_>) -> Fir
             record_meta_op();
             Ok(0.0)
         }
-        dev => Err(unsupported_device_err(dev)),
+        Device::Cuda(_) | Device::Rocm(_) => {
+            dispatch_cuda_rocm::run_cuda_or_rocm_cross_entropy(logits, targets)
+        }
     }
 }
 
@@ -1176,7 +1213,9 @@ pub fn run_cross_entropy_backward(
             record_meta_op();
             Ok(meta::empty_output(logits.shape, logits.dtype))
         }
-        dev => Err(unsupported_device_err(dev)),
+        Device::Cuda(_) | Device::Rocm(_) => {
+            dispatch_cuda_rocm::run_cuda_or_rocm_cross_entropy_backward(logits, targets, grad_loss)
+        }
     }
 }
 
@@ -1220,7 +1259,9 @@ pub fn run_sdpa(
             record_meta_op();
             Ok(meta::empty_output(&Shape::new(&[b, h, t_q, d_v]), q.dtype))
         }
-        dev => Err(unsupported_device_err(dev)),
+        Device::Cuda(_) | Device::Rocm(_) => {
+            dispatch_cuda_rocm::run_cuda_or_rocm_sdpa(q, k, v, is_causal)
+        }
     }
 }
 
@@ -1260,7 +1301,9 @@ pub fn run_embedding(
             let buf = meta::empty_output(&out_shape, weight.dtype);
             Ok((out_shape, buf))
         }
-        dev => Err(unsupported_device_err(dev)),
+        Device::Cuda(_) | Device::Rocm(_) => {
+            dispatch_cuda_rocm::run_cuda_or_rocm_embedding(weight, indices)
+        }
     }
 }
 
@@ -1315,7 +1358,9 @@ pub fn run_int8_linear(
             let buf = meta::empty_output(&out_shape, x.dtype);
             Ok((out_shape, buf))
         }
-        dev => Err(unsupported_device_err(dev)),
+        Device::Cuda(_) | Device::Rocm(_) => {
+            dispatch_cuda_rocm::run_cuda_or_rocm_int8_linear(x, w_q, scales, bias)
+        }
     }
 }
 
@@ -1334,7 +1379,9 @@ pub fn precompile_fused_pointwise(
             record_kernel_compile(cu, hit);
             Ok((cu, hit))
         }
-        dev => Err(unsupported_device_err(dev)),
+        Device::Cuda(_) | Device::Rocm(_) => {
+            dispatch_cuda_rocm::run_cuda_or_rocm_precompile_fused(steps, num_inputs, device)
+        }
     }
 }
 
@@ -1396,7 +1443,9 @@ pub fn run_fused_pointwise(
             record_meta_op();
             Ok((meta::empty_output(out_shape, dtype), 0, true))
         }
-        dev => Err(unsupported_device_err(dev)),
+        Device::Cuda(_) | Device::Rocm(_) => {
+            dispatch_cuda_rocm::run_cuda_or_rocm_fused_pointwise(steps, inputs, out_shape, device)
+        }
     }
 }
 

@@ -143,8 +143,8 @@ def inv_ex(A: Tensor, *, check_errors: bool = False) -> InvExResult:
     info_h = c_uint64(0)
     inv_h = _ffi.get_lib().fire_linalg_inv_ex(A.handle, byref(info_h))
     inv_t, info_t = _ffi.wrap_handles_safe((inv_h, info_h.value), Tensor._from_handle)
-    if check_errors and info_t.device != "meta" and bool((info_t != 0).any().item()):
-        raise _ffi.FireError("linalg.inv_ex: matrix is singular", code="INVALID_ARGUMENT")
+    if check_errors and info_t.device != "meta" and info_t.numel > 0 and bool((info_t != 0).any().item()):
+        raise LinAlgError("linalg.inv_ex: matrix is singular")
     return InvExResult(inv_t, info_t)
 
 
@@ -231,10 +231,23 @@ def cross(input: Tensor, other: Tensor, *, dim: int = -1) -> Tensor:
     return Tensor._from_handle(_ffi.get_lib().fire_linalg_cross(input.handle, other.handle, _ffi.check_ssize_t(dim, "dim")))
 
 
+from .linalg_dropin import (
+    CholeskyExResult, GeqrfResult, LdlFactorExResult, LdlFactorResult, LinAlgError,
+    LuFactorExResult, SolveExResult, cholesky_ex, cholesky_solve, diagonal, geqrf,
+    householder_product, ldl_factor, ldl_factor_ex, ldl_solve, lobpcg, lu_factor_ex,
+    matmul, matrix_exp, matrix_power, matrix_rank, multi_dot, norm, ormqr, pca_lowrank,
+    solve_ex, svd_lowrank, tensorinv, tensorsolve, vander, vecdot,
+)
+
 __all__ = [
-    "QRResult", "SVDResult", "LUFactorResult", "LUResult", "EighResult", "EigResult", "InvExResult",
-    "SlogdetResult", "LstsqResult",
-    "qr", "svd", "svdvals", "cholesky", "lu_factor", "lu", "lu_solve", "solve", "solve_triangular",
-    "inv", "inv_ex", "pinv", "eig", "eigvals", "eigh", "eigvalsh", "det", "slogdet",
-    "matrix_norm", "cond", "lstsq", "cross", "vector_norm", "kron",
+    "LinAlgError", "QRResult", "SVDResult", "LUFactorResult", "LUResult", "EighResult", "EigResult",
+    "InvExResult", "SlogdetResult", "LstsqResult", "GeqrfResult", "LdlFactorResult",
+    "LdlFactorExResult", "CholeskyExResult", "LuFactorExResult", "SolveExResult",
+    "qr", "svd", "svdvals", "cholesky", "cholesky_ex", "cholesky_solve", "lu_factor", "lu_factor_ex",
+    "lu", "lu_solve", "solve", "solve_ex", "solve_triangular", "inv", "inv_ex", "pinv",
+    "eig", "eigvals", "eigh", "eigvalsh", "det", "slogdet", "matrix_norm", "norm", "cond", "lstsq",
+    "cross", "vector_norm", "kron", "matmul", "diagonal", "vander", "matrix_exp", "matrix_power",
+    "matrix_rank", "multi_dot", "vecdot", "geqrf", "householder_product", "ormqr",
+    "ldl_factor", "ldl_factor_ex", "ldl_solve", "tensorsolve", "tensorinv",
+    "svd_lowrank", "pca_lowrank", "lobpcg",
 ]

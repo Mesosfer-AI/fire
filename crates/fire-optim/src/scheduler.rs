@@ -28,6 +28,12 @@ impl WarmupCosineScheduler {
         }
     }
 
+    /// Returns the base learning rate.
+    #[inline]
+    pub fn base_lr(&self) -> f32 {
+        self.base_lr
+    }
+
     /// Returns the scheduled learning rate at 0-based training step `step`.
     pub fn lr_at(&self, step: usize) -> f32 {
         if self.warmup_steps > 0 && step < self.warmup_steps {
@@ -98,6 +104,12 @@ impl LinearLR {
     pub fn last_epoch(&self) -> usize {
         self.last_epoch
     }
+
+    /// Returns the base learning rate.
+    #[inline]
+    pub fn base_lr(&self) -> f64 {
+        self.base_lr
+    }
 }
 
 /// Cosine annealing learning rate schedule matching `torch.optim.lr_scheduler.CosineAnnealingLR`.
@@ -145,6 +157,12 @@ impl CosineAnnealingLR {
     #[inline]
     pub fn last_epoch(&self) -> usize {
         self.last_epoch
+    }
+
+    /// Returns the base learning rate.
+    #[inline]
+    pub fn base_lr(&self) -> f64 {
+        self.base_lr
     }
 }
 
@@ -199,6 +217,12 @@ impl StepLR {
     #[inline]
     pub fn last_epoch(&self) -> usize {
         self.last_epoch
+    }
+
+    /// Returns the base learning rate.
+    #[inline]
+    pub fn base_lr(&self) -> f64 {
+        self.base_lr
     }
 }
 

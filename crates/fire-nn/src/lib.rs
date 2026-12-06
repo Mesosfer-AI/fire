@@ -2,8 +2,10 @@
 //! Modular neural network layers, weight-only Int8 quantization, LLM blocks, and pure-Rust Safetensors I/O.
 
 pub mod attention;
+pub mod checkpoint_io;
 pub mod containers;
 pub mod conv_norm;
+pub mod dropin_layers;
 pub mod embedding;
 pub mod fp8_linear;
 pub mod init;
@@ -23,8 +25,13 @@ pub mod spatial_layers;
 pub mod vision_metric_layers;
 
 pub use attention::{CausalSelfAttention, GPTConfig, TransformerBlock, GPT};
+pub use checkpoint_io::{
+    load_checkpoint, load_checkpoint_to_json_manifest, save_checkpoint,
+    save_checkpoint_from_json_manifest, CheckpointValue, BUNDLE_METADATA_KEY,
+};
 pub use containers::{ModuleDict, ModuleList, Sequential};
 pub use conv_norm::{BatchNorm2d, Conv1d, Conv2d, GroupNorm};
+pub use dropin_layers::*;
 pub use embedding::Embedding;
 pub use linear::Linear;
 pub use lora_dora::*;

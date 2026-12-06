@@ -6,6 +6,12 @@ use fire_types::{DType, Device, FireError, FireResult, Shape};
 
 use crate::cpu::comp_tensor_ops as cpu_ops;
 use crate::cpu::ensure_float_dtype;
+use crate::dispatch_cuda_rocm::{
+    run_cuda_or_rocm_bitwise_not, run_cuda_or_rocm_cdist, run_cuda_or_rocm_comp_float_binary,
+    run_cuda_or_rocm_comp_int_binary, run_cuda_or_rocm_searchsorted,
+    run_discrete_gpu_host_fallback, run_discrete_gpu_host_fallback_pair,
+    run_discrete_gpu_host_fallback_shaped,
+};
 use crate::dispatch_ext::is_igpu_native_float;
 use crate::igpu::kernels_comp_tensor::{
     is_igpu_native_compare_pair, is_igpu_native_histc, is_igpu_native_histogram_range,
@@ -13,8 +19,7 @@ use crate::igpu::kernels_comp_tensor::{
 };
 use crate::{
     cpu_pool, ensure_same_device, host_copy_buffer, meta, rebind_view, record_cpu_op,
-    record_fallback_op, record_igpu_op, record_meta_op, require_igpu, unsupported_device_err,
-    StorageBuffer, TensorView,
+    record_fallback_op, record_igpu_op, record_meta_op, require_igpu, StorageBuffer, TensorView,
 };
 
 // ============================================================================
@@ -85,7 +90,7 @@ pub fn run_cdist(
                 meta::empty_output(&spec.out_shape, x1.dtype),
             ))
         }
-        dev => Err(unsupported_device_err(dev)),
+        Device::Cuda(_) | Device::Rocm(_) => run_cuda_or_rocm_cdist(x1, x2, p, &spec),
     }
 }
 
@@ -140,7 +145,22 @@ pub fn run_cdist_backward(
                 meta::empty_output(x2.shape, x2.dtype),
             ))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            run_discrete_gpu_host_fallback_pair(dev, || {
+                let hg = host_copy_buffer(grad_out)?;
+                let h1 = host_copy_buffer(x1)?;
+                let h2 = host_copy_buffer(x2)?;
+                let hd = host_copy_buffer(dist)?;
+                cpu_ops::run_cdist_backward(
+                    cpu_pool(),
+                    rebind_view(grad_out, &hg),
+                    rebind_view(x1, &h1),
+                    rebind_view(x2, &h2),
+                    rebind_view(dist, &hd),
+                    p,
+                )
+            })
+        }
     }
 }
 
@@ -187,7 +207,9 @@ pub fn run_searchsorted(
             record_meta_op();
             Ok(meta::empty_output(values.shape, spec.out_dtype))
         }
-        dev => Err(unsupported_device_err(dev)),
+        Device::Cuda(_) | Device::Rocm(_) => {
+            run_cuda_or_rocm_searchsorted(boundaries, values, right, out_int32, &spec)
+        }
     }
 }
 
@@ -226,7 +248,10 @@ pub fn run_histc(
             record_meta_op();
             Ok(meta::empty_output(&Shape::new(&[bins]), input.dtype))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback(dev, || {
+            let hi = host_copy_buffer(input)?;
+            cpu_ops::run_histc(cpu_pool(), rebind_view(input, &hi), bins, min, max)
+        }),
     }
 }
 
@@ -305,7 +330,30 @@ pub fn run_histogram(
                 meta::empty_output(&Shape::new(&[b_count + 1]), input.dtype),
             ))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            run_discrete_gpu_host_fallback_pair(dev, || {
+                let hi = host_copy_buffer(input)?;
+                let he = bin_edges.map(host_copy_buffer).transpose()?;
+                let hw = weight.map(host_copy_buffer).transpose()?;
+                let ev_cpu = match (bin_edges, he.as_ref()) {
+                    (Some(ev), Some(buf)) => Some(rebind_view(ev, buf)),
+                    _ => None,
+                };
+                let wv_cpu = match (weight, hw.as_ref()) {
+                    (Some(wv), Some(buf)) => Some(rebind_view(wv, buf)),
+                    _ => None,
+                };
+                cpu_ops::run_histogram(
+                    cpu_pool(),
+                    rebind_view(input, &hi),
+                    ev_cpu,
+                    num_bins,
+                    range,
+                    wv_cpu,
+                    density,
+                )
+            })
+        }
     }
 }
 
@@ -351,7 +399,16 @@ pub fn run_isin(
             record_meta_op();
             Ok(meta::empty_output(elements.shape, DType::Bool))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback(dev, || {
+            let he = host_copy_buffer(elements)?;
+            let ht = host_copy_buffer(test_elements)?;
+            cpu_ops::run_isin(
+                cpu_pool(),
+                rebind_view(elements, &he),
+                rebind_view(test_elements, &ht),
+                invert,
+            )
+        }),
     }
 }
 
@@ -398,7 +455,12 @@ pub fn run_cummax_or_cummin(
                 meta::empty_output(input.shape, DType::I64),
             ))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            run_discrete_gpu_host_fallback_pair(dev, || {
+                let hi = host_copy_buffer(input)?;
+                cpu_ops::run_cummax_or_cummin(cpu_pool(), rebind_view(input, &hi), dim, is_max)
+            })
+        }
     }
 }
 
@@ -443,7 +505,16 @@ pub fn run_cumextremum_backward(
             record_meta_op();
             Ok(meta::empty_output(grad_values.shape, grad_values.dtype))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback(dev, || {
+            let hg = host_copy_buffer(grad_values)?;
+            let hi = host_copy_buffer(indices)?;
+            cpu_ops::run_cumextremum_backward(
+                cpu_pool(),
+                rebind_view(grad_values, &hg),
+                rebind_view(indices, &hi),
+                dim,
+            )
+        }),
     }
 }
 
@@ -477,7 +548,10 @@ pub fn run_logcumsumexp(input: TensorView<'_>, dim: usize) -> FireResult<Storage
             record_meta_op();
             Ok(meta::empty_output(input.shape, input.dtype))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback(dev, || {
+            let hi = host_copy_buffer(input)?;
+            cpu_ops::run_logcumsumexp(cpu_pool(), rebind_view(input, &hi), dim)
+        }),
     }
 }
 
@@ -521,7 +595,18 @@ pub fn run_logcumsumexp_backward(
             record_meta_op();
             Ok(meta::empty_output(input.shape, input.dtype))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback(dev, || {
+            let hg = host_copy_buffer(grad_out)?;
+            let hx = host_copy_buffer(input)?;
+            let ho = host_copy_buffer(out)?;
+            cpu_ops::run_logcumsumexp_backward(
+                cpu_pool(),
+                rebind_view(grad_out, &hg),
+                rebind_view(input, &hx),
+                rebind_view(out, &ho),
+                dim,
+            )
+        }),
     }
 }
 
@@ -578,7 +663,9 @@ pub fn run_comp_float_binary(
             record_meta_op();
             Ok((out_shape.clone(), meta::empty_output(&out_shape, a.dtype)))
         }
-        dev => Err(unsupported_device_err(dev)),
+        Device::Cuda(_) | Device::Rocm(_) => {
+            run_cuda_or_rocm_comp_float_binary(op, a, b, &out_shape)
+        }
     }
 }
 
@@ -614,7 +701,12 @@ pub fn run_frexp(x: TensorView<'_>) -> FireResult<(StorageBuffer, StorageBuffer)
                 meta::empty_output(x.shape, DType::I32),
             ))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            run_discrete_gpu_host_fallback_pair(dev, || {
+                let hx = host_copy_buffer(x)?;
+                cpu_ops::run_frexp(cpu_pool(), rebind_view(x, &hx))
+            })
+        }
     }
 }
 
@@ -654,7 +746,13 @@ pub fn run_ldexp(x: TensorView<'_>, exp: TensorView<'_>) -> FireResult<(Shape, S
             record_meta_op();
             Ok((out_shape.clone(), meta::empty_output(&out_shape, x.dtype)))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            run_discrete_gpu_host_fallback_shaped(dev, || {
+                let hx = host_copy_buffer(x)?;
+                let he = host_copy_buffer(exp)?;
+                cpu_ops::run_ldexp(cpu_pool(), rebind_view(x, &hx), rebind_view(exp, &he))
+            })
+        }
     }
 }
 
@@ -711,7 +809,7 @@ pub fn run_comp_int_binary(
             record_meta_op();
             Ok((out_shape.clone(), meta::empty_output(&out_shape, a.dtype)))
         }
-        dev => Err(unsupported_device_err(dev)),
+        Device::Cuda(_) | Device::Rocm(_) => run_cuda_or_rocm_comp_int_binary(op, a, b, &out_shape),
     }
 }
 
@@ -741,7 +839,7 @@ pub fn run_bitwise_not(a: TensorView<'_>) -> FireResult<StorageBuffer> {
             record_meta_op();
             Ok(meta::empty_output(a.shape, a.dtype))
         }
-        dev => Err(unsupported_device_err(dev)),
+        Device::Cuda(_) | Device::Rocm(_) => run_cuda_or_rocm_bitwise_not(a),
     }
 }
 
@@ -778,7 +876,13 @@ pub fn run_int_sub_wrap(
             record_meta_op();
             Ok((out_shape.clone(), meta::empty_output(&out_shape, a.dtype)))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            run_discrete_gpu_host_fallback_shaped(dev, || {
+                let ha = host_copy_buffer(a)?;
+                let hb = host_copy_buffer(b)?;
+                cpu_ops::run_int_sub_wrap(cpu_pool(), rebind_view(a, &ha), rebind_view(b, &hb))
+            })
+        }
     }
 }
 

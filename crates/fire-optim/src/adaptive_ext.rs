@@ -372,6 +372,15 @@ impl Adam {
         self.groups.first().map_or(0.0, |g| g.lr)
     }
 
+    /// Updates the first-moment decay `beta1` on all parameter groups after validation.
+    pub fn set_beta1(&mut self, beta1: f64) -> FireResult<()> {
+        validate_beta("Adam", "beta1", beta1)?;
+        for group in &mut self.groups {
+            group.beta1 = beta1;
+        }
+        Ok(())
+    }
+
     /// Total physical bytes held by device-resident moment buffers.
     pub fn state_bytes(&self) -> usize {
         self.exp_avg
@@ -736,6 +745,15 @@ impl RMSprop {
     #[inline]
     pub fn lr(&self) -> f64 {
         self.groups.first().map_or(0.0, |g| g.lr)
+    }
+
+    /// Updates the momentum factor on all parameter groups after validation.
+    pub fn set_momentum(&mut self, momentum: f64) -> FireResult<()> {
+        validate_non_neg("RMSprop", "momentum", momentum)?;
+        for group in &mut self.groups {
+            group.momentum = momentum;
+        }
+        Ok(())
     }
 
     pub fn state_bytes(&self) -> usize {
@@ -1695,6 +1713,15 @@ impl NAdam {
         self.groups.first().map_or(0.0, |g| g.lr)
     }
 
+    /// Updates the first-moment decay `beta1` on all parameter groups after validation.
+    pub fn set_beta1(&mut self, beta1: f64) -> FireResult<()> {
+        validate_beta("NAdam", "beta1", beta1)?;
+        for group in &mut self.groups {
+            group.beta1 = beta1;
+        }
+        Ok(())
+    }
+
     pub fn state_bytes(&self) -> usize {
         self.exp_avg
             .iter()
@@ -2064,6 +2091,15 @@ impl RAdam {
     #[inline]
     pub fn lr(&self) -> f64 {
         self.groups.first().map_or(0.0, |g| g.lr)
+    }
+
+    /// Updates the first-moment decay `beta1` on all parameter groups after validation.
+    pub fn set_beta1(&mut self, beta1: f64) -> FireResult<()> {
+        validate_beta("RAdam", "beta1", beta1)?;
+        for group in &mut self.groups {
+            group.beta1 = beta1;
+        }
+        Ok(())
     }
 
     pub fn state_bytes(&self) -> usize {

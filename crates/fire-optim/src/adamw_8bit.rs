@@ -220,6 +220,18 @@ impl AdamW8bit {
         self.cfg.lr
     }
 
+    /// Updates the first-moment decay `beta1` after validation.
+    pub fn set_beta1(&mut self, beta1: f64) -> FireResult<()> {
+        let b1_f32 = beta1 as f32;
+        if !beta1.is_finite() || !(0.0..1.0).contains(&beta1) || !(0.0..1.0).contains(&b1_f32) {
+            return Err(FireError::InvalidArgument(format!(
+                "AdamW8bit invalid beta1 value: {beta1} (expected in [0.0, 1.0))"
+            )));
+        }
+        self.cfg.beta1 = b1_f32;
+        Ok(())
+    }
+
     /// Exports quantized 8-bit moment buffers, per-block scales, and hyperparameters as an
     /// [`OptimizerStateDict`].
     pub fn state_dict(&self) -> OptimizerStateDict {

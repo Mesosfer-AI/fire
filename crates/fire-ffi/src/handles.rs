@@ -11,15 +11,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 use fire_compile::{CompiledGraph, CompiledTrainingGraph, GraphBuilder};
 use fire_data::TokenBatchLoader;
 use fire_distributed::group::{ProcessGroup, WorkHandle};
-use fire_distributions::AnyDistribution;
+use fire_distributions::{AnyDistribution, AnyTransform};
 use fire_export::{ExportedProgram, ProfileSession};
 use fire_nn::fp8_linear::Float8Linear;
 use fire_nn::{Int4Linear, Int8Linear, KVCache, Nf4Linear};
 use fire_optim::{
-    Adadelta, Adafactor, Adagrad, Adam, AdamW, AdamW8bit, AveragedModel, Muon, NAdam, RAdam,
-    RMSprop, Sgd,
+    Adadelta, Adafactor, Adagrad, Adam, AdamW, AdamW8bit, Adamax, AveragedModel, Muon, NAdam,
+    RAdam, RMSprop, Rprop, Sgd, SparseAdam, ASGD,
 };
-use fire_sparse::{NestedTensor, SparseCooTensor, SparseCsrTensor};
+use fire_sparse::{NestedTensor, SparseCooTensor, SparseCscTensor, SparseCsrTensor};
 use fire_tensor::hooks::HookHandle;
 use fire_tensor::{GradScaler, Tensor};
 use fire_types::{DType, Device, FireError, FireResult, Generator};
@@ -72,6 +72,12 @@ struct Registry {
     blobs: Mutex<HashMap<u64, Vec<u8>>>,
     int4_linears: Mutex<HashMap<u64, Int4Linear>>,
     nf4_linears: Mutex<HashMap<u64, Nf4Linear>>,
+    sparse_csc: Mutex<HashMap<u64, SparseCscTensor>>,
+    adamax: Mutex<HashMap<u64, Adamax>>,
+    asgd: Mutex<HashMap<u64, ASGD>>,
+    rprop: Mutex<HashMap<u64, Rprop>>,
+    sparse_adam: Mutex<HashMap<u64, SparseAdam>>,
+    transforms: Mutex<HashMap<u64, AnyTransform>>,
 }
 
 static REGISTRY: OnceLock<Registry> = OnceLock::new();
@@ -112,6 +118,12 @@ fn registry() -> &'static Registry {
         blobs: Mutex::new(HashMap::new()),
         int4_linears: Mutex::new(HashMap::new()),
         nf4_linears: Mutex::new(HashMap::new()),
+        sparse_csc: Mutex::new(HashMap::new()),
+        adamax: Mutex::new(HashMap::new()),
+        asgd: Mutex::new(HashMap::new()),
+        rprop: Mutex::new(HashMap::new()),
+        sparse_adam: Mutex::new(HashMap::new()),
+        transforms: Mutex::new(HashMap::new()),
     })
 }
 
@@ -299,6 +311,8 @@ pub(crate) fn decode_device(code: i32) -> FireResult<Device> {
         2 => Ok(Device::Meta),
         3 => Ok(Device::Cuda(0)),
         4 => Ok(Device::Rocm(0)),
+        1000..=2023 => Ok(Device::Cuda((code - 1000) as usize)),
+        2024..=3047 => Ok(Device::Rocm((code - 2024) as usize)),
         _ => Err(FireError::InvalidArgument(format!(
             "Unknown device code {code}"
         ))),
@@ -310,7 +324,11 @@ pub(crate) fn encode_device(device: Device) -> i32 {
         Device::Cpu => 0,
         Device::Igpu => 1,
         Device::Meta => 2,
+        Device::Cuda(0) => 3,
+        Device::Cuda(ord) if ord < 1024 => 1000 + ord as i32,
         Device::Cuda(_) => 3,
+        Device::Rocm(0) => 4,
+        Device::Rocm(ord) if ord < 1024 => 2024 + ord as i32,
         Device::Rocm(_) => 4,
     }
 }
@@ -1286,4 +1304,70 @@ define_handle_ops! {
     with: with_nf4_linear,
     with_mut: with_nf4_linear_mut,
     remove: remove_nf4_linear,
+}
+
+define_handle_ops! {
+    field: sparse_csc,
+    ty: SparseCscTensor,
+    label: "SparseCscTensor",
+    lock_name: "sparse_csc",
+    insert: insert_sparse_csc,
+    with: with_sparse_csc,
+    with_mut: with_sparse_csc_mut,
+    remove: remove_sparse_csc,
+}
+
+define_handle_ops! {
+    field: adamax,
+    ty: Adamax,
+    label: "Adamax",
+    lock_name: "adamax",
+    insert: insert_adamax,
+    with: with_adamax,
+    with_mut: with_adamax_mut,
+    remove: remove_adamax,
+}
+
+define_handle_ops! {
+    field: asgd,
+    ty: ASGD,
+    label: "ASGD",
+    lock_name: "asgd",
+    insert: insert_asgd,
+    with: with_asgd,
+    with_mut: with_asgd_mut,
+    remove: remove_asgd,
+}
+
+define_handle_ops! {
+    field: rprop,
+    ty: Rprop,
+    label: "Rprop",
+    lock_name: "rprop",
+    insert: insert_rprop,
+    with: with_rprop,
+    with_mut: with_rprop_mut,
+    remove: remove_rprop,
+}
+
+define_handle_ops! {
+    field: sparse_adam,
+    ty: SparseAdam,
+    label: "SparseAdam",
+    lock_name: "sparse_adam",
+    insert: insert_sparse_adam,
+    with: with_sparse_adam,
+    with_mut: with_sparse_adam_mut,
+    remove: remove_sparse_adam,
+}
+
+define_handle_ops! {
+    field: transforms,
+    ty: AnyTransform,
+    label: "Transform",
+    lock_name: "transform",
+    insert: insert_transform,
+    with: with_transform,
+    with_mut: with_transform_mut,
+    remove: remove_transform,
 }

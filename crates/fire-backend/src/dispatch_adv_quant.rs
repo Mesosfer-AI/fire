@@ -2,11 +2,15 @@
 
 use fire_types::{DType, Device, FireError, FireResult, Shape};
 
+use crate::dispatch_cuda_rocm::{
+    run_cuda_or_rocm_fake_quantize_per_tensor, run_cuda_or_rocm_int4_linear,
+    run_cuda_or_rocm_nf4_linear, run_discrete_gpu_host_fallback,
+    run_discrete_gpu_host_fallback_shaped,
+};
 use crate::dispatch_ext::is_igpu_native_float;
 use crate::{
     cpu, cpu_pool, ensure_same_device, host_copy_buffer, meta, rebind_view, record_cpu_op,
-    record_fallback_op, record_igpu_op, record_meta_op, require_igpu, unsupported_device_err,
-    StorageBuffer, TensorView,
+    record_fallback_op, record_igpu_op, record_meta_op, require_igpu, StorageBuffer, TensorView,
 };
 
 pub use crate::cpu::quant_adv::NF4_CODEBOOK;
@@ -114,7 +118,27 @@ pub fn run_int4_dequant(
             let buf = meta::empty_output(&out_shape, out_dtype);
             Ok((out_shape, buf))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            run_discrete_gpu_host_fallback_shaped(dev, || {
+                let hw = host_copy_buffer(w_packed)?;
+                let hs = host_copy_buffer(scales)?;
+                let hz = zeros.map(host_copy_buffer).transpose()?;
+                let z_view = match (zeros, hz.as_ref()) {
+                    (Some(zv), Some(buf)) => Some(rebind_view(zv, buf)),
+                    _ => None,
+                };
+                cpu::quant_adv::run_int4_dequant(
+                    cpu_pool(),
+                    rebind_view(w_packed, &hw),
+                    rebind_view(scales, &hs),
+                    z_view,
+                    out_features,
+                    in_features,
+                    group_size,
+                    out_dtype,
+                )
+            })
+        }
     }
 }
 
@@ -223,7 +247,17 @@ pub fn run_int4_linear(
             let buf = meta::empty_output(&out_shape, x.dtype);
             Ok((out_shape, buf))
         }
-        dev => Err(unsupported_device_err(dev)),
+        Device::Cuda(_) | Device::Rocm(_) => run_cuda_or_rocm_int4_linear(
+            x,
+            w_packed,
+            scales,
+            zeros,
+            bias,
+            out_features,
+            in_features,
+            group_size,
+            &out_shape,
+        ),
     }
 }
 
@@ -318,7 +352,26 @@ pub fn run_int4_linear_backward_x(
             record_meta_op();
             Ok(meta::empty_output(&gx_shape, grad_out.dtype))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback(dev, || {
+            let hgo = host_copy_buffer(grad_out)?;
+            let hw = host_copy_buffer(w_packed)?;
+            let hs = host_copy_buffer(scales)?;
+            let hz = zeros.map(host_copy_buffer).transpose()?;
+            let z_view = match (zeros, hz.as_ref()) {
+                (Some(zv), Some(buf)) => Some(rebind_view(zv, buf)),
+                _ => None,
+            };
+            cpu::quant_adv::run_int4_linear_backward_x(
+                cpu_pool(),
+                rebind_view(grad_out, &hgo),
+                rebind_view(w_packed, &hw),
+                rebind_view(scales, &hs),
+                z_view,
+                out_features,
+                in_features,
+                group_size,
+            )
+        }),
     }
 }
 
@@ -417,7 +470,28 @@ pub fn run_nf4_dequant(
             let buf = meta::empty_output(&out_shape, out_dtype);
             Ok((out_shape, buf))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            run_discrete_gpu_host_fallback_shaped(dev, || {
+                let hw = host_copy_buffer(w_packed)?;
+                let ha = host_copy_buffer(absmax)?;
+                let hd = dq_scales.map(host_copy_buffer).transpose()?;
+                let d_view = match (dq_scales, hd.as_ref()) {
+                    (Some(dv), Some(buf)) => Some(rebind_view(dv, buf)),
+                    _ => None,
+                };
+                cpu::quant_adv::run_nf4_dequant(
+                    cpu_pool(),
+                    rebind_view(w_packed, &hw),
+                    rebind_view(absmax, &ha),
+                    d_view,
+                    out_features,
+                    in_features,
+                    block_size,
+                    dq_block_size,
+                    out_dtype,
+                )
+            })
+        }
     }
 }
 
@@ -531,7 +605,18 @@ pub fn run_nf4_linear(
             let buf = meta::empty_output(&out_shape, x.dtype);
             Ok((out_shape, buf))
         }
-        dev => Err(unsupported_device_err(dev)),
+        Device::Cuda(_) | Device::Rocm(_) => run_cuda_or_rocm_nf4_linear(
+            x,
+            w_packed,
+            absmax,
+            dq_scales,
+            bias,
+            out_features,
+            in_features,
+            block_size,
+            dq_block_size,
+            &out_shape,
+        ),
     }
 }
 
@@ -632,7 +717,27 @@ pub fn run_nf4_linear_backward_x(
             record_meta_op();
             Ok(meta::empty_output(&gx_shape, grad_out.dtype))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback(dev, || {
+            let hgo = host_copy_buffer(grad_out)?;
+            let hw = host_copy_buffer(w_packed)?;
+            let ha = host_copy_buffer(absmax)?;
+            let hd = dq_scales.map(host_copy_buffer).transpose()?;
+            let d_view = match (dq_scales, hd.as_ref()) {
+                (Some(dv), Some(buf)) => Some(rebind_view(dv, buf)),
+                _ => None,
+            };
+            cpu::quant_adv::run_nf4_linear_backward_x(
+                cpu_pool(),
+                rebind_view(grad_out, &hgo),
+                rebind_view(w_packed, &hw),
+                rebind_view(absmax, &ha),
+                d_view,
+                out_features,
+                in_features,
+                block_size,
+                dq_block_size,
+            )
+        }),
     }
 }
 
@@ -699,7 +804,9 @@ pub fn run_fake_quantize_per_tensor(
             record_meta_op();
             Ok(meta::empty_output(x.shape, x.dtype))
         }
-        dev => Err(unsupported_device_err(dev)),
+        Device::Cuda(_) | Device::Rocm(_) => {
+            run_cuda_or_rocm_fake_quantize_per_tensor(x, scale, zero_point, quant_min, quant_max)
+        }
     }
 }
 
@@ -784,7 +891,19 @@ pub fn run_fake_quantize_per_tensor_backward(
             record_meta_op();
             Ok(meta::empty_output(x.shape, x.dtype))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback(dev, || {
+            let hgo = host_copy_buffer(grad_out)?;
+            let hx = host_copy_buffer(x)?;
+            cpu::quant_adv::run_fake_quantize_per_tensor_backward(
+                cpu_pool(),
+                rebind_view(grad_out, &hgo),
+                rebind_view(x, &hx),
+                scale,
+                zero_point,
+                quant_min,
+                quant_max,
+            )
+        }),
     }
 }
 
@@ -854,7 +973,20 @@ pub fn run_fake_quantize_per_channel(
             record_meta_op();
             Ok(meta::empty_output(x.shape, x.dtype))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback(dev, || {
+            let hx = host_copy_buffer(x)?;
+            let hs = host_copy_buffer(scale)?;
+            let hz = host_copy_buffer(zero_point)?;
+            cpu::quant_adv::run_fake_quantize_per_channel(
+                cpu_pool(),
+                rebind_view(x, &hx),
+                rebind_view(scale, &hs),
+                rebind_view(zero_point, &hz),
+                axis,
+                quant_min,
+                quant_max,
+            )
+        }),
     }
 }
 
@@ -953,7 +1085,22 @@ pub fn run_fake_quantize_per_channel_backward(
             record_meta_op();
             Ok(meta::empty_output(x.shape, x.dtype))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback(dev, || {
+            let hgo = host_copy_buffer(grad_out)?;
+            let hx = host_copy_buffer(x)?;
+            let hs = host_copy_buffer(scale)?;
+            let hz = host_copy_buffer(zero_point)?;
+            cpu::quant_adv::run_fake_quantize_per_channel_backward(
+                cpu_pool(),
+                rebind_view(grad_out, &hgo),
+                rebind_view(x, &hx),
+                rebind_view(scale, &hs),
+                rebind_view(zero_point, &hz),
+                axis,
+                quant_min,
+                quant_max,
+            )
+        }),
     }
 }
 

@@ -8,10 +8,10 @@ use fire_alloc::{CpuSlabPool, PooledCpuBuffer};
 use fire_types::{DType, Device, FireError, FireResult, Shape};
 
 use crate::cpu::{materialize_contiguous, read_f64_at, require_cpu_buf, write_f64_at};
+use crate::dispatch_cuda_rocm::run_discrete_gpu_host_fallback;
 use crate::{
     cpu_pool, ensure_same_device, host_copy_buffer, meta, rebind_view, record_cpu_op,
-    record_fallback_op, record_igpu_op, record_meta_op, require_igpu, unsupported_device_err,
-    StorageBuffer, TensorView,
+    record_fallback_op, record_igpu_op, record_meta_op, require_igpu, StorageBuffer, TensorView,
 };
 
 /// FFT normalization mode matching PyTorch `torch.fft.*(..., norm=...)`.
@@ -875,7 +875,19 @@ pub fn dispatch_complex_pack_or_polar(
             record_meta_op();
             Ok((out_dtype, meta::empty_output(a.shape, out_dtype)))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            let out = run_discrete_gpu_host_fallback(dev, || {
+                let ha = host_copy_buffer(a)?;
+                let hb = host_copy_buffer(b)?;
+                run_complex_pack_or_polar_cpu(
+                    cpu_pool(),
+                    rebind_view(a, &ha),
+                    rebind_view(b, &hb),
+                    is_polar,
+                )
+            })?;
+            Ok((out_dtype, out))
+        }
     }
 }
 
@@ -922,7 +934,13 @@ pub fn dispatch_complex_unary(
             record_meta_op();
             Ok((out_dtype, meta::empty_output(x.shape, out_dtype)))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            let out = run_discrete_gpu_host_fallback(dev, || {
+                let hx = host_copy_buffer(x)?;
+                run_complex_unary_cpu(cpu_pool(), op, rebind_view(x, &hx))
+            })?;
+            Ok((out_dtype, out))
+        }
     }
 }
 
@@ -978,7 +996,16 @@ pub fn dispatch_complex_abs_or_angle_bwd(
             record_meta_op();
             Ok(meta::empty_output(x.shape, x.dtype))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback(dev, || {
+            let hg = host_copy_buffer(grad_out)?;
+            let hx = host_copy_buffer(x)?;
+            run_complex_abs_or_angle_bwd_cpu(
+                cpu_pool(),
+                rebind_view(grad_out, &hg),
+                rebind_view(x, &hx),
+                is_angle,
+            )
+        }),
     }
 }
 
@@ -1027,7 +1054,17 @@ pub fn dispatch_complex_binary(
             record_meta_op();
             Ok(meta::empty_output(out_shape, a.dtype))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback(dev, || {
+            let ha = host_copy_buffer(a)?;
+            let hb = host_copy_buffer(b)?;
+            run_complex_binary_cpu(
+                cpu_pool(),
+                op,
+                rebind_view(a, &ha),
+                rebind_view(b, &hb),
+                out_shape,
+            )
+        }),
     }
 }
 
@@ -1073,7 +1110,10 @@ pub fn dispatch_scale_rfft_bins(
             record_meta_op();
             Ok(meta::empty_output(x.shape, x.dtype))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback(dev, || {
+            let hx = host_copy_buffer(x)?;
+            run_scale_rfft_bins_cpu(cpu_pool(), rebind_view(x, &hx), dim, fft_n, factor)
+        }),
     }
 }
 
@@ -1133,7 +1173,13 @@ pub fn dispatch_overlap_add(
                 meta::empty_output(&out_shape, frames.dtype),
             ))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            let out = run_discrete_gpu_host_fallback(dev, || {
+                let hf = host_copy_buffer(frames)?;
+                run_overlap_add_cpu(cpu_pool(), rebind_view(frames, &hf), hop, out_len)
+            })?;
+            Ok((out_shape, out))
+        }
     }
 }
 
@@ -1234,7 +1280,23 @@ pub fn dispatch_fft_1d(
                 meta::empty_output(&out_shape, out_dtype),
             ))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            let out = run_discrete_gpu_host_fallback(dev, || {
+                let hx = host_copy_buffer(x)?;
+                run_fft_1d_core_cpu(
+                    cpu_pool(),
+                    rebind_view(x, &hx),
+                    dim,
+                    fft_n,
+                    fft_n,
+                    inverse,
+                    norm,
+                    false,
+                    out_dtype,
+                )
+            })?;
+            Ok((out_shape, out_dtype, out))
+        }
     }
 }
 
@@ -1329,7 +1391,23 @@ pub fn dispatch_rfft_1d(
                 meta::empty_output(&out_shape, out_dtype),
             ))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            let out = run_discrete_gpu_host_fallback(dev, || {
+                let hx = host_copy_buffer(x)?;
+                run_fft_1d_core_cpu(
+                    cpu_pool(),
+                    rebind_view(x, &hx),
+                    dim,
+                    fft_n,
+                    out_axis_len,
+                    false,
+                    norm,
+                    false,
+                    out_dtype,
+                )
+            })?;
+            Ok((out_shape, out_dtype, out))
+        }
     }
 }
 
@@ -1420,7 +1498,23 @@ pub fn dispatch_irfft_1d(
                 meta::empty_output(&out_shape, out_dtype),
             ))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            let out = run_discrete_gpu_host_fallback(dev, || {
+                let hx = host_copy_buffer(x)?;
+                run_fft_1d_core_cpu(
+                    cpu_pool(),
+                    rebind_view(x, &hx),
+                    dim,
+                    fft_n,
+                    fft_n,
+                    true,
+                    norm,
+                    true,
+                    out_dtype,
+                )
+            })?;
+            Ok((out_shape, out_dtype, out))
+        }
     }
 }
 

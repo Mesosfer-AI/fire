@@ -121,28 +121,30 @@ class Module:
             state[name] = buf
         return state
 
+    def _materialize_lazy_tree(self, state: Mapping[str, Tensor], prefix: str = "") -> None:
+        if prefix == "" and hasattr(self, "_materialize_from_state") and getattr(self, "_inner", None) is None:
+            self._materialize_from_state(state, "")
+        for name, child in self._iter_children():
+            if isinstance(child, Module):
+                full = f"{prefix}{name}."
+                if hasattr(child, "_materialize_from_state") and getattr(child, "_inner", None) is None:
+                    child._materialize_from_state(state, full)
+                child._materialize_lazy_tree(state, full)
+
     def load_state_dict(self, state: Mapping[str, Tensor], strict: bool = True) -> dict[str, list[str]]:
+        self._materialize_lazy_tree(state)
         current = self.state_dict()
         missing = [k for k in current if k not in state]
         unexpected = [k for k in state if k not in current]
         if strict and (missing or unexpected):
-            raise _ffi.FireError(
-                f"load_state_dict(strict=True) failed: missing={missing}, unexpected={unexpected}",
-                code="INVALID_ARGUMENT",
-            )
+            raise _ffi.FireError(f"load_state_dict(strict=True) failed: missing={missing}, unexpected={unexpected}", code="INVALID_ARGUMENT")
         for key, dst in current.items():
             if key in state:
                 src = state[key]
                 if dst.shape != src.shape:
-                    raise _ffi.FireError(
-                        f"load_state_dict shape mismatch for '{key}': expected {dst.shape}, got {src.shape}",
-                        code="SHAPE_MISMATCH",
-                    )
+                    raise _ffi.FireError(f"load_state_dict shape mismatch for '{key}': expected {dst.shape}, got {src.shape}", code="SHAPE_MISMATCH")
                 if src.device == "meta" and dst.device != "meta":
-                    raise _ffi.FireError(
-                        f"load_state_dict cannot copy Meta tensor '{key}' into {dst.device} parameter",
-                        code="INVALID_ARGUMENT",
-                    )
+                    raise _ffi.FireError(f"load_state_dict cannot copy Meta tensor '{key}' into {dst.device} parameter", code="INVALID_ARGUMENT")
         with memory.no_grad():
             for key, dst in current.items():
                 if key in state:

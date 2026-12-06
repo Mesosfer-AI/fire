@@ -81,13 +81,15 @@ class BatchNorm2d(Module):
     """2D Batch Normalization with running mean/variance buffers matching `torch.nn.BatchNorm2d`."""
 
     def __init__(
-        self, num_features: int, eps: float = 1e-5, momentum: float = 0.1, affine: bool = True, *, device: str = "cpu",
+        self, num_features: int, eps: float = 1e-5, momentum: float = 0.1, affine: bool = True,
+        track_running_stats: bool = True, *, device: str = "cpu",
     ) -> None:
         self.num_features, self.eps, self.momentum = int(num_features), float(eps), float(momentum)
+        self.affine, self.track_running_stats = bool(affine), bool(track_running_stats)
         self.weight: Tensor | None = ones([num_features], device=device, requires_grad=True) if affine else None
         self.bias: Tensor | None = zeros([num_features], device=device, requires_grad=True) if affine else None
-        self.register_buffer("running_mean", zeros([num_features], device=device))
-        self.register_buffer("running_var", ones([num_features], device=device))
+        self.register_buffer("running_mean", zeros([num_features], device=device) if track_running_stats else None)
+        self.register_buffer("running_var", ones([num_features], device=device) if track_running_stats else None)
 
     @classmethod
     def from_parts(
@@ -104,7 +106,8 @@ class BatchNorm2d(Module):
         return obj
 
     def forward(self, x: Tensor) -> Tensor:
-        return ops.batch_norm2d(x, self.running_mean, self.running_var, self.weight, self.bias, self.training, self.momentum, self.eps)
+        training = self.training or (self.running_mean is None) or (self.running_var is None)
+        return ops.batch_norm2d(x, self.running_mean, self.running_var, self.weight, self.bias, training, self.momentum, self.eps)
 
 
 class GroupNorm(Module):

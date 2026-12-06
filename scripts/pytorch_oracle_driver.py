@@ -618,6 +618,7 @@ def _eval_compare_ops(payload: dict[str, Any]) -> dict[str, Any]:
 
 from pytorch_oracle_adv_ops import build_adv_handlers
 from pytorch_oracle_comp_ops import build_comp_handlers
+from pytorch_oracle_dropin_ops import build_dropin_handlers
 from pytorch_oracle_full_ops import build_full_handlers
 from pytorch_oracle_hp_ops import build_hp_handlers
 from pytorch_oracle_med_ops import build_med_handlers
@@ -643,6 +644,7 @@ HANDLERS = {
     **build_med_handlers(make_tensor, canon_f32, canon_tensor, _validate_dim, ContractError),
     **build_adv_handlers(make_tensor, canon_f32, canon_tensor, _validate_dim, ContractError),
     **build_comp_handlers(make_tensor, canon_f32, canon_tensor, _validate_dim, ContractError),
+    **build_dropin_handlers(make_tensor, canon_f32, canon_tensor, _validate_dim, ContractError),
 }
 
 

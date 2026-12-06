@@ -23,11 +23,8 @@ class FireError(RuntimeError):
         self.message = message
 
 
-DEVICE_TO_CODE: dict[str, int] = {
-    "cpu": 0, "igpu": 1, "gpu": 1, "opencl": 1,
-    "meta": 2, "cuda": 3, "cuda:0": 3, "rocm": 4, "rocm:0": 4,
-}
-CODE_TO_DEVICE: dict[int, str] = {0: "cpu", 1: "igpu", 2: "meta", 3: "cuda:0", 4: "rocm:0"}
+from ._ffi_dropin import make_device_maps as _make_device_maps
+DEVICE_TO_CODE, CODE_TO_DEVICE = _make_device_maps()
 
 DTYPE_TO_CODE: dict[str, int] = {
     "f32": 0, "float32": 0, "float": 0, "f16": 1, "float16": 1, "half": 1,
@@ -308,12 +305,13 @@ def _configure_signatures(lib: CDLL) -> CDLL:
         fn = getattr(lib, name)
         fn.argtypes = argtypes
         fn.restype = restype
-    from . import _ffi_adv, _ffi_comp, _ffi_hp, _ffi_med
+    from . import _ffi_adv, _ffi_comp, _ffi_dropin, _ffi_hp, _ffi_med
 
     _ffi_hp.configure_hp_signatures(lib)
     _ffi_med.configure_med_signatures(lib)
     _ffi_adv.configure_adv_signatures(lib)
     _ffi_comp.configure_comp_signatures(lib)
+    _ffi_dropin.configure_dropin_signatures(lib)
     return lib
 
 

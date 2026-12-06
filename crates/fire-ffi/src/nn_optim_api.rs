@@ -42,7 +42,8 @@ pub extern "C" fn fire_apply_rope(x: u64, theta: f64, offset: usize) -> u64 {
     })
 }
 
-/// Applies functional 2D Batch Normalization (`weight == 0` / `bias == 0` for none).
+/// Applies functional 2D Batch Normalization (`running_mean == 0`, `running_var == 0`,
+/// `weight == 0`, or `bias == 0` for none).
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn fire_batch_norm2d(
@@ -57,8 +58,16 @@ pub extern "C" fn fire_batch_norm2d(
 ) -> u64 {
     catch_handle(|| {
         let tx = get_tensor(x)?;
-        let trm = get_tensor(running_mean)?;
-        let trv = get_tensor(running_var)?;
+        let trm = if running_mean == 0 {
+            None
+        } else {
+            Some(get_tensor(running_mean)?)
+        };
+        let trv = if running_var == 0 {
+            None
+        } else {
+            Some(get_tensor(running_var)?)
+        };
         let tw = if weight == 0 {
             None
         } else {
@@ -69,16 +78,42 @@ pub extern "C" fn fire_batch_norm2d(
         } else {
             Some(get_tensor(bias)?)
         };
-        insert_tensor(batch_norm2d_fn(
-            &tx,
-            &trm,
-            &trv,
-            tw.as_ref(),
-            tb.as_ref(),
-            training != 0,
-            momentum,
-            eps,
-        )?)
+        let is_training = training != 0;
+        let out = match (trm.as_ref(), trv.as_ref()) {
+            (Some(rm), Some(rv)) => batch_norm2d_fn(
+                &tx,
+                rm,
+                rv,
+                tw.as_ref(),
+                tb.as_ref(),
+                is_training,
+                momentum,
+                eps,
+            )?,
+            (rm_opt, rv_opt) => {
+                let &[n, c, h, w] = tx.dims() else {
+                    return Err(FireError::ShapeMismatch(format!(
+                        "batch_norm2d_fn expects 4D input [N, C, H, W], got {}",
+                        tx.shape()
+                    )));
+                };
+                let spatial = h.checked_mul(w).ok_or_else(|| {
+                    FireError::InvalidArgument("batch_norm2d_fn: H * W overflow".into())
+                })?;
+                let flat = tx.reshape(&[n, c, spatial])?;
+                let normed = flat.batch_norm1d(
+                    rm_opt,
+                    rv_opt,
+                    tw.as_ref(),
+                    tb.as_ref(),
+                    is_training,
+                    f64::from(momentum),
+                    f64::from(eps),
+                )?;
+                normed.reshape(&[n, c, h, w])?
+            }
+        };
+        insert_tensor(out)
     })
 }
 

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from . import _ffi, _ffi_comp, fft
+from ctypes import c_double
+from typing import Sequence
+
+from . import _ffi, _ffi_comp, _ffi_dropin, fft
 from .tensor import Tensor
 
 
@@ -110,7 +113,45 @@ def bartlett(M: int, *, sym: bool = True, dtype: str = "f32", device: str = "cpu
     return fft.bartlett_window(_ffi.check_size_t(M, "M"), periodic=not bool(sym), dtype=dtype, device=device)
 
 
+def general_cosine(
+    M: int, *, a: Sequence[float], sym: bool = True, dtype: str = "f32", device: str = "cpu"
+) -> Tensor:
+    """Computes a generalized cosine window matching `torch.signal.windows.general_cosine`."""
+    m = _ffi.check_size_t(M, "M")
+    coeffs = [float(v) for v in a]
+    arr = (c_double * len(coeffs))(*coeffs) if coeffs else None
+    return Tensor._from_handle(
+        _ffi.get_lib().fire_signal_window_dropin(
+            _ffi_dropin.WINDOW_DROPIN_CODES["general_cosine"], m, arr, len(coeffs), 0.0,
+            int(bool(sym)), _ffi.parse_dtype(dtype), _ffi.parse_device(device),
+        )
+    )
+
+
+def nuttall(M: int, *, sym: bool = True, dtype: str = "f32", device: str = "cpu") -> Tensor:
+    """Computes a minimum 4-term Blackman-Harris Nuttall window matching `torch.signal.windows.nuttall`."""
+    return Tensor._from_handle(
+        _ffi.get_lib().fire_signal_window_dropin(
+            _ffi_dropin.WINDOW_DROPIN_CODES["nuttall"], _ffi.check_size_t(M, "M"), None, 0, 0.0,
+            int(bool(sym)), _ffi.parse_dtype(dtype), _ffi.parse_device(device),
+        )
+    )
+
+
+def general_hamming(
+    M: int, *, alpha: float = 0.54, sym: bool = True, dtype: str = "f32", device: str = "cpu"
+) -> Tensor:
+    """Computes a generalized Hamming window matching `torch.signal.windows.general_hamming`."""
+    return Tensor._from_handle(
+        _ffi.get_lib().fire_signal_window_dropin(
+            _ffi_dropin.WINDOW_DROPIN_CODES["general_hamming"], _ffi.check_size_t(M, "M"), None, 0, float(alpha),
+            int(bool(sym)), _ffi.parse_dtype(dtype), _ffi.parse_device(device),
+        )
+    )
+
+
 __all__ = [
     "kaiser", "gaussian", "cosine", "exponential", "kaiser_window",
     "hann", "hamming", "blackman", "bartlett",
+    "general_cosine", "nuttall", "general_hamming",
 ]

@@ -39,6 +39,7 @@ class Adam(_GroupedOptimizer):
     _step_fn = "fire_adam_step"
     _zero_fn = "fire_adam_zero_grad"
     _set_lr_fn = "fire_adam_set_lr"
+    _MOMENTUM_KIND = 4
 
     def __init__(
         self,
@@ -75,6 +76,7 @@ class RMSprop(_GroupedOptimizer):
     _step_fn = "fire_rmsprop_step"
     _zero_fn = "fire_rmsprop_zero_grad"
     _set_lr_fn = "fire_rmsprop_set_lr"
+    _MOMENTUM_KIND = 5
 
     def __init__(
         self,
@@ -173,6 +175,7 @@ class NAdam(_GroupedOptimizer):
     _step_fn = "fire_nadam_step"
     _zero_fn = "fire_nadam_zero_grad"
     _set_lr_fn = "fire_nadam_set_lr"
+    _MOMENTUM_KIND = 6
 
     def __init__(
         self,
@@ -210,6 +213,7 @@ class RAdam(_GroupedOptimizer):
     _step_fn = "fire_radam_step"
     _zero_fn = "fire_radam_zero_grad"
     _set_lr_fn = "fire_radam_set_lr"
+    _MOMENTUM_KIND = 7
 
     def __init__(
         self,

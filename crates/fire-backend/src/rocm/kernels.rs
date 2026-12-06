@@ -1837,9 +1837,11 @@ __device__ __forceinline__ float fire_i0_f32(float x) {
             + y * (0.2659732f + y * (0.0360768f + y * 0.0045813f)))));
     }
     float y = 3.75f / ax;
-    return (expf(ax) / sqrtf(ax)) * (0.39894228f + y * (0.01328592f + y * (0.00225319f
+    float poly = 0.39894228f + y * (0.01328592f + y * (0.00225319f
         + y * (-0.00157565f + y * (0.00916281f + y * (-0.02057706f
-        + y * (0.02635537f + y * (-0.01647633f + y * 0.00392377f))))))));
+        + y * (0.02635537f + y * (-0.01647633f + y * 0.00392377f)))))));
+    float h = expf(0.5f * ax);
+    return (h / sqrtf(ax)) * poly * h;
 }
 
 extern "C" __global__ void fire_hip_special_unary(
@@ -2236,6 +2238,9 @@ mod tests {
             .contains("if (x == 0.0f) return copysignf(fire_u32_to_f32(0x7F800000u), -x);"));
         assert!(HIP_SPECIAL_BITWISE_MASKED_SRC
             .contains("if (fire_isinf_f32(ax)) return fire_u32_to_f32(0x7F800000u);"));
+        assert!(HIP_SPECIAL_BITWISE_MASKED_SRC.contains("float h = expf(0.5f * ax);"));
+        assert!(HIP_SPECIAL_BITWISE_MASKED_SRC.contains("return (h / sqrtf(ax)) * poly * h;"));
+        assert!(!HIP_SPECIAL_BITWISE_MASKED_SRC.contains("(expf(ax) / sqrtf(ax))"));
         assert!(HIP_SPECIAL_BITWISE_MASKED_SRC.contains("if (fire_isnan_f32(v)) r = v;"));
         assert!(HIP_SPECIAL_BITWISE_MASKED_SRC.contains("fire_isinf_f32(hi) ? hi"));
 

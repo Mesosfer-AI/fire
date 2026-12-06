@@ -11,10 +11,15 @@ use fire_types::{DType, Device, FireError, FireResult, Shape};
 use crate::cpu::{
     ensure_float_dtype, is_aligned_4, read_f64_at, read_i32_at, require_cpu_buf, write_f64_at,
 };
+use crate::dispatch_cuda_rocm::{
+    run_discrete_gpu_host_fallback, run_discrete_gpu_host_fallback_opt_pair,
+    run_discrete_gpu_host_fallback_pair_opt, run_discrete_gpu_host_fallback_shaped,
+    run_discrete_gpu_host_fallback_shaped_pair, run_discrete_gpu_host_fallback_with,
+    upload_to_discrete_gpu,
+};
 use crate::{
     cpu_pool, ensure_same_device, host_copy_buffer, meta, rebind_view, record_cpu_op,
-    record_fallback_op, record_igpu_op, record_meta_op, require_igpu, unsupported_device_err,
-    StorageBuffer, TensorView,
+    record_fallback_op, record_igpu_op, record_meta_op, require_igpu, StorageBuffer, TensorView,
 };
 
 // ============================================================================
@@ -3451,7 +3456,21 @@ pub fn run_conv3d(
             record_meta_op();
             Ok((out_shape.clone(), meta::empty_output(&out_shape, x.dtype)))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            run_discrete_gpu_host_fallback_shaped(dev, || {
+                let hx = host_copy_buffer(x)?;
+                let hw = host_copy_buffer(w)?;
+                let hb = bias.map(host_copy_buffer).transpose()?;
+                let bv = bias.zip(hb.as_ref()).map(|(b, buf)| rebind_view(b, buf));
+                cpu_conv3d(
+                    cpu_pool(),
+                    rebind_view(x, &hx),
+                    rebind_view(w, &hw),
+                    bv,
+                    params,
+                )
+            })
+        }
     }
 }
 
@@ -3516,7 +3535,21 @@ pub fn run_conv3d_backward(
                 has_bias.then(|| meta::empty_output(&Shape::new(&[c_out]), x.dtype)),
             ))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            run_discrete_gpu_host_fallback_pair_opt(dev, || {
+                let hgo = host_copy_buffer(grad_out)?;
+                let hx = host_copy_buffer(x)?;
+                let hw = host_copy_buffer(w)?;
+                cpu_conv3d_backward(
+                    cpu_pool(),
+                    rebind_view(grad_out, &hgo),
+                    rebind_view(x, &hx),
+                    rebind_view(w, &hw),
+                    has_bias,
+                    params,
+                )
+            })
+        }
     }
 }
 
@@ -3566,7 +3599,21 @@ pub fn run_conv_transpose1d(
             record_meta_op();
             Ok((out_shape.clone(), meta::empty_output(&out_shape, x.dtype)))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            run_discrete_gpu_host_fallback_shaped(dev, || {
+                let hx = host_copy_buffer(x)?;
+                let hw = host_copy_buffer(w)?;
+                let hb = bias.map(host_copy_buffer).transpose()?;
+                let bv = bias.zip(hb.as_ref()).map(|(b, buf)| rebind_view(b, buf));
+                cpu_conv_transpose1d(
+                    cpu_pool(),
+                    rebind_view(x, &hx),
+                    rebind_view(w, &hw),
+                    bv,
+                    params,
+                )
+            })
+        }
     }
 }
 
@@ -3632,7 +3679,21 @@ pub fn run_conv_transpose1d_backward(
                 has_bias.then(|| meta::empty_output(&Shape::new(&[c_out]), x.dtype)),
             ))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            run_discrete_gpu_host_fallback_pair_opt(dev, || {
+                let hgo = host_copy_buffer(grad_out)?;
+                let hx = host_copy_buffer(x)?;
+                let hw = host_copy_buffer(w)?;
+                cpu_conv_transpose1d_backward(
+                    cpu_pool(),
+                    rebind_view(grad_out, &hgo),
+                    rebind_view(x, &hx),
+                    rebind_view(w, &hw),
+                    has_bias,
+                    params,
+                )
+            })
+        }
     }
 }
 
@@ -3682,7 +3743,21 @@ pub fn run_conv_transpose2d(
             record_meta_op();
             Ok((out_shape.clone(), meta::empty_output(&out_shape, x.dtype)))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            run_discrete_gpu_host_fallback_shaped(dev, || {
+                let hx = host_copy_buffer(x)?;
+                let hw = host_copy_buffer(w)?;
+                let hb = bias.map(host_copy_buffer).transpose()?;
+                let bv = bias.zip(hb.as_ref()).map(|(b, buf)| rebind_view(b, buf));
+                cpu_conv_transpose2d(
+                    cpu_pool(),
+                    rebind_view(x, &hx),
+                    rebind_view(w, &hw),
+                    bv,
+                    params,
+                )
+            })
+        }
     }
 }
 
@@ -3748,7 +3823,21 @@ pub fn run_conv_transpose2d_backward(
                 has_bias.then(|| meta::empty_output(&Shape::new(&[c_out]), x.dtype)),
             ))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            run_discrete_gpu_host_fallback_pair_opt(dev, || {
+                let hgo = host_copy_buffer(grad_out)?;
+                let hx = host_copy_buffer(x)?;
+                let hw = host_copy_buffer(w)?;
+                cpu_conv_transpose2d_backward(
+                    cpu_pool(),
+                    rebind_view(grad_out, &hgo),
+                    rebind_view(x, &hx),
+                    rebind_view(w, &hw),
+                    has_bias,
+                    params,
+                )
+            })
+        }
     }
 }
 
@@ -3798,7 +3887,21 @@ pub fn run_conv_transpose3d(
             record_meta_op();
             Ok((out_shape.clone(), meta::empty_output(&out_shape, x.dtype)))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            run_discrete_gpu_host_fallback_shaped(dev, || {
+                let hx = host_copy_buffer(x)?;
+                let hw = host_copy_buffer(w)?;
+                let hb = bias.map(host_copy_buffer).transpose()?;
+                let bv = bias.zip(hb.as_ref()).map(|(b, buf)| rebind_view(b, buf));
+                cpu_conv_transpose3d(
+                    cpu_pool(),
+                    rebind_view(x, &hx),
+                    rebind_view(w, &hw),
+                    bv,
+                    params,
+                )
+            })
+        }
     }
 }
 
@@ -3864,7 +3967,21 @@ pub fn run_conv_transpose3d_backward(
                 has_bias.then(|| meta::empty_output(&Shape::new(&[c_out]), x.dtype)),
             ))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            run_discrete_gpu_host_fallback_pair_opt(dev, || {
+                let hgo = host_copy_buffer(grad_out)?;
+                let hx = host_copy_buffer(x)?;
+                let hw = host_copy_buffer(w)?;
+                cpu_conv_transpose3d_backward(
+                    cpu_pool(),
+                    rebind_view(grad_out, &hgo),
+                    rebind_view(x, &hx),
+                    rebind_view(w, &hw),
+                    has_bias,
+                    params,
+                )
+            })
+        }
     }
 }
 
@@ -3900,7 +4017,12 @@ pub fn run_adaptive_avg_pool2d(
             record_meta_op();
             Ok((out_shape.clone(), meta::empty_output(&out_shape, x.dtype)))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            run_discrete_gpu_host_fallback_shaped(dev, || {
+                let hx = host_copy_buffer(x)?;
+                cpu_adaptive_avg_pool2d(cpu_pool(), rebind_view(x, &hx), output_size)
+            })
+        }
     }
 }
 
@@ -3936,7 +4058,10 @@ pub fn run_adaptive_avg_pool2d_backward(
             record_meta_op();
             Ok(meta::empty_output(in_shape, grad_out.dtype))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback(dev, || {
+            let hgo = host_copy_buffer(grad_out)?;
+            cpu_adaptive_avg_pool2d_backward(cpu_pool(), rebind_view(grad_out, &hgo), in_shape)
+        }),
     }
 }
 
@@ -3978,7 +4103,12 @@ pub fn run_adaptive_max_pool2d(
                 meta::empty_output(&out_shape, DType::I32),
             ))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            run_discrete_gpu_host_fallback_shaped_pair(dev, || {
+                let hx = host_copy_buffer(x)?;
+                cpu_adaptive_max_pool2d(cpu_pool(), rebind_view(x, &hx), output_size)
+            })
+        }
     }
 }
 
@@ -4023,7 +4153,16 @@ pub fn run_adaptive_max_pool2d_backward(
             record_meta_op();
             Ok(meta::empty_output(in_shape, grad_out.dtype))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback(dev, || {
+            let hgo = host_copy_buffer(grad_out)?;
+            let hi = host_copy_buffer(indices)?;
+            cpu_adaptive_max_pool2d_backward(
+                cpu_pool(),
+                rebind_view(grad_out, &hgo),
+                rebind_view(indices, &hi),
+                in_shape,
+            )
+        }),
     }
 }
 
@@ -4067,7 +4206,18 @@ pub fn run_interpolate(
             record_meta_op();
             Ok((out_shape.clone(), meta::empty_output(&out_shape, x.dtype)))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            run_discrete_gpu_host_fallback_shaped(dev, || {
+                let hx = host_copy_buffer(x)?;
+                cpu_interpolate(
+                    cpu_pool(),
+                    rebind_view(x, &hx),
+                    out_spatial,
+                    mode,
+                    align_corners,
+                )
+            })
+        }
     }
 }
 
@@ -4108,7 +4258,16 @@ pub fn run_interpolate_backward(
             record_meta_op();
             Ok(meta::empty_output(in_shape, grad_out.dtype))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback(dev, || {
+            let hgo = host_copy_buffer(grad_out)?;
+            cpu_interpolate_backward(
+                cpu_pool(),
+                rebind_view(grad_out, &hgo),
+                in_shape,
+                mode,
+                align_corners,
+            )
+        }),
     }
 }
 
@@ -4156,7 +4315,19 @@ pub fn run_unfold_im2col(
             record_meta_op();
             Ok((out_shape.clone(), meta::empty_output(&out_shape, x.dtype)))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            run_discrete_gpu_host_fallback_shaped(dev, || {
+                let hx = host_copy_buffer(x)?;
+                cpu_unfold_im2col(
+                    cpu_pool(),
+                    rebind_view(x, &hx),
+                    kernel_size,
+                    dilation,
+                    padding,
+                    stride,
+                )
+            })
+        }
     }
 }
 
@@ -4213,7 +4384,20 @@ pub fn run_fold_col2im(
             record_meta_op();
             Ok((out_shape.clone(), meta::empty_output(&out_shape, x.dtype)))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            run_discrete_gpu_host_fallback_shaped(dev, || {
+                let hx = host_copy_buffer(x)?;
+                cpu_fold_col2im(
+                    cpu_pool(),
+                    rebind_view(x, &hx),
+                    output_size,
+                    kernel_size,
+                    dilation,
+                    padding,
+                    stride,
+                )
+            })
+        }
     }
 }
 
@@ -4312,7 +4496,36 @@ pub fn run_embedding_bag(
                 (mode == EmbeddingBagMode::Max).then(|| meta::empty_output(&out_shape, DType::I32)),
             ))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback_with(
+            dev,
+            || {
+                let hw = host_copy_buffer(weight)?;
+                let hi = host_copy_buffer(indices)?;
+                let ho = offsets.map(host_copy_buffer).transpose()?;
+                let hp = per_sample_weights.map(host_copy_buffer).transpose()?;
+                let ov = offsets.zip(ho.as_ref()).map(|(v, b)| rebind_view(v, b));
+                let pv = per_sample_weights
+                    .zip(hp.as_ref())
+                    .map(|(v, b)| rebind_view(v, b));
+                cpu_embedding_bag(
+                    cpu_pool(),
+                    rebind_view(weight, &hw),
+                    rebind_view(indices, &hi),
+                    ov,
+                    mode,
+                    pv,
+                    padding_idx,
+                )
+            },
+            |(shape, out, max_buf), d| {
+                let go = upload_to_discrete_gpu(d, out.as_slice())?;
+                let gm = max_buf
+                    .as_ref()
+                    .map(|b| upload_to_discrete_gpu(d, b.as_slice()))
+                    .transpose()?;
+                Ok((shape, go, gm))
+            },
+        ),
     }
 }
 
@@ -4457,7 +4670,34 @@ pub fn run_embedding_bag_backward(
                     .then(|| meta::empty_output(indices.shape, weight.dtype)),
             ))
         }
-        dev => Err(unsupported_device_err(dev)),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            run_discrete_gpu_host_fallback_opt_pair(dev, || {
+                let hgo = host_copy_buffer(grad_out)?;
+                let hw = host_copy_buffer(weight)?;
+                let hi = host_copy_buffer(indices)?;
+                let ho = offsets.map(host_copy_buffer).transpose()?;
+                let hp = per_sample_weights.map(host_copy_buffer).transpose()?;
+                let hm = max_indices.map(host_copy_buffer).transpose()?;
+                let ov = offsets.zip(ho.as_ref()).map(|(v, b)| rebind_view(v, b));
+                let pv = per_sample_weights
+                    .zip(hp.as_ref())
+                    .map(|(v, b)| rebind_view(v, b));
+                let mv = max_indices.zip(hm.as_ref()).map(|(v, b)| rebind_view(v, b));
+                cpu_embedding_bag_backward(
+                    cpu_pool(),
+                    rebind_view(grad_out, &hgo),
+                    rebind_view(weight, &hw),
+                    rebind_view(indices, &hi),
+                    ov,
+                    mode,
+                    pv,
+                    mv,
+                    padding_idx,
+                    need_weight_grad,
+                    need_psw_grad,
+                )
+            })
+        }
     }
 }
 
@@ -4512,7 +4752,22 @@ pub fn run_csr_spmm_dispatch(
             record_meta_op();
             Ok(meta::empty_output(&out_shape, values.dtype))
         }
-        other => Err(unsupported_device_err(other)),
+        Device::Cuda(_) | Device::Rocm(_) => run_discrete_gpu_host_fallback(dev, || {
+            let hcrow = host_copy_buffer(crow)?;
+            let hcol = host_copy_buffer(col)?;
+            let hval = host_copy_buffer(values)?;
+            let hb = host_copy_buffer(dense_b)?;
+            cpu_csr_spmm(
+                cpu_pool(),
+                rebind_view(crow, &hcrow),
+                rebind_view(col, &hcol),
+                rebind_view(values, &hval),
+                rebind_view(dense_b, &hb),
+                m,
+                k,
+                n,
+            )
+        }),
     }
 }
 

@@ -3,14 +3,17 @@
 
 pub mod continuous;
 pub mod discrete_mv;
+pub mod extended;
 pub mod kl;
 pub mod special;
+pub mod transforms;
 
 pub use continuous::{Beta, Distribution, Exponential, Gamma, Gumbel, Laplace, Normal, Uniform};
 pub use discrete_mv::{
     gumbel_softmax, gumbel_softmax_with_noise, Bernoulli, Categorical, Dirichlet,
     MultivariateNormal,
 };
+pub use extended::*;
 pub use kl::{
     kl_bernoulli_bernoulli, kl_beta_beta, kl_categorical_categorical, kl_dirichlet_dirichlet,
     kl_divergence, kl_exponential_exponential, kl_gamma_gamma, kl_gumbel_gumbel,
@@ -21,4 +24,10 @@ pub use special::{
     betaln_f64, betaln_tensor, digamma_f64, digamma_tensor, erfinv_f64, erfinv_tensor, lgamma_f64,
     lgamma_tensor, ndtri_f64, ndtri_tensor, softplus_tensor, trigamma_f64, trigamma_tensor,
     EULER_GAMMA,
+};
+pub use transforms::{
+    biject_to, transform_to, AbsTransform, AffineTransform, AnyTransform, ComposeTransform,
+    Constraint, ExpTransform, IdentityTransform, LowerCholeskyTransform, PowerTransform,
+    ReshapeTransform, SigmoidTransform, SoftplusTransform, StickBreakingTransform, TanhTransform,
+    Transform, TransformedDistribution,
 };

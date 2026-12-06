@@ -301,6 +301,19 @@ impl AdamW {
         self.groups.first().map_or(0.0, |g| g.lr as f32)
     }
 
+    /// Updates the first-moment decay `beta1` on all parameter groups after validation.
+    pub fn set_beta1(&mut self, beta1: f64) -> FireResult<()> {
+        if !beta1.is_finite() || !(0.0..1.0).contains(&beta1) {
+            return Err(FireError::InvalidArgument(format!(
+                "AdamW invalid beta1 value: {beta1} (expected in [0.0, 1.0))"
+            )));
+        }
+        for group in &mut self.groups {
+            group.beta1 = beta1;
+        }
+        Ok(())
+    }
+
     /// Exports optimizer moments, per-parameter steps, and group hyperparameters as an
     /// [`OptimizerStateDict`].
     pub fn state_dict(&self) -> OptimizerStateDict {
@@ -461,6 +474,63 @@ impl AdamW {
         self.steps = next_steps;
         self.m = next_m;
         self.v = next_v;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_beta1_updates_next_step_and_validates() -> FireResult<()> {
+        // Step 1 (lr=0.25, beta1=0.5, beta2=0.75, eps=0.0, wd=0.0, g1=2.0):
+        //   m1 = 1.0, v1 = 1.0, bc1 = 0.5, bc2 = 0.25, denom = 2.0,
+        //   update = (1.0 / 2.0) * (0.25 / 0.5) = 0.25 -> p1 = 3.75.
+        // Step 2 after set_beta1(0.25) with g2 = -2.0:
+        //   m2 = 0.25 * 1.0 + 0.75 * (-2.0) = -1.25, v2 = 1.75,
+        //   bc1 = 1 - 0.25^2 = 0.9375, bc2 = 1 - 0.75^2 = 0.4375, denom = 2.0,
+        //   update = (-1.25 / 2.0) * (0.25 / 0.9375) = -1/6 -> p2 = 3.75 + 1/6
+        //   (vs 3.75 + 1/12 if beta1 remained 0.5).
+        let p = Tensor::from_f64(&[4.0], &[1], Device::Cpu)?;
+        let cfg = AdamWConfig {
+            lr: 0.25,
+            beta1: 0.5,
+            beta2: 0.75,
+            eps: 0.0,
+            weight_decay: 0.0,
+        };
+        let mut opt = AdamW::new(vec![p.clone()], cfg);
+
+        p.set_grad(Some(Tensor::from_f64(&[2.0], &[1], Device::Cpu)?));
+        opt.step()?;
+        let p1 = p.to_f64_vec()?[0];
+        assert!((p1 - 3.75).abs() < 1e-12, "step 1: got {p1}");
+
+        opt.set_beta1(0.25)?;
+        assert!((opt.param_groups()[0].beta1 - 0.25).abs() < 1e-12);
+
+        p.set_grad(Some(Tensor::from_f64(&[-2.0], &[1], Device::Cpu)?));
+        opt.step()?;
+        let p2 = p.to_f64_vec()?[0];
+        let expected_p2 = 3.75 + 1.0 / 6.0;
+        assert!(
+            (p2 - expected_p2).abs() < 1e-12,
+            "step 2: got {p2}, expected {expected_p2}"
+        );
+
+        // Reject out-of-range and non-finite beta1 values without mutating existing beta1.
+        for bad in [-0.01, 1.0, 1.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                matches!(opt.set_beta1(bad), Err(FireError::InvalidArgument(_))),
+                "expected InvalidArgument for beta1={bad}"
+            );
+        }
+        assert!((opt.param_groups()[0].beta1 - 0.25).abs() < 1e-12);
+
+        // Lower boundary beta1 == 0.0 is valid.
+        opt.set_beta1(0.0)?;
+        assert!(opt.param_groups()[0].beta1.abs() < 1e-12);
         Ok(())
     }
 }

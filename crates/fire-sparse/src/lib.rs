@@ -2,11 +2,15 @@
 //! Sparse (`COO`, `CSR`, differentiable `SpMM`) and jagged `NestedTensor` (including varlen SDPA).
 
 pub mod coo;
+pub mod csc_ops;
 pub mod csr;
 pub mod nested;
 pub mod spmm;
 
 pub use coo::SparseCooTensor;
+pub use csc_ops::{
+    sparse_log_softmax, sparse_softmax, sparse_sum, spdiags, spsolve, spsolve_csc, SparseCscTensor,
+};
 pub use csr::SparseCsrTensor;
 pub use nested::{
     nested_scaled_dot_product_attention, nested_tensor, varlen_sdpa_seqs,

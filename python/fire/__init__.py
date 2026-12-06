@@ -6,11 +6,13 @@ import sys
 from types import ModuleType
 
 from . import (
-    _func_dual, _tensor_comp, _tensor_ext, amp, autograd_fn, compile, data, distributed,
-    distributed_adv, distributions, dlpack, factories, fft, foreach, fp8, func, functional,
-    functional_spatial, grid_metric_ops, linalg, masked, memory, nn, nn_adv_layers, nn_losses_act,
-    nn_rnn_prune, nn_seq, nn_vision, ops, ops_comp, ops_ext, optim, optim_ext, profiler_export,
-    quantization, safetensors, schedulers_ext, signal_windows, sparse, special,
+    _func_dual, _tensor_comp, _tensor_dropin, _tensor_ext, amp, autograd_fn, compile, data,
+    distributed, distributed_adv, distributions, distributions_ext, distributions_transforms,
+    dlpack, factories, fft, foreach, fp8, func, functional, functional_spatial, grid_metric_ops,
+    linalg, linalg_dropin, masked, memory, nn, nn_adv_layers, nn_dropin, nn_lazy_pad,
+    nn_losses_act, nn_rnn_prune, nn_seq, nn_vision, ops, ops_comp, ops_ext, ops_stats_scatter,
+    optim, optim_dropin, optim_ext, profiler_export, quantization, safetensors,
+    schedulers_dropin, schedulers_ext, serialization_state, signal_windows, sparse, special,
 )
 from ._ffi import FireError
 from .amp import GradScaler, autocast, is_autocast_enabled
@@ -42,7 +44,7 @@ from .grid_metric_ops import (
     local_response_norm, margin_ranking_loss, max_pool1d, max_pool3d, max_unpool2d,
     pairwise_distance, poisson_nll_loss, triplet_margin_loss,
 )
-from .linalg import kron
+from .linalg import cholesky_solve, geqrf, kron, lobpcg, ormqr, pca_lowrank, svd_lowrank
 from .quantization import fake_quantize_per_channel_affine, fake_quantize_per_tensor_affine
 from .memory import (
     clear_kernel_cache, cuda_kernel_names, device_name, empty_cache, execution_stats,
@@ -77,18 +79,25 @@ from .ops import (
     take_along_dim, tanh, tile, topk, trace, tril, triu, trunc, unbind, unique, var,
     vector_norm, where,
 )
-from .sparse import nested_tensor, sparse_coo_tensor, sparse_csr_tensor
+from .sparse import nested_tensor, spdiags, sparse_coo_tensor, sparse_csc_tensor, sparse_csr_tensor
 from .tensor import (
     Generator, Tensor, arange, bernoulli, empty, empty_like, from_bytes, from_torch, full,
     full_like, linspace, ones, ones_like, rand, randint, randn, zeros, zeros_like,
 )
 
-# Install Wave 8 Complex64/Complex128 interop, Wave 9 DualTensor / packed RNN, and Wave 10 Tensor methods.
+# Install Wave 8 Complex64/Complex128 interop, Wave 9 DualTensor / packed RNN, Wave 10 & Wave 11 Tensor methods.
 _tensor_ext.install_wave8_tensor_interop()
 _tensor_comp.install_wave10_tensor_methods()
+_tensor_dropin.install_wave11_tensor_methods()
 _func_dual.install_dual_dispatch(sys.modules[__name__])
 nn_rnn_prune.install_packed_rnn_dispatch()
 tensor = factories.tensor
+
+# Re-export Wave 11 serialization, runtime state, factories, predicates, stats, scatter & BLAS top-level symbols.
+_this_mod = sys.modules[__name__]
+for _mod in (serialization_state, ops_stats_scatter):
+    for _name in _mod.__all__:
+        setattr(_this_mod, _name, getattr(_mod, _name))
 
 # Dtype aliases
 complex64: str = "c64"
@@ -101,7 +110,7 @@ nn.Float8LinearConfig = Float8LinearConfig  # type: ignore[attr-defined]
 nn.convert_to_float8_training = convert_to_float8_training  # type: ignore[attr-defined]
 nn.functional = functional  # type: ignore[attr-defined]
 nn.F = functional  # type: ignore[attr-defined]
-for _mod in (nn_losses_act, nn_vision, nn_seq, nn_adv_layers):
+for _mod in (nn_losses_act, nn_vision, nn_seq, nn_adv_layers, nn_dropin, nn_lazy_pad):
     for _name in _mod.__all__:
         setattr(nn, _name, getattr(_mod, _name))
         if _name not in nn.__all__:
@@ -128,7 +137,7 @@ for _name in distributed_adv.__all__:
     if _name not in distributed.__all__:
         distributed.__all__.append(_name)
 
-for _mod in (optim_ext, schedulers_ext):
+for _mod in (optim_ext, schedulers_ext, optim_dropin, schedulers_dropin):
     for _name in _mod.__all__:
         setattr(optim, _name, getattr(_mod, _name))
         if _name not in optim.__all__:
@@ -149,6 +158,27 @@ if not hasattr(optim, "__path__"):
     optim.__path__ = []  # type: ignore[attr-defined]
 if not hasattr(distributed, "__path__"):
     distributed.__path__ = []  # type: ignore[attr-defined]
+if not hasattr(distributions, "__path__"):
+    distributions.__path__ = []  # type: ignore[attr-defined]
+distributions.transforms = _make_submodule(  # type: ignore[attr-defined]
+    "fire.distributions.transforms",
+    __all__=list(distributions_transforms.TRANSFORM_EXPORTS),
+    **{k: getattr(distributions_transforms, k) for k in distributions_transforms.TRANSFORM_EXPORTS},
+)
+distributions.constraints = _make_submodule(  # type: ignore[attr-defined]
+    "fire.distributions.constraints",
+    __all__=list(distributions_transforms.CONSTRAINT_EXPORTS),
+    **{k: getattr(distributions_transforms, k) for k in distributions_transforms.CONSTRAINT_EXPORTS},
+)
+distributions.constraint_registry = _make_submodule(  # type: ignore[attr-defined]
+    "fire.distributions.constraint_registry",
+    __all__=["biject_to", "transform_to"],
+    biject_to=distributions_transforms.biject_to,
+    transform_to=distributions_transforms.transform_to,
+)
+for _dname in ("transforms", "constraints", "constraint_registry"):
+    if _dname not in distributions.__all__:
+        distributions.__all__.append(_dname)
 sys.modules["fire.nn.functional"] = functional
 sys.modules["fire.func"] = func
 sys.modules["fire.quantization"] = quantization
@@ -230,6 +260,12 @@ optim.lr_scheduler = _make_submodule(  # type: ignore[attr-defined]
     PolynomialLR=schedulers_ext.PolynomialLR,
     MultiStepLR=schedulers_ext.MultiStepLR,
     LambdaLR=schedulers_ext.LambdaLR,
+    ConstantLR=schedulers_dropin.ConstantLR,
+    MultiplicativeLR=schedulers_dropin.MultiplicativeLR,
+    CosineAnnealingWarmRestarts=schedulers_dropin.CosineAnnealingWarmRestarts,
+    CyclicLR=schedulers_dropin.CyclicLR,
+    ChainedScheduler=schedulers_dropin.ChainedScheduler,
+    SequentialLR=schedulers_dropin.SequentialLR,
 )
 optim.swa_utils = _make_submodule(  # type: ignore[attr-defined]
     "fire.optim.swa_utils",
@@ -331,4 +367,12 @@ __all__ = [
     "_foreach_sqrt", "_foreach_sqrt_", "_foreach_reciprocal", "_foreach_reciprocal_",
     "_foreach_clamp_min", "_foreach_clamp_min_", "_foreach_clamp_max", "_foreach_clamp_max_",
     "_foreach_norm",
+    "geqrf", "ormqr", "cholesky_solve", "svd_lowrank", "pca_lowrank", "lobpcg",
+    "sparse_csc_tensor", "spdiags",
+    "serialization_state", "ops_stats_scatter", "linalg_dropin", "nn_dropin", "nn_lazy_pad",
+    "optim_dropin", "schedulers_dropin", "distributions_transforms", "distributions_ext",
 ]
+for _mod in (serialization_state, ops_stats_scatter):
+    for _name in _mod.__all__:
+        if _name not in __all__:
+            __all__.append(_name)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ctypes import byref, c_uint64
 from typing import Any, Callable, Sequence
 
 from . import _ffi, _ffi_comp, memory, ops, ops_comp
@@ -222,6 +223,12 @@ class MaskedTensor:
     def logsumexp(self, dim: int | Sequence[int] | None = None, keepdim: bool = False) -> MaskedTensor:
         return MaskedTensor(logsumexp(self, dim=dim, keepdim=keepdim), _reduce_mask_any(self._mask, dim, keepdim))
 
+    def median(self, dim: int | None = None, keepdim: bool = False) -> MaskedTensor:
+        has_d, d_val = (0, 0) if dim is None else (1, _ffi.check_ssize_t(dim, "dim"))
+        om = c_uint64(0)
+        dh = _ffi.get_lib().fire_masked_median(self._data.handle, self._mask.handle, has_d, d_val, int(bool(keepdim)), byref(om))
+        return MaskedTensor(*_ffi.wrap_handles_safe((dh, om.value), Tensor._from_handle))
+
     def __repr__(self) -> str:
         return f"fire.masked.MaskedTensor(shape={self.shape}, dtype='{self.dtype}', device='{self.device}')"
 
@@ -300,106 +307,69 @@ def _masked_dim_op(
     )
 
 
-def sum(input: Tensor | MaskedTensor, dim: int | Sequence[int] | None = None, *, keepdim: bool = False, mask: Tensor | None = None) -> Tensor:
-    return _masked_reduce("sum", input, dim, keepdim, mask)
-
-
-def prod(input: Tensor | MaskedTensor, dim: int | Sequence[int] | None = None, *, keepdim: bool = False, mask: Tensor | None = None) -> Tensor:
-    return _masked_reduce("prod", input, dim, keepdim, mask)
-
-
-def mean(input: Tensor | MaskedTensor, dim: int | Sequence[int] | None = None, *, keepdim: bool = False, mask: Tensor | None = None) -> Tensor:
-    return _masked_reduce("mean", input, dim, keepdim, mask)
-
+def sum(input: Tensor | MaskedTensor, dim: int | Sequence[int] | None = None, *, keepdim: bool = False, mask: Tensor | None = None) -> Tensor: return _masked_reduce("sum", input, dim, keepdim, mask)
+def prod(input: Tensor | MaskedTensor, dim: int | Sequence[int] | None = None, *, keepdim: bool = False, mask: Tensor | None = None) -> Tensor: return _masked_reduce("prod", input, dim, keepdim, mask)
+def mean(input: Tensor | MaskedTensor, dim: int | Sequence[int] | None = None, *, keepdim: bool = False, mask: Tensor | None = None) -> Tensor: return _masked_reduce("mean", input, dim, keepdim, mask)
 
 def var(
-    input: Tensor | MaskedTensor,
-    dim: int | Sequence[int] | None = None,
-    unbiased: bool | None = None,
-    *,
-    correction: int | None = None,
-    keepdim: bool = False,
-    mask: Tensor | None = None,
+    input: Tensor | MaskedTensor, dim: int | Sequence[int] | None = None, unbiased: bool | None = None,
+    *, correction: int | None = None, keepdim: bool = False, mask: Tensor | None = None,
 ) -> Tensor:
     return _masked_reduce("var", input, dim, keepdim, mask, correction=_resolve_correction(correction, unbiased))
 
-
 def std(
-    input: Tensor | MaskedTensor,
-    dim: int | Sequence[int] | None = None,
-    unbiased: bool | None = None,
-    *,
-    correction: int | None = None,
-    keepdim: bool = False,
-    mask: Tensor | None = None,
+    input: Tensor | MaskedTensor, dim: int | Sequence[int] | None = None, unbiased: bool | None = None,
+    *, correction: int | None = None, keepdim: bool = False, mask: Tensor | None = None,
 ) -> Tensor:
     return _masked_reduce("std", input, dim, keepdim, mask, correction=_resolve_correction(correction, unbiased))
 
+def amax(input: Tensor | MaskedTensor, dim: int | Sequence[int] | None = None, *, keepdim: bool = False, mask: Tensor | None = None) -> Tensor: return _masked_reduce("amax", input, dim, keepdim, mask)
+def amin(input: Tensor | MaskedTensor, dim: int | Sequence[int] | None = None, *, keepdim: bool = False, mask: Tensor | None = None) -> Tensor: return _masked_reduce("amin", input, dim, keepdim, mask)
+def norm(input: Tensor | MaskedTensor, ord: float | int | str = 2.0, dim: int | Sequence[int] | None = None, *, keepdim: bool = False, mask: Tensor | None = None) -> Tensor: return _masked_reduce("norm", input, dim, keepdim, mask, ord=_parse_ord(ord))
+def logsumexp(input: Tensor | MaskedTensor, dim: int | Sequence[int] | None = None, *, keepdim: bool = False, mask: Tensor | None = None) -> Tensor: return _masked_reduce("logsumexp", input, dim, keepdim, mask)
+def softmax(input: Tensor | MaskedTensor, dim: int, *, mask: Tensor | None = None) -> Tensor: return _masked_dim_op("softmax", input, _ffi.check_ssize_t(dim, "dim"), False, mask)
+def log_softmax(input: Tensor | MaskedTensor, dim: int, *, mask: Tensor | None = None) -> Tensor: return _masked_dim_op("log_softmax", input, _ffi.check_ssize_t(dim, "dim"), False, mask)
+def softmin(input: Tensor | MaskedTensor, dim: int, *, mask: Tensor | None = None) -> Tensor: return _masked_dim_op("softmin", input, _ffi.check_ssize_t(dim, "dim"), False, mask)
+def normalize(input: Tensor | MaskedTensor, ord: float | int | str, dim: int, *, eps: float = 1e-12, mask: Tensor | None = None) -> Tensor: return _masked_dim_op("normalize", input, _ffi.check_ssize_t(dim, "dim"), False, mask, ord=_parse_ord(ord), eps=eps)
+def cumsum(input: Tensor | MaskedTensor, dim: int, *, mask: Tensor | None = None) -> Tensor: return _masked_dim_op("cumsum", input, _ffi.check_ssize_t(dim, "dim"), False, mask)
+def cumprod(input: Tensor | MaskedTensor, dim: int, *, mask: Tensor | None = None) -> Tensor: return _masked_dim_op("cumprod", input, _ffi.check_ssize_t(dim, "dim"), False, mask)
+def argmax(input: Tensor | MaskedTensor, dim: int | None = None, *, keepdim: bool = False, mask: Tensor | None = None) -> Tensor: return _masked_dim_op("argmax", input, dim, keepdim, mask)
+def argmin(input: Tensor | MaskedTensor, dim: int | None = None, *, keepdim: bool = False, mask: Tensor | None = None) -> Tensor: return _masked_dim_op("argmin", input, dim, keepdim, mask)
 
-def amax(input: Tensor | MaskedTensor, dim: int | Sequence[int] | None = None, *, keepdim: bool = False, mask: Tensor | None = None) -> Tensor:
-    return _masked_reduce("amax", input, dim, keepdim, mask)
 
-
-def amin(input: Tensor | MaskedTensor, dim: int | Sequence[int] | None = None, *, keepdim: bool = False, mask: Tensor | None = None) -> Tensor:
-    return _masked_reduce("amin", input, dim, keepdim, mask)
-
-
-def norm(
-    input: Tensor | MaskedTensor,
-    ord: float | int | str = 2.0,
-    dim: int | Sequence[int] | None = None,
-    *,
-    keepdim: bool = False,
-    mask: Tensor | None = None,
+def median(
+    input: Tensor | MaskedTensor, dim: int | None = -1, *, keepdim: bool = False, mask: Tensor | None = None
 ) -> Tensor:
-    return _masked_reduce("norm", input, dim, keepdim, mask, ord=_parse_ord(ord))
+    data_t, mh = _unpack_masked(input, mask)
+    mt = full(data_t.shape, True, dtype="bool", device=data_t.device) if mh == 0 else None
+    has_d, d_val = (0, 0) if dim is None else (1, _ffi.check_ssize_t(dim, "dim"))
+    return Tensor._from_handle(
+        _ffi.get_lib().fire_masked_median(data_t.handle, mt.handle if mt is not None else mh, has_d, d_val, int(bool(keepdim)), None)
+    )
 
 
-def logsumexp(input: Tensor | MaskedTensor, dim: int | Sequence[int] | None = None, *, keepdim: bool = False, mask: Tensor | None = None) -> Tensor:
-    return _masked_reduce("logsumexp", input, dim, keepdim, mask)
-
-
-def softmax(input: Tensor | MaskedTensor, dim: int, *, mask: Tensor | None = None) -> Tensor:
-    return _masked_dim_op("softmax", input, _ffi.check_ssize_t(dim, "dim"), False, mask)
-
-
-def log_softmax(input: Tensor | MaskedTensor, dim: int, *, mask: Tensor | None = None) -> Tensor:
-    return _masked_dim_op("log_softmax", input, _ffi.check_ssize_t(dim, "dim"), False, mask)
-
-
-def softmin(input: Tensor | MaskedTensor, dim: int, *, mask: Tensor | None = None) -> Tensor:
-    return _masked_dim_op("softmin", input, _ffi.check_ssize_t(dim, "dim"), False, mask)
-
-
-def normalize(
+def logaddexp(
     input: Tensor | MaskedTensor,
-    ord: float | int | str,
-    dim: int,
+    other: Tensor | MaskedTensor,
     *,
-    eps: float = 1e-12,
-    mask: Tensor | None = None,
-) -> Tensor:
-    return _masked_dim_op("normalize", input, _ffi.check_ssize_t(dim, "dim"), False, mask, ord=_parse_ord(ord), eps=eps)
-
-
-def cumsum(input: Tensor | MaskedTensor, dim: int, *, mask: Tensor | None = None) -> Tensor:
-    return _masked_dim_op("cumsum", input, _ffi.check_ssize_t(dim, "dim"), False, mask)
-
-
-def cumprod(input: Tensor | MaskedTensor, dim: int, *, mask: Tensor | None = None) -> Tensor:
-    return _masked_dim_op("cumprod", input, _ffi.check_ssize_t(dim, "dim"), False, mask)
-
-
-def argmax(input: Tensor | MaskedTensor, dim: int | None = None, *, keepdim: bool = False, mask: Tensor | None = None) -> Tensor:
-    return _masked_dim_op("argmax", input, dim, keepdim, mask)
-
-
-def argmin(input: Tensor | MaskedTensor, dim: int | None = None, *, keepdim: bool = False, mask: Tensor | None = None) -> Tensor:
-    return _masked_dim_op("argmin", input, dim, keepdim, mask)
+    input_mask: Tensor | None = None,
+    other_mask: Tensor | None = None,
+) -> Tensor | MaskedTensor:
+    a_t, ma_h = _unpack_masked(input, input_mask)
+    b_t, mb_h = _unpack_masked(other, other_mask)
+    ma_f = full(a_t.shape, True, dtype="bool", device=a_t.device) if ma_h == 0 else None
+    mb_f = full(b_t.shape, True, dtype="bool", device=b_t.device) if mb_h == 0 else None
+    ah, bh = (ma_f.handle if ma_f is not None else ma_h), (mb_f.handle if mb_f is not None else mb_h)
+    if isinstance(input, MaskedTensor) or isinstance(other, MaskedTensor):
+        om = c_uint64(0)
+        dh = _ffi.get_lib().fire_masked_logaddexp(a_t.handle, ah, b_t.handle, bh, byref(om))
+        return MaskedTensor(*_ffi.wrap_handles_safe((dh, om.value), Tensor._from_handle))
+    return Tensor._from_handle(_ffi.get_lib().fire_masked_logaddexp(a_t.handle, ah, b_t.handle, bh, None))
 
 
 __all__ = [
     "MaskedTensor", "masked_tensor", "as_masked_tensor", "is_masked_tensor",
     "sum", "prod", "mean", "var", "std", "amax", "amin", "argmax", "argmin",
     "norm", "logsumexp", "softmax", "log_softmax", "softmin", "normalize", "cumsum", "cumprod",
+    "median", "logaddexp",
 ]

@@ -56,17 +56,19 @@ pub fn existing_cuda_contexts() -> Vec<Arc<CudaContext>> {
 
 /// Returns a lazily initialized shared [`CudaContext`] for `cuda:<ordinal>`.
 ///
-/// Returns `Err(FireError::BackendUnavailable(_))` cleanly whenever CUDA drivers or the requested
-/// device ordinal are unavailable on the current host, without panicking or poisoning cache state.
+/// Checks already-installed contexts (including test-injected mock contexts) before querying
+/// cached driver discovery. Returns `Err(FireError::BackendUnavailable(_))` cleanly whenever CUDA
+/// drivers or the requested device ordinal are unavailable on the current host, without panicking
+/// or poisoning cache state.
 pub fn cuda_context_for_ordinal(ordinal: usize) -> FireResult<Arc<CudaContext>> {
+    if let Some(existing) = existing_cuda_context(ordinal) {
+        return Ok(existing);
+    }
     // Fast-path check against cached discovery so unavailable hosts never re-probe `dlopen`.
     if crate::cuda::cuda_device_info(ordinal).is_none() {
         return Err(FireError::BackendUnavailable(format!(
             "CUDA device cuda:{ordinal} is not available on this host"
         )));
-    }
-    if let Some(existing) = existing_cuda_context(ordinal) {
-        return Ok(existing);
     }
 
     let created = CudaContext::try_new(ordinal)?;
@@ -74,6 +76,95 @@ pub fn cuda_context_for_ordinal(ordinal: usize) -> FireResult<Arc<CudaContext>> 
     let mut guard = registry.lock().unwrap_or_else(|e| e.into_inner());
     let entry = guard.entry(ordinal).or_insert(created);
     Ok(Arc::clone(entry))
+}
+
+/// Installs a [`CudaContext`] (typically a host-RAM mock context from [`new_mock_cuda_context`])
+/// for `cuda:<ordinal>` in the global per-ordinal registry, returning any previously installed
+/// context. Intended for integration and dispatcher tests on hosts without NVIDIA GPUs.
+pub fn install_test_cuda_context(
+    ordinal: usize,
+    ctx: Arc<CudaContext>,
+) -> Option<Arc<CudaContext>> {
+    let registry = CUDA_CONTEXT_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = registry.lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(ordinal, ctx)
+}
+
+/// Removes and returns any registered [`CudaContext`] for `cuda:<ordinal>`.
+pub fn remove_test_cuda_context(ordinal: usize) -> Option<Arc<CudaContext>> {
+    CUDA_CONTEXT_REGISTRY.get().and_then(|registry| {
+        registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&ordinal)
+    })
+}
+
+/// RAII guard for test-injected CUDA contexts that removes (or restores) the ordinal on [`Drop`],
+/// ensuring assertion panics never leave a mock ordinal installed in the global registry.
+#[cfg(test)]
+pub(crate) struct MockCudaContextGuard {
+    ordinal: usize,
+    previous: Option<Arc<CudaContext>>,
+    active: bool,
+}
+
+#[cfg(test)]
+impl MockCudaContextGuard {
+    pub(crate) fn install(ordinal: usize, ctx: Arc<CudaContext>) -> Self {
+        let previous = install_test_cuda_context(ordinal, ctx);
+        Self {
+            ordinal,
+            previous,
+            active: true,
+        }
+    }
+
+    pub(crate) fn previous(&self) -> Option<&Arc<CudaContext>> {
+        self.previous.as_ref()
+    }
+
+    pub(crate) fn remove(mut self) -> Option<Arc<CudaContext>> {
+        self.active = false;
+        let removed = remove_test_cuda_context(self.ordinal);
+        if let Some(prev) = self.previous.take() {
+            let _ = install_test_cuda_context(self.ordinal, prev);
+        }
+        removed
+    }
+}
+
+#[cfg(test)]
+impl Drop for MockCudaContextGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            let _ = remove_test_cuda_context(self.ordinal);
+            if let Some(prev) = self.previous.take() {
+                let _ = install_test_cuda_context(self.ordinal, prev);
+            }
+        }
+    }
+}
+
+/// Creates a self-contained host-RAM-backed mock [`CudaContext`] for `cuda:<ordinal>` with
+/// simulated VRAM, NVRTC PTX cache, cuBLAS SGEMM, and real-math mock kernel execution.
+///
+/// Enables end-to-end `Device::Cuda(ordinal)` dispatcher and integration testing on hosts without
+/// physical NVIDIA CUDA hardware.
+pub fn new_mock_cuda_context(ordinal: usize) -> FireResult<Arc<CudaContext>> {
+    mock_cuda_runtime::new_mock_cuda_context(ordinal)
+}
+
+/// Alias for [`new_mock_cuda_context`] for test suites constructing mock CUDA contexts.
+pub fn create_mock_cuda_context_for_test(ordinal: usize) -> FireResult<Arc<CudaContext>> {
+    new_mock_cuda_context(ordinal)
+}
+
+/// Returns the cumulative number of kernel and cuBLAS launches executed by the built-in mock CUDA
+/// runtime (diagnostic counter for tests).
+pub fn mock_cuda_launch_count() -> usize {
+    mock_cuda_runtime::launch_count()
 }
 
 impl CudaBuffer {
@@ -1764,6 +1855,2779 @@ impl super::CudaContext {
     }
 }
 
+// ============================================================================
+// Shared Mock Kernel Math & Host-RAM CUDA Simulator (Non-Hardware Testing)
+// ============================================================================
+
+pub(crate) mod mock_math {
+    use fire_types::DType;
+
+    use crate::cpu::elementwise::{apply_binary_f32, apply_unary_f32, erf_f64, erfc_f64};
+    use crate::cpu::quant_adv::NF4_CODEBOOK;
+    use crate::cpu::special_ops::{
+        bessel_j0_f64, bessel_j1_f64, digamma_f64, i0_f64, i1_f64, lgamma_f64, ndtr_f64,
+    };
+    use crate::{BinaryOp, UnaryOp};
+
+    #[inline]
+    pub(crate) fn elem_bytes_for_float_code(dtype_code: i32) -> usize {
+        match dtype_code {
+            0 => 4,
+            1 | 2 => 2,
+            3 | 4 => 1,
+            _ => 4,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn load_float_elem(buf: &[u8], idx: usize, dtype_code: i32) -> f32 {
+        match dtype_code {
+            0 => {
+                let s = idx.saturating_mul(4);
+                buf.get(s..s + 4)
+                    .map_or(0.0, |b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            }
+            1 => {
+                let s = idx.saturating_mul(2);
+                buf.get(s..s + 2).map_or(0.0, |b| {
+                    DType::f16_bits_to_f32(u16::from_le_bytes([b[0], b[1]]))
+                })
+            }
+            2 => {
+                let s = idx.saturating_mul(2);
+                buf.get(s..s + 2).map_or(0.0, |b| {
+                    DType::bf16_bits_to_f32(u16::from_le_bytes([b[0], b[1]]))
+                })
+            }
+            3 => buf
+                .get(idx)
+                .map_or(0.0, |&b| DType::f8e4m3fn_bits_to_f32(b)),
+            4 => buf.get(idx).map_or(0.0, |&b| DType::f8e5m2_bits_to_f32(b)),
+            _ => 0.0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn store_float_elem(buf: &mut [u8], idx: usize, dtype_code: i32, val: f32) {
+        match dtype_code {
+            0 => {
+                let s = idx.saturating_mul(4);
+                if let Some(dst) = buf.get_mut(s..s + 4) {
+                    dst.copy_from_slice(&val.to_le_bytes());
+                }
+            }
+            1 => {
+                let s = idx.saturating_mul(2);
+                if let Some(dst) = buf.get_mut(s..s + 2) {
+                    dst.copy_from_slice(&DType::f32_to_f16_bits(val).to_le_bytes());
+                }
+            }
+            2 => {
+                let s = idx.saturating_mul(2);
+                if let Some(dst) = buf.get_mut(s..s + 2) {
+                    dst.copy_from_slice(&DType::f32_to_bf16_bits(val).to_le_bytes());
+                }
+            }
+            3 => {
+                if let Some(dst) = buf.get_mut(idx) {
+                    *dst = DType::f32_to_f8e4m3fn_bits(val);
+                }
+            }
+            4 => {
+                if let Some(dst) = buf.get_mut(idx) {
+                    *dst = DType::f32_to_f8e5m2_bits(val);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
+    pub(crate) fn read_f32_le(buf: &[u8], idx: usize) -> f32 {
+        let s = idx.saturating_mul(4);
+        buf.get(s..s + 4)
+            .map_or(0.0, |b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    #[inline]
+    pub(crate) fn write_f32_le(buf: &mut [u8], idx: usize, val: f32) {
+        let s = idx.saturating_mul(4);
+        if let Some(dst) = buf.get_mut(s..s + 4) {
+            dst.copy_from_slice(&val.to_le_bytes());
+        }
+    }
+
+    #[inline]
+    pub(crate) fn write_i32_le(buf: &mut [u8], idx: usize, val: i32) {
+        let s = idx.saturating_mul(4);
+        if let Some(dst) = buf.get_mut(s..s + 4) {
+            dst.copy_from_slice(&val.to_le_bytes());
+        }
+    }
+
+    #[inline]
+    pub(crate) fn unary_from_code(code: u32) -> Option<UnaryOp> {
+        match code {
+            0 => Some(UnaryOp::Neg),
+            1 => Some(UnaryOp::Abs),
+            2 => Some(UnaryOp::Exp),
+            3 => Some(UnaryOp::Log),
+            4 => Some(UnaryOp::Sqrt),
+            5 => Some(UnaryOp::Rsqrt),
+            6 => Some(UnaryOp::Silu),
+            7 => Some(UnaryOp::Gelu),
+            8 => Some(UnaryOp::Relu),
+            9 => Some(UnaryOp::Tanh),
+            10 => Some(UnaryOp::Sigmoid),
+            11 => Some(UnaryOp::Sin),
+            12 => Some(UnaryOp::Cos),
+            13 => Some(UnaryOp::Square),
+            14 => Some(UnaryOp::Reciprocal),
+            15 => Some(UnaryOp::Asin),
+            16 => Some(UnaryOp::Acos),
+            17 => Some(UnaryOp::Atan),
+            18 => Some(UnaryOp::Sinh),
+            19 => Some(UnaryOp::Cosh),
+            20 => Some(UnaryOp::Erf),
+            21 => Some(UnaryOp::Erfc),
+            22 => Some(UnaryOp::Expm1),
+            23 => Some(UnaryOp::Log1p),
+            24 => Some(UnaryOp::Floor),
+            25 => Some(UnaryOp::Ceil),
+            26 => Some(UnaryOp::Round),
+            27 => Some(UnaryOp::Trunc),
+            28 => Some(UnaryOp::Sign),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn binary_from_code(code: u32) -> Option<BinaryOp> {
+        match code {
+            0 => Some(BinaryOp::Add),
+            1 => Some(BinaryOp::Sub),
+            2 => Some(BinaryOp::Mul),
+            3 => Some(BinaryOp::Div),
+            4 => Some(BinaryOp::Maximum),
+            5 => Some(BinaryOp::Minimum),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn eval_unary(
+        x: &[u8],
+        out: &mut [u8],
+        x_off: usize,
+        n: usize,
+        op_code: u32,
+        dtype_code: i32,
+    ) {
+        let Some(op) = unary_from_code(op_code) else {
+            return;
+        };
+        for i in 0..n {
+            let v = load_float_elem(x, x_off + i, dtype_code);
+            store_float_elem(out, i, dtype_code, apply_unary_f32(op, v));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_binary_dense(
+        a: &[u8],
+        b: &[u8],
+        out: &mut [u8],
+        a_off: usize,
+        b_off: usize,
+        n: usize,
+        op_code: u32,
+        dtype_code: i32,
+    ) {
+        let Some(op) = binary_from_code(op_code) else {
+            return;
+        };
+        for i in 0..n {
+            let av = load_float_elem(a, a_off + i, dtype_code);
+            let bv = load_float_elem(b, b_off + i, dtype_code);
+            store_float_elem(out, i, dtype_code, apply_binary_f32(op, av, bv));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_matmul_tiled(
+        a: &[u8],
+        b: &[u8],
+        c: &mut [u8],
+        a_off: usize,
+        b_off: usize,
+        batch: usize,
+        m: usize,
+        k: usize,
+        n: usize,
+        dtype_code: i32,
+    ) {
+        for bi in 0..batch {
+            let ab = a_off + bi * m * k;
+            let bb = b_off + bi * k * n;
+            let cb = bi * m * n;
+            for r in 0..m {
+                for col in 0..n {
+                    let mut acc = 0.0f32;
+                    for p in 0..k {
+                        acc += load_float_elem(a, ab + r * k + p, dtype_code)
+                            * load_float_elem(b, bb + p * n + col, dtype_code);
+                    }
+                    store_float_elem(c, cb + r * n + col, dtype_code, acc);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_sgemm_row_major(
+        a_row: &[u8],
+        b_row: &[u8],
+        c_row: &mut [u8],
+        m: usize,
+        n: usize,
+        k: usize,
+        lda: usize,
+        ldb: usize,
+        ldc: usize,
+        alpha: f32,
+        beta: f32,
+    ) {
+        for r in 0..m {
+            for col in 0..n {
+                let mut acc = 0.0f32;
+                for p in 0..k {
+                    acc += read_f32_le(a_row, r * ldb + p) * read_f32_le(b_row, p * lda + col);
+                }
+                let out_val = if beta == 0.0 {
+                    alpha * acc
+                } else {
+                    alpha * acc + beta * read_f32_le(c_row, r * ldc + col)
+                };
+                write_f32_le(c_row, r * ldc + col, out_val);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_softmax(
+        x: &[u8],
+        out: &mut [u8],
+        x_off: usize,
+        outer: usize,
+        axis: usize,
+        inner: usize,
+        log_mode: bool,
+        dtype_code: i32,
+    ) {
+        if axis == 0 {
+            return;
+        }
+        for o in 0..outer {
+            for i in 0..inner {
+                let base = o * axis * inner + i;
+                let mut max_v = load_float_elem(x, x_off + base, dtype_code);
+                for a in 1..axis {
+                    let v = load_float_elem(x, x_off + base + a * inner, dtype_code);
+                    if v.is_nan() || (!max_v.is_nan() && v > max_v) {
+                        max_v = v;
+                    }
+                }
+                let mut sum_exp = 0.0f32;
+                for a in 0..axis {
+                    let v = load_float_elem(x, x_off + base + a * inner, dtype_code);
+                    sum_exp += (v - max_v).exp();
+                }
+                if log_mode {
+                    let lse = sum_exp.ln();
+                    for a in 0..axis {
+                        let v = load_float_elem(x, x_off + base + a * inner, dtype_code);
+                        store_float_elem(out, base + a * inner, dtype_code, (v - max_v) - lse);
+                    }
+                } else {
+                    let inv = 1.0f32 / sum_exp;
+                    for a in 0..axis {
+                        let v = load_float_elem(x, x_off + base + a * inner, dtype_code);
+                        store_float_elem(
+                            out,
+                            base + a * inner,
+                            dtype_code,
+                            (v - max_v).exp() * inv,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_rms_norm(
+        x: &[u8],
+        w: Option<&[u8]>,
+        out: &mut [u8],
+        x_off: usize,
+        w_off: usize,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        dtype_code: i32,
+    ) {
+        if dim == 0 {
+            return;
+        }
+        for r in 0..rows {
+            let base = r * dim;
+            let mut sum_sq = 0.0f32;
+            for d in 0..dim {
+                let v = load_float_elem(x, x_off + base + d, dtype_code);
+                sum_sq += v * v;
+            }
+            let inv_rms = 1.0f32 / (sum_sq / (dim as f32) + eps).sqrt();
+            for d in 0..dim {
+                let v = load_float_elem(x, x_off + base + d, dtype_code);
+                let wv = w.map_or(1.0f32, |wb| load_float_elem(wb, w_off + d, dtype_code));
+                store_float_elem(out, base + d, dtype_code, v * inv_rms * wv);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_layer_norm(
+        x: &[u8],
+        w: Option<&[u8]>,
+        b: Option<&[u8]>,
+        out: &mut [u8],
+        mut mean_out: Option<&mut [u8]>,
+        mut rstd_out: Option<&mut [u8]>,
+        x_off: usize,
+        w_off: usize,
+        b_off: usize,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        dtype_code: i32,
+    ) {
+        if dim == 0 {
+            return;
+        }
+        for r in 0..rows {
+            let base = r * dim;
+            let mut mean = 0.0f32;
+            let mut m2 = 0.0f32;
+            for d in 0..dim {
+                let v = load_float_elem(x, x_off + base + d, dtype_code);
+                let delta = v - mean;
+                mean += delta / ((d + 1) as f32);
+                m2 += delta * (v - mean);
+            }
+            let rstd = 1.0f32 / (m2 / (dim as f32) + eps).sqrt();
+            if let Some(ref mut mb) = mean_out {
+                write_f32_le(mb, r, mean);
+            }
+            if let Some(ref mut rb) = rstd_out {
+                write_f32_le(rb, r, rstd);
+            }
+            for d in 0..dim {
+                let v = load_float_elem(x, x_off + base + d, dtype_code);
+                let mut y = (v - mean) * rstd;
+                if let Some(wb) = w {
+                    y *= load_float_elem(wb, w_off + d, dtype_code);
+                }
+                if let Some(bb) = b {
+                    y += load_float_elem(bb, b_off + d, dtype_code);
+                }
+                store_float_elem(out, base + d, dtype_code, y);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_reduce_axis(
+        x: &[u8],
+        out: &mut [u8],
+        x_off: usize,
+        outer: usize,
+        axis: usize,
+        inner: usize,
+        op_code: u32,
+        dtype_code: i32,
+    ) {
+        for o in 0..outer {
+            for i in 0..inner {
+                let slice = o * inner + i;
+                if axis == 0 {
+                    let empty = match op_code {
+                        1 | 2 => f32::NAN,
+                        3 => f32::NEG_INFINITY,
+                        4 => f32::INFINITY,
+                        _ => 0.0,
+                    };
+                    store_float_elem(out, slice, dtype_code, empty);
+                    continue;
+                }
+                let base = o * axis * inner + i;
+                let res = match op_code {
+                    0 | 1 => {
+                        let mut acc = 0.0f32;
+                        for a in 0..axis {
+                            acc += load_float_elem(x, x_off + base + a * inner, dtype_code);
+                        }
+                        if op_code == 1 {
+                            acc / (axis as f32)
+                        } else {
+                            acc
+                        }
+                    }
+                    2 => {
+                        let mut mean = 0.0f32;
+                        let mut m2 = 0.0f32;
+                        for a in 0..axis {
+                            let v = load_float_elem(x, x_off + base + a * inner, dtype_code);
+                            let delta = v - mean;
+                            mean += delta / ((a + 1) as f32);
+                            m2 += delta * (v - mean);
+                        }
+                        m2 / (axis as f32)
+                    }
+                    3 => {
+                        let mut best = load_float_elem(x, x_off + base, dtype_code);
+                        for a in 1..axis {
+                            let v = load_float_elem(x, x_off + base + a * inner, dtype_code);
+                            if v.is_nan() || (!best.is_nan() && v > best) {
+                                best = v;
+                            }
+                        }
+                        best
+                    }
+                    _ => {
+                        let mut best = load_float_elem(x, x_off + base, dtype_code);
+                        for a in 1..axis {
+                            let v = load_float_elem(x, x_off + base + a * inner, dtype_code);
+                            if v.is_nan() || (!best.is_nan() && v < best) {
+                                best = v;
+                            }
+                        }
+                        best
+                    }
+                };
+                store_float_elem(out, slice, dtype_code, res);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_int4_linear(
+        x: &[u8],
+        w_packed: &[u8],
+        scales: &[u8],
+        zeros_u8: Option<&[u8]>,
+        zeros_f32: Option<&[u8]>,
+        bias: Option<&[u8]>,
+        out: &mut [u8],
+        x_off: usize,
+        w_off: usize,
+        s_off: usize,
+        z_off: usize,
+        b_off: usize,
+        m: usize,
+        out_features: usize,
+        in_features: usize,
+        packed_cols: usize,
+        group_size: usize,
+        num_groups: usize,
+        dtype_code: i32,
+    ) {
+        if group_size == 0 {
+            return;
+        }
+        for row in 0..m {
+            let x_base = x_off + row * in_features;
+            for o in 0..out_features {
+                let w_row = w_off + o * packed_cols;
+                let g_row = o * num_groups;
+                let mut acc = 0.0f32;
+                for k in 0..in_features {
+                    let byte = w_packed.get(w_row + (k >> 1)).copied().unwrap_or(0);
+                    let nibble = if (k & 1) == 0 {
+                        byte & 0x0F
+                    } else {
+                        (byte >> 4) & 0x0F
+                    };
+                    let g_idx = g_row + (k / group_size);
+                    let sc = read_f32_le(scales, s_off + g_idx);
+                    let zp = if let Some(zb) = zeros_u8 {
+                        f32::from(zb.get(z_off + g_idx).copied().unwrap_or(8))
+                    } else if let Some(zf) = zeros_f32 {
+                        read_f32_le(zf, z_off + g_idx)
+                    } else {
+                        8.0f32
+                    };
+                    let w_hat = (f32::from(nibble) - zp) * sc;
+                    acc += load_float_elem(x, x_base + k, dtype_code) * w_hat;
+                }
+                if let Some(bb) = bias {
+                    acc += load_float_elem(bb, b_off + o, dtype_code);
+                }
+                store_float_elem(out, row * out_features + o, dtype_code, acc);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_nf4_linear(
+        x: &[u8],
+        w_packed: &[u8],
+        absmax: &[u8],
+        dq_scales: Option<&[u8]>,
+        bias: Option<&[u8]>,
+        out: &mut [u8],
+        x_off: usize,
+        w_off: usize,
+        abs_off: usize,
+        dq_off: usize,
+        b_off: usize,
+        m: usize,
+        out_features: usize,
+        in_features: usize,
+        block_size: usize,
+        dq_block_size: usize,
+        per_row_layout: bool,
+        dtype_code: i32,
+    ) {
+        if block_size == 0 || (dq_scales.is_some() && dq_block_size == 0) {
+            return;
+        }
+        let packed_k = in_features.div_ceil(2);
+        let groups_per_row = in_features.div_ceil(block_size);
+        for row in 0..m {
+            let x_base = x_off + row * in_features;
+            for o in 0..out_features {
+                let mut acc = 0.0f32;
+                for k in 0..in_features {
+                    let (nibble, s) = if per_row_layout {
+                        let byte = w_packed
+                            .get(w_off + o * packed_k + (k >> 1))
+                            .copied()
+                            .unwrap_or(0);
+                        let nib = if (k & 1) == 0 {
+                            byte & 0x0F
+                        } else {
+                            (byte >> 4) & 0x0F
+                        };
+                        let sc =
+                            read_f32_le(absmax, abs_off + o * groups_per_row + (k / block_size));
+                        (nib, sc)
+                    } else {
+                        let flat = o * in_features + k;
+                        let byte = w_packed.get(w_off + (flat >> 1)).copied().unwrap_or(0);
+                        let nib = if (flat & 1) == 0 {
+                            byte & 0x0F
+                        } else {
+                            (byte >> 4) & 0x0F
+                        };
+                        let blk = flat / block_size;
+                        let sc = if let Some(dq) = dq_scales {
+                            let q_abs = f32::from(absmax.get(abs_off + blk).copied().unwrap_or(0));
+                            q_abs * read_f32_le(dq, dq_off + (blk / dq_block_size))
+                        } else {
+                            read_f32_le(absmax, abs_off + blk)
+                        };
+                        (nib, sc)
+                    };
+                    let w_hat = NF4_CODEBOOK[(nibble & 0x0F) as usize] * s;
+                    acc += load_float_elem(x, x_base + k, dtype_code) * w_hat;
+                }
+                if let Some(bb) = bias {
+                    acc += load_float_elem(bb, b_off + o, dtype_code);
+                }
+                store_float_elem(out, row * out_features + o, dtype_code, acc);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_fake_quantize_per_tensor(
+        x: &[u8],
+        out: &mut [u8],
+        mut mask_out: Option<&mut [u8]>,
+        x_off: usize,
+        n: usize,
+        scale: f32,
+        zero_point: i32,
+        quant_min: i32,
+        quant_max: i32,
+        dtype_code: i32,
+    ) {
+        let qmin = quant_min as f32;
+        let qmax = quant_max as f32;
+        let zp = zero_point as f32;
+        for i in 0..n {
+            let v = load_float_elem(x, x_off + i, dtype_code);
+            let q = (v / scale).round_ties_even() + zp;
+            let in_range = u8::from(q >= qmin && q <= qmax);
+            let qc = q.clamp(qmin, qmax);
+            let dq = (qc - zp) * scale;
+            store_float_elem(out, i, dtype_code, dq);
+            if let Some(ref mut mb) = mask_out {
+                if let Some(slot) = mb.get_mut(i) {
+                    *slot = in_range;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_cdist(
+        x1: &[u8],
+        x2: &[u8],
+        out: &mut [u8],
+        x1_off: usize,
+        x2_off: usize,
+        batch: usize,
+        n1: usize,
+        n2: usize,
+        d: usize,
+        p: f32,
+        dtype_code: i32,
+    ) {
+        for b in 0..batch {
+            for i in 0..n1 {
+                let r1 = x1_off + (b * n1 + i) * d;
+                for j in 0..n2 {
+                    let r2 = x2_off + (b * n2 + j) * d;
+                    let dist = if p == 0.0 {
+                        let mut cnt = 0.0f32;
+                        for k in 0..d {
+                            let diff = (load_float_elem(x1, r1 + k, dtype_code)
+                                - load_float_elem(x2, r2 + k, dtype_code))
+                            .abs();
+                            if diff.is_nan() {
+                                cnt = diff;
+                                break;
+                            }
+                            if diff != 0.0 {
+                                cnt += 1.0;
+                            }
+                        }
+                        cnt
+                    } else if p == 1.0 {
+                        let mut acc = 0.0f32;
+                        for k in 0..d {
+                            acc += (load_float_elem(x1, r1 + k, dtype_code)
+                                - load_float_elem(x2, r2 + k, dtype_code))
+                            .abs();
+                        }
+                        acc
+                    } else if p.is_infinite() && p > 0.0 {
+                        let mut best = 0.0f32;
+                        for k in 0..d {
+                            let diff = (load_float_elem(x1, r1 + k, dtype_code)
+                                - load_float_elem(x2, r2 + k, dtype_code))
+                            .abs();
+                            if diff.is_nan() || (!best.is_nan() && diff > best) {
+                                best = diff;
+                            }
+                        }
+                        best
+                    } else {
+                        let mut max_abs = 0.0f32;
+                        let mut has_nan = false;
+                        for k in 0..d {
+                            let diff = (load_float_elem(x1, r1 + k, dtype_code)
+                                - load_float_elem(x2, r2 + k, dtype_code))
+                            .abs();
+                            if diff.is_nan() {
+                                has_nan = true;
+                                break;
+                            }
+                            if diff > max_abs {
+                                max_abs = diff;
+                            }
+                        }
+                        if has_nan {
+                            f32::NAN
+                        } else if max_abs == 0.0 || max_abs.is_infinite() {
+                            max_abs
+                        } else if p == 2.0 {
+                            let mut acc = 0.0f32;
+                            for k in 0..d {
+                                let sc = (load_float_elem(x1, r1 + k, dtype_code)
+                                    - load_float_elem(x2, r2 + k, dtype_code))
+                                .abs()
+                                    / max_abs;
+                                acc += sc * sc;
+                            }
+                            max_abs * acc.sqrt()
+                        } else {
+                            let mut acc = 0.0f32;
+                            for k in 0..d {
+                                let sc = (load_float_elem(x1, r1 + k, dtype_code)
+                                    - load_float_elem(x2, r2 + k, dtype_code))
+                                .abs()
+                                    / max_abs;
+                                acc += sc.powf(p);
+                            }
+                            max_abs * acc.powf(1.0 / p)
+                        }
+                    };
+                    store_float_elem(out, (b * n1 + i) * n2 + j, dtype_code, dist);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn eval_cuda_special_unary(
+        x: &[u8],
+        out: &mut [u8],
+        x_off: usize,
+        n: usize,
+        op_code: u32,
+        param: f32,
+        dtype_code: i32,
+    ) {
+        for i in 0..n {
+            let v = load_float_elem(x, x_off + i, dtype_code);
+            let v64 = f64::from(v);
+            let r = match op_code {
+                0 => erf_f64(v64) as f32,
+                1 => erfc_f64(v64) as f32,
+                3 => v.exp2(),
+                4 => v.log2(),
+                5 => v.log10(),
+                6 => v.exp_m1(),
+                7 => v.ln_1p(),
+                8 => lgamma_f64(v64) as f32,
+                9 => digamma_f64(v64) as f32,
+                10 => {
+                    let z = if param >= 0.0 && !v.is_nan() {
+                        v.clamp(param, 1.0 - param)
+                    } else {
+                        v
+                    };
+                    (z / (1.0 - z)).ln()
+                }
+                11 => (1.0 / (1.0 + (-v64).exp())) as f32,
+                12 => {
+                    if v == 0.0 {
+                        1.0
+                    } else {
+                        let px = std::f64::consts::PI * v64;
+                        (px.sin() / px) as f32
+                    }
+                }
+                13 => ndtr_f64(v64) as f32,
+                15 => bessel_j0_f64(v64) as f32,
+                16 => bessel_j1_f64(v64) as f32,
+                17 => i0_f64(v64) as f32,
+                18 => i1_f64(v64) as f32,
+                19 => {
+                    if v.is_nan() {
+                        v
+                    } else if v > 0.0 {
+                        -v * v.ln()
+                    } else if v == 0.0 {
+                        0.0
+                    } else {
+                        f32::NEG_INFINITY
+                    }
+                }
+                _ => v,
+            };
+            store_float_elem(out, i, dtype_code, r);
+        }
+    }
+
+    pub(crate) fn eval_rocm_special_unary(
+        x: &[u8],
+        out: &mut [u8],
+        n: usize,
+        op_code: u32,
+        dtype_code: i32,
+    ) {
+        for i in 0..n {
+            let v = load_float_elem(x, i, dtype_code);
+            let v64 = f64::from(v);
+            let r = match op_code {
+                0 => lgamma_f64(v64) as f32,
+                1 => digamma_f64(v64) as f32,
+                2 => erf_f64(v64) as f32,
+                3 => erfc_f64(v64) as f32,
+                4 => ndtr_f64(v64) as f32,
+                5 => i0_f64(v64) as f32,
+                6 => {
+                    let px = std::f64::consts::PI * v64;
+                    if px.abs() < 1.0e-6 {
+                        1.0
+                    } else {
+                        (px.sin() / px) as f32
+                    }
+                }
+                7 => {
+                    if v.is_nan() {
+                        v
+                    } else if v > 0.0 {
+                        -v * v.ln()
+                    } else if v == 0.0 {
+                        0.0
+                    } else {
+                        f32::NEG_INFINITY
+                    }
+                }
+                8 => (v / (1.0 - v)).ln(),
+                9 => v.exp2(),
+                10 => v.log2(),
+                11 => v.log10(),
+                12 => v.tan(),
+                13 => v.asinh(),
+                14 => v.acosh(),
+                15 => v.atanh(),
+                16 => v.cbrt(),
+                _ => v,
+            };
+            store_float_elem(out, i, dtype_code, r);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_cuda_special_binary(
+        a: &[u8],
+        b: &[u8],
+        out: &mut [u8],
+        a_off: usize,
+        b_off: usize,
+        n: usize,
+        op_code: u32,
+        dtype_code: i32,
+    ) {
+        for i in 0..n {
+            let x = load_float_elem(a, a_off + i, dtype_code);
+            let y = load_float_elem(b, b_off + i, dtype_code);
+            let r = match op_code {
+                0 => {
+                    if x == 0.0 && !y.is_nan() {
+                        0.0
+                    } else {
+                        x * y.ln()
+                    }
+                }
+                1 => {
+                    if x == 0.0 && !y.is_nan() {
+                        0.0
+                    } else {
+                        x * y.ln_1p()
+                    }
+                }
+                2 => {
+                    if x.is_nan() || y.is_nan() {
+                        f32::NAN
+                    } else {
+                        let hi = x.max(y);
+                        let lo = x.min(y);
+                        if hi.is_infinite() {
+                            hi
+                        } else {
+                            hi + (lo - hi).exp().ln_1p()
+                        }
+                    }
+                }
+                3 => {
+                    if x.is_nan() || y.is_nan() {
+                        f32::NAN
+                    } else {
+                        let hi = x.max(y);
+                        let lo = x.min(y);
+                        if hi.is_infinite() {
+                            hi
+                        } else {
+                            hi + (1.0 + (lo - hi).exp2()).log2()
+                        }
+                    }
+                }
+                4 => x.hypot(y),
+                5 => x.atan2(y),
+                6 => x.powf(y),
+                8 => x.copysign(y),
+                9 => x % y,
+                _ => x + y,
+            };
+            store_float_elem(out, i, dtype_code, r);
+        }
+    }
+
+    pub(crate) fn eval_rocm_special_binary(
+        a: &[u8],
+        b: &[u8],
+        out: &mut [u8],
+        n: usize,
+        op_code: u32,
+        dtype_code: i32,
+    ) {
+        for i in 0..n {
+            let x = load_float_elem(a, i, dtype_code);
+            let y = load_float_elem(b, i, dtype_code);
+            let r = match op_code {
+                0 => x.atan2(y),
+                1 => x.hypot(y),
+                2 => x.powf(y),
+                3 => x.copysign(y),
+                4 => x % y,
+                5 => {
+                    let q = (x / y).round_ties_even();
+                    x - q * y
+                }
+                6 => {
+                    if x == 0.0 && !y.is_nan() {
+                        0.0
+                    } else {
+                        x * y.ln()
+                    }
+                }
+                7 => {
+                    if x == 0.0 && !y.is_nan() {
+                        0.0
+                    } else {
+                        x * y.ln_1p()
+                    }
+                }
+                8 => {
+                    if x.is_nan() || y.is_nan() {
+                        f32::NAN
+                    } else {
+                        let hi = x.max(y);
+                        let lo = x.min(y);
+                        if hi.is_infinite() {
+                            hi
+                        } else {
+                            hi + (lo - hi).exp().ln_1p()
+                        }
+                    }
+                }
+                9 => {
+                    if x.is_nan() || y.is_nan() {
+                        f32::NAN
+                    } else {
+                        let hi = x.max(y);
+                        let lo = x.min(y);
+                        if hi.is_infinite() {
+                            hi
+                        } else {
+                            hi + (1.0 + (lo - hi).exp2()).log2()
+                        }
+                    }
+                }
+                _ => x + y,
+            };
+            store_float_elem(out, i, dtype_code, r);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_bitwise_int(
+        a: &[u8],
+        b: Option<&[u8]>,
+        out: &mut [u8],
+        a_off: usize,
+        b_off: usize,
+        n: usize,
+        op_code: u32,
+        int_dtype_code: i32,
+    ) {
+        for i in 0..n {
+            match int_dtype_code {
+                0 => {
+                    let s_a = (a_off + i) * 4;
+                    let s_b = (b_off + i) * 4;
+                    let av = a
+                        .get(s_a..s_a + 4)
+                        .map_or(0, |sl| i32::from_le_bytes([sl[0], sl[1], sl[2], sl[3]]));
+                    let bv = b
+                        .and_then(|bb| bb.get(s_b..s_b + 4))
+                        .map_or(0, |sl| i32::from_le_bytes([sl[0], sl[1], sl[2], sl[3]]));
+                    let r = match op_code {
+                        0 => av & bv,
+                        1 => av | bv,
+                        2 => av ^ bv,
+                        3 => !av,
+                        4 => {
+                            let sh = bv as u32;
+                            if sh < 32 {
+                                ((av as u32) << sh) as i32
+                            } else {
+                                0
+                            }
+                        }
+                        _ => {
+                            let sh = bv as u32;
+                            if sh < 32 {
+                                av >> sh
+                            } else if av < 0 {
+                                -1
+                            } else {
+                                0
+                            }
+                        }
+                    };
+                    write_i32_le(out, i, r);
+                }
+                1 => {
+                    let s_a = (a_off + i) * 8;
+                    let s_b = (b_off + i) * 8;
+                    let av = a.get(s_a..s_a + 8).map_or(0i64, |sl| {
+                        i64::from_le_bytes([sl[0], sl[1], sl[2], sl[3], sl[4], sl[5], sl[6], sl[7]])
+                    });
+                    let bv = b.and_then(|bb| bb.get(s_b..s_b + 8)).map_or(0i64, |sl| {
+                        i64::from_le_bytes([sl[0], sl[1], sl[2], sl[3], sl[4], sl[5], sl[6], sl[7]])
+                    });
+                    let r = match op_code {
+                        0 => av & bv,
+                        1 => av | bv,
+                        2 => av ^ bv,
+                        3 => !av,
+                        4 => {
+                            if (0..64).contains(&bv) {
+                                ((av as u64) << (bv as u32)) as i64
+                            } else {
+                                0
+                            }
+                        }
+                        5 => {
+                            if (0..64).contains(&bv) {
+                                av >> (bv as u32)
+                            } else if av < 0 {
+                                -1
+                            } else {
+                                0
+                            }
+                        }
+                        6 => {
+                            if (0..64).contains(&bv) {
+                                ((av as u64) >> (bv as u32)) as i64
+                            } else {
+                                0
+                            }
+                        }
+                        _ => av,
+                    };
+                    let s_o = i * 8;
+                    if let Some(dst) = out.get_mut(s_o..s_o + 8) {
+                        dst.copy_from_slice(&r.to_le_bytes());
+                    }
+                }
+                2 => {
+                    let av = a.get(a_off + i).copied().unwrap_or(0) as i8;
+                    let bv = b.and_then(|bb| bb.get(b_off + i)).copied().unwrap_or(0) as i8;
+                    let r = match op_code {
+                        0 => av & bv,
+                        1 => av | bv,
+                        2 => av ^ bv,
+                        3 => !av,
+                        4 => {
+                            let sh = u32::from(bv as u8);
+                            if sh < 8 {
+                                ((av as u8) << sh) as i8
+                            } else {
+                                0
+                            }
+                        }
+                        _ => {
+                            let sh = u32::from(bv as u8);
+                            if sh < 8 {
+                                av >> sh
+                            } else if av < 0 {
+                                -1
+                            } else {
+                                0
+                            }
+                        }
+                    };
+                    if let Some(dst) = out.get_mut(i) {
+                        *dst = r as u8;
+                    }
+                }
+                3 => {
+                    let av = a.get(a_off + i).copied().unwrap_or(0);
+                    let bv = b.and_then(|bb| bb.get(b_off + i)).copied().unwrap_or(0);
+                    let r = match op_code {
+                        0 => av & bv,
+                        1 => av | bv,
+                        2 => av ^ bv,
+                        3 => !av,
+                        4 => {
+                            let sh = u32::from(bv);
+                            if sh < 8 {
+                                av << sh
+                            } else {
+                                0
+                            }
+                        }
+                        _ => {
+                            let sh = u32::from(bv);
+                            if sh < 8 {
+                                av >> sh
+                            } else {
+                                0
+                            }
+                        }
+                    };
+                    if let Some(dst) = out.get_mut(i) {
+                        *dst = r;
+                    }
+                }
+                _ => {
+                    let av = u8::from(a.get(a_off + i).copied().unwrap_or(0) != 0);
+                    let bv =
+                        u8::from(b.and_then(|bb| bb.get(b_off + i)).copied().unwrap_or(0) != 0);
+                    let r = match op_code {
+                        0 => av & bv,
+                        1 => av | bv,
+                        2 => av ^ bv,
+                        3 => u8::from(av == 0),
+                        _ => 0,
+                    };
+                    if let Some(dst) = out.get_mut(i) {
+                        *dst = r;
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_searchsorted(
+        sorted: &[u8],
+        values: &[u8],
+        out: &mut [u8],
+        sorted_off: usize,
+        values_off: usize,
+        num_rows: usize,
+        sorted_rows: usize,
+        sorted_len: usize,
+        values_per_row: usize,
+        right: bool,
+        dtype_code: i32,
+    ) {
+        let total = num_rows.saturating_mul(values_per_row);
+        if values_per_row == 0 {
+            return;
+        }
+        for gid in 0..total {
+            let row = gid / values_per_row;
+            let s_row = if sorted_rows == 1 { 0 } else { row };
+            let s_base = sorted_off + s_row * sorted_len;
+            let q = load_float_elem(values, values_off + gid, dtype_code);
+            if q.is_nan() {
+                write_i32_le(out, gid, sorted_len as i32);
+                continue;
+            }
+            let mut lo = 0usize;
+            let mut hi = sorted_len;
+            while lo < hi {
+                let mid = lo + ((hi - lo) >> 1);
+                let sv = load_float_elem(sorted, s_base + mid, dtype_code);
+                let go_right = if right { sv <= q } else { sv < q };
+                if go_right {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            write_i32_le(out, gid, lo as i32);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_masked_reduce(
+        x: &[u8],
+        mask: &[u8],
+        out: &mut [u8],
+        x_off: usize,
+        m_off: usize,
+        outer: usize,
+        axis: usize,
+        inner: usize,
+        op_code: u32,
+        is_rocm_opcodes: bool,
+        dtype_code: i32,
+    ) {
+        for o in 0..outer {
+            for i in 0..inner {
+                let slice = o * inner + i;
+                let base = o * axis * inner + i;
+                let mut count = 0usize;
+                let mut sum = 0.0f32;
+                let mut prod = 1.0f32;
+                let mut mean = 0.0f32;
+                let mut m2 = 0.0f32;
+                let mut best_max = f32::NEG_INFINITY;
+                let mut best_min = f32::INFINITY;
+                for a in 0..axis {
+                    let pos = base + a * inner;
+                    if mask.get(m_off + pos).copied().unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let v = load_float_elem(x, x_off + pos, dtype_code);
+                    count += 1;
+                    sum += v;
+                    prod *= v;
+                    let delta = v - mean;
+                    mean += delta / (count as f32);
+                    m2 += delta * (v - mean);
+                    if count == 1 {
+                        best_max = v;
+                        best_min = v;
+                    } else {
+                        if v.is_nan() || (!best_max.is_nan() && v > best_max) {
+                            best_max = v;
+                        }
+                        if v.is_nan() || (!best_min.is_nan() && v < best_min) {
+                            best_min = v;
+                        }
+                    }
+                }
+                let res = if is_rocm_opcodes {
+                    match op_code {
+                        0 => sum,
+                        1 => {
+                            if count > 0 {
+                                sum / (count as f32)
+                            } else {
+                                f32::NAN
+                            }
+                        }
+                        2 => {
+                            if count > 0 {
+                                best_max
+                            } else {
+                                f32::NEG_INFINITY
+                            }
+                        }
+                        _ => {
+                            if count > 0 {
+                                best_min
+                            } else {
+                                f32::INFINITY
+                            }
+                        }
+                    }
+                } else {
+                    match op_code {
+                        0 => sum,
+                        1 => {
+                            if count > 0 {
+                                sum / (count as f32)
+                            } else {
+                                f32::NAN
+                            }
+                        }
+                        2 => {
+                            if count > 0 {
+                                m2 / (count as f32)
+                            } else {
+                                f32::NAN
+                            }
+                        }
+                        3 => {
+                            if count > 0 {
+                                best_max
+                            } else {
+                                f32::NEG_INFINITY
+                            }
+                        }
+                        4 => {
+                            if count > 0 {
+                                best_min
+                            } else {
+                                f32::INFINITY
+                            }
+                        }
+                        _ => prod,
+                    }
+                };
+                store_float_elem(out, slice, dtype_code, res);
+            }
+        }
+    }
+}
+
+mod mock_cuda_runtime {
+    use std::collections::HashMap;
+    use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
+    use std::ptr;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    use fire_types::FireResult;
+
+    use super::mock_math;
+    use crate::cuda::driver::{
+        CuContext, CuDevice, CuDevicePtr, CuFunction, CuModule, CuResult, CuStream, CublasHandle,
+        CublasOperation, CublasStatus, CublasSymbols, CudaRuntimeSymbols, LoadedCublas,
+        LoadedCudaDriver, TotalMemFn, CUBLAS_OP_N, CUBLAS_STATUS_SUCCESS, CUDA_SUCCESS,
+    };
+    use crate::cuda::nvrtc::{
+        NvrtcCompiler, NvrtcProgram, NvrtcResult, NvrtcSymbols, NVRTC_SUCCESS,
+    };
+    use crate::cuda::CudaContext;
+
+    const MOCK_CUDA_MAX_DEVICES: c_int = 1024;
+    const MOCK_POISON: u8 = 0xCC;
+
+    static NEXT_VRAM_ADDR: AtomicU64 = AtomicU64::new(0x4000_0000);
+    static NEXT_HANDLE: AtomicUsize = AtomicUsize::new(0x8000);
+    static LAUNCH_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    fn vram_table() -> &'static Mutex<HashMap<CuDevicePtr, Vec<u8>>> {
+        static TABLE: OnceLock<Mutex<HashMap<CuDevicePtr, Vec<u8>>>> = OnceLock::new();
+        TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn func_table() -> &'static Mutex<HashMap<usize, String>> {
+        static FUNCS: OnceLock<Mutex<HashMap<usize, String>>> = OnceLock::new();
+        FUNCS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(super) fn launch_count() -> usize {
+        LAUNCH_COUNT.load(Ordering::Relaxed)
+    }
+
+    /// Reads a typed argument from CUDA `kernel_params[index]`.
+    ///
+    /// # Safety
+    /// `params` must point to an array of at least `index + 1` valid argument pointers matching `T`.
+    unsafe fn read_arg<T: Copy>(params: *mut *mut c_void, index: usize) -> Option<T> {
+        if params.is_null() {
+            return None;
+        }
+        // SAFETY: Caller guarantees `params` has at least `index + 1` elements.
+        let slot = unsafe { *params.add(index) };
+        if slot.is_null() {
+            return None;
+        }
+        // SAFETY: `slot` is non-null and points to a stack value of type `T`.
+        Some(unsafe { ptr::read_unaligned(slot.cast::<T>()) })
+    }
+
+    fn clone_vram(ptr: CuDevicePtr) -> Option<Vec<u8>> {
+        if ptr == 0 {
+            return None;
+        }
+        vram_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&ptr)
+            .cloned()
+    }
+
+    fn write_vram(ptr: CuDevicePtr, data: &[u8]) {
+        if ptr == 0 || data.is_empty() {
+            return;
+        }
+        let mut table = vram_table().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(buf) = table.get_mut(&ptr) {
+            let n = data.len().min(buf.len());
+            buf[..n].copy_from_slice(&data[..n]);
+        }
+    }
+
+    unsafe extern "system" fn mock_cu_init(_flags: c_uint) -> CuResult {
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_driver_ver(ver: *mut c_int) -> CuResult {
+        if ver.is_null() {
+            return 1;
+        }
+        // SAFETY: Checked non-null.
+        unsafe { *ver = 12060 };
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_device_count(count: *mut c_int) -> CuResult {
+        if count.is_null() {
+            return 1;
+        }
+        // SAFETY: Checked non-null.
+        unsafe { *count = MOCK_CUDA_MAX_DEVICES };
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_device_get(dev: *mut CuDevice, ordinal: c_int) -> CuResult {
+        if dev.is_null() || !(0..MOCK_CUDA_MAX_DEVICES).contains(&ordinal) {
+            return 101;
+        }
+        // SAFETY: Checked non-null.
+        unsafe { *dev = ordinal };
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_device_name(
+        name: *mut c_char,
+        len: c_int,
+        _dev: CuDevice,
+    ) -> CuResult {
+        if name.is_null() || len <= 0 {
+            return 1;
+        }
+        let label = b"Mock CUDA GPU\0";
+        let n = label.len().min(len as usize);
+        // SAFETY: `name` has at least `len` writable bytes and `n <= len`.
+        unsafe {
+            ptr::copy_nonoverlapping(label.as_ptr(), name.cast::<u8>(), n);
+        }
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_total_mem_v2(bytes: *mut usize, _dev: CuDevice) -> CuResult {
+        if bytes.is_null() {
+            return 1;
+        }
+        let total: usize = if usize::BITS >= 64 {
+            24 * 1024 * 1024 * 1024
+        } else {
+            1024 * 1024 * 1024
+        };
+        // SAFETY: Checked non-null.
+        unsafe { *bytes = total };
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_ctx_create(
+        pctx: *mut CuContext,
+        _flags: c_uint,
+        _dev: CuDevice,
+    ) -> CuResult {
+        if pctx.is_null() {
+            return 1;
+        }
+        let id = NEXT_HANDLE.fetch_add(16, Ordering::Relaxed);
+        // SAFETY: Checked non-null.
+        unsafe { *pctx = id as CuContext };
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_ctx_destroy(ctx: CuContext) -> CuResult {
+        if ctx.is_null() {
+            1
+        } else {
+            CUDA_SUCCESS
+        }
+    }
+
+    unsafe extern "system" fn mock_cu_ctx_set_current(_ctx: CuContext) -> CuResult {
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_mem_alloc(
+        dptr: *mut CuDevicePtr,
+        bytesize: usize,
+    ) -> CuResult {
+        if dptr.is_null() || bytesize == 0 {
+            return 1;
+        }
+        let addr = NEXT_VRAM_ADDR.fetch_add(0x10_0000, Ordering::Relaxed);
+        vram_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(addr, vec![MOCK_POISON; bytesize]);
+        // SAFETY: Checked non-null.
+        unsafe { *dptr = addr };
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_mem_free(dptr: CuDevicePtr) -> CuResult {
+        if vram_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&dptr)
+            .is_some()
+        {
+            CUDA_SUCCESS
+        } else {
+            1
+        }
+    }
+
+    unsafe extern "system" fn mock_cu_memcpy_htod(
+        dst_device: CuDevicePtr,
+        src_host: *const c_void,
+        byte_count: usize,
+    ) -> CuResult {
+        if src_host.is_null() && byte_count > 0 {
+            return 1;
+        }
+        let mut table = vram_table().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(buf) = table.get_mut(&dst_device) else {
+            return 1;
+        };
+        if byte_count > buf.len() {
+            return 1;
+        }
+        if byte_count > 0 {
+            // SAFETY: `src_host` is non-null with `byte_count` readable bytes; `buf` fits.
+            unsafe {
+                ptr::copy_nonoverlapping(src_host.cast::<u8>(), buf.as_mut_ptr(), byte_count);
+            }
+        }
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_memcpy_dtoh(
+        dst_host: *mut c_void,
+        src_device: CuDevicePtr,
+        byte_count: usize,
+    ) -> CuResult {
+        if dst_host.is_null() && byte_count > 0 {
+            return 1;
+        }
+        let table = vram_table().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(buf) = table.get(&src_device) else {
+            return 1;
+        };
+        if byte_count > buf.len() {
+            return 1;
+        }
+        if byte_count > 0 {
+            // SAFETY: `dst_host` is non-null with `byte_count` writable bytes; `buf` fits.
+            unsafe {
+                ptr::copy_nonoverlapping(buf.as_ptr(), dst_host.cast::<u8>(), byte_count);
+            }
+        }
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_memcpy_dtod(
+        dst_device: CuDevicePtr,
+        src_device: CuDevicePtr,
+        byte_count: usize,
+    ) -> CuResult {
+        let mut table = vram_table().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(src_copy) = table
+            .get(&src_device)
+            .and_then(|s| s.get(..byte_count).map(|sl| sl.to_vec()))
+        else {
+            return 1;
+        };
+        let Some(dst_buf) = table.get_mut(&dst_device) else {
+            return 1;
+        };
+        if byte_count > dst_buf.len() {
+            return 1;
+        }
+        dst_buf[..byte_count].copy_from_slice(&src_copy);
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_memset_d8(
+        dst_device: CuDevicePtr,
+        uc: u8,
+        n: usize,
+    ) -> CuResult {
+        let mut table = vram_table().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(buf) = table.get_mut(&dst_device) else {
+            return 1;
+        };
+        if n > buf.len() {
+            return 1;
+        }
+        buf[..n].fill(uc);
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_module_load_data(
+        module: *mut CuModule,
+        image: *const c_void,
+    ) -> CuResult {
+        if module.is_null() || image.is_null() {
+            return 1;
+        }
+        let id = NEXT_HANDLE.fetch_add(16, Ordering::Relaxed);
+        // SAFETY: Checked non-null.
+        unsafe { *module = id as CuModule };
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_module_unload(hmod: CuModule) -> CuResult {
+        if hmod.is_null() {
+            1
+        } else {
+            CUDA_SUCCESS
+        }
+    }
+
+    unsafe extern "system" fn mock_cu_module_get_function(
+        hfunc: *mut CuFunction,
+        hmod: CuModule,
+        name: *const c_char,
+    ) -> CuResult {
+        if hfunc.is_null() || hmod.is_null() || name.is_null() {
+            return 1;
+        }
+        // SAFETY: `name` is a valid NUL-terminated C string passed by `CudaContext::load_module_and_function`.
+        let kname = unsafe { CStr::from_ptr(name) }
+            .to_string_lossy()
+            .into_owned();
+        let id = NEXT_HANDLE.fetch_add(16, Ordering::Relaxed);
+        func_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, kname);
+        // SAFETY: Checked non-null.
+        unsafe { *hfunc = id as CuFunction };
+        CUDA_SUCCESS
+    }
+
+    /// Executes real math inside the mock VRAM table for known Fire CUDA kernel names.
+    ///
+    /// # Safety
+    /// `params` must match the ABI of `kernel_name` as constructed by `CudaContext::launch_*`.
+    unsafe fn simulate_cuda_kernel(kernel_name: &str, params: *mut *mut c_void) {
+        if params.is_null() {
+            return;
+        }
+        match kernel_name {
+            "fire_cuda_unary" => {
+                // SAFETY: `fire_cuda_unary` passes 6 typed args matching `CudaContext::launch_unary`.
+                let (Some(x_ptr), Some(out_ptr), Some(x_off), Some(n), Some(op), Some(dt)) = (unsafe {
+                    (
+                        read_arg::<u64>(params, 0),
+                        read_arg::<u64>(params, 1),
+                        read_arg::<u64>(params, 2),
+                        read_arg::<u64>(params, 3),
+                        read_arg::<u32>(params, 4),
+                        read_arg::<i32>(params, 5),
+                    )
+                }) else {
+                    return;
+                };
+                if let Some(x) = clone_vram(x_ptr) {
+                    let n_u = n as usize;
+                    let mut out =
+                        vec![0u8; n_u.saturating_mul(mock_math::elem_bytes_for_float_code(dt))];
+                    mock_math::eval_unary(&x, &mut out, x_off as usize, n_u, op, dt);
+                    write_vram(out_ptr, &out);
+                }
+            }
+            "fire_cuda_binary_dense" => {
+                // SAFETY: `fire_cuda_binary_dense` passes 8 typed args.
+                let (
+                    Some(a_ptr),
+                    Some(b_ptr),
+                    Some(out_ptr),
+                    Some(a_off),
+                    Some(b_off),
+                    Some(n),
+                    Some(op),
+                    Some(dt),
+                ) = (unsafe {
+                    (
+                        read_arg::<u64>(params, 0),
+                        read_arg::<u64>(params, 1),
+                        read_arg::<u64>(params, 2),
+                        read_arg::<u64>(params, 3),
+                        read_arg::<u64>(params, 4),
+                        read_arg::<u64>(params, 5),
+                        read_arg::<u32>(params, 6),
+                        read_arg::<i32>(params, 7),
+                    )
+                })
+                else {
+                    return;
+                };
+                if let (Some(a), Some(b)) = (clone_vram(a_ptr), clone_vram(b_ptr)) {
+                    let n_u = n as usize;
+                    let mut out =
+                        vec![0u8; n_u.saturating_mul(mock_math::elem_bytes_for_float_code(dt))];
+                    mock_math::eval_binary_dense(
+                        &a,
+                        &b,
+                        &mut out,
+                        a_off as usize,
+                        b_off as usize,
+                        n_u,
+                        op,
+                        dt,
+                    );
+                    write_vram(out_ptr, &out);
+                }
+            }
+            "fire_cuda_matmul_tiled" => {
+                // SAFETY: `fire_cuda_matmul_tiled` passes 10 typed args.
+                let (
+                    Some(a_ptr),
+                    Some(b_ptr),
+                    Some(c_ptr),
+                    Some(a_off),
+                    Some(b_off),
+                    Some(batch),
+                    Some(m),
+                    Some(k),
+                    Some(n),
+                    Some(dt),
+                ) = (unsafe {
+                    (
+                        read_arg::<u64>(params, 0),
+                        read_arg::<u64>(params, 1),
+                        read_arg::<u64>(params, 2),
+                        read_arg::<u64>(params, 3),
+                        read_arg::<u64>(params, 4),
+                        read_arg::<u32>(params, 5),
+                        read_arg::<u32>(params, 6),
+                        read_arg::<u32>(params, 7),
+                        read_arg::<u32>(params, 8),
+                        read_arg::<i32>(params, 9),
+                    )
+                })
+                else {
+                    return;
+                };
+                if let (Some(a), Some(b)) = (clone_vram(a_ptr), clone_vram(b_ptr)) {
+                    let out_elems = (batch as usize)
+                        .saturating_mul(m as usize)
+                        .saturating_mul(n as usize);
+                    let mut out = vec![
+                        0u8;
+                        out_elems
+                            .saturating_mul(mock_math::elem_bytes_for_float_code(dt))
+                    ];
+                    mock_math::eval_matmul_tiled(
+                        &a,
+                        &b,
+                        &mut out,
+                        a_off as usize,
+                        b_off as usize,
+                        batch as usize,
+                        m as usize,
+                        k as usize,
+                        n as usize,
+                        dt,
+                    );
+                    write_vram(c_ptr, &out);
+                }
+            }
+            "fire_cuda_softmax" => {
+                // SAFETY: `fire_cuda_softmax` passes 8 typed args.
+                let (
+                    Some(x_ptr),
+                    Some(out_ptr),
+                    Some(x_off),
+                    Some(outer),
+                    Some(axis),
+                    Some(inner),
+                    Some(log_mode),
+                    Some(dt),
+                ) = (unsafe {
+                    (
+                        read_arg::<u64>(params, 0),
+                        read_arg::<u64>(params, 1),
+                        read_arg::<u64>(params, 2),
+                        read_arg::<u64>(params, 3),
+                        read_arg::<u64>(params, 4),
+                        read_arg::<u64>(params, 5),
+                        read_arg::<i32>(params, 6),
+                        read_arg::<i32>(params, 7),
+                    )
+                })
+                else {
+                    return;
+                };
+                if let Some(x) = clone_vram(x_ptr) {
+                    let total = (outer as usize)
+                        .saturating_mul(axis as usize)
+                        .saturating_mul(inner as usize);
+                    let mut out =
+                        vec![0u8; total.saturating_mul(mock_math::elem_bytes_for_float_code(dt))];
+                    mock_math::eval_softmax(
+                        &x,
+                        &mut out,
+                        x_off as usize,
+                        outer as usize,
+                        axis as usize,
+                        inner as usize,
+                        log_mode != 0,
+                        dt,
+                    );
+                    write_vram(out_ptr, &out);
+                }
+            }
+            "fire_cuda_rms_norm" => {
+                // SAFETY: `fire_cuda_rms_norm` passes 10 typed args.
+                let (
+                    Some(x_ptr),
+                    Some(w_ptr),
+                    Some(out_ptr),
+                    Some(x_off),
+                    Some(w_off),
+                    Some(rows),
+                    Some(dim),
+                    Some(eps),
+                    Some(has_w),
+                    Some(dt),
+                ) = (unsafe {
+                    (
+                        read_arg::<u64>(params, 0),
+                        read_arg::<u64>(params, 1),
+                        read_arg::<u64>(params, 2),
+                        read_arg::<u64>(params, 3),
+                        read_arg::<u64>(params, 4),
+                        read_arg::<u64>(params, 5),
+                        read_arg::<u64>(params, 6),
+                        read_arg::<f32>(params, 7),
+                        read_arg::<i32>(params, 8),
+                        read_arg::<i32>(params, 9),
+                    )
+                })
+                else {
+                    return;
+                };
+                if let Some(x) = clone_vram(x_ptr) {
+                    let w = if has_w != 0 { clone_vram(w_ptr) } else { None };
+                    let total = (rows as usize).saturating_mul(dim as usize);
+                    let mut out =
+                        vec![0u8; total.saturating_mul(mock_math::elem_bytes_for_float_code(dt))];
+                    mock_math::eval_rms_norm(
+                        &x,
+                        w.as_deref(),
+                        &mut out,
+                        x_off as usize,
+                        w_off as usize,
+                        rows as usize,
+                        dim as usize,
+                        eps,
+                        dt,
+                    );
+                    write_vram(out_ptr, &out);
+                }
+            }
+            "fire_cuda_layer_norm_fwd" => {
+                // SAFETY: `fire_cuda_layer_norm_fwd` passes 16 typed args.
+                let (
+                    Some(x_ptr),
+                    Some(w_ptr),
+                    Some(b_ptr),
+                    Some(out_ptr),
+                    Some(mean_ptr),
+                    Some(rstd_ptr),
+                    Some(x_off),
+                    Some(w_off),
+                    Some(b_off),
+                    Some(rows),
+                    Some(dim),
+                    Some(eps),
+                    Some(has_w),
+                    Some(has_b),
+                    Some(save_stats),
+                    Some(dt),
+                ) = (unsafe {
+                    (
+                        read_arg::<u64>(params, 0),
+                        read_arg::<u64>(params, 1),
+                        read_arg::<u64>(params, 2),
+                        read_arg::<u64>(params, 3),
+                        read_arg::<u64>(params, 4),
+                        read_arg::<u64>(params, 5),
+                        read_arg::<u64>(params, 6),
+                        read_arg::<u64>(params, 7),
+                        read_arg::<u64>(params, 8),
+                        read_arg::<u64>(params, 9),
+                        read_arg::<u64>(params, 10),
+                        read_arg::<f32>(params, 11),
+                        read_arg::<i32>(params, 12),
+                        read_arg::<i32>(params, 13),
+                        read_arg::<i32>(params, 14),
+                        read_arg::<i32>(params, 15),
+                    )
+                })
+                else {
+                    return;
+                };
+                if let Some(x) = clone_vram(x_ptr) {
+                    let w = if has_w != 0 { clone_vram(w_ptr) } else { None };
+                    let b = if has_b != 0 { clone_vram(b_ptr) } else { None };
+                    let rows_u = rows as usize;
+                    let dim_u = dim as usize;
+                    let mut out = vec![
+                        0u8;
+                        rows_u
+                            .saturating_mul(dim_u)
+                            .saturating_mul(mock_math::elem_bytes_for_float_code(dt))
+                    ];
+                    let mut mean_buf = (save_stats != 0).then(|| vec![0u8; rows_u * 4]);
+                    let mut rstd_buf = (save_stats != 0).then(|| vec![0u8; rows_u * 4]);
+                    mock_math::eval_layer_norm(
+                        &x,
+                        w.as_deref(),
+                        b.as_deref(),
+                        &mut out,
+                        mean_buf.as_deref_mut(),
+                        rstd_buf.as_deref_mut(),
+                        x_off as usize,
+                        w_off as usize,
+                        b_off as usize,
+                        rows_u,
+                        dim_u,
+                        eps,
+                        dt,
+                    );
+                    write_vram(out_ptr, &out);
+                    if let Some(mb) = mean_buf.as_deref() {
+                        write_vram(mean_ptr, mb);
+                    }
+                    if let Some(rb) = rstd_buf.as_deref() {
+                        write_vram(rstd_ptr, rb);
+                    }
+                }
+            }
+            "fire_cuda_reduce_axis" => {
+                // SAFETY: `fire_cuda_reduce_axis` passes 8 typed args.
+                let (
+                    Some(x_ptr),
+                    Some(out_ptr),
+                    Some(x_off),
+                    Some(outer),
+                    Some(axis),
+                    Some(inner),
+                    Some(op),
+                    Some(dt),
+                ) = (unsafe {
+                    (
+                        read_arg::<u64>(params, 0),
+                        read_arg::<u64>(params, 1),
+                        read_arg::<u64>(params, 2),
+                        read_arg::<u64>(params, 3),
+                        read_arg::<u64>(params, 4),
+                        read_arg::<u64>(params, 5),
+                        read_arg::<u32>(params, 6),
+                        read_arg::<i32>(params, 7),
+                    )
+                })
+                else {
+                    return;
+                };
+                let x = clone_vram(x_ptr).unwrap_or_default();
+                let out_elems = (outer as usize).saturating_mul(inner as usize);
+                let mut out =
+                    vec![0u8; out_elems.saturating_mul(mock_math::elem_bytes_for_float_code(dt))];
+                mock_math::eval_reduce_axis(
+                    &x,
+                    &mut out,
+                    x_off as usize,
+                    outer as usize,
+                    axis as usize,
+                    inner as usize,
+                    op,
+                    dt,
+                );
+                write_vram(out_ptr, &out);
+            }
+            "fire_cuda_int4_linear" => {
+                // SAFETY: `fire_cuda_int4_linear` passes 20 typed args.
+                let (
+                    Some(x_ptr),
+                    Some(w_ptr),
+                    Some(s_ptr),
+                    Some(z_ptr),
+                    Some(b_ptr),
+                    Some(out_ptr),
+                    Some(x_off),
+                    Some(w_off),
+                    Some(s_off),
+                    Some(z_off),
+                    Some(b_off),
+                    Some(m),
+                    Some(out_f),
+                    Some(in_f),
+                    Some(packed_cols),
+                    Some(group_size),
+                    Some(num_groups),
+                    Some(has_zeros),
+                    Some(has_bias),
+                    Some(dt),
+                ) = (unsafe {
+                    (
+                        read_arg::<u64>(params, 0),
+                        read_arg::<u64>(params, 1),
+                        read_arg::<u64>(params, 2),
+                        read_arg::<u64>(params, 3),
+                        read_arg::<u64>(params, 4),
+                        read_arg::<u64>(params, 5),
+                        read_arg::<u64>(params, 6),
+                        read_arg::<u64>(params, 7),
+                        read_arg::<u64>(params, 8),
+                        read_arg::<u64>(params, 9),
+                        read_arg::<u64>(params, 10),
+                        read_arg::<u32>(params, 11),
+                        read_arg::<u32>(params, 12),
+                        read_arg::<u32>(params, 13),
+                        read_arg::<u32>(params, 14),
+                        read_arg::<u32>(params, 15),
+                        read_arg::<u32>(params, 16),
+                        read_arg::<i32>(params, 17),
+                        read_arg::<i32>(params, 18),
+                        read_arg::<i32>(params, 19),
+                    )
+                })
+                else {
+                    return;
+                };
+                if let (Some(x), Some(w), Some(s)) =
+                    (clone_vram(x_ptr), clone_vram(w_ptr), clone_vram(s_ptr))
+                {
+                    let z = if has_zeros != 0 {
+                        clone_vram(z_ptr)
+                    } else {
+                        None
+                    };
+                    let b = if has_bias != 0 {
+                        clone_vram(b_ptr)
+                    } else {
+                        None
+                    };
+                    let out_elems = (m as usize).saturating_mul(out_f as usize);
+                    let mut out = vec![
+                        0u8;
+                        out_elems
+                            .saturating_mul(mock_math::elem_bytes_for_float_code(dt))
+                    ];
+                    mock_math::eval_int4_linear(
+                        &x,
+                        &w,
+                        &s,
+                        z.as_deref(),
+                        None,
+                        b.as_deref(),
+                        &mut out,
+                        x_off as usize,
+                        w_off as usize,
+                        s_off as usize,
+                        z_off as usize,
+                        b_off as usize,
+                        m as usize,
+                        out_f as usize,
+                        in_f as usize,
+                        packed_cols as usize,
+                        group_size as usize,
+                        num_groups as usize,
+                        dt,
+                    );
+                    write_vram(out_ptr, &out);
+                }
+            }
+            "fire_cuda_nf4_linear" => {
+                // SAFETY: `fire_cuda_nf4_linear` passes 19 typed args.
+                let (
+                    Some(x_ptr),
+                    Some(w_ptr),
+                    Some(abs_ptr),
+                    Some(dq_ptr),
+                    Some(b_ptr),
+                    Some(out_ptr),
+                    Some(x_off),
+                    Some(w_off),
+                    Some(abs_off),
+                    Some(dq_off),
+                    Some(b_off),
+                    Some(m),
+                    Some(out_f),
+                    Some(in_f),
+                    Some(blk),
+                    Some(dq_blk),
+                    Some(has_dq),
+                    Some(has_bias),
+                    Some(dt),
+                ) = (unsafe {
+                    (
+                        read_arg::<u64>(params, 0),
+                        read_arg::<u64>(params, 1),
+                        read_arg::<u64>(params, 2),
+                        read_arg::<u64>(params, 3),
+                        read_arg::<u64>(params, 4),
+                        read_arg::<u64>(params, 5),
+                        read_arg::<u64>(params, 6),
+                        read_arg::<u64>(params, 7),
+                        read_arg::<u64>(params, 8),
+                        read_arg::<u64>(params, 9),
+                        read_arg::<u64>(params, 10),
+                        read_arg::<u32>(params, 11),
+                        read_arg::<u32>(params, 12),
+                        read_arg::<u32>(params, 13),
+                        read_arg::<u64>(params, 14),
+                        read_arg::<u64>(params, 15),
+                        read_arg::<i32>(params, 16),
+                        read_arg::<i32>(params, 17),
+                        read_arg::<i32>(params, 18),
+                    )
+                })
+                else {
+                    return;
+                };
+                if let (Some(x), Some(w), Some(abs)) =
+                    (clone_vram(x_ptr), clone_vram(w_ptr), clone_vram(abs_ptr))
+                {
+                    let dq = if has_dq != 0 {
+                        clone_vram(dq_ptr)
+                    } else {
+                        None
+                    };
+                    let b = if has_bias != 0 {
+                        clone_vram(b_ptr)
+                    } else {
+                        None
+                    };
+                    let out_elems = (m as usize).saturating_mul(out_f as usize);
+                    let mut out = vec![
+                        0u8;
+                        out_elems
+                            .saturating_mul(mock_math::elem_bytes_for_float_code(dt))
+                    ];
+                    mock_math::eval_nf4_linear(
+                        &x,
+                        &w,
+                        &abs,
+                        dq.as_deref(),
+                        b.as_deref(),
+                        &mut out,
+                        x_off as usize,
+                        w_off as usize,
+                        abs_off as usize,
+                        dq_off as usize,
+                        b_off as usize,
+                        m as usize,
+                        out_f as usize,
+                        in_f as usize,
+                        blk as usize,
+                        dq_blk as usize,
+                        false,
+                        dt,
+                    );
+                    write_vram(out_ptr, &out);
+                }
+            }
+            "fire_cuda_fake_quantize_per_tensor" => {
+                // SAFETY: `fire_cuda_fake_quantize_per_tensor` passes 11 typed args.
+                let (
+                    Some(x_ptr),
+                    Some(out_ptr),
+                    Some(mask_ptr),
+                    Some(x_off),
+                    Some(n),
+                    Some(scale),
+                    Some(zp),
+                    Some(qmin),
+                    Some(qmax),
+                    Some(write_mask),
+                    Some(dt),
+                ) = (unsafe {
+                    (
+                        read_arg::<u64>(params, 0),
+                        read_arg::<u64>(params, 1),
+                        read_arg::<u64>(params, 2),
+                        read_arg::<u64>(params, 3),
+                        read_arg::<u64>(params, 4),
+                        read_arg::<f32>(params, 5),
+                        read_arg::<i32>(params, 6),
+                        read_arg::<i32>(params, 7),
+                        read_arg::<i32>(params, 8),
+                        read_arg::<i32>(params, 9),
+                        read_arg::<i32>(params, 10),
+                    )
+                })
+                else {
+                    return;
+                };
+                if let Some(x) = clone_vram(x_ptr) {
+                    let n_u = n as usize;
+                    let mut out =
+                        vec![0u8; n_u.saturating_mul(mock_math::elem_bytes_for_float_code(dt))];
+                    let mut mb = (write_mask != 0).then(|| vec![0u8; n_u]);
+                    mock_math::eval_fake_quantize_per_tensor(
+                        &x,
+                        &mut out,
+                        mb.as_deref_mut(),
+                        x_off as usize,
+                        n_u,
+                        scale,
+                        zp,
+                        qmin,
+                        qmax,
+                        dt,
+                    );
+                    write_vram(out_ptr, &out);
+                    if let Some(m_bytes) = mb.as_deref() {
+                        write_vram(mask_ptr, m_bytes);
+                    }
+                }
+            }
+            "fire_cuda_cdist_fwd" => {
+                // SAFETY: `fire_cuda_cdist_fwd` passes 11 typed args.
+                let (
+                    Some(x1_ptr),
+                    Some(x2_ptr),
+                    Some(out_ptr),
+                    Some(x1_off),
+                    Some(x2_off),
+                    Some(batch),
+                    Some(n1),
+                    Some(n2),
+                    Some(d),
+                    Some(p),
+                    Some(dt),
+                ) = (unsafe {
+                    (
+                        read_arg::<u64>(params, 0),
+                        read_arg::<u64>(params, 1),
+                        read_arg::<u64>(params, 2),
+                        read_arg::<u64>(params, 3),
+                        read_arg::<u64>(params, 4),
+                        read_arg::<u32>(params, 5),
+                        read_arg::<u32>(params, 6),
+                        read_arg::<u32>(params, 7),
+                        read_arg::<u32>(params, 8),
+                        read_arg::<f32>(params, 9),
+                        read_arg::<i32>(params, 10),
+                    )
+                })
+                else {
+                    return;
+                };
+                let x1 = clone_vram(x1_ptr).unwrap_or_default();
+                let x2 = clone_vram(x2_ptr).unwrap_or_default();
+                let out_elems = (batch as usize)
+                    .saturating_mul(n1 as usize)
+                    .saturating_mul(n2 as usize);
+                let mut out =
+                    vec![0u8; out_elems.saturating_mul(mock_math::elem_bytes_for_float_code(dt))];
+                mock_math::eval_cdist(
+                    &x1,
+                    &x2,
+                    &mut out,
+                    x1_off as usize,
+                    x2_off as usize,
+                    batch as usize,
+                    n1 as usize,
+                    n2 as usize,
+                    d as usize,
+                    p,
+                    dt,
+                );
+                write_vram(out_ptr, &out);
+            }
+            "fire_cuda_special_unary" => {
+                // SAFETY: `fire_cuda_special_unary` passes 7 typed args.
+                let (
+                    Some(x_ptr),
+                    Some(out_ptr),
+                    Some(x_off),
+                    Some(n),
+                    Some(op),
+                    Some(param),
+                    Some(dt),
+                ) = (unsafe {
+                    (
+                        read_arg::<u64>(params, 0),
+                        read_arg::<u64>(params, 1),
+                        read_arg::<u64>(params, 2),
+                        read_arg::<u64>(params, 3),
+                        read_arg::<u32>(params, 4),
+                        read_arg::<f32>(params, 5),
+                        read_arg::<i32>(params, 6),
+                    )
+                })
+                else {
+                    return;
+                };
+                if let Some(x) = clone_vram(x_ptr) {
+                    let n_u = n as usize;
+                    let mut out =
+                        vec![0u8; n_u.saturating_mul(mock_math::elem_bytes_for_float_code(dt))];
+                    mock_math::eval_cuda_special_unary(
+                        &x,
+                        &mut out,
+                        x_off as usize,
+                        n_u,
+                        op,
+                        param,
+                        dt,
+                    );
+                    write_vram(out_ptr, &out);
+                }
+            }
+            "fire_cuda_special_binary" => {
+                // SAFETY: `fire_cuda_special_binary` passes 8 typed args.
+                let (
+                    Some(a_ptr),
+                    Some(b_ptr),
+                    Some(out_ptr),
+                    Some(a_off),
+                    Some(b_off),
+                    Some(n),
+                    Some(op),
+                    Some(dt),
+                ) = (unsafe {
+                    (
+                        read_arg::<u64>(params, 0),
+                        read_arg::<u64>(params, 1),
+                        read_arg::<u64>(params, 2),
+                        read_arg::<u64>(params, 3),
+                        read_arg::<u64>(params, 4),
+                        read_arg::<u64>(params, 5),
+                        read_arg::<u32>(params, 6),
+                        read_arg::<i32>(params, 7),
+                    )
+                })
+                else {
+                    return;
+                };
+                if let (Some(a), Some(b)) = (clone_vram(a_ptr), clone_vram(b_ptr)) {
+                    let n_u = n as usize;
+                    let mut out =
+                        vec![0u8; n_u.saturating_mul(mock_math::elem_bytes_for_float_code(dt))];
+                    mock_math::eval_cuda_special_binary(
+                        &a,
+                        &b,
+                        &mut out,
+                        a_off as usize,
+                        b_off as usize,
+                        n_u,
+                        op,
+                        dt,
+                    );
+                    write_vram(out_ptr, &out);
+                }
+            }
+            "fire_cuda_bitwise_int" => {
+                // SAFETY: `fire_cuda_bitwise_int` passes 8 typed args.
+                let (
+                    Some(a_ptr),
+                    Some(b_ptr),
+                    Some(out_ptr),
+                    Some(a_off),
+                    Some(b_off),
+                    Some(n),
+                    Some(op),
+                    Some(idt),
+                ) = (unsafe {
+                    (
+                        read_arg::<u64>(params, 0),
+                        read_arg::<u64>(params, 1),
+                        read_arg::<u64>(params, 2),
+                        read_arg::<u64>(params, 3),
+                        read_arg::<u64>(params, 4),
+                        read_arg::<u64>(params, 5),
+                        read_arg::<u32>(params, 6),
+                        read_arg::<i32>(params, 7),
+                    )
+                })
+                else {
+                    return;
+                };
+                if let Some(a) = clone_vram(a_ptr) {
+                    let b = clone_vram(b_ptr);
+                    let n_u = n as usize;
+                    let elem_sz = match idt {
+                        0 => 4,
+                        1 => 8,
+                        _ => 1,
+                    };
+                    let mut out = vec![0u8; n_u.saturating_mul(elem_sz)];
+                    mock_math::eval_bitwise_int(
+                        &a,
+                        b.as_deref(),
+                        &mut out,
+                        a_off as usize,
+                        b_off as usize,
+                        n_u,
+                        op,
+                        idt,
+                    );
+                    write_vram(out_ptr, &out);
+                }
+            }
+            "fire_cuda_searchsorted" => {
+                // SAFETY: `fire_cuda_searchsorted` passes 11 typed args.
+                let (
+                    Some(s_ptr),
+                    Some(v_ptr),
+                    Some(out_ptr),
+                    Some(s_off),
+                    Some(v_off),
+                    Some(num_rows),
+                    Some(sorted_rows),
+                    Some(sorted_len),
+                    Some(vpr),
+                    Some(right),
+                    Some(dt),
+                ) = (unsafe {
+                    (
+                        read_arg::<u64>(params, 0),
+                        read_arg::<u64>(params, 1),
+                        read_arg::<u64>(params, 2),
+                        read_arg::<u64>(params, 3),
+                        read_arg::<u64>(params, 4),
+                        read_arg::<u64>(params, 5),
+                        read_arg::<u64>(params, 6),
+                        read_arg::<u64>(params, 7),
+                        read_arg::<u64>(params, 8),
+                        read_arg::<i32>(params, 9),
+                        read_arg::<i32>(params, 10),
+                    )
+                })
+                else {
+                    return;
+                };
+                let s = clone_vram(s_ptr).unwrap_or_default();
+                if let Some(v) = clone_vram(v_ptr) {
+                    let total = (num_rows as usize).saturating_mul(vpr as usize);
+                    let mut out = vec![0u8; total.saturating_mul(4)];
+                    mock_math::eval_searchsorted(
+                        &s,
+                        &v,
+                        &mut out,
+                        s_off as usize,
+                        v_off as usize,
+                        num_rows as usize,
+                        sorted_rows as usize,
+                        sorted_len as usize,
+                        vpr as usize,
+                        right != 0,
+                        dt,
+                    );
+                    write_vram(out_ptr, &out);
+                }
+            }
+            "fire_cuda_masked_reduce" => {
+                // SAFETY: `fire_cuda_masked_reduce` passes 10 typed args.
+                let (
+                    Some(x_ptr),
+                    Some(m_ptr),
+                    Some(out_ptr),
+                    Some(x_off),
+                    Some(m_off),
+                    Some(outer),
+                    Some(axis),
+                    Some(inner),
+                    Some(op),
+                    Some(dt),
+                ) = (unsafe {
+                    (
+                        read_arg::<u64>(params, 0),
+                        read_arg::<u64>(params, 1),
+                        read_arg::<u64>(params, 2),
+                        read_arg::<u64>(params, 3),
+                        read_arg::<u64>(params, 4),
+                        read_arg::<u64>(params, 5),
+                        read_arg::<u64>(params, 6),
+                        read_arg::<u64>(params, 7),
+                        read_arg::<u32>(params, 8),
+                        read_arg::<i32>(params, 9),
+                    )
+                })
+                else {
+                    return;
+                };
+                let x = clone_vram(x_ptr).unwrap_or_default();
+                let m = clone_vram(m_ptr).unwrap_or_default();
+                let out_elems = (outer as usize).saturating_mul(inner as usize);
+                let mut out =
+                    vec![0u8; out_elems.saturating_mul(mock_math::elem_bytes_for_float_code(dt))];
+                mock_math::eval_masked_reduce(
+                    &x,
+                    &m,
+                    &mut out,
+                    x_off as usize,
+                    m_off as usize,
+                    outer as usize,
+                    axis as usize,
+                    inner as usize,
+                    op,
+                    false,
+                    dt,
+                );
+                write_vram(out_ptr, &out);
+            }
+            _ => {}
+        }
+    }
+
+    unsafe extern "system" fn mock_cu_launch_kernel(
+        f: CuFunction,
+        grid_dim_x: c_uint,
+        grid_dim_y: c_uint,
+        grid_dim_z: c_uint,
+        block_dim_x: c_uint,
+        block_dim_y: c_uint,
+        block_dim_z: c_uint,
+        _shared_mem_bytes: c_uint,
+        _h_stream: CuStream,
+        kernel_params: *mut *mut c_void,
+        _extra: *mut *mut c_void,
+    ) -> CuResult {
+        if f.is_null()
+            || grid_dim_x == 0
+            || grid_dim_y == 0
+            || grid_dim_z == 0
+            || block_dim_x == 0
+            || block_dim_y == 0
+            || block_dim_z == 0
+        {
+            return 1;
+        }
+        LAUNCH_COUNT.fetch_add(1, Ordering::Relaxed);
+        let kname = func_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(f as usize))
+            .cloned();
+        if let Some(name) = kname {
+            // SAFETY: `kernel_params` adheres to `name`'s ABI as marshaled by `CudaContext::launch_*`.
+            unsafe { simulate_cuda_kernel(&name, kernel_params) };
+        }
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_stream_create(
+        ph_stream: *mut CuStream,
+        _flags: c_uint,
+    ) -> CuResult {
+        if ph_stream.is_null() {
+            return 1;
+        }
+        let id = NEXT_HANDLE.fetch_add(16, Ordering::Relaxed);
+        // SAFETY: Checked non-null.
+        unsafe { *ph_stream = id as CuStream };
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_stream_destroy(h_stream: CuStream) -> CuResult {
+        if h_stream.is_null() {
+            1
+        } else {
+            CUDA_SUCCESS
+        }
+    }
+
+    unsafe extern "system" fn mock_cu_stream_synchronize(h_stream: CuStream) -> CuResult {
+        if h_stream.is_null() {
+            1
+        } else {
+            CUDA_SUCCESS
+        }
+    }
+
+    unsafe extern "system" fn mock_cu_ctx_synchronize() -> CuResult {
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "C" fn mock_nvrtc_create(
+        prog: *mut NvrtcProgram,
+        _src: *const c_char,
+        _name: *const c_char,
+        _nh: c_int,
+        _h: *const *const c_char,
+        _inc: *const *const c_char,
+    ) -> NvrtcResult {
+        if prog.is_null() {
+            return 1;
+        }
+        // SAFETY: Checked non-null.
+        unsafe { *prog = 0x55usize as NvrtcProgram };
+        NVRTC_SUCCESS
+    }
+
+    unsafe extern "C" fn mock_nvrtc_compile(
+        _prog: NvrtcProgram,
+        _n: c_int,
+        _opts: *const *const c_char,
+    ) -> NvrtcResult {
+        NVRTC_SUCCESS
+    }
+
+    unsafe extern "C" fn mock_nvrtc_ptx_size(_prog: NvrtcProgram, sz: *mut usize) -> NvrtcResult {
+        if sz.is_null() {
+            return 1;
+        }
+        // SAFETY: Checked non-null.
+        unsafe { *sz = 12 };
+        NVRTC_SUCCESS
+    }
+
+    unsafe extern "C" fn mock_nvrtc_ptx(_prog: NvrtcProgram, buf: *mut c_char) -> NvrtcResult {
+        if buf.is_null() {
+            return 1;
+        }
+        let ptx = b".version 8\n\0";
+        // SAFETY: Caller allocated 12 bytes matching `mock_nvrtc_ptx_size`.
+        unsafe {
+            ptr::copy_nonoverlapping(ptx.as_ptr(), buf.cast::<u8>(), ptx.len());
+        }
+        NVRTC_SUCCESS
+    }
+
+    unsafe extern "C" fn mock_nvrtc_log_size(_prog: NvrtcProgram, sz: *mut usize) -> NvrtcResult {
+        if sz.is_null() {
+            return 1;
+        }
+        // SAFETY: Checked non-null.
+        unsafe { *sz = 0 };
+        NVRTC_SUCCESS
+    }
+
+    unsafe extern "C" fn mock_nvrtc_log(_prog: NvrtcProgram, _buf: *mut c_char) -> NvrtcResult {
+        NVRTC_SUCCESS
+    }
+
+    unsafe extern "C" fn mock_nvrtc_destroy(prog: *mut NvrtcProgram) -> NvrtcResult {
+        if prog.is_null() {
+            return 1;
+        }
+        // SAFETY: Checked non-null.
+        unsafe { *prog = ptr::null_mut() };
+        NVRTC_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cublas_create(handle: *mut CublasHandle) -> CublasStatus {
+        if handle.is_null() {
+            return 1;
+        }
+        let id = NEXT_HANDLE.fetch_add(16, Ordering::Relaxed);
+        // SAFETY: Checked non-null.
+        unsafe { *handle = id as CublasHandle };
+        CUBLAS_STATUS_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cublas_destroy(handle: CublasHandle) -> CublasStatus {
+        if handle.is_null() {
+            1
+        } else {
+            CUBLAS_STATUS_SUCCESS
+        }
+    }
+
+    unsafe extern "system" fn mock_cublas_set_stream(
+        handle: CublasHandle,
+        stream: CuStream,
+    ) -> CublasStatus {
+        if handle.is_null() || stream.is_null() {
+            1
+        } else {
+            CUBLAS_STATUS_SUCCESS
+        }
+    }
+
+    unsafe extern "system" fn mock_cublas_sgemm(
+        handle: CublasHandle,
+        transa: CublasOperation,
+        transb: CublasOperation,
+        m_cm: c_int,
+        n_cm: c_int,
+        k_cm: c_int,
+        alpha: *const f32,
+        a_cm: *const f32,
+        lda: c_int,
+        b_cm: *const f32,
+        ldb: c_int,
+        beta: *const f32,
+        c_cm: *mut f32,
+        ldc: c_int,
+    ) -> CublasStatus {
+        if handle.is_null()
+            || alpha.is_null()
+            || beta.is_null()
+            || a_cm.is_null()
+            || b_cm.is_null()
+            || c_cm.is_null()
+            || m_cm <= 0
+            || n_cm <= 0
+            || k_cm <= 0
+            || lda <= 0
+            || ldb <= 0
+            || ldc <= 0
+            || transa != CUBLAS_OP_N
+            || transb != CUBLAS_OP_N
+        {
+            return 4;
+        }
+        LAUNCH_COUNT.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: `alpha` and `beta` were checked non-null.
+        let (alpha_v, beta_v) = unsafe { (*alpha, *beta) };
+        let b_row_ptr = a_cm as usize as u64;
+        let a_row_ptr = b_cm as usize as u64;
+        let c_row_ptr = c_cm as usize as u64;
+        let (Some(a_row), Some(b_row), Some(mut c_row)) = (
+            clone_vram(a_row_ptr),
+            clone_vram(b_row_ptr),
+            clone_vram(c_row_ptr),
+        ) else {
+            return 1;
+        };
+        mock_math::eval_sgemm_row_major(
+            &a_row,
+            &b_row,
+            &mut c_row,
+            n_cm as usize,
+            m_cm as usize,
+            k_cm as usize,
+            lda as usize,
+            ldb as usize,
+            ldc as usize,
+            alpha_v,
+            beta_v,
+        );
+        write_vram(c_row_ptr, &c_row);
+        CUBLAS_STATUS_SUCCESS
+    }
+
+    pub(super) fn new_mock_cuda_context(ordinal: usize) -> FireResult<Arc<CudaContext>> {
+        let driver = Arc::new(LoadedCudaDriver::from_symbols(CudaRuntimeSymbols {
+            cu_init: mock_cu_init,
+            cu_driver_get_version: Some(mock_cu_driver_ver),
+            cu_device_get_count: mock_cu_device_count,
+            cu_device_get: mock_cu_device_get,
+            cu_device_get_name: mock_cu_device_name,
+            cu_device_total_mem: Some(TotalMemFn::V2(mock_cu_total_mem_v2)),
+            cu_ctx_create: mock_cu_ctx_create,
+            cu_ctx_destroy: mock_cu_ctx_destroy,
+            cu_ctx_set_current: mock_cu_ctx_set_current,
+            cu_mem_alloc: mock_cu_mem_alloc,
+            cu_mem_free: mock_cu_mem_free,
+            cu_memcpy_htod: mock_cu_memcpy_htod,
+            cu_memcpy_dtoh: mock_cu_memcpy_dtoh,
+            cu_memcpy_dtod: mock_cu_memcpy_dtod,
+            cu_memset_d8: mock_cu_memset_d8,
+            cu_module_load_data: mock_cu_module_load_data,
+            cu_module_unload: mock_cu_module_unload,
+            cu_module_get_function: mock_cu_module_get_function,
+            cu_launch_kernel: mock_cu_launch_kernel,
+            cu_stream_create: mock_cu_stream_create,
+            cu_stream_destroy: mock_cu_stream_destroy,
+            cu_stream_synchronize: mock_cu_stream_synchronize,
+            cu_ctx_synchronize: mock_cu_ctx_synchronize,
+        }));
+        let nvrtc = NvrtcCompiler::from_symbols(NvrtcSymbols {
+            nvrtc_create_program: mock_nvrtc_create,
+            nvrtc_compile_program: mock_nvrtc_compile,
+            nvrtc_get_ptx_size: mock_nvrtc_ptx_size,
+            nvrtc_get_ptx: mock_nvrtc_ptx,
+            nvrtc_get_program_log_size: mock_nvrtc_log_size,
+            nvrtc_get_program_log: mock_nvrtc_log,
+            nvrtc_destroy_program: mock_nvrtc_destroy,
+        });
+        let cublas = LoadedCublas::from_symbols(CublasSymbols {
+            cublas_create: mock_cublas_create,
+            cublas_destroy: mock_cublas_destroy,
+            cublas_set_stream: Some(mock_cublas_set_stream),
+            cublas_sgemm: mock_cublas_sgemm,
+        });
+        let cache_dir = std::env::temp_dir().join(format!(
+            "fire_mock_cuda_cache_{}_{ordinal}",
+            std::process::id()
+        ));
+        CudaContext::from_parts(ordinal, driver, Some(nvrtc), Some(cublas), Some(cache_dir))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2550,6 +5414,7 @@ mod tests {
 
     #[test]
     fn cuda_context_for_ordinal_never_panics_when_cuda_unavailable() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let res_oob = cuda_context_for_ordinal(usize::MAX);
         assert!(matches!(res_oob, Err(FireError::BackendUnavailable(_))));
         assert!(existing_cuda_context(usize::MAX).is_none());
@@ -2559,7 +5424,40 @@ mod tests {
                 Err(FireError::BackendUnavailable(_))
             ));
             assert!(existing_cuda_context(0).is_none());
-            assert!(existing_cuda_contexts().is_empty());
         }
+    }
+
+    #[test]
+    fn mock_cuda_context_registry_roundtrip_and_real_math_execution() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let test_ord = 777usize;
+        let ctx = new_mock_cuda_context(test_ord).expect("mock cuda context");
+        let mock_guard = MockCudaContextGuard::install(test_ord, Arc::clone(&ctx));
+        assert!(mock_guard.previous().is_none());
+
+        let resolved = cuda_context_for_ordinal(test_ord).expect("resolve installed mock context");
+        assert!(Arc::ptr_eq(&ctx, &resolved));
+
+        let x_bytes: Vec<u8> = [1.0f32, -2.0, 3.0, -4.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let x_buf = ctx.alloc_from_bytes(&x_bytes).expect("alloc x");
+        let mut out_buf = ctx.alloc_zeroed(16).expect("alloc out");
+        ctx.launch_unary(&x_buf, &mut out_buf, 0, 4, UnaryOp::Relu, DType::F32)
+            .expect("mock launch_unary");
+        let got: Vec<f32> = out_buf
+            .copy_to_host_bytes()
+            .expect("d2h")
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect();
+        assert_eq!(got, vec![1.0, 0.0, 3.0, 0.0]);
+
+        let removed = mock_guard.remove();
+        assert!(removed.is_some());
+        assert!(existing_cuda_context(test_ord).is_none());
     }
 }

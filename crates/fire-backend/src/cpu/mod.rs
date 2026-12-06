@@ -2,6 +2,7 @@
 
 pub mod comp_tensor_ops;
 pub mod conv_pool;
+pub mod dropin_ops;
 pub mod elementwise;
 pub mod fft;
 pub mod fp8_gemm;

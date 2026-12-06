@@ -1,10 +1,8 @@
 //! C-ABI entrypoints for stateful RNG (`Generator`), tensor factories, in-place mutations,
 //! shape combinations, boolean comparisons, indexing, and sorting.
 
-use std::sync::{Mutex, OnceLock};
-
 use fire_tensor::{CompareOp, Tensor};
-use fire_types::{FireError, FireResult, Generator};
+use fire_types::{with_default_generator, FireError, FireResult, Generator};
 
 use crate::handles::{
     catch_handle, catch_i32, catch_status, decode_device, decode_dtype, get_tensor,
@@ -12,18 +10,12 @@ use crate::handles::{
     with_generator_mut,
 };
 
-static DEFAULT_GENERATOR: OnceLock<Mutex<Generator>> = OnceLock::new();
-
-fn with_gen_or_default<F, R>(gen_handle: u64, f: F) -> FireResult<R>
+pub(crate) fn with_gen_or_default<F, R>(gen_handle: u64, f: F) -> FireResult<R>
 where
     F: FnOnce(&mut Generator) -> FireResult<R>,
 {
     if gen_handle == 0 {
-        let mut g = DEFAULT_GENERATOR
-            .get_or_init(|| Mutex::new(Generator::new(0)))
-            .lock()
-            .map_err(|_| FireError::BackendError("Poisoned default generator lock".into()))?;
-        f(&mut g)
+        with_default_generator(f)
     } else {
         with_generator_mut(gen_handle, f)
     }

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Sequence
 
-from . import _ffi, _ffi_med
+from . import _ffi, _ffi_dropin, _ffi_med
 from .tensor import Tensor
 
 
@@ -160,6 +160,38 @@ def irfft2(
     return _fft_nd("irfftn", input, s, dim, norm)
 
 
+def _fft_hermitian(
+    kind: str, input: Tensor, s: Sequence[int] | None, dim: Sequence[int] | None, norm: str | None
+) -> Tensor:
+    key = "backward" if norm is None else norm.strip().lower()
+    if key not in _ffi_dropin.FFT_HERMITIAN_NORM_CODES:
+        raise _ffi.FireError(f"Unsupported FFT norm '{norm}'", code="INVALID_ARGUMENT")
+    s_arr, s_len = (None, 0) if s is None else _ffi.shape_array([int(v) for v in s])
+    d_arr, d_len = (None, 0) if dim is None else _ffi.signed_shape_array([int(v) for v in dim])
+    return Tensor._from_handle(
+        _ffi.get_lib().fire_fft_hermitian(
+            _ffi_dropin.FFT_HERMITIAN_CODES[kind], input.handle, s_arr, s_len, d_arr, d_len,
+            _ffi_dropin.FFT_HERMITIAN_NORM_CODES[key],
+        )
+    )
+
+
+def hfft2(input: Tensor, s: Sequence[int] | None = None, dim: Sequence[int] = (-2, -1), norm: str | None = None) -> Tensor:
+    return _fft_hermitian("hfft2", input, s, dim, norm)
+
+
+def ihfft2(input: Tensor, s: Sequence[int] | None = None, dim: Sequence[int] = (-2, -1), norm: str | None = None) -> Tensor:
+    return _fft_hermitian("ihfft2", input, s, dim, norm)
+
+
+def hfftn(input: Tensor, s: Sequence[int] | None = None, dim: Sequence[int] | None = None, norm: str | None = None) -> Tensor:
+    return _fft_hermitian("hfftn", input, s, dim, norm)
+
+
+def ihfftn(input: Tensor, s: Sequence[int] | None = None, dim: Sequence[int] | None = None, norm: str | None = None) -> Tensor:
+    return _fft_hermitian("ihfftn", input, s, dim, norm)
+
+
 # ============================================================================
 # Frequency Shifts, Grids, Windows, and STFT / iSTFT
 # ============================================================================
@@ -269,7 +301,7 @@ def istft(
 __all__ = [
     "complex", "polar", "view_as_real", "view_as_complex", "real", "imag", "conj", "angle",
     "fft", "ifft", "rfft", "irfft", "hfft", "ihfft",
-    "fft2", "ifft2", "rfft2", "irfft2", "fftn", "ifftn", "rfftn", "irfftn",
+    "fft2", "ifft2", "rfft2", "irfft2", "hfft2", "ihfft2", "fftn", "ifftn", "rfftn", "irfftn", "hfftn", "ihfftn",
     "fftshift", "ifftshift", "fftfreq", "rfftfreq",
     "hann_window", "hamming_window", "blackman_window", "bartlett_window",
     "stft", "istft",

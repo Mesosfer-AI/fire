@@ -11,6 +11,8 @@ pub mod compile_api;
 pub mod data_amp_api;
 pub mod dist_api;
 pub mod dlpack_api;
+pub mod dropin_subsystems_api;
+pub mod dropin_tensor_api;
 pub mod handles;
 pub mod high_priority_api;
 pub mod indexing_api;

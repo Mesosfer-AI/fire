@@ -414,6 +414,20 @@ impl Muon {
         self.groups.first().map_or(self.config.lr, |g| g.lr)
     }
 
+    /// Updates the momentum factor on all parameter groups and stored config after validation.
+    pub fn set_momentum(&mut self, momentum: f64) -> FireResult<()> {
+        if !momentum.is_finite() || momentum < 0.0 {
+            return Err(FireError::InvalidArgument(format!(
+                "Muon momentum must be finite and >= 0, got {momentum}"
+            )));
+        }
+        self.config.momentum = momentum;
+        for group in &mut self.groups {
+            group.momentum = momentum;
+        }
+        Ok(())
+    }
+
     /// Total physical bytes consumed by allocated device-resident Muon momentum buffers.
     pub fn state_bytes(&self) -> usize {
         let mut total = 0usize;

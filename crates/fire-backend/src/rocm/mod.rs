@@ -6,6 +6,7 @@
 pub mod driver;
 pub mod hiprtc;
 pub mod kernels;
+pub mod ops_dispatch;
 pub mod pool;
 
 pub use driver::{
@@ -1035,11 +1036,11 @@ fn rocm_context_map() -> &'static Mutex<HashMap<usize, Arc<RocmContext>>> {
 /// Returns the lazily initialized [`RocmContext`] for `rocm:<ordinal>`, or
 /// `Err(FireError::BackendUnavailable(...))` when AMD HIP is absent or `ordinal` is out of range.
 pub fn rocm_context_for_ordinal(ordinal: usize) -> FireResult<Arc<RocmContext>> {
-    // Fast-path check against cached discovery so unavailable hosts never re-probe `dlopen`.
-    let _ = require_rocm_device(ordinal)?;
     if let Some(ctx) = existing_rocm_context(ordinal) {
         return Ok(ctx);
     }
+    // Fast-path check against cached discovery so unavailable hosts never re-probe `dlopen`.
+    let _ = require_rocm_device(ordinal)?;
     let created = RocmContext::try_new(ordinal)?;
     let mut guard = rocm_context_map().lock().unwrap_or_else(|e| e.into_inner());
     let entry = guard.entry(ordinal).or_insert(created);

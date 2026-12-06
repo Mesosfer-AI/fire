@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 
-from . import _ffi, _ffi_comp, distributions
+from . import _ffi, _ffi_comp, _ffi_dropin, distributions
 from .factories import full
 from .ops_ext import erf, erfc
 from .tensor import Tensor
@@ -172,12 +172,59 @@ def legendre_polynomial_p(x: Tensor | float | int, n: Tensor | int) -> Tensor:
     return _ortho_poly("legendre_p", x, n)
 
 
+# Wave 11 special tails (modified/spherical Bessel, Airy, Chebyshev v/w & shifted)
+def _dropin_special_unary(name: str, input: Tensor) -> Tensor:
+    return Tensor._from_handle(
+        _ffi.get_lib().fire_dropin_special_unary(_ffi_dropin.SPECIAL_UNARY_DROPIN_CODES[name], input.handle)
+    )
+
+
+def _dropin_chebyshev(kind: str, x: Tensor | float | int, n: Tensor | int) -> Tensor:
+    if isinstance(x, Tensor):
+        tx = x
+    elif not isinstance(x, bool) and isinstance(x, (int, float)):
+        tx = full((), float(x), dtype="f32", device=n.device if isinstance(n, Tensor) else "cpu")
+    else:
+        raise _ffi.FireError(f"Unsupported x type: {type(x).__name__}", code="INVALID_ARGUMENT")
+    if isinstance(n, Tensor):
+        if n.dtype == "bool":
+            raise _ffi.FireError("Chebyshev degree n must not be bool", code="INVALID_ARGUMENT")
+        tn = n
+    elif _ffi.is_exact_int(n):
+        tn = full((), n, dtype="i64", device=tx.device)
+    else:
+        raise _ffi.FireError(f"Unsupported degree n type: {type(n).__name__}", code="INVALID_ARGUMENT")
+    return Tensor._from_handle(
+        _ffi.get_lib().fire_dropin_chebyshev(_ffi_dropin.CHEBYSHEV_DROPIN_CODES[kind], tx.handle, tn.handle)
+    )
+
+
+def modified_bessel_i0(input: Tensor) -> Tensor: return _dropin_special_unary("modified_bessel_i0", input)
+def modified_bessel_i1(input: Tensor) -> Tensor: return _dropin_special_unary("modified_bessel_i1", input)
+def modified_bessel_k0(input: Tensor) -> Tensor: return _dropin_special_unary("modified_bessel_k0", input)
+def modified_bessel_k1(input: Tensor) -> Tensor: return _dropin_special_unary("modified_bessel_k1", input)
+def scaled_modified_bessel_k0(input: Tensor) -> Tensor: return _dropin_special_unary("scaled_modified_bessel_k0", input)
+def scaled_modified_bessel_k1(input: Tensor) -> Tensor: return _dropin_special_unary("scaled_modified_bessel_k1", input)
+def spherical_bessel_j0(input: Tensor) -> Tensor: return _dropin_special_unary("spherical_bessel_j0", input)
+def airy_ai(input: Tensor) -> Tensor: return _dropin_special_unary("airy_ai", input)
+def chebyshev_polynomial_v(x: Tensor | float | int, n: Tensor | int) -> Tensor: return _dropin_chebyshev("v", x, n)
+def chebyshev_polynomial_w(x: Tensor | float | int, n: Tensor | int) -> Tensor: return _dropin_chebyshev("w", x, n)
+def shifted_chebyshev_polynomial_t(x: Tensor | float | int, n: Tensor | int) -> Tensor: return _dropin_chebyshev("shifted_t", x, n)
+def shifted_chebyshev_polynomial_u(x: Tensor | float | int, n: Tensor | int) -> Tensor: return _dropin_chebyshev("shifted_u", x, n)
+def shifted_chebyshev_polynomial_v(x: Tensor | float | int, n: Tensor | int) -> Tensor: return _dropin_chebyshev("shifted_v", x, n)
+def shifted_chebyshev_polynomial_w(x: Tensor | float | int, n: Tensor | int) -> Tensor: return _dropin_chebyshev("shifted_w", x, n)
+
+
 __all__ = [
     "erf", "erfc", "erfinv", "ndtri", "lgamma", "gammaln", "digamma", "psi",
     "entr", "logit", "expit", "exp2", "erfcx", "ndtr", "log_ndtr", "sinc",
     "i0", "i0e", "i1", "i1e", "bessel_j0", "bessel_j1", "bessel_y0", "bessel_y1",
+    "modified_bessel_i0", "modified_bessel_i1", "modified_bessel_k0", "modified_bessel_k1",
+    "scaled_modified_bessel_k0", "scaled_modified_bessel_k1", "spherical_bessel_j0", "airy_ai",
     "polygamma", "multigammaln", "xlogy", "xlog1py", "gammainc", "gammaincc", "zeta",
-    "chebyshev_polynomial_t", "chebyshev_polynomial_u",
+    "chebyshev_polynomial_t", "chebyshev_polynomial_u", "chebyshev_polynomial_v", "chebyshev_polynomial_w",
+    "shifted_chebyshev_polynomial_t", "shifted_chebyshev_polynomial_u",
+    "shifted_chebyshev_polynomial_v", "shifted_chebyshev_polynomial_w",
     "hermite_polynomial_h", "hermite_polynomial_he",
     "laguerre_polynomial_l", "legendre_polynomial_p",
 ]

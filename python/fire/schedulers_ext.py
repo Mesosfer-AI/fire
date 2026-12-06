@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import bisect
+from collections import Counter
 import math
 from typing import Any, Callable, Iterable, Sequence
 
@@ -235,14 +235,16 @@ class ExponentialLR(_LRScheduler):
     def __init__(self, optimizer: Any, gamma: float) -> None:
         self.gamma = float(gamma)
         super().__init__(optimizer)
+        self._last_lr = [float(g["lr"]) for g in self.optimizer.param_groups]
 
     def get_lr(self) -> list[float]:
-        factor = self.gamma ** self.last_epoch
-        return [base * factor for base in self.base_lrs]
+        if self.last_epoch == 0:
+            return [float(g["lr"]) for g in self.optimizer.param_groups]
+        return [float(g["lr"]) * self.gamma for g in self.optimizer.param_groups]
 
 
 class PolynomialLR(_LRScheduler):
-    """Decays LR via `base_lr * (1 - min(step, total_iters) / total_iters) ** power`."""
+    """Decays LR via `(1 - min(step, total_iters) / total_iters) ** power`."""
 
     def __init__(self, optimizer: Any, total_iters: int = 5, power: float = 1.0) -> None:
         ti = int(total_iters)
@@ -251,27 +253,38 @@ class PolynomialLR(_LRScheduler):
         self.total_iters = ti
         self.power = float(power)
         super().__init__(optimizer)
+        self._last_lr = [float(g["lr"]) for g in self.optimizer.param_groups]
 
     def get_lr(self) -> list[float]:
-        if self.total_iters == 0:
-            return [base if self.power == 0.0 else 0.0 for base in self.base_lrs]
-        progress = min(self.last_epoch, self.total_iters) / self.total_iters
-        factor = (1.0 - progress) ** self.power
-        return [base * factor for base in self.base_lrs]
+        if self.last_epoch == 0 or self.last_epoch > self.total_iters:
+            return [float(g["lr"]) for g in self.optimizer.param_groups]
+        decay = (
+            (1.0 - self.last_epoch / self.total_iters)
+            / (1.0 - (self.last_epoch - 1) / self.total_iters)
+        ) ** self.power
+        return [float(g["lr"]) * decay for g in self.optimizer.param_groups]
 
 
 class MultiStepLR(_LRScheduler):
     """Decays LR by `gamma` each time `last_epoch` reaches a milestone in `milestones`."""
 
     def __init__(self, optimizer: Any, milestones: Iterable[int], gamma: float = 0.1) -> None:
-        self.milestones = sorted(int(m) for m in milestones)
+        ms = [int(m) for m in milestones]
+        self._milestone_counts = Counter(ms)
+        self.milestones = sorted(ms)
         self.gamma = float(gamma)
         super().__init__(optimizer)
+        init_lrs = self.get_lr()
+        if 0 in self._milestone_counts:
+            for idx, lr in enumerate(init_lrs):
+                self.optimizer.set_lr(lr, group_idx=idx)
+        self._last_lr = init_lrs
 
     def get_lr(self) -> list[float]:
-        count = bisect.bisect_right(self.milestones, self.last_epoch)
-        factor = self.gamma ** count
-        return [base * factor for base in self.base_lrs]
+        if self.last_epoch not in self._milestone_counts:
+            return [float(g["lr"]) for g in self.optimizer.param_groups]
+        factor = self.gamma ** self._milestone_counts[self.last_epoch]
+        return [float(g["lr"]) * factor for g in self.optimizer.param_groups]
 
 
 class LambdaLR(_LRScheduler):

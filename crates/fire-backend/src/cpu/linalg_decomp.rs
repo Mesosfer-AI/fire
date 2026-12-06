@@ -10,6 +10,7 @@ use fire_alloc::PooledCpuBuffer;
 use fire_types::{finfo, DType, Device, FireError, FireResult, Shape, Strides};
 
 use crate::cpu::{read_f64_at, read_i32_at, require_cpu_buf, write_f64_at};
+use crate::dispatch_cuda_rocm::{ensure_discrete_gpu_ready, upload_to_discrete_gpu};
 use crate::{
     cpu_pool, ensure_same_device, host_copy_buffer, meta, rebind_view, record_cpu_op,
     record_fallback_op, record_meta_op, unsupported_device_err, StorageBuffer, TensorView,
@@ -219,10 +220,35 @@ fn read_cpu_view_i32(view: TensorView<'_>, op: &str) -> FireResult<Vec<i32>> {
     Ok(out)
 }
 
+#[inline]
+fn ensure_compute_device_ready(device: Device) -> FireResult<()> {
+    match device {
+        Device::Cpu | Device::Igpu | Device::Meta => Ok(()),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => ensure_discrete_gpu_ready(dev),
+    }
+}
+
+#[inline]
+fn upload_cpu_buf_to_device(device: Device, cpu_buf: PooledCpuBuffer) -> FireResult<StorageBuffer> {
+    match device {
+        Device::Cpu => Ok(StorageBuffer::Cpu(cpu_buf)),
+        Device::Igpu => StorageBuffer::from_bytes(Device::Igpu, cpu_buf.as_slice()),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            upload_to_discrete_gpu(dev, cpu_buf.as_slice())
+        }
+        dev => Err(unsupported_device_err(dev)),
+    }
+}
+
 fn read_any_view_f64(view: TensorView<'_>, op: &str) -> FireResult<Vec<f64>> {
     match view.device() {
         Device::Cpu => read_cpu_view_f64(view, op),
         Device::Igpu => {
+            let host = host_copy_buffer(view)?;
+            read_cpu_view_f64(rebind_view(view, &host), op)
+        }
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            ensure_discrete_gpu_ready(dev)?;
             let host = host_copy_buffer(view)?;
             read_cpu_view_f64(rebind_view(view, &host), op)
         }
@@ -234,6 +260,11 @@ fn read_any_view_i32(view: TensorView<'_>, op: &str) -> FireResult<Vec<i32>> {
     match view.device() {
         Device::Cpu => read_cpu_view_i32(view, op),
         Device::Igpu => {
+            let host = host_copy_buffer(view)?;
+            read_cpu_view_i32(rebind_view(view, &host), op)
+        }
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            ensure_discrete_gpu_ready(dev)?;
             let host = host_copy_buffer(view)?;
             read_cpu_view_i32(rebind_view(view, &host), op)
         }
@@ -278,11 +309,7 @@ fn encode_f64_to_device(
     op: &str,
 ) -> FireResult<StorageBuffer> {
     let cpu_buf = encode_f64_cpu_buf(dtype, vals, op)?;
-    match device {
-        Device::Cpu => Ok(StorageBuffer::Cpu(cpu_buf)),
-        Device::Igpu => StorageBuffer::from_bytes(Device::Igpu, cpu_buf.as_slice()),
-        dev => Err(unsupported_device_err(dev)),
-    }
+    upload_cpu_buf_to_device(device, cpu_buf)
 }
 
 fn encode_i32_to_device(device: Device, vals: &[i32], op: &str) -> FireResult<StorageBuffer> {
@@ -291,11 +318,7 @@ fn encode_i32_to_device(device: Device, vals: &[i32], op: &str) -> FireResult<St
     if !vals.is_empty() {
         cpu_buf.as_i32_mut_slice().copy_from_slice(vals);
     }
-    match device {
-        Device::Cpu => Ok(StorageBuffer::Cpu(cpu_buf)),
-        Device::Igpu => StorageBuffer::from_bytes(Device::Igpu, cpu_buf.as_slice()),
-        dev => Err(unsupported_device_err(dev)),
-    }
+    upload_cpu_buf_to_device(device, cpu_buf)
 }
 
 fn encode_i64_to_device(device: Device, vals: &[i64], op: &str) -> FireResult<StorageBuffer> {
@@ -308,20 +331,15 @@ fn encode_i64_to_device(device: Device, vals: &[i64], op: &str) -> FireResult<St
             dst[off..off + 8].copy_from_slice(&v.to_le_bytes());
         }
     }
-    match device {
-        Device::Cpu => Ok(StorageBuffer::Cpu(cpu_buf)),
-        Device::Igpu => StorageBuffer::from_bytes(Device::Igpu, cpu_buf.as_slice()),
-        dev => Err(unsupported_device_err(dev)),
-    }
+    upload_cpu_buf_to_device(device, cpu_buf)
 }
 
 #[inline]
 fn record_device_op(device: Device) {
     match device {
         Device::Cpu => record_cpu_op(),
-        Device::Igpu => record_fallback_op(),
+        Device::Igpu | Device::Cuda(_) | Device::Rocm(_) => record_fallback_op(),
         Device::Meta => record_meta_op(),
-        _ => {}
     }
 }
 
@@ -1414,6 +1432,7 @@ pub fn run_qr(
             meta::empty_output(&r_shape, a.dtype),
         ));
     }
+    ensure_compute_device_ready(dev)?;
 
     let batch_count = checked_product(batch, "qr")?;
     let mat_in = m
@@ -1477,6 +1496,7 @@ pub fn run_svd(
             vh: (vh_shape.clone(), meta::empty_output(&vh_shape, a.dtype)),
         });
     }
+    ensure_compute_device_ready(dev)?;
 
     let batch_count = checked_product(batch, op)?;
     let mat_in = m
@@ -1528,6 +1548,7 @@ pub fn run_cholesky(a: TensorView<'_>, upper: bool) -> FireResult<(Shape, Storag
         record_meta_op();
         return Ok((out_shape.clone(), meta::empty_output(&out_shape, a.dtype)));
     }
+    ensure_compute_device_ready(dev)?;
 
     let batch_count = checked_product(batch, "cholesky")?;
     let mat_size = n
@@ -1569,6 +1590,7 @@ pub fn run_lu_factor(
             meta::empty_output(&piv_shape, DType::I32),
         ));
     }
+    ensure_compute_device_ready(dev)?;
 
     let batch_count = checked_product(batch, "lu_factor")?;
     let mat_size = m
@@ -1614,6 +1636,7 @@ pub fn run_lu(a: TensorView<'_>) -> FireResult<LuBackendOutput> {
             u: (u_shape.clone(), meta::empty_output(&u_shape, a.dtype)),
         });
     }
+    ensure_compute_device_ready(dev)?;
 
     let batch_count = checked_product(batch, "lu")?;
     let mat_in = m
@@ -1716,6 +1739,7 @@ pub fn run_lu_solve(
         record_meta_op();
         return Ok((out_shape.clone(), meta::empty_output(&out_shape, lu.dtype)));
     }
+    ensure_compute_device_ready(dev)?;
 
     let out_batch_count = out_batch_shape.checked_numel()?;
     let lu_st = Strides::contiguous(&lu_batch_shape).expand(&lu_batch_shape, &out_batch_shape)?;
@@ -1819,6 +1843,7 @@ pub fn run_solve(a: TensorView<'_>, b: TensorView<'_>) -> FireResult<SolveBacken
             ),
         });
     }
+    ensure_compute_device_ready(dev)?;
 
     let a_batch_count = a_batch_shape.checked_numel()?;
     let out_batch_count = out_batch_shape.checked_numel()?;
@@ -1934,6 +1959,7 @@ pub fn run_solve_triangular(
         record_meta_op();
         return Ok((out_shape.clone(), meta::empty_output(&out_shape, a.dtype)));
     }
+    ensure_compute_device_ready(dev)?;
 
     let out_batch_count = out_batch_shape.checked_numel()?;
     let a_mat_size = n.checked_mul(n).ok_or_else(|| {
@@ -1987,6 +2013,7 @@ pub fn run_inv(a: TensorView<'_>) -> FireResult<(Shape, StorageBuffer)> {
         record_meta_op();
         return Ok((out_shape.clone(), meta::empty_output(&out_shape, a.dtype)));
     }
+    ensure_compute_device_ready(dev)?;
 
     let batch_count = checked_product(batch, "inv")?;
     let mat_size = n
@@ -2044,6 +2071,7 @@ pub fn run_inv_ex(a: TensorView<'_>) -> FireResult<(Shape, StorageBuffer, Shape,
             meta::empty_output(&info_shape, DType::I32),
         ));
     }
+    ensure_compute_device_ready(dev)?;
 
     let batch_count = checked_product(batch, "inv_ex")?;
     let mat_size = n
@@ -2127,6 +2155,7 @@ pub fn run_eigh(
             meta::empty_output(&v_shape, a.dtype),
         ));
     }
+    ensure_compute_device_ready(dev)?;
 
     let batch_count = checked_product(batch, op)?;
     let mat_size = n
@@ -2173,6 +2202,7 @@ pub fn run_det(a: TensorView<'_>) -> FireResult<DetBackendOutput> {
             ),
         });
     }
+    ensure_compute_device_ready(dev)?;
 
     let batch_count = checked_product(batch, "det")?;
     let mat_size = n
@@ -2232,6 +2262,7 @@ pub fn run_slogdet(a: TensorView<'_>) -> FireResult<SlogdetBackendOutput> {
             ),
         });
     }
+    ensure_compute_device_ready(dev)?;
 
     let batch_count = checked_product(batch, "slogdet")?;
     let mat_size = n
@@ -2372,6 +2403,7 @@ pub fn run_lstsq(
             singular_values: (sv_shape.clone(), meta::empty_output(&sv_shape, a.dtype)),
         });
     }
+    ensure_compute_device_ready(dev)?;
 
     let eps = finfo(a.dtype)?.eps;
     let eff_rcond = match rcond {

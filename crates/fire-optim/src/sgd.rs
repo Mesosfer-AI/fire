@@ -216,6 +216,24 @@ impl Sgd {
         self.groups.first().map_or(0.0, |g| g.lr as f32)
     }
 
+    /// Updates the momentum factor on all parameter groups after validation.
+    pub fn set_momentum(&mut self, momentum: f64) -> FireResult<()> {
+        if !momentum.is_finite() || momentum < 0.0 {
+            return Err(FireError::InvalidArgument(format!(
+                "Sgd invalid momentum value: {momentum}"
+            )));
+        }
+        if momentum <= 0.0 && self.groups.iter().any(|g| g.nesterov) {
+            return Err(FireError::InvalidArgument(
+                "Nesterov momentum requires a positive momentum value".into(),
+            ));
+        }
+        for group in &mut self.groups {
+            group.momentum = momentum;
+        }
+        Ok(())
+    }
+
     /// Total physical bytes held by allocated device-resident momentum velocity buffers.
     pub fn state_bytes(&self) -> usize {
         let mut total = 0usize;
@@ -318,6 +336,65 @@ impl Sgd {
         self.groups = next_groups;
         self.velocities = next_vels;
         self.step_count = state.step;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_momentum_updates_next_step_and_validates() -> FireResult<()> {
+        // Step 1 with lr = 0.25, momentum = 0.75, g1 = 2.0:
+        //   buf1 = 2.0, p1 = 10.0 - 0.25 * 2.0 = 9.5.
+        // Step 2 after set_momentum(0.25) with g2 = 4.0:
+        //   buf2 = 0.25 * 2.0 + 4.0 = 4.5, p2 = 9.5 - 0.25 * 4.5 = 8.375
+        //   (vs 8.125 if momentum remained 0.75).
+        let p = Tensor::from_f64(&[10.0], &[1], Device::Cpu)?;
+        let mut opt = Sgd::new(vec![p.clone()], 0.25, 0.75, 0.0);
+
+        p.set_grad(Some(Tensor::from_f64(&[2.0], &[1], Device::Cpu)?));
+        opt.step()?;
+        let p1 = p.to_f64_vec()?[0];
+        assert!((p1 - 9.5).abs() < 1e-12, "step 1: got {p1}");
+
+        opt.set_momentum(0.25)?;
+        assert!((opt.param_groups()[0].momentum - 0.25).abs() < 1e-12);
+
+        p.set_grad(Some(Tensor::from_f64(&[4.0], &[1], Device::Cpu)?));
+        opt.step()?;
+        let p2 = p.to_f64_vec()?[0];
+        assert!((p2 - 8.375).abs() < 1e-12, "step 2: got {p2}");
+
+        // Reject invalid values without mutating existing momentum.
+        assert!(matches!(
+            opt.set_momentum(-0.1),
+            Err(FireError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            opt.set_momentum(f64::NAN),
+            Err(FireError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            opt.set_momentum(f64::INFINITY),
+            Err(FireError::InvalidArgument(_))
+        ));
+        assert!((opt.param_groups()[0].momentum - 0.25).abs() < 1e-12);
+
+        // Zero momentum is allowed without Nesterov, but rejected when any group uses Nesterov.
+        opt.set_momentum(0.0)?;
+        assert!(opt.param_groups()[0].momentum.abs() < 1e-12);
+
+        let p_nes = Tensor::from_f64(&[1.0], &[1], Device::Cpu)?;
+        let mut nes_opt = Sgd::new_with_nesterov(vec![p_nes], 0.25, 0.75, 0.0, true)?;
+        assert!(matches!(
+            nes_opt.set_momentum(0.0),
+            Err(FireError::InvalidArgument(_))
+        ));
+        assert!((nes_opt.param_groups()[0].momentum - 0.75).abs() < 1e-12);
+        nes_opt.set_momentum(0.5)?;
+        assert!((nes_opt.param_groups()[0].momentum - 0.5).abs() < 1e-12);
         Ok(())
     }
 }

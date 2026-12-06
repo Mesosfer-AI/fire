@@ -456,6 +456,8 @@ pub extern "C" fn fire_execution_stats_json() -> *mut c_char {
         Ok(json!({
             "cpu_ops": s.cpu_ops,
             "igpu_ops": s.igpu_ops,
+            "cuda_ops": s.cuda_ops,
+            "rocm_ops": s.rocm_ops,
             "meta_ops": s.meta_ops,
             "cpu_fallback_ops": s.cpu_fallback_ops,
             "last_kernel_compile_us": s.last_kernel_compile_us,

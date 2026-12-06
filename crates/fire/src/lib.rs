@@ -22,6 +22,12 @@ pub use fire_types as types;
 
 /// PyTorch-compatible `fire::special` special mathematical functions.
 pub mod special {
+    pub use fire_tensor::ops::special_fft_masked_dropin::{
+        airy_ai, chebyshev_polynomial_v, chebyshev_polynomial_w, modified_bessel_i0,
+        modified_bessel_i1, modified_bessel_k0, modified_bessel_k1, scaled_modified_bessel_k0,
+        scaled_modified_bessel_k1, shifted_chebyshev_polynomial_t, shifted_chebyshev_polynomial_u,
+        shifted_chebyshev_polynomial_v, shifted_chebyshev_polynomial_w, spherical_bessel_j0,
+    };
     pub use fire_tensor::ops::special_windows::{
         bessel_j0, bessel_j1, bessel_y0, bessel_y1, chebyshev_polynomial_t, chebyshev_polynomial_u,
         digamma, entr, erf, erfc, erfcx, exp2, expit, gammainc, gammaincc, hermite_polynomial_h,
@@ -33,6 +39,10 @@ pub mod special {
 /// PyTorch-compatible `fire::signal::windows` spectral window generators.
 pub mod signal {
     pub mod windows {
+        pub use fire_tensor::ops::special_fft_masked_dropin::{
+            signal_window_general_cosine as general_cosine,
+            signal_window_general_hamming as general_hamming, signal_window_nuttall as nuttall,
+        };
         pub use fire_tensor::ops::special_windows::{
             signal_window_cosine as cosine, signal_window_exponential as exponential,
             signal_window_gaussian as gaussian, signal_window_kaiser as kaiser,

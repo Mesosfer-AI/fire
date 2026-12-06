@@ -4,6 +4,8 @@
 mod eval_adv;
 #[path = "eval_comp.rs"]
 mod eval_comp;
+#[path = "eval_dropin.rs"]
+mod eval_dropin;
 #[path = "eval_full.rs"]
 mod eval_full;
 #[path = "eval_hp.rs"]
@@ -844,6 +846,15 @@ fn run_op(op: &str, payload: &Value, device: Device) -> FireResult<(Value, f64)>
         | "comp_bitwise_layout_ops"
         | "comp_complex_linalg_ops"
         | "comp_masked_ops" => Ok((eval_comp::dispatch_comp_op(op, payload, device)?, 0.0)),
+        "dropin_ergonomics_ops"
+        | "dropin_stats_math_ops"
+        | "dropin_scatter_blas_ops"
+        | "dropin_linalg_ops"
+        | "dropin_tails_ops"
+        | "dropin_nn_optim_ops"
+        | "dropin_dist_sparse_ops" => {
+            Ok((eval_dropin::dispatch_dropin_op(op, payload, device)?, 0.0))
+        }
         other => Err(FireError::UnknownOp(format!("Unknown op: {other}"))),
     }
 }

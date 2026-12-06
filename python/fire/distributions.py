@@ -99,8 +99,11 @@ class Distribution:
 class Normal(Distribution):
     """Gaussian distribution `Normal(loc, scale)` matching `torch.distributions.Normal`."""
 
+    __slots__ = ("loc", "scale")
+
     def __init__(self, loc: Tensor | float | int, scale: Tensor | float | int) -> None:
         t_loc, t_scale = _as_pair(loc, scale)
+        self.loc, self.scale = t_loc, t_scale
         super().__init__(
             _ffi.get_lib().fire_dist_new(_ffi_med.DIST_CODES["normal"], t_loc.handle, t_scale.handle, 0),
             ref=t_loc,
@@ -176,6 +179,8 @@ class Beta(Distribution):
 class Categorical(Distribution):
     """Categorical distribution parameterized by `probs` or `logits`."""
 
+    __slots__ = ("_param", "_use_logits")
+
     def __init__(self, probs: Tensor | None = None, logits: Tensor | None = None) -> None:
         if (probs is None) == (logits is None):
             raise _ffi.FireError("Categorical requires exactly one of 'probs' or 'logits'", code="INVALID_ARGUMENT")
@@ -184,6 +189,7 @@ class Categorical(Distribution):
         else:
             assert logits is not None
             t, flag = _as_tensor(logits), 1
+        self._param, self._use_logits = t, flag
         super().__init__(
             _ffi.get_lib().fire_dist_new(_ffi_med.DIST_CODES["categorical"], t.handle, 0, flag),
             ref=t,
@@ -263,8 +269,29 @@ def gumbel_softmax(
     )
 
 
+from .distributions_ext import (
+    Binomial, Cauchy, Chi2, Geometric, HalfCauchy, HalfNormal, Independent, LKJCholesky,
+    LogNormal, LogisticNormal, MixtureSameFamily, Multinomial, NegativeBinomial,
+    OneHotCategorical, Pareto, Poisson, RelaxedBernoulli, RelaxedOneHotCategorical,
+    StudentT, VonMises, Weibull, Wishart,
+)
+from .distributions_transforms import (
+    AbsTransform, AffineTransform, ComposeTransform, Constraint, ExpTransform,
+    IdentityTransform, LowerCholeskyTransform, PositiveDefiniteTransform, PowerTransform,
+    ReshapeTransform, SigmoidTransform, SoftplusTransform, StickBreakingTransform,
+    TanhTransform, Transform, TransformedDistribution, biject_to, transform_to,
+)
+
 __all__ = [
     "Distribution", "Normal", "Uniform", "Exponential", "Laplace", "Gumbel",
     "Gamma", "Beta", "Categorical", "Bernoulli", "Dirichlet", "MultivariateNormal",
     "kl_divergence", "gumbel_softmax",
+    "Constraint", "Transform", "IdentityTransform", "AffineTransform", "ExpTransform",
+    "PowerTransform", "SigmoidTransform", "TanhTransform", "SoftplusTransform",
+    "AbsTransform", "ReshapeTransform", "StickBreakingTransform", "LowerCholeskyTransform",
+    "PositiveDefiniteTransform", "ComposeTransform", "biject_to", "transform_to", "TransformedDistribution",
+    "LogNormal", "LogisticNormal", "StudentT", "Chi2", "Cauchy", "HalfNormal", "HalfCauchy",
+    "Pareto", "Weibull", "VonMises", "Poisson", "Geometric", "Binomial", "NegativeBinomial",
+    "Multinomial", "Wishart", "LKJCholesky", "Independent", "MixtureSameFamily",
+    "OneHotCategorical", "RelaxedBernoulli", "RelaxedOneHotCategorical",
 ]

@@ -1,6 +1,8 @@
 //! OpenCL 3.0 NEO integrated/portable GPU backend with pooled memory and two-tier kernel caching.
 
 pub mod cache;
+pub mod dropin_kernels;
+pub mod dropin_ops;
 pub mod ffi;
 pub mod kernels;
 pub mod kernels_comp_tensor;

@@ -37,6 +37,7 @@ class _GroupedOptimizer:
     _step_fn: str = ""
     _zero_fn: str = ""
     _set_lr_fn: str = ""
+    _MOMENTUM_KIND: int | None = None
 
     def __init__(self, groups: list[dict[str, Any]], handles: list[int]) -> None:
         self._param_groups = groups
@@ -77,6 +78,19 @@ class _GroupedOptimizer:
             self._param_groups[i]["lr"] = val
             _ffi.check_status(fn(self._handles[i], val))
 
+    def set_momentum(self, value: float, group_idx: int = 0) -> None:
+        idx = int(group_idx)
+        if idx < 0 or idx >= len(self._handles):
+            raise _ffi.FireError(f"Invalid param group index {idx}", code="INVALID_ARGUMENT")
+        val = float(value)
+        if self._MOMENTUM_KIND is not None:
+            _ffi.check_status(_ffi.get_lib().fire_optim_set_momentum(self._MOMENTUM_KIND, self._handles[idx], val))
+        g = self._param_groups[idx]
+        if "momentum" in g:
+            g["momentum"] = val
+        elif "betas" in g:
+            g["betas"] = (val, *g["betas"][1:])
+
     def step(self) -> None:
         fn = getattr(_ffi.get_lib(), self._step_fn)
         for h in self._handles:
@@ -95,6 +109,7 @@ class AdamW(_GroupedOptimizer):
     _step_fn = "fire_adamw_step"
     _zero_fn = "fire_adamw_zero_grad"
     _set_lr_fn = "fire_adamw_set_lr"
+    _MOMENTUM_KIND = 1
 
     def __init__(
         self,
@@ -131,6 +146,7 @@ class AdamW8bit:
     """Block-wise 8-bit quantized AdamW optimizer (~4x lower optimizer state memory)."""
 
     __slots__ = ("_handle", "_params")
+    _MOMENTUM_KIND = 2
 
     def __init__(
         self,
@@ -163,6 +179,11 @@ class AdamW8bit:
     def zero_grad(self) -> None:
         _ffi.check_status(_ffi.get_lib().fire_adamw8bit_zero_grad(self._handle))
 
+    def set_momentum(self, value: float, group_idx: int = 0) -> None:
+        if int(group_idx) != 0:
+            raise _ffi.FireError(f"Invalid param group index {group_idx}", code="INVALID_ARGUMENT")
+        _ffi.check_status(_ffi.get_lib().fire_optim_set_momentum(self._MOMENTUM_KIND, self._handle, float(value)))
+
     @property
     def state_bytes(self) -> int:
         return _ffi.check_nonneg(_ffi.get_lib().fire_adamw8bit_state_bytes(self._handle))
@@ -175,6 +196,7 @@ class SGD(_GroupedOptimizer):
     _step_fn = "fire_sgd_step"
     _zero_fn = "fire_sgd_zero_grad"
     _set_lr_fn = "fire_sgd_set_lr"
+    _MOMENTUM_KIND = 0
 
     def __init__(
         self,
@@ -210,6 +232,7 @@ class Muon(_GroupedOptimizer):
     _step_fn = "fire_muon_step"
     _zero_fn = "fire_muon_zero_grad"
     _set_lr_fn = "fire_muon_set_lr"
+    _MOMENTUM_KIND = 3
 
     def __init__(
         self,
@@ -278,7 +301,9 @@ class _LRScheduler:
 
     def __init__(self, optimizer: _GroupedOptimizer) -> None:
         self.optimizer = optimizer
-        self.base_lrs = [float(g["lr"]) for g in optimizer.param_groups]
+        for g in optimizer.param_groups:
+            g.setdefault("initial_lr", float(g["lr"]))
+        self.base_lrs = [float(g["initial_lr"]) for g in optimizer.param_groups]
         self.last_epoch = 0
         self._last_lr = list(self.base_lrs)
 
@@ -312,15 +337,22 @@ class LinearLR(_LRScheduler):
         self.end_factor = float(end_factor)
         self.total_iters = int(total_iters)
         super().__init__(optimizer)
-        init_lrs = [base * self.start_factor for base in self.base_lrs]
+        init_lrs = [float(g["lr"]) * self.start_factor for g in self.optimizer.param_groups]
         for idx, lr in enumerate(init_lrs):
             self.optimizer.set_lr(lr, group_idx=idx)
         self._last_lr = init_lrs
 
     def get_lr(self) -> list[float]:
-        t = min(self.last_epoch, self.total_iters)
-        factor = self.start_factor + (self.end_factor - self.start_factor) * (t / self.total_iters)
-        return [base * factor for base in self.base_lrs]
+        if self.last_epoch == 0:
+            return [float(g["lr"]) * self.start_factor for g in self.optimizer.param_groups]
+        if self.last_epoch > self.total_iters:
+            return [float(g["lr"]) for g in self.optimizer.param_groups]
+        prev = self.start_factor + (self.end_factor - self.start_factor) * ((self.last_epoch - 1) / self.total_iters)
+        cur = self.start_factor + (self.end_factor - self.start_factor) * (self.last_epoch / self.total_iters)
+        if prev == 0.0:
+            return [base * cur for base in self.base_lrs]
+        ratio = cur / prev
+        return [float(g["lr"]) * ratio for g in self.optimizer.param_groups]
 
 
 class CosineAnnealingLR(_LRScheduler):
@@ -332,11 +364,21 @@ class CosineAnnealingLR(_LRScheduler):
         self.T_max = int(T_max)
         self.eta_min = float(eta_min)
         super().__init__(optimizer)
+        self._last_lr = [float(g["lr"]) for g in self.optimizer.param_groups]
 
     def get_lr(self) -> list[float]:
-        progress = self.last_epoch / self.T_max
-        cos_term = 0.5 * (1.0 + math.cos(math.pi * progress))
-        return [self.eta_min + (base - self.eta_min) * cos_term for base in self.base_lrs]
+        if self.last_epoch == 0:
+            return [float(g["lr"]) for g in self.optimizer.param_groups]
+        if self.last_epoch == 1:
+            c = 0.5 * (1.0 + math.cos(math.pi / self.T_max))
+            return [self.eta_min + (float(g["lr"]) - self.eta_min) * c for g in self.optimizer.param_groups]
+        if (self.last_epoch - 1 - self.T_max) % (2 * self.T_max) == 0:
+            c = 0.5 * (1.0 - math.cos(math.pi / self.T_max))
+            return [float(g["lr"]) + (base - self.eta_min) * c for base, g in zip(self.base_lrs, self.optimizer.param_groups)]
+        num = 1.0 + math.cos(math.pi * self.last_epoch / self.T_max)
+        den = 1.0 + math.cos(math.pi * (self.last_epoch - 1) / self.T_max)
+        ratio = num / den
+        return [self.eta_min + (float(g["lr"]) - self.eta_min) * ratio for g in self.optimizer.param_groups]
 
 
 class StepLR(_LRScheduler):
@@ -348,11 +390,12 @@ class StepLR(_LRScheduler):
         self.step_size = int(step_size)
         self.gamma = float(gamma)
         super().__init__(optimizer)
+        self._last_lr = [float(g["lr"]) for g in self.optimizer.param_groups]
 
     def get_lr(self) -> list[float]:
-        power = self.last_epoch // self.step_size
-        factor = self.gamma ** power
-        return [base * factor for base in self.base_lrs]
+        if self.last_epoch == 0 or self.last_epoch % self.step_size != 0:
+            return [float(g["lr"]) for g in self.optimizer.param_groups]
+        return [float(g["lr"]) * self.gamma for g in self.optimizer.param_groups]
 
 
 __all__ = [
