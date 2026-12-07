@@ -18,7 +18,7 @@ use crate::dispatch_comp_special::{OrthoPolyKind, SpecialBinaryOp, SpecialUnaryO
 use crate::TensorView;
 
 const FRAC_1_SQRT_PI: f64 = 0.5 * FRAC_2_SQRT_PI;
-const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
+const EULER_GAMMA: f64 = std::f64::consts::EULER_GAMMA;
 const HALF_LN_2PI: f64 = 0.918_938_533_204_672_7;
 const LN_PI: f64 = 1.144_729_885_849_400_2;
 

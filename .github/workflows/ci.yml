@@ -17,7 +17,7 @@ jobs:
   ubuntu-parity:
     name: Linux Rust + Python + OpenCL (pocl) Parity
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       FIRE_OPENCL_ALLOW_CPU_ICD: "1"
     steps:
@@ -249,7 +249,7 @@ jobs:
   windows-parity:
     name: Windows MSVC Rust + Python Parity
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       FIRE_ALLOW_NO_IGPU: "1"
     steps:

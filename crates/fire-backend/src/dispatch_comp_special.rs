@@ -502,7 +502,7 @@ mod tests {
 
         assert_close(
             digamma_f64(1.0),
-            -0.577_215_664_901_532_9,
+            -std::f64::consts::EULER_GAMMA,
             1e-14,
             1e-14,
             "digamma(1)",

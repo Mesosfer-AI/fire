@@ -20,7 +20,7 @@ use crate::dispatch_dropin::{
 };
 use crate::TensorView;
 
-const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
+const EULER_GAMMA: f64 = std::f64::consts::EULER_GAMMA;
 const AIRY_C1: f64 = 0.355_028_053_887_817_2;
 const AIRY_C2: f64 = 0.258_819_403_792_806_8;
 const SQRT_PI: f64 = 1.772_453_850_905_516;

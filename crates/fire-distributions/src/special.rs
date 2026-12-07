@@ -9,7 +9,7 @@ use fire_tensor::{no_grad, Tensor};
 use fire_types::{finfo, DType, Device, FireError, FireResult, Generator, Shape};
 
 /// Euler-Mascheroni constant $\gamma \approx 0.5772156649015329$.
-pub const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
+pub const EULER_GAMMA: f64 = std::f64::consts::EULER_GAMMA;
 
 /// $\sqrt{\pi}$.
 const SQRT_PI: f64 = 1.772_453_850_905_516;

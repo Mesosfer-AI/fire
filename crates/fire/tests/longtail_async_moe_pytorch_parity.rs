@@ -1183,7 +1183,7 @@ fn group32_unfold_shape_utilities_view_mutators_and_extended_inplace_ops() -> Fi
         assert_close_f64(
             "digamma_",
             &dg.to_f64_vec()?,
-            &[-0.577_215_664_901_532_9],
+            &[-std::f64::consts::EULER_GAMMA],
             1e-6,
         );
 
