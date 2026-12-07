@@ -117,9 +117,19 @@ fn split_at_indices(x: &Tensor, dim: usize, indices: &[usize]) -> FireResult<Vec
     Ok(out)
 }
 
+#[inline]
+fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
 /// Checks whether a strided tensor layout maps more than one logical coordinate to the same
 /// physical storage slot (pure metadata inspection; reads no tensor buffer data).
-fn layout_has_overlap(shape: &Shape, strides: &Strides, offset: usize) -> bool {
+pub(crate) fn layout_has_overlap(shape: &Shape, strides: &Strides, offset: usize) -> bool {
     let numel = shape.numel();
     if numel <= 1 {
         return false;
@@ -127,16 +137,80 @@ fn layout_has_overlap(shape: &Shape, strides: &Strides, offset: usize) -> bool {
     if strides.is_contiguous(shape) {
         return false;
     }
-    // Fast detect for zero strides on non-singleton axes.
-    if shape
-        .dims()
-        .iter()
-        .zip(strides.as_slice())
-        .any(|(&d, &s)| d > 1 && s == 0)
-    {
+
+    // Collect non-singleton `(stride, dim)` axes inline up to rank 8 (zero heap allocation for
+    // typical tensors) while catching zero-stride broadcast axes immediately.
+    let mut stack_axes = [(0usize, 0usize); 8];
+    let mut stack_len = 0usize;
+    let mut heap_axes: Vec<(usize, usize)> = Vec::new();
+    for (&d, &s) in shape.dims().iter().zip(strides.as_slice()) {
+        if d <= 1 {
+            continue;
+        }
+        if s == 0 {
+            return true;
+        }
+        if heap_axes.is_empty() && stack_len < stack_axes.len() {
+            stack_axes[stack_len] = (s, d);
+            stack_len += 1;
+        } else {
+            if heap_axes.is_empty() {
+                heap_axes.reserve(shape.rank());
+                heap_axes.extend_from_slice(&stack_axes[..stack_len]);
+            }
+            heap_axes.push((s, d));
+        }
+    }
+    let axes: &mut [(usize, usize)] = if heap_axes.is_empty() {
+        &mut stack_axes[..stack_len]
+    } else {
+        heap_axes.as_mut_slice()
+    };
+    axes.sort_unstable_by_key(|&(s, _)| s);
+
+    // O(rank log rank) disjoint-interval check: handles transpose, t, permute, narrow, slice,
+    // select, diagonal, view_as_real, and non-overlapping unfold with zero heap allocation.
+    let mut max_offset = 0usize;
+    let mut disjoint = true;
+    for &(s, d) in axes.iter() {
+        if s <= max_offset {
+            disjoint = false;
+            break;
+        }
+        let Some(span) = (d - 1)
+            .checked_mul(s)
+            .and_then(|v| max_offset.checked_add(v))
+        else {
+            return true;
+        };
+        max_offset = span;
+    }
+    if disjoint {
+        return false;
+    }
+
+    // O(rank^2) pairwise gcd overlap check: exact for all 2-axis layouts and catches overlapping
+    // unfold / 2-axis overlapping as_strided views with zero allocation even for huge Meta tensors.
+    for i in 0..axes.len() {
+        let (si, di) = axes[i];
+        for &(sj, dj) in &axes[(i + 1)..] {
+            let g = gcd_usize(si, sj);
+            let a = sj / g;
+            let b = si / g;
+            if a < di && b < dj {
+                return true;
+            }
+        }
+    }
+    if axes.len() <= 2 {
+        return false;
+    }
+
+    // Bounded fallback for >= 3-axis interleaved layouts without pairwise overlap: never OOM.
+    if numel > 65_536 {
         return true;
     }
-    let mut seen = std::collections::HashSet::with_capacity(numel);
+    let mut seen = std::collections::HashSet::with_capacity(numel.min(4096));
     for flat in 0..numel {
         let pos = strides.offset_for_flat(shape, offset, flat);
         if !seen.insert(pos) {
@@ -2844,6 +2918,65 @@ mod tests {
             w0.grad().expect("w0 grad").to_c128_vec()?,
             vec![(0.0, 0.0); 2]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_layout_has_overlap_huge_meta_and_interleaved_edge_cases() -> FireResult<()> {
+        // 1. 1024x1024x1024 transposed Meta tensor: O(rank log rank) disjoint-interval check,
+        //    no OOM, and erfinv_() succeeds instantaneously.
+        let m = Tensor::zeros(&[1024, 1024, 1024], DType::F32, Device::Meta)?;
+        let mt = m.transpose(0, 2)?;
+        assert!(!mt.has_internal_overlap());
+        let v0 = mt.storage_version();
+        mt.erfinv_()?;
+        assert_eq!(mt.storage_version(), v0 + 1);
+
+        // 2. 1_000_000_000 overlapping Meta unfold(0, 3, 1): O(rank^2) pairwise gcd check,
+        //    no OOM, and copy_() rejects without bumping version.
+        let m1d = Tensor::zeros(&[1_000_000_000], DType::F32, Device::Meta)?;
+        let u = m1d.unfold(0, 3, 1)?;
+        assert!(u.has_internal_overlap());
+        let u_v0 = u.storage_version();
+        assert!(matches!(u.copy_(&u), Err(FireError::InvalidArgument(_))));
+        assert_eq!(u.storage_version(), u_v0);
+
+        // Non-overlapping gapped huge Meta unfold(0, 3, 4) passes disjoint-interval check.
+        let u_disjoint = m1d.unfold(0, 3, 4)?;
+        assert!(!u_disjoint.has_internal_overlap());
+
+        // 3. Pairwise gcd exactness for 2-axis interleaved layouts (even with numel > 65_536).
+        assert!(!layout_has_overlap(
+            &Shape::new(&[3, 2]),
+            &Strides::new(&[2, 3]),
+            0
+        ));
+        assert!(!layout_has_overlap(
+            &Shape::new(&[100_000, 2]),
+            &Strides::new(&[2, 3]),
+            0
+        ));
+        assert!(layout_has_overlap(
+            &Shape::new(&[4, 3]),
+            &Strides::new(&[2, 3]),
+            0
+        ));
+
+        // 4. >= 3-axis interleaved layouts without pairwise overlap: exact via bounded fallback.
+        assert!(layout_has_overlap(
+            &Shape::new(&[3, 2, 2]),
+            &Strides::new(&[2, 3, 5]),
+            0
+        ));
+        assert!(!layout_has_overlap(
+            &Shape::new(&[3, 2, 2]),
+            &Strides::new(&[2, 3, 8]),
+            0
+        ));
+
+        // 5. Rank > 8 transposed layout spills from inline stack buffer to heap cleanly.
+        let hi_rank = Tensor::zeros(&[2; 10], DType::F32, Device::Meta)?.transpose(0, 9)?;
+        assert!(!hi_rank.has_internal_overlap());
         Ok(())
     }
 }

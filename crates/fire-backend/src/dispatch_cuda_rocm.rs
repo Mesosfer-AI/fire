@@ -15,6 +15,7 @@ use crate::cuda::kernels_wave10::{
 use crate::cuda::pool::CudaBuffer;
 use crate::dispatch_comp_special::{SpecialBinaryOp, SpecialUnaryOp};
 use crate::dispatch_comp_tensor::{CompFloatBinaryOp, CompIntBinaryOp};
+use crate::dispatch_cuda_rocm_wave13;
 use crate::rocm::ops_dispatch::{
     rocm_dispatch_context, RocmBitwiseOp, RocmSpecialBinaryOp, RocmSpecialUnaryOp,
 };
@@ -53,6 +54,13 @@ pub(crate) fn is_discrete_gpu_wave12_scalar(dtype: DType) -> bool {
             dtype,
             DType::I32 | DType::I64 | DType::I8 | DType::U8 | DType::Bool
         )
+}
+
+/// Returns `true` for all 8 signed/unsigned integer dtypes supported natively by Wave 13
+/// CUDA/ROCm 17-dtype kernels (`I8`, `U8`, `I16`, `U16`, `I32`, `U32`, `I64`, `U64`).
+#[inline]
+pub(crate) fn is_discrete_gpu_wave13_int(dtype: DType) -> bool {
+    dtype.is_integer()
 }
 
 /// Validates that a live or test-injected CUDA/ROCm context is available for `device`.
@@ -302,16 +310,15 @@ pub(crate) fn run_cuda_or_rocm_materialize(view: TensorView<'_>) -> FireResult<S
             other => return Err(unsupported_device_err(other)),
         }
     }
-    run_discrete_gpu_host_fallback(dev, || {
-        let h = host_copy_buffer(view)?;
-        cpu::materialize_contiguous(cpu_pool(), rebind_view(view, &h))
-    })
+    dispatch_cuda_rocm_wave13::run_contiguous_copy_gpu(view)
 }
 
 pub(crate) fn run_cuda_or_rocm_unary(op: UnaryOp, x: TensorView<'_>) -> FireResult<StorageBuffer> {
     let dev = x.device();
     ensure_discrete_gpu_ready(dev)?;
-    if x.is_contiguous() && is_discrete_gpu_native_float(x.dtype) {
+    let native_ok = is_discrete_gpu_native_float(x.dtype)
+        || (x.dtype == DType::I16 && matches!(op, UnaryOp::Neg | UnaryOp::Abs | UnaryOp::Sign));
+    if x.is_contiguous() && native_ok {
         let n = x.numel();
         let bytes = checked_byte_len(n, x.dtype, "unary")?;
         match dev {
@@ -348,11 +355,22 @@ pub(crate) fn run_cuda_or_rocm_binary(
 ) -> FireResult<StorageBuffer> {
     let dev = a.device();
     ensure_discrete_gpu_ready(dev)?;
+    let native_ok = is_discrete_gpu_native_float(a.dtype)
+        || (a.dtype == DType::I16
+            && matches!(
+                op,
+                BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Mul
+                    | BinaryOp::Maximum
+                    | BinaryOp::Minimum
+            ));
     if a.shape == out_shape
         && b.shape == out_shape
         && a.is_contiguous()
         && b.is_contiguous()
-        && is_discrete_gpu_native_float(a.dtype)
+        && a.dtype == b.dtype
+        && native_ok
     {
         let n = out_shape.numel();
         let bytes = checked_byte_len(n, a.dtype, "binary")?;
@@ -406,6 +424,20 @@ pub(crate) fn run_cuda_or_rocm_reduce(
     let out_shape = cpu::reduce::reduce_output_shape(x.shape, dim, keepdim)?;
     let dims = x.shape.dims();
     let axis = dims[dim];
+    if x.dtype == DType::I16 && matches!(op, ReduceOp::Sum | ReduceOp::Max) && axis > 0 {
+        let op_code = match op {
+            ReduceOp::Sum => 0u32,
+            ReduceOp::Max => 2u32,
+            ReduceOp::Mean | ReduceOp::Var => 0u32,
+        };
+        return dispatch_cuda_rocm_wave13::run_int_reduce17_gpu(
+            x,
+            dim,
+            keepdim,
+            op_code,
+            DType::I16,
+        );
+    }
     if x.is_contiguous() && is_discrete_gpu_native_float(x.dtype) && axis > 0 {
         let outer: usize = dims[..dim].iter().product();
         let inner: usize = dims[dim + 1..].iter().product();
@@ -1534,7 +1566,7 @@ pub(crate) fn run_cuda_or_rocm_comp_int_binary(
         let n = out_shape.numel();
         let bytes = checked_byte_len(n, a.dtype, "comp_int_binary")?;
         match dev {
-            Device::Cuda(ord) if a.is_contiguous() && b.is_contiguous() => {
+            Device::Cuda(ord) if a.is_contiguous() && b.is_contiguous() && a.dtype == b.dtype => {
                 let cu_op = match op {
                     CompIntBinaryOp::BitwiseAnd => Some(CudaBitwiseOp::And),
                     CompIntBinaryOp::BitwiseOr => Some(CudaBitwiseOp::Or),
@@ -1546,12 +1578,11 @@ pub(crate) fn run_cuda_or_rocm_comp_int_binary(
                 let dtype_ok = match op {
                     CompIntBinaryOp::BitwiseAnd
                     | CompIntBinaryOp::BitwiseOr
-                    | CompIntBinaryOp::BitwiseXor => matches!(
-                        a.dtype,
-                        DType::I32 | DType::I64 | DType::I8 | DType::U8 | DType::Bool
-                    ),
+                    | CompIntBinaryOp::BitwiseXor => {
+                        is_discrete_gpu_wave13_int(a.dtype) || a.dtype == DType::Bool
+                    }
                     CompIntBinaryOp::BitwiseLeftShift | CompIntBinaryOp::BitwiseRightShift => {
-                        matches!(a.dtype, DType::I32 | DType::I64 | DType::I8 | DType::U8)
+                        is_discrete_gpu_wave13_int(a.dtype)
                     }
                     CompIntBinaryOp::Gcd | CompIntBinaryOp::Lcm => false,
                 };
@@ -1574,11 +1605,7 @@ pub(crate) fn run_cuda_or_rocm_comp_int_binary(
                     return Ok((out_shape.clone(), StorageBuffer::Cuda(out)));
                 }
             }
-            Device::Rocm(ord)
-                if a.dtype == DType::I64
-                    && a.is_dense_zero_offset()
-                    && b.is_dense_zero_offset() =>
-            {
+            Device::Rocm(ord) if a.dtype == b.dtype => {
                 let rocm_op = match op {
                     CompIntBinaryOp::BitwiseAnd => Some(RocmBitwiseOp::And),
                     CompIntBinaryOp::BitwiseOr => Some(RocmBitwiseOp::Or),
@@ -1587,10 +1614,33 @@ pub(crate) fn run_cuda_or_rocm_comp_int_binary(
                     CompIntBinaryOp::BitwiseRightShift => Some(RocmBitwiseOp::RightShift),
                     CompIntBinaryOp::Gcd | CompIntBinaryOp::Lcm => None,
                 };
-                if let Some(rocm_op) = rocm_op {
+                let dtype_ok = match op {
+                    CompIntBinaryOp::BitwiseAnd
+                    | CompIntBinaryOp::BitwiseOr
+                    | CompIntBinaryOp::BitwiseXor => {
+                        is_discrete_gpu_wave13_int(a.dtype) || a.dtype == DType::Bool
+                    }
+                    CompIntBinaryOp::BitwiseLeftShift | CompIntBinaryOp::BitwiseRightShift => {
+                        is_discrete_gpu_wave13_int(a.dtype)
+                    }
+                    CompIntBinaryOp::Gcd | CompIntBinaryOp::Lcm => false,
+                };
+                if let (Some(rocm_op), true) = (rocm_op, dtype_ok) {
                     let ctx = rocm_dispatch_context(ord)?;
-                    let a_buf = as_rocm_buf(a.buf, "comp_int_binary")?;
-                    let b_buf = as_rocm_buf(b.buf, "comp_int_binary")?;
+                    let a_owned = (!a.is_dense_zero_offset())
+                        .then(|| ctx.run_contiguous_copy(a))
+                        .transpose()?;
+                    let b_owned = (!b.is_dense_zero_offset())
+                        .then(|| ctx.run_contiguous_copy(b))
+                        .transpose()?;
+                    let a_buf = match a_owned.as_ref() {
+                        Some(buf) => buf,
+                        None => as_rocm_buf(a.buf, "comp_int_binary")?,
+                    };
+                    let b_buf = match b_owned.as_ref() {
+                        Some(buf) => buf,
+                        None => as_rocm_buf(b.buf, "comp_int_binary")?,
+                    };
                     let mut out = ctx.alloc_zeroed(bytes)?;
                     ctx.launch_bitwise_int(a_buf, Some(b_buf), &mut out, n, rocm_op, a.dtype)?;
                     record_rocm_op(ord);
@@ -1621,10 +1671,7 @@ pub(crate) fn run_cuda_or_rocm_bitwise_not(a: TensorView<'_>) -> FireResult<Stor
     match dev {
         Device::Cuda(ord)
             if a.is_contiguous()
-                && matches!(
-                    a.dtype,
-                    DType::I32 | DType::I64 | DType::I8 | DType::U8 | DType::Bool
-                ) =>
+                && (is_discrete_gpu_wave13_int(a.dtype) || a.dtype == DType::Bool) =>
         {
             let ctx = cuda::cuda_context_for_ordinal(ord)?;
             let a_buf = as_cuda_buf(a.buf, "bitwise_not")?;
@@ -1642,9 +1689,15 @@ pub(crate) fn run_cuda_or_rocm_bitwise_not(a: TensorView<'_>) -> FireResult<Stor
             record_cuda_op(ord);
             return Ok(StorageBuffer::Cuda(out));
         }
-        Device::Rocm(ord) if a.dtype == DType::I64 && a.is_dense_zero_offset() => {
+        Device::Rocm(ord) if is_discrete_gpu_wave13_int(a.dtype) || a.dtype == DType::Bool => {
             let ctx = rocm_dispatch_context(ord)?;
-            let a_buf = as_rocm_buf(a.buf, "bitwise_not")?;
+            let a_owned = (!a.is_dense_zero_offset())
+                .then(|| ctx.run_contiguous_copy(a))
+                .transpose()?;
+            let a_buf = match a_owned.as_ref() {
+                Some(buf) => buf,
+                None => as_rocm_buf(a.buf, "bitwise_not")?,
+            };
             let mut out = ctx.alloc_zeroed(bytes)?;
             ctx.launch_bitwise_int(a_buf, None, &mut out, n, RocmBitwiseOp::Not, a.dtype)?;
             record_rocm_op(ord);
@@ -1760,6 +1813,91 @@ mod tests {
         assert_eq!(
             after.cpu_fallback_ops, before.cpu_fallback_ops,
             "Discrete-GPU core op routing must incur zero CPU fallbacks"
+        );
+    }
+
+    #[test]
+    fn mock_cuda_and_rocm_wave13_i16_and_strided_materialize_zero_fallback() {
+        let cuda_ord = 780usize;
+        let rocm_ord = 781usize;
+        let _cuda_guard = MockCudaContextGuard::install(
+            cuda_ord,
+            new_mock_cuda_context(cuda_ord).expect("mock cuda"),
+        );
+        let _rocm_guard = MockRocmContextGuard::install(
+            rocm_ord,
+            new_mock_rocm_context(rocm_ord).expect("mock rocm"),
+        );
+
+        let i16_bytes =
+            |vals: &[i16]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let read_i16s = |buf: &StorageBuffer| -> Vec<i16> {
+            let bytes = buf.copy_to_host_bytes().expect("d2h");
+            bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(i16::from_le_bytes)
+                .collect()
+        };
+
+        let before = execution_stats();
+        for dev in [Device::Cuda(cuda_ord), Device::Rocm(rocm_ord)] {
+            let s22 = Shape::new(&[2, 2]);
+            let st22 = Strides::contiguous(&s22);
+            let a_buf = upload_to_discrete_gpu(dev, &i16_bytes(&[-3, 4, -5, 6])).expect("a");
+            let b_buf = upload_to_discrete_gpu(dev, &i16_bytes(&[10, 2, 3, -1])).expect("b");
+            let a = TensorView {
+                buf: &a_buf,
+                shape: &s22,
+                strides: &st22,
+                offset: 0,
+                dtype: DType::I16,
+            };
+            let b = TensorView {
+                buf: &b_buf,
+                shape: &s22,
+                strides: &st22,
+                offset: 0,
+                dtype: DType::I16,
+            };
+
+            let neg = run_unary(UnaryOp::Neg, a).expect("i16 neg");
+            assert_eq!(read_i16s(&neg), vec![3, -4, 5, -6]);
+
+            let add = run_binary(BinaryOp::Add, a, b, &s22).expect("i16 add");
+            assert_eq!(read_i16s(&add), vec![7, 6, -2, 5]);
+
+            let (rsh, sum) = run_reduce(ReduceOp::Sum, b, 1, false).expect("i16 sum");
+            assert_eq!(rsh, Shape::new(&[2]));
+            assert_eq!(read_i16s(&sum), vec![12, 2]);
+
+            let (_, band) =
+                run_cuda_or_rocm_comp_int_binary(CompIntBinaryOp::BitwiseAnd, a, b, &s22)
+                    .expect("i16 bitwise_and");
+            assert_eq!(read_i16s(&band), vec![-3 & 10, 4 & 2, -5 & 3, 6]);
+
+            let bnot = run_cuda_or_rocm_bitwise_not(b).expect("i16 bitwise_not");
+            assert_eq!(read_i16s(&bnot), vec![!10i16, !2i16, !3i16, !-1i16]);
+
+            // Transposed strided materialize_contiguous (2x2 with strides [1, 2])
+            let st_t = Strides::new(&[1, 2]);
+            let transposed = TensorView {
+                buf: &b_buf,
+                shape: &s22,
+                strides: &st_t,
+                offset: 0,
+                dtype: DType::I16,
+            };
+            let mat = run_cuda_or_rocm_materialize(transposed).expect("strided materialize");
+            assert_eq!(read_i16s(&mat), vec![10, 3, 2, -1]);
+        }
+
+        let after = execution_stats();
+        assert_eq!(
+            after.cpu_fallback_ops, before.cpu_fallback_ops,
+            "Wave 13 I16 & strided materialize routing must incur zero CPU fallbacks"
         );
     }
 }

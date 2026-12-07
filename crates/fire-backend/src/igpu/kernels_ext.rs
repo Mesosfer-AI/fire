@@ -16,7 +16,9 @@ use crate::cpu::fused::{
     validate_embedding, validate_embedding_backward, validate_layer_norm_backward,
     validate_rms_norm_backward, validate_sdpa_ext, validate_sdpa_ext_backward,
 };
-use crate::igpu::kernels::{dtype_conv_header_str, DTYPE_CONV_HEADER};
+use crate::igpu::kernels::{
+    dtype_conv_header_str, int_dtype_code, DTYPE_CONV_HEADER, REDUCE_INT_SRC,
+};
 use crate::igpu::pool::IgpuBuffer;
 use crate::igpu::{
     float_dtype_code, index_is_i64, pack_u32_6, pack_u32_8, reduce_output_shape_local,
@@ -2348,11 +2350,87 @@ __kernel void sdpa_bwd_dkv_float(
 "#
 );
 
-/// Universal native on-device dtype cast kernel covering all 64 pairs among
-/// `{F32(0), F16(1), BF16(2), I32(3), I64(4), I8(5), U8(6), Bool(7)}`.
+/// Universal native on-device dtype cast kernel covering all non-FP64 pairs among
+/// `{F32(0), F16(1), BF16(2), I32(3), I64(4), I8(5), U8(6), Bool(7), F8E4M3Fn(8), F8E5M2(9),
+///   I16(10), U16(11), U32(12), U64(13), Complex64(15)}`.
 const CAST_ANY_SRC: &str = concat!(
     dtype_conv_header_str!(),
     r#"
+static inline void store_f32_non_f64(__global uchar* dst, ulong d_idx, int dst_code, float fv) {
+    if (dst_code <= 2 || dst_code == 8 || dst_code == 9) {
+        store_elem(dst, d_idx, dst_code, fv);
+    } else if (dst_code == 15) {
+        ((__global float*)dst)[d_idx * 2UL] = fv;
+        ((__global float*)dst)[d_idx * 2UL + 1UL] = 0.0f;
+    } else if (dst_code == 3) {
+        int iv;
+        if (isnan(fv)) iv = 0;
+        else if (fv >= 2147483648.0f) iv = 2147483647;
+        else if (fv <= -2147483648.0f) iv = (-2147483647 - 1);
+        else iv = (int)fv;
+        ((__global int*)dst)[d_idx] = iv;
+    } else if (dst_code == 4) {
+        long lv;
+        if (isnan(fv)) lv = 0L;
+        else if (fv >= 9223372036854775808.0f) lv = 9223372036854775807L;
+        else if (fv <= -9223372036854775808.0f) lv = (-9223372036854775807L - 1L);
+        else lv = (long)fv;
+        ((__global long*)dst)[d_idx] = lv;
+    } else if (dst_code == 5) {
+        char cv;
+        if (isnan(fv)) cv = (char)0;
+        else if (fv >= 127.0f) cv = (char)127;
+        else if (fv <= -128.0f) cv = (char)-128;
+        else cv = (char)(int)fv;
+        ((__global char*)dst)[d_idx] = cv;
+    } else if (dst_code == 6) {
+        uchar uv;
+        if (isnan(fv) || fv <= 0.0f) uv = (uchar)0;
+        else if (fv >= 255.0f) uv = (uchar)255;
+        else uv = (uchar)(uint)fv;
+        dst[d_idx] = uv;
+    } else if (dst_code == 7) {
+        dst[d_idx] = (fv != 0.0f) ? (uchar)1 : (uchar)0;
+    } else if (dst_code == 10) {
+        short sv;
+        if (isnan(fv)) sv = (short)0;
+        else if (fv >= 32767.0f) sv = (short)32767;
+        else if (fv <= -32768.0f) sv = (short)-32768;
+        else sv = (short)(int)fv;
+        ((__global short*)dst)[d_idx] = sv;
+    } else if (dst_code == 11) {
+        ushort usv;
+        if (isnan(fv) || fv <= 0.0f) usv = (ushort)0;
+        else if (fv >= 65535.0f) usv = (ushort)65535;
+        else usv = (ushort)(uint)fv;
+        ((__global ushort*)dst)[d_idx] = usv;
+    } else if (dst_code == 12) {
+        uint uiv;
+        if (isnan(fv) || fv <= 0.0f) uiv = 0u;
+        else if (fv >= 4294967296.0f) uiv = 0xFFFFFFFFu;
+        else uiv = (uint)fv;
+        ((__global uint*)dst)[d_idx] = uiv;
+    } else if (dst_code == 13) {
+        ulong ulv;
+        if (isnan(fv) || fv <= 0.0f) ulv = 0UL;
+        else if (fv >= 18446744073709551616.0f) ulv = 0xFFFFFFFFFFFFFFFFUL;
+        else ulv = (ulong)fv;
+        ((__global ulong*)dst)[d_idx] = ulv;
+    }
+}
+
+static inline void store_u64_bits_non_f64(__global uchar* dst, ulong d_idx, int dst_code, ulong bits) {
+    if (dst_code == 3) ((__global int*)dst)[d_idx] = (int)bits;
+    else if (dst_code == 4) ((__global long*)dst)[d_idx] = (long)bits;
+    else if (dst_code == 5) ((__global char*)dst)[d_idx] = (char)bits;
+    else if (dst_code == 6) dst[d_idx] = (uchar)bits;
+    else if (dst_code == 7) dst[d_idx] = (bits != 0UL) ? (uchar)1 : (uchar)0;
+    else if (dst_code == 10) ((__global short*)dst)[d_idx] = (short)bits;
+    else if (dst_code == 11) ((__global ushort*)dst)[d_idx] = (ushort)bits;
+    else if (dst_code == 12) ((__global uint*)dst)[d_idx] = (uint)bits;
+    else if (dst_code == 13) ((__global ulong*)dst)[d_idx] = bits;
+}
+
 __kernel void cast_any(
     const __global uchar* src,
     __global uchar* dst,
@@ -2366,88 +2444,443 @@ __kernel void cast_any(
     ulong s_idx = (ulong)src_off + (ulong)gid;
     ulong d_idx = (ulong)gid;
 
-    if (src_code <= 2) {
-        float fv = load_elem(src, s_idx, src_code);
-        if (dst_code <= 2) {
-            store_elem(dst, d_idx, dst_code, fv);
-        } else if (dst_code == 3) {
-            int iv;
-            if (isnan(fv)) {
-                iv = 0;
-            } else if (fv >= 2147483648.0f) {
-                iv = 2147483647;
-            } else if (fv <= -2147483648.0f) {
-                iv = (-2147483647 - 1);
-            } else {
-                iv = (int)fv;
-            }
-            ((__global int*)dst)[d_idx] = iv;
-        } else if (dst_code == 4) {
-            long lv;
-            if (isnan(fv)) {
-                lv = 0L;
-            } else if (fv >= 9223372036854775808.0f) {
-                lv = 9223372036854775807L;
-            } else if (fv <= -9223372036854775808.0f) {
-                lv = (-9223372036854775807L - 1L);
-            } else {
-                lv = (long)fv;
-            }
-            ((__global long*)dst)[d_idx] = lv;
-        } else if (dst_code == 5) {
-            char cv;
-            if (isnan(fv)) {
-                cv = (char)0;
-            } else if (fv >= 127.0f) {
-                cv = (char)127;
-            } else if (fv <= -128.0f) {
-                cv = (char)-128;
-            } else {
-                cv = (char)(int)fv;
-            }
-            ((__global char*)dst)[d_idx] = cv;
-        } else if (dst_code == 6) {
-            uchar uv;
-            if (isnan(fv) || fv <= 0.0f) {
-                uv = (uchar)0;
-            } else if (fv >= 255.0f) {
-                uv = (uchar)255;
-            } else {
-                uv = (uchar)(uint)fv;
-            }
-            dst[d_idx] = uv;
+    if (src_code == 15) {
+        float re = ((const __global float*)src)[s_idx * 2UL];
+        float im = ((const __global float*)src)[s_idx * 2UL + 1UL];
+        if (dst_code == 15) {
+            ((__global float*)dst)[d_idx * 2UL] = re;
+            ((__global float*)dst)[d_idx * 2UL + 1UL] = im;
+        } else if (dst_code == 7) {
+            dst[d_idx] = (re != 0.0f || im != 0.0f) ? (uchar)1 : (uchar)0;
         } else {
-            dst[d_idx] = (fv != 0.0f) ? (uchar)1 : (uchar)0;
+            store_f32_non_f64(dst, d_idx, dst_code, re);
+        }
+        return;
+    }
+
+    if (src_code <= 2 || src_code == 8 || src_code == 9) {
+        float fv = load_elem(src, s_idx, src_code);
+        store_f32_non_f64(dst, d_idx, dst_code, fv);
+        return;
+    }
+
+    if (src_code == 13) {
+        ulong uv = ((const __global ulong*)src)[s_idx];
+        if (dst_code <= 2 || dst_code == 8 || dst_code == 9) {
+            store_elem(dst, d_idx, dst_code, (float)uv);
+        } else if (dst_code == 15) {
+            ((__global float*)dst)[d_idx * 2UL] = (float)uv;
+            ((__global float*)dst)[d_idx * 2UL + 1UL] = 0.0f;
+        } else {
+            store_u64_bits_non_f64(dst, d_idx, dst_code, uv);
         }
         return;
     }
 
     long lv = 0L;
-    if (src_code == 3) {
-        lv = (long)(((const __global int*)src)[s_idx]);
-    } else if (src_code == 4) {
-        lv = ((const __global long*)src)[s_idx];
-    } else if (src_code == 5) {
-        lv = (long)(((const __global char*)src)[s_idx]);
-    } else if (src_code == 6) {
-        lv = (long)(src[s_idx]);
-    } else {
-        lv = (src[s_idx] != (uchar)0) ? 1L : 0L;
-    }
+    if (src_code == 3) lv = (long)(((const __global int*)src)[s_idx]);
+    else if (src_code == 4) lv = ((const __global long*)src)[s_idx];
+    else if (src_code == 5) lv = (long)(((const __global char*)src)[s_idx]);
+    else if (src_code == 6) lv = (long)(src[s_idx]);
+    else if (src_code == 7) lv = (src[s_idx] != (uchar)0) ? 1L : 0L;
+    else if (src_code == 10) lv = (long)(((const __global short*)src)[s_idx]);
+    else if (src_code == 11) lv = (long)(((const __global ushort*)src)[s_idx]);
+    else if (src_code == 12) lv = (long)(ulong)(((const __global uint*)src)[s_idx]);
 
-    if (dst_code <= 2) {
+    if (dst_code <= 2 || dst_code == 8 || dst_code == 9) {
         store_elem(dst, d_idx, dst_code, (float)lv);
+    } else if (dst_code == 15) {
+        ((__global float*)dst)[d_idx * 2UL] = (float)lv;
+        ((__global float*)dst)[d_idx * 2UL + 1UL] = 0.0f;
+    } else {
+        store_u64_bits_non_f64(dst, d_idx, dst_code, (ulong)lv);
+    }
+}
+"#
+);
+
+/// Full 17x17 dtype cast kernel with native `cl_khr_fp64` (`double`) support for `F64` / `Complex128`.
+const CAST_ALL17_FP64_SRC: &str = concat!(
+    "#pragma OPENCL EXTENSION cl_khr_fp64 : enable\n",
+    dtype_conv_header_str!(),
+    r#"
+static inline void store_f64_all17(__global uchar* dst, ulong d_idx, int dst_code, double dv) {
+    if (dst_code <= 2 || dst_code == 8 || dst_code == 9) {
+        store_elem(dst, d_idx, dst_code, (float)dv);
+    } else if (dst_code == 14) {
+        ((__global double*)dst)[d_idx] = dv;
+    } else if (dst_code == 15) {
+        ((__global float*)dst)[d_idx * 2UL] = (float)dv;
+        ((__global float*)dst)[d_idx * 2UL + 1UL] = 0.0f;
+    } else if (dst_code == 16) {
+        ((__global double*)dst)[d_idx * 2UL] = dv;
+        ((__global double*)dst)[d_idx * 2UL + 1UL] = 0.0;
     } else if (dst_code == 3) {
-        ((__global int*)dst)[d_idx] = (int)lv;
+        int iv;
+        if (isnan(dv)) iv = 0;
+        else if (dv >= 2147483647.0) iv = 2147483647;
+        else if (dv <= -2147483648.0) iv = (-2147483647 - 1);
+        else iv = (int)dv;
+        ((__global int*)dst)[d_idx] = iv;
     } else if (dst_code == 4) {
+        long lv;
+        if (isnan(dv)) lv = 0L;
+        else if (dv >= 9223372036854775808.0) lv = 9223372036854775807L;
+        else if (dv <= -9223372036854775808.0) lv = (-9223372036854775807L - 1L);
+        else lv = (long)dv;
         ((__global long*)dst)[d_idx] = lv;
     } else if (dst_code == 5) {
-        ((__global char*)dst)[d_idx] = (char)lv;
+        char cv;
+        if (isnan(dv)) cv = (char)0;
+        else if (dv >= 127.0) cv = (char)127;
+        else if (dv <= -128.0) cv = (char)-128;
+        else cv = (char)(int)dv;
+        ((__global char*)dst)[d_idx] = cv;
     } else if (dst_code == 6) {
-        dst[d_idx] = (uchar)lv;
-    } else {
-        dst[d_idx] = (lv != 0L) ? (uchar)1 : (uchar)0;
+        uchar uv;
+        if (isnan(dv) || dv <= 0.0) uv = (uchar)0;
+        else if (dv >= 255.0) uv = (uchar)255;
+        else uv = (uchar)(uint)dv;
+        dst[d_idx] = uv;
+    } else if (dst_code == 7) {
+        dst[d_idx] = (dv != 0.0) ? (uchar)1 : (uchar)0;
+    } else if (dst_code == 10) {
+        short sv;
+        if (isnan(dv)) sv = (short)0;
+        else if (dv >= 32767.0) sv = (short)32767;
+        else if (dv <= -32768.0) sv = (short)-32768;
+        else sv = (short)(int)dv;
+        ((__global short*)dst)[d_idx] = sv;
+    } else if (dst_code == 11) {
+        ushort usv;
+        if (isnan(dv) || dv <= 0.0) usv = (ushort)0;
+        else if (dv >= 65535.0) usv = (ushort)65535;
+        else usv = (ushort)(uint)dv;
+        ((__global ushort*)dst)[d_idx] = usv;
+    } else if (dst_code == 12) {
+        uint uiv;
+        if (isnan(dv) || dv <= 0.0) uiv = 0u;
+        else if (dv >= 4294967295.0) uiv = 0xFFFFFFFFu;
+        else uiv = (uint)dv;
+        ((__global uint*)dst)[d_idx] = uiv;
+    } else if (dst_code == 13) {
+        ulong ulv;
+        if (isnan(dv) || dv <= 0.0) ulv = 0UL;
+        else if (dv >= 18446744073709551616.0) ulv = 0xFFFFFFFFFFFFFFFFUL;
+        else ulv = (ulong)dv;
+        ((__global ulong*)dst)[d_idx] = ulv;
     }
+}
+
+__kernel void cast_all17_fp64(
+    const __global uchar* src,
+    __global uchar* dst,
+    const uint src_off,
+    const uint numel,
+    const int src_code,
+    const int dst_code
+) {
+    uint gid = get_global_id(0);
+    if (gid >= numel) return;
+    ulong s_idx = (ulong)src_off + (ulong)gid;
+    ulong d_idx = (ulong)gid;
+
+    if (src_code == 16) {
+        double re = ((const __global double*)src)[s_idx * 2UL];
+        double im = ((const __global double*)src)[s_idx * 2UL + 1UL];
+        if (dst_code == 16) {
+            ((__global double*)dst)[d_idx * 2UL] = re;
+            ((__global double*)dst)[d_idx * 2UL + 1UL] = im;
+        } else if (dst_code == 15) {
+            ((__global float*)dst)[d_idx * 2UL] = (float)re;
+            ((__global float*)dst)[d_idx * 2UL + 1UL] = (float)im;
+        } else if (dst_code == 7) {
+            dst[d_idx] = (re != 0.0 || im != 0.0) ? (uchar)1 : (uchar)0;
+        } else {
+            store_f64_all17(dst, d_idx, dst_code, re);
+        }
+        return;
+    }
+
+    if (src_code == 15) {
+        float re = ((const __global float*)src)[s_idx * 2UL];
+        float im = ((const __global float*)src)[s_idx * 2UL + 1UL];
+        if (dst_code == 16) {
+            ((__global double*)dst)[d_idx * 2UL] = (double)re;
+            ((__global double*)dst)[d_idx * 2UL + 1UL] = (double)im;
+        } else if (dst_code == 7) {
+            dst[d_idx] = (re != 0.0f || im != 0.0f) ? (uchar)1 : (uchar)0;
+        } else {
+            store_f64_all17(dst, d_idx, dst_code, (double)re);
+        }
+        return;
+    }
+
+    if (src_code == 14) {
+        double dv = ((const __global double*)src)[s_idx];
+        store_f64_all17(dst, d_idx, dst_code, dv);
+        return;
+    }
+
+    if (src_code <= 2 || src_code == 8 || src_code == 9) {
+        double dv = (double)load_elem(src, s_idx, src_code);
+        store_f64_all17(dst, d_idx, dst_code, dv);
+        return;
+    }
+
+    if (src_code == 13) {
+        ulong uv = ((const __global ulong*)src)[s_idx];
+        store_f64_all17(dst, d_idx, dst_code, (double)uv);
+        return;
+    }
+
+    long lv = 0L;
+    if (src_code == 3) lv = (long)(((const __global int*)src)[s_idx]);
+    else if (src_code == 4) lv = ((const __global long*)src)[s_idx];
+    else if (src_code == 5) lv = (long)(((const __global char*)src)[s_idx]);
+    else if (src_code == 6) lv = (long)(src[s_idx]);
+    else if (src_code == 7) lv = (src[s_idx] != (uchar)0) ? 1L : 0L;
+    else if (src_code == 10) lv = (long)(((const __global short*)src)[s_idx]);
+    else if (src_code == 11) lv = (long)(((const __global ushort*)src)[s_idx]);
+    else if (src_code == 12) lv = (long)(ulong)(((const __global uint*)src)[s_idx]);
+    store_f64_all17(dst, d_idx, dst_code, (double)lv);
+}
+"#
+);
+
+/// Pure-`ulong` IEEE-754 software `F64` / `Complex128` cast kernel for OpenCL devices without `cl_khr_fp64`.
+const CAST_ALL17_SOFT_F64_SRC: &str = concat!(
+    dtype_conv_header_str!(),
+    r#"
+static inline ulong fire_f32_to_f64_bits(float v) {
+    uint u = as_uint(v);
+    ulong sign = ((ulong)(u & 0x80000000u)) << 32UL;
+    uint exp = (u >> 23u) & 0xFFu;
+    uint frac = u & 0x007FFFFFu;
+    if (exp == 0xFFu) {
+        if (frac == 0u) return sign | 0x7FF0000000000000UL;
+        return sign | 0x7FF8000000000000UL | (((ulong)frac) << 29UL);
+    }
+    if (exp == 0u) {
+        if (frac == 0u) return sign;
+        uint m = frac;
+        int e = -126;
+        while ((m & 0x00800000u) == 0u) {
+            m <<= 1u;
+            e -= 1;
+        }
+        m &= 0x007FFFFFu;
+        return sign | (((ulong)(uint)(e + 1023)) << 52UL) | (((ulong)m) << 29UL);
+    }
+    return sign | (((ulong)(exp + 896u)) << 52UL) | (((ulong)frac) << 29UL);
+}
+
+static inline float fire_f64_bits_to_f32(ulong b) {
+    uint sign = (uint)((b >> 32UL) & 0x80000000UL);
+    int exp = (int)((b >> 52UL) & 0x7FFUL);
+    ulong frac = b & 0x000FFFFFFFFFFFFFUL;
+    if (exp == 0x7FF) {
+        if (frac == 0UL) return as_float(sign | 0x7F800000u);
+        return as_float(sign | 0x7FC00000u | (uint)(frac >> 29UL));
+    }
+    if (exp == 0) return as_float(sign);
+    int new_exp = exp - 1023 + 127;
+    if (new_exp >= 255) return as_float(sign | 0x7F800000u);
+    if (new_exp <= 0) {
+        if (new_exp < -23) return as_float(sign);
+        uint drop = 29u + (uint)(1 - new_exp);
+        ulong full = frac | 0x0010000000000000UL;
+        ulong kept = full >> (ulong)drop;
+        ulong half_bit = 1UL << (ulong)(drop - 1u);
+        ulong rem = full & ((1UL << (ulong)drop) - 1UL);
+        if (rem > half_bit || (rem == half_bit && (kept & 1UL) != 0UL)) kept += 1UL;
+        return as_float(sign | (uint)kept);
+    }
+    uint mant = (uint)(frac >> 29UL);
+    ulong rem = frac & 0x1FFFFFFFUL;
+    ulong half_bit = 0x10000000UL;
+    if (rem > half_bit || (rem == half_bit && (mant & 1u) != 0u)) {
+        mant += 1u;
+        if ((mant & 0x00800000u) != 0u) {
+            mant = 0u;
+            new_exp += 1;
+            if (new_exp >= 255) return as_float(sign | 0x7F800000u);
+        }
+    }
+    return as_float(sign | (((uint)new_exp) << 23u) | mant);
+}
+
+static inline ulong fire_u64_to_f64_bits(ulong v) {
+    if (v == 0UL) return 0UL;
+    int bit = 63 - (int)clz(v);
+    ulong exp = (ulong)(1023 + bit);
+    ulong kept;
+    if (bit <= 52) {
+        kept = v << (ulong)(52 - bit);
+    } else {
+        uint drop = (uint)(bit - 52);
+        kept = v >> (ulong)drop;
+        ulong half_bit = 1UL << (ulong)(drop - 1u);
+        ulong rem = v & ((1UL << (ulong)drop) - 1UL);
+        if (rem > half_bit || (rem == half_bit && (kept & 1UL) != 0UL)) {
+            kept += 1UL;
+            if ((kept & 0x0020000000000000UL) != 0UL) {
+                kept >>= 1UL;
+                exp += 1UL;
+            }
+        }
+    }
+    return (exp << 52UL) | (kept & 0x000FFFFFFFFFFFFFUL);
+}
+
+static inline ulong fire_i64_to_f64_bits(long v) {
+    if (v < 0L) {
+        return 0x8000000000000000UL | fire_u64_to_f64_bits(0UL - (ulong)v);
+    }
+    return fire_u64_to_f64_bits((ulong)v);
+}
+
+static inline long fire_f64_bits_to_i64(ulong b) {
+    int neg = ((b >> 63UL) != 0UL) ? 1 : 0;
+    int exp = (int)((b >> 52UL) & 0x7FFUL);
+    ulong frac = b & 0x000FFFFFFFFFFFFFUL;
+    if (exp == 0x7FF && frac != 0UL) return 0L;
+    int e = exp - 1023;
+    if (e < 0) return 0L;
+    if (e >= 63) return (neg != 0) ? (-9223372036854775807L - 1L) : 9223372036854775807L;
+    ulong sig = 0x0010000000000000UL | frac;
+    ulong mag = (e >= 52) ? (sig << (ulong)(e - 52)) : (sig >> (ulong)(52 - e));
+    return (neg != 0) ? (long)(0UL - mag) : (long)mag;
+}
+
+static inline ulong fire_f64_bits_to_u64(ulong b) {
+    int neg = ((b >> 63UL) != 0UL) ? 1 : 0;
+    int exp = (int)((b >> 52UL) & 0x7FFUL);
+    ulong frac = b & 0x000FFFFFFFFFFFFFUL;
+    if ((exp == 0x7FF && frac != 0UL) || neg != 0) return 0UL;
+    int e = exp - 1023;
+    if (e < 0) return 0UL;
+    if (e >= 64) return 0xFFFFFFFFFFFFFFFFUL;
+    ulong sig = 0x0010000000000000UL | frac;
+    return (e >= 52) ? (sig << (ulong)(e - 52)) : (sig >> (ulong)(52 - e));
+}
+
+static inline void store_f64_bits_all17(__global uchar* dst, ulong d_idx, int dst_code, ulong fb) {
+    if (dst_code <= 2 || dst_code == 8 || dst_code == 9) {
+        store_elem(dst, d_idx, dst_code, fire_f64_bits_to_f32(fb));
+    } else if (dst_code == 14) {
+        ((__global ulong*)dst)[d_idx] = fb;
+    } else if (dst_code == 15) {
+        ((__global float*)dst)[d_idx * 2UL] = fire_f64_bits_to_f32(fb);
+        ((__global float*)dst)[d_idx * 2UL + 1UL] = 0.0f;
+    } else if (dst_code == 16) {
+        ((__global ulong*)dst)[d_idx * 2UL] = fb;
+        ((__global ulong*)dst)[d_idx * 2UL + 1UL] = 0UL;
+    } else if (dst_code == 7) {
+        dst[d_idx] = ((fb & 0x7FFFFFFFFFFFFFFFUL) != 0UL) ? (uchar)1 : (uchar)0;
+    } else if (dst_code == 13) {
+        ((__global ulong*)dst)[d_idx] = fire_f64_bits_to_u64(fb);
+    } else if (dst_code == 12) {
+        ulong uv = fire_f64_bits_to_u64(fb);
+        ((__global uint*)dst)[d_idx] = (uv > 0xFFFFFFFFUL) ? 0xFFFFFFFFu : (uint)uv;
+    } else if (dst_code == 11) {
+        ulong uv = fire_f64_bits_to_u64(fb);
+        ((__global ushort*)dst)[d_idx] = (uv > 65535UL) ? (ushort)65535 : (ushort)uv;
+    } else if (dst_code == 6) {
+        ulong uv = fire_f64_bits_to_u64(fb);
+        dst[d_idx] = (uv > 255UL) ? (uchar)255 : (uchar)uv;
+    } else {
+        long lv = fire_f64_bits_to_i64(fb);
+        if (dst_code == 4) ((__global long*)dst)[d_idx] = lv;
+        else if (dst_code == 3) {
+            if (lv > 2147483647L) lv = 2147483647L;
+            else if (lv < -2147483648L) lv = -2147483648L;
+            ((__global int*)dst)[d_idx] = (int)lv;
+        } else if (dst_code == 10) {
+            if (lv > 32767L) lv = 32767L;
+            else if (lv < -32768L) lv = -32768L;
+            ((__global short*)dst)[d_idx] = (short)lv;
+        } else if (dst_code == 5) {
+            if (lv > 127L) lv = 127L;
+            else if (lv < -128L) lv = -128L;
+            ((__global char*)dst)[d_idx] = (char)lv;
+        }
+    }
+}
+
+__kernel void cast_all17_soft_f64(
+    const __global uchar* src,
+    __global uchar* dst,
+    const uint src_off,
+    const uint numel,
+    const int src_code,
+    const int dst_code
+) {
+    uint gid = get_global_id(0);
+    if (gid >= numel) return;
+    ulong s_idx = (ulong)src_off + (ulong)gid;
+    ulong d_idx = (ulong)gid;
+
+    if (src_code == 16) {
+        ulong re = ((const __global ulong*)src)[s_idx * 2UL];
+        ulong im = ((const __global ulong*)src)[s_idx * 2UL + 1UL];
+        if (dst_code == 16) {
+            ((__global ulong*)dst)[d_idx * 2UL] = re;
+            ((__global ulong*)dst)[d_idx * 2UL + 1UL] = im;
+        } else if (dst_code == 15) {
+            ((__global float*)dst)[d_idx * 2UL] = fire_f64_bits_to_f32(re);
+            ((__global float*)dst)[d_idx * 2UL + 1UL] = fire_f64_bits_to_f32(im);
+        } else if (dst_code == 7) {
+            int nz = ((re & 0x7FFFFFFFFFFFFFFFUL) != 0UL) || ((im & 0x7FFFFFFFFFFFFFFFUL) != 0UL);
+            dst[d_idx] = nz ? (uchar)1 : (uchar)0;
+        } else {
+            store_f64_bits_all17(dst, d_idx, dst_code, re);
+        }
+        return;
+    }
+
+    if (src_code == 15) {
+        float re = ((const __global float*)src)[s_idx * 2UL];
+        float im = ((const __global float*)src)[s_idx * 2UL + 1UL];
+        if (dst_code == 16) {
+            ((__global ulong*)dst)[d_idx * 2UL] = fire_f32_to_f64_bits(re);
+            ((__global ulong*)dst)[d_idx * 2UL + 1UL] = fire_f32_to_f64_bits(im);
+        } else if (dst_code == 7) {
+            dst[d_idx] = (re != 0.0f || im != 0.0f) ? (uchar)1 : (uchar)0;
+        } else {
+            store_f64_bits_all17(dst, d_idx, dst_code, fire_f32_to_f64_bits(re));
+        }
+        return;
+    }
+
+    if (src_code == 14) {
+        ulong fb = ((const __global ulong*)src)[s_idx];
+        store_f64_bits_all17(dst, d_idx, dst_code, fb);
+        return;
+    }
+
+    if (src_code <= 2 || src_code == 8 || src_code == 9) {
+        ulong fb = fire_f32_to_f64_bits(load_elem(src, s_idx, src_code));
+        store_f64_bits_all17(dst, d_idx, dst_code, fb);
+        return;
+    }
+
+    if (src_code == 13) {
+        ulong uv = ((const __global ulong*)src)[s_idx];
+        store_f64_bits_all17(dst, d_idx, dst_code, fire_u64_to_f64_bits(uv));
+        return;
+    }
+
+    long lv = 0L;
+    if (src_code == 3) lv = (long)(((const __global int*)src)[s_idx]);
+    else if (src_code == 4) lv = ((const __global long*)src)[s_idx];
+    else if (src_code == 5) lv = (long)(((const __global char*)src)[s_idx]);
+    else if (src_code == 6) lv = (long)(src[s_idx]);
+    else if (src_code == 7) lv = (src[s_idx] != (uchar)0) ? 1L : 0L;
+    else if (src_code == 10) lv = (long)(((const __global short*)src)[s_idx]);
+    else if (src_code == 11) lv = (long)(((const __global ushort*)src)[s_idx]);
+    else if (src_code == 12) lv = (long)(ulong)(((const __global uint*)src)[s_idx]);
+    store_f64_bits_all17(dst, d_idx, dst_code, fire_i64_to_f64_bits(lv));
 }
 "#
 );
@@ -2596,8 +3029,11 @@ __kernel void strided_fill_bytes(
         ((__global ushort*)dst)[elem_off] = (ushort)(bits & 0xFFFFUL);
     } else if (elem_bytes == 4u) {
         ((__global uint*)dst)[elem_off] = (uint)(bits & 0xFFFFFFFFUL);
-    } else {
+    } else if (elem_bytes == 8u) {
         ((__global ulong*)dst)[elem_off] = bits;
+    } else if (elem_bytes == 16u) {
+        ((__global ulong*)dst)[elem_off * 2UL] = bits;
+        ((__global ulong*)dst)[elem_off * 2UL + 1UL] = 0UL;
     }
 }
 "#;
@@ -2629,8 +3065,11 @@ __kernel void strided_fill_bytes_nd(
         ((__global ushort*)dst)[elem_off] = (ushort)(bits & 0xFFFFUL);
     } else if (elem_bytes == 4u) {
         ((__global uint*)dst)[elem_off] = (uint)(bits & 0xFFFFFFFFUL);
-    } else {
+    } else if (elem_bytes == 8u) {
         ((__global ulong*)dst)[elem_off] = bits;
+    } else if (elem_bytes == 16u) {
+        ((__global ulong*)dst)[elem_off * 2UL] = bits;
+        ((__global ulong*)dst)[elem_off * 2UL + 1UL] = 0UL;
     }
 }
 "#;
@@ -2808,7 +3247,25 @@ static inline long load_int_any(const __global uchar* buf, ulong idx, int dtype_
     if (dtype_code == 4) return ((const __global long*)buf)[idx];
     if (dtype_code == 5) return (long)(((const __global char*)buf)[idx]);
     if (dtype_code == 6) return (long)(buf[idx]);
+    if (dtype_code == 10) return (long)(((const __global short*)buf)[idx]);
+    if (dtype_code == 11) return (long)(((const __global ushort*)buf)[idx]);
+    if (dtype_code == 12) return (long)(ulong)(((const __global uint*)buf)[idx]);
     return (buf[idx] != (uchar)0) ? 1L : 0L;
+}
+
+static inline int f64_bits_is_nan(ulong b) {
+    return ((b & 0x7FFFFFFFFFFFFFFFUL) > 0x7FF0000000000000UL) ? 1 : 0;
+}
+
+static inline long f64_bits_to_ordered(ulong b) {
+    ulong mag = b & 0x7FFFFFFFFFFFFFFFUL;
+    if (mag == 0UL) return 0L;
+    return ((b >> 63UL) != 0UL) ? -(long)mag : (long)mag;
+}
+
+static inline int f64_bits_eq(ulong a, ulong b) {
+    if (f64_bits_is_nan(a) || f64_bits_is_nan(b)) return 0;
+    return (f64_bits_to_ordered(a) == f64_bits_to_ordered(b)) ? 1 : 0;
 }
 
 __kernel void compare_any(
@@ -2849,7 +3306,7 @@ __kernel void compare_any(
     }
 
     int res = 0;
-    if (dtype_code <= 2 || dtype_code >= 8) {
+    if (dtype_code <= 2 || dtype_code == 8 || dtype_code == 9) {
         float av = load_elem(a, a_pos, dtype_code);
         float bv = (has_b != 0u) ? load_elem(b, b_pos, dtype_code) : scalar_f32;
         if (op_code == 0u) res = (av == bv);
@@ -2858,6 +3315,61 @@ __kernel void compare_any(
         else if (op_code == 3u) res = (av <= bv);
         else if (op_code == 4u) res = (av > bv);
         else res = (av >= bv);
+    } else if (dtype_code == 14) {
+        ulong ab = ((const __global ulong*)a)[a_pos];
+        ulong bb = (has_b != 0u) ? ((const __global ulong*)b)[b_pos] : as_ulong(scalar_i64_floor);
+        if (f64_bits_is_nan(ab) || f64_bits_is_nan(bb)) {
+            res = (op_code == 1u);
+        } else {
+            long ao = f64_bits_to_ordered(ab);
+            long bo = f64_bits_to_ordered(bb);
+            if (op_code == 0u) res = (ao == bo);
+            else if (op_code == 1u) res = (ao != bo);
+            else if (op_code == 2u) res = (ao < bo);
+            else if (op_code == 3u) res = (ao <= bo);
+            else if (op_code == 4u) res = (ao > bo);
+            else res = (ao >= bo);
+        }
+    } else if (dtype_code == 15) {
+        float ar = ((const __global float*)a)[a_pos * 2UL];
+        float ai = ((const __global float*)a)[a_pos * 2UL + 1UL];
+        float br = (has_b != 0u) ? ((const __global float*)b)[b_pos * 2UL] : scalar_f32;
+        float bi = (has_b != 0u) ? ((const __global float*)b)[b_pos * 2UL + 1UL] : 0.0f;
+        int eq = (ar == br && ai == bi) ? 1 : 0;
+        res = (op_code == 0u) ? eq : (1 - eq);
+    } else if (dtype_code == 16) {
+        ulong ar = ((const __global ulong*)a)[a_pos * 2UL];
+        ulong ai = ((const __global ulong*)a)[a_pos * 2UL + 1UL];
+        ulong br = (has_b != 0u) ? ((const __global ulong*)b)[b_pos * 2UL] : as_ulong(scalar_i64_floor);
+        ulong bi = (has_b != 0u) ? ((const __global ulong*)b)[b_pos * 2UL + 1UL] : 0UL;
+        int eq = (f64_bits_eq(ar, br) && f64_bits_eq(ai, bi)) ? 1 : 0;
+        res = (op_code == 0u) ? eq : (1 - eq);
+    } else if (dtype_code == 13) {
+        ulong av = ((const __global ulong*)a)[a_pos];
+        if (has_b != 0u) {
+            ulong bv = ((const __global ulong*)b)[b_pos];
+            if (op_code == 0u) res = (av == bv);
+            else if (op_code == 1u) res = (av != bv);
+            else if (op_code == 2u) res = (av < bv);
+            else if (op_code == 3u) res = (av <= bv);
+            else if (op_code == 4u) res = (av > bv);
+            else res = (av >= bv);
+        } else if (scalar_mode == 3u) {
+            res = (op_code == 1u);
+        } else if (scalar_mode == 4u) {
+            res = (op_code == 1u || op_code == 4u || op_code == 5u);
+        } else if (scalar_mode == 5u) {
+            res = (op_code == 1u || op_code == 2u || op_code == 3u);
+        } else {
+            ulong sv = as_ulong(scalar_i64_floor);
+            int frac = (scalar_mode == 1u);
+            if (op_code == 0u) res = (!frac && av == sv);
+            else if (op_code == 1u) res = (frac || av != sv);
+            else if (op_code == 2u) res = (av < sv || (frac && av == sv));
+            else if (op_code == 3u) res = (av <= sv);
+            else if (op_code == 4u) res = (av > sv);
+            else res = (av > sv || (!frac && av == sv));
+        }
     } else {
         long av = load_int_any(a, a_pos, dtype_code);
         if (has_b != 0u) {
@@ -2947,12 +3459,24 @@ const LOGICAL_IGPU_SRC: &str = concat!(
     dtype_conv_header_str!(),
     r#"
 static inline int load_truthy_any(const __global uchar* buf, ulong idx, int dtype_code) {
-    if (dtype_code <= 2 || dtype_code >= 8) {
+    if (dtype_code <= 2 || dtype_code == 8 || dtype_code == 9) {
         return (load_elem(buf, idx, dtype_code) != 0.0f) ? 1 : 0;
-    } else if (dtype_code == 3) {
-        return (((const __global int*)buf)[idx] != 0) ? 1 : 0;
-    } else if (dtype_code == 4) {
-        return (((const __global long*)buf)[idx] != 0L) ? 1 : 0;
+    } else if (dtype_code == 3 || dtype_code == 12) {
+        return (((const __global uint*)buf)[idx] != 0u) ? 1 : 0;
+    } else if (dtype_code == 4 || dtype_code == 13) {
+        return (((const __global ulong*)buf)[idx] != 0UL) ? 1 : 0;
+    } else if (dtype_code == 10 || dtype_code == 11) {
+        return (((const __global ushort*)buf)[idx] != (ushort)0) ? 1 : 0;
+    } else if (dtype_code == 14) {
+        return ((((const __global ulong*)buf)[idx] & 0x7FFFFFFFFFFFFFFFUL) != 0UL) ? 1 : 0;
+    } else if (dtype_code == 15) {
+        uint re = ((const __global uint*)buf)[idx * 2UL] & 0x7FFFFFFFu;
+        uint im = ((const __global uint*)buf)[idx * 2UL + 1UL] & 0x7FFFFFFFu;
+        return (re != 0u || im != 0u) ? 1 : 0;
+    } else if (dtype_code == 16) {
+        ulong re = ((const __global ulong*)buf)[idx * 2UL] & 0x7FFFFFFFFFFFFFFFUL;
+        ulong im = ((const __global ulong*)buf)[idx * 2UL + 1UL] & 0x7FFFFFFFFFFFFFFFUL;
+        return (re != 0UL || im != 0UL) ? 1 : 0;
     } else {
         return (buf[idx] != (uchar)0) ? 1 : 0;
     }
@@ -3001,25 +3525,423 @@ __kernel void logical_any(
     }
     out[flat] = (uchar)res;
 }
+
+__kernel void any_all_dim_any(
+    const __global uchar* x,
+    __global uchar* out,
+    const uint x_off,
+    const uint outer,
+    const uint reduce_len,
+    const uint inner,
+    const uint is_all,
+    const int dtype_code
+) {
+    ulong idx = (ulong)get_global_id(0);
+    ulong total = (ulong)outer * (ulong)inner;
+    if (idx >= total) return;
+    ulong o = idx / (ulong)inner;
+    ulong i = idx % (ulong)inner;
+    ulong base = (ulong)x_off + o * (ulong)reduce_len * (ulong)inner + i;
+    if (is_all != 0u) {
+        uchar acc = (uchar)1;
+        for (uint k = 0u; k < reduce_len; ++k) {
+            if (load_truthy_any(x, base + (ulong)k * (ulong)inner, dtype_code) == 0) {
+                acc = (uchar)0;
+                break;
+            }
+        }
+        out[idx] = acc;
+    } else {
+        uchar acc = (uchar)0;
+        for (uint k = 0u; k < reduce_len; ++k) {
+            if (load_truthy_any(x, base + (ulong)k * (ulong)inner, dtype_code) != 0) {
+                acc = (uchar)1;
+                break;
+            }
+        }
+        out[idx] = acc;
+    }
+}
+"#
+);
+
+const GATHER_SELECT_TRI_SRC: &str = concat!(
+    dtype_conv_header_str!(),
+    r#"
+__kernel void gather_bytes_nd(
+    const __global uchar* src,
+    const __global uchar* idx_buf,
+    __global uchar* dst,
+    const __global uint* meta,
+    volatile __global uint* oob_flag,
+    const uint src_off,
+    const uint idx_off,
+    const uint numel,
+    const uint rank,
+    const uint dim,
+    const uint axis_len,
+    const uint elem_bytes,
+    const int idx_is_i64
+) {
+    ulong flat = (ulong)get_global_id(0);
+    if (flat >= (ulong)numel) return;
+    long raw_idx = load_index(idx_buf, (ulong)idx_off + flat, idx_is_i64);
+    if (raw_idx < 0L || (ulong)raw_idx >= (ulong)axis_len) {
+        atomic_xchg(oob_flag, 1u);
+        return;
+    }
+    ulong rem = flat;
+    ulong s_pos = (ulong)src_off;
+    for (int d = (int)rank - 1; d >= 0; --d) {
+        ulong sz = (ulong)meta[d];
+        ulong coord = rem % sz;
+        rem /= sz;
+        ulong use_coord = ((uint)d == dim) ? (ulong)raw_idx : coord;
+        s_pos += use_coord * (ulong)meta[rank + (uint)d];
+    }
+    ulong d_base = flat * (ulong)elem_bytes;
+    ulong s_base = s_pos * (ulong)elem_bytes;
+    for (uint b = 0u; b < elem_bytes; ++b) {
+        dst[d_base + (ulong)b] = src[s_base + (ulong)b];
+    }
+}
+
+__kernel void index_select_bytes(
+    const __global uchar* src,
+    const __global uchar* idx_buf,
+    __global uchar* dst,
+    volatile __global uint* oob_flag,
+    const uint src_off,
+    const uint idx_off,
+    const uint outer,
+    const uint src_dim,
+    const uint out_dim,
+    const uint inner,
+    const uint elem_bytes,
+    const int idx_is_i64
+) {
+    ulong flat = (ulong)get_global_id(0);
+    ulong total = (ulong)outer * (ulong)out_dim * (ulong)inner;
+    if (flat >= total) return;
+    ulong j = flat % (ulong)inner;
+    ulong tmp = flat / (ulong)inner;
+    ulong k = tmp % (ulong)out_dim;
+    ulong o = tmp / (ulong)out_dim;
+    long raw_idx = load_index(idx_buf, (ulong)idx_off + k, idx_is_i64);
+    if (raw_idx < 0L || (ulong)raw_idx >= (ulong)src_dim) {
+        atomic_xchg(oob_flag, 1u);
+        return;
+    }
+    ulong s_pos = (ulong)src_off + (o * (ulong)src_dim + (ulong)raw_idx) * (ulong)inner + j;
+    ulong d_base = flat * (ulong)elem_bytes;
+    ulong s_base = s_pos * (ulong)elem_bytes;
+    for (uint b = 0u; b < elem_bytes; ++b) {
+        dst[d_base + (ulong)b] = src[s_base + (ulong)b];
+    }
+}
+
+__kernel void tril_triu_bytes(
+    const __global uchar* src,
+    __global uchar* dst,
+    const uint src_off,
+    const uint batch,
+    const uint rows,
+    const uint cols,
+    const long diagonal,
+    const uint is_upper,
+    const uint elem_bytes
+) {
+    ulong flat = (ulong)get_global_id(0);
+    ulong total = (ulong)batch * (ulong)rows * (ulong)cols;
+    if (flat >= total) return;
+    ulong c = flat % (ulong)cols;
+    ulong tmp = flat / (ulong)cols;
+    ulong r = tmp % (ulong)rows;
+    long diff = (long)c - (long)r;
+    int keep = (is_upper != 0u) ? (diff >= diagonal) : (diff <= diagonal);
+    ulong d_base = flat * (ulong)elem_bytes;
+    if (keep != 0) {
+        ulong s_base = ((ulong)src_off + flat) * (ulong)elem_bytes;
+        for (uint b = 0u; b < elem_bytes; ++b) {
+            dst[d_base + (ulong)b] = src[s_base + (ulong)b];
+        }
+    } else {
+        for (uint b = 0u; b < elem_bytes; ++b) {
+            dst[d_base + (ulong)b] = (uchar)0;
+        }
+    }
+}
+"#
+);
+
+const SORT_TOPK_UNIQUE_SRC: &str = concat!(
+    dtype_conv_header_str!(),
+    r#"
+static inline int sort_elem_is_nan(const __global uchar* buf, ulong idx, int dtype_code) {
+    if (dtype_code <= 2 || dtype_code == 8 || dtype_code == 9) {
+        return isnan(load_elem(buf, idx, dtype_code)) ? 1 : 0;
+    }
+    if (dtype_code == 14) {
+        ulong b = ((const __global ulong*)buf)[idx];
+        return ((b & 0x7FFFFFFFFFFFFFFFUL) > 0x7FF0000000000000UL) ? 1 : 0;
+    }
+    return 0;
+}
+
+static inline ulong load_sort_key(const __global uchar* buf, ulong idx, int dtype_code) {
+    if (dtype_code <= 2 || dtype_code == 8 || dtype_code == 9) {
+        float fv = load_elem(buf, idx, dtype_code);
+        if (isnan(fv)) return 0xFFFFFFFFFFFFFFFFUL;
+        if (fv == 0.0f) return 0x8000000000000000UL;
+        uint u = as_uint(fv);
+        uint ord = ((u & 0x80000000u) != 0u) ? ~u : (u | 0x80000000u);
+        return ((ulong)ord) << 32UL;
+    }
+    if (dtype_code == 14) {
+        ulong b = ((const __global ulong*)buf)[idx];
+        if ((b & 0x7FFFFFFFFFFFFFFFUL) > 0x7FF0000000000000UL) return 0xFFFFFFFFFFFFFFFFUL;
+        if ((b & 0x7FFFFFFFFFFFFFFFUL) == 0UL) return 0x8000000000000000UL;
+        return ((b & 0x8000000000000000UL) != 0UL) ? ~b : (b | 0x8000000000000000UL);
+    }
+    if (dtype_code == 6 || dtype_code == 7) return (ulong)(buf[idx]);
+    if (dtype_code == 11) return (ulong)(((const __global ushort*)buf)[idx]);
+    if (dtype_code == 12) return (ulong)(((const __global uint*)buf)[idx]);
+    if (dtype_code == 13) return ((const __global ulong*)buf)[idx];
+    long sv = 0L;
+    if (dtype_code == 5) sv = (long)(((const __global char*)buf)[idx]);
+    else if (dtype_code == 10) sv = (long)(((const __global short*)buf)[idx]);
+    else if (dtype_code == 3) sv = (long)(((const __global int*)buf)[idx]);
+    else if (dtype_code == 4) sv = ((const __global long*)buf)[idx];
+    return ((ulong)sv) ^ 0x8000000000000000UL;
+}
+
+static inline int sort_comes_before(ulong ka, uint pa, ulong kb, uint pb, uint descending) {
+    if (ka != kb) {
+        return (descending != 0u) ? (ka > kb) : (ka < kb);
+    }
+    return (pa < pb);
+}
+
+static inline void copy_elem_bytes(
+    const __global uchar* src,
+    ulong s_idx,
+    __global uchar* dst,
+    ulong d_idx,
+    uint elem_bytes
+) {
+    ulong sb = s_idx * (ulong)elem_bytes;
+    ulong db = d_idx * (ulong)elem_bytes;
+    for (uint b = 0u; b < elem_bytes; ++b) {
+        dst[db + (ulong)b] = src[sb + (ulong)b];
+    }
+}
+
+__kernel void sort_heapsort_any(
+    const __global uchar* x,
+    __global uchar* vals_out,
+    __global int* idxs_out,
+    __global int* scratch_idxs,
+    const uint x_off,
+    const uint outer,
+    const uint axis,
+    const uint inner,
+    const uint k_out,
+    const uint descending,
+    const uint elem_bytes,
+    const int dtype_code
+) {
+    ulong slice = (ulong)get_global_id(0);
+    ulong total = (ulong)outer * (ulong)inner;
+    if (slice >= total) return;
+    ulong o = slice / (ulong)inner;
+    ulong j = slice % (ulong)inner;
+    ulong x_base = (ulong)x_off + o * (ulong)axis * (ulong)inner + j;
+    ulong out_base = o * (ulong)k_out * (ulong)inner + j;
+    ulong sc_base = slice * (ulong)axis;
+
+    for (uint p = 0u; p < axis; ++p) {
+        scratch_idxs[sc_base + (ulong)p] = (int)p;
+    }
+
+    // Build max-heap (largest under sort_comes_before at root) for O(N log N) stable sort.
+    if (axis > 1u) {
+        for (int start = (int)(axis / 2u) - 1; start >= 0; --start) {
+            uint root = (uint)start;
+            for (;;) {
+                uint child = root * 2u + 1u;
+                if (child >= axis) break;
+                uint p_root = (uint)scratch_idxs[sc_base + (ulong)root];
+                ulong k_root = load_sort_key(x, x_base + (ulong)p_root * (ulong)inner, dtype_code);
+                uint swap_idx = root;
+                uint p_swap = p_root;
+                ulong k_swap = k_root;
+
+                uint p_left = (uint)scratch_idxs[sc_base + (ulong)child];
+                ulong k_left = load_sort_key(x, x_base + (ulong)p_left * (ulong)inner, dtype_code);
+                if (sort_comes_before(k_swap, p_swap, k_left, p_left, descending)) {
+                    swap_idx = child;
+                    p_swap = p_left;
+                    k_swap = k_left;
+                }
+                if (child + 1u < axis) {
+                    uint p_right = (uint)scratch_idxs[sc_base + (ulong)(child + 1u)];
+                    ulong k_right = load_sort_key(x, x_base + (ulong)p_right * (ulong)inner, dtype_code);
+                    if (sort_comes_before(k_swap, p_swap, k_right, p_right, descending)) {
+                        swap_idx = child + 1u;
+                    }
+                }
+                if (swap_idx == root) break;
+                int tmp = scratch_idxs[sc_base + (ulong)root];
+                scratch_idxs[sc_base + (ulong)root] = scratch_idxs[sc_base + (ulong)swap_idx];
+                scratch_idxs[sc_base + (ulong)swap_idx] = tmp;
+                root = swap_idx;
+            }
+        }
+        for (uint end = axis - 1u; end > 0u; --end) {
+            int tmp = scratch_idxs[sc_base + (ulong)end];
+            scratch_idxs[sc_base + (ulong)end] = scratch_idxs[sc_base];
+            scratch_idxs[sc_base] = tmp;
+            uint root = 0u;
+            for (;;) {
+                uint child = root * 2u + 1u;
+                if (child >= end) break;
+                uint p_root = (uint)scratch_idxs[sc_base + (ulong)root];
+                ulong k_root = load_sort_key(x, x_base + (ulong)p_root * (ulong)inner, dtype_code);
+                uint swap_idx = root;
+                uint p_swap = p_root;
+                ulong k_swap = k_root;
+
+                uint p_left = (uint)scratch_idxs[sc_base + (ulong)child];
+                ulong k_left = load_sort_key(x, x_base + (ulong)p_left * (ulong)inner, dtype_code);
+                if (sort_comes_before(k_swap, p_swap, k_left, p_left, descending)) {
+                    swap_idx = child;
+                    p_swap = p_left;
+                    k_swap = k_left;
+                }
+                if (child + 1u < end) {
+                    uint p_right = (uint)scratch_idxs[sc_base + (ulong)(child + 1u)];
+                    ulong k_right = load_sort_key(x, x_base + (ulong)p_right * (ulong)inner, dtype_code);
+                    if (sort_comes_before(k_swap, p_swap, k_right, p_right, descending)) {
+                        swap_idx = child + 1u;
+                    }
+                }
+                if (swap_idx == root) break;
+                int t2 = scratch_idxs[sc_base + (ulong)root];
+                scratch_idxs[sc_base + (ulong)root] = scratch_idxs[sc_base + (ulong)swap_idx];
+                scratch_idxs[sc_base + (ulong)swap_idx] = t2;
+                root = swap_idx;
+            }
+        }
+    }
+
+    for (uint r = 0u; r < k_out; ++r) {
+        int pos = scratch_idxs[sc_base + (ulong)r];
+        ulong dst_pos = out_base + (ulong)r * (ulong)inner;
+        idxs_out[dst_pos] = pos;
+        copy_elem_bytes(x, x_base + (ulong)(uint)pos * (ulong)inner, vals_out, dst_pos, elem_bytes);
+    }
+}
+
+__kernel void unique_compact_sorted(
+    const __global uchar* sorted_vals,
+    const __global int* sorted_idxs,
+    __global uchar* uniq_vals,
+    __global long* inv_out,
+    __global long* counts_out,
+    __global int* first_pos_out,
+    __global uint* uniq_len_out,
+    const uint numel,
+    const uint elem_bytes,
+    const int dtype_code,
+    const uint write_inv,
+    const uint write_counts
+) {
+    if (get_global_id(0) != 0u) return;
+    uint u = 0u;
+    ulong prev_key = 0UL;
+    int prev_nan = 1;
+    for (uint i = 0u; i < numel; ++i) {
+        int is_nan = sort_elem_is_nan(sorted_vals, (ulong)i, dtype_code);
+        ulong k = load_sort_key(sorted_vals, (ulong)i, dtype_code);
+        int orig_idx = sorted_idxs[i];
+        int is_new = (i == 0u || is_nan != 0 || prev_nan != 0 || k != prev_key) ? 1 : 0;
+        if (is_new != 0) {
+            copy_elem_bytes(sorted_vals, (ulong)i, uniq_vals, (ulong)u, elem_bytes);
+            first_pos_out[u] = orig_idx;
+            if (write_counts != 0u) counts_out[u] = 1L;
+            if (write_inv != 0u) inv_out[orig_idx] = (long)u;
+            u += 1u;
+            prev_key = k;
+            prev_nan = is_nan;
+        } else {
+            uint cur = u - 1u;
+            if (write_counts != 0u) counts_out[cur] += 1L;
+            if (write_inv != 0u) inv_out[orig_idx] = (long)cur;
+        }
+    }
+    uniq_len_out[0] = u;
+}
+
+__kernel void unique_reorder_unsorted(
+    const __global uchar* src_vals,
+    const __global long* src_counts,
+    const __global int* order,
+    __global uchar* dst_vals,
+    __global long* dst_counts,
+    __global int* old_to_new,
+    const uint uniq_len,
+    const uint elem_bytes,
+    const uint has_counts
+) {
+    uint i = get_global_id(0);
+    if (i >= uniq_len) return;
+    int old_id = order[i];
+    copy_elem_bytes(src_vals, (ulong)(uint)old_id, dst_vals, (ulong)i, elem_bytes);
+    if (has_counts != 0u) {
+        dst_counts[i] = src_counts[old_id];
+    }
+    old_to_new[old_id] = (int)i;
+}
+
+__kernel void unique_remap_inverse(
+    __global long* inv,
+    const __global int* old_to_new,
+    const uint numel
+) {
+    uint i = get_global_id(0);
+    if (i >= numel) return;
+    int old_id = (int)inv[i];
+    inv[i] = (long)old_to_new[old_id];
+}
 "#
 );
 
 #[inline]
 fn any_igpu_dtype_code(dtype: DType, op: &str) -> FireResult<i32> {
+    let _ = op;
+    Ok(all17_dtype_code(dtype))
+}
+
+#[inline]
+fn all17_dtype_code(dtype: DType) -> i32 {
     match dtype {
-        DType::F32 => Ok(0),
-        DType::F16 => Ok(1),
-        DType::BF16 => Ok(2),
-        DType::I32 => Ok(3),
-        DType::I64 => Ok(4),
-        DType::I8 => Ok(5),
-        DType::U8 => Ok(6),
-        DType::Bool => Ok(7),
-        DType::F8E4M3Fn => Ok(8),
-        DType::F8E5M2 => Ok(9),
-        DType::F64 | DType::Complex64 | DType::Complex128 => Err(FireError::DTypeMismatch(
-            format!("{op} does not support {dtype} natively in generic iGPU kernel"),
-        )),
+        DType::F32 => 0,
+        DType::F16 => 1,
+        DType::BF16 => 2,
+        DType::I32 => 3,
+        DType::I64 => 4,
+        DType::I8 => 5,
+        DType::U8 => 6,
+        DType::Bool => 7,
+        DType::F8E4M3Fn => 8,
+        DType::F8E5M2 => 9,
+        DType::I16 => 10,
+        DType::U16 => 11,
+        DType::U32 => 12,
+        DType::U64 => 13,
+        DType::F64 => 14,
+        DType::Complex64 => 15,
+        DType::Complex128 => 16,
     }
 }
 
@@ -3034,6 +3956,10 @@ fn encode_scalar_raw_bits(dtype: DType, val: f64) -> u64 {
         DType::F64 | DType::Complex128 => val.to_bits(),
         DType::I32 => u64::from((val as i32) as u32),
         DType::I64 => (val as i64) as u64,
+        DType::I16 => u64::from((val as i16) as u16),
+        DType::U16 => u64::from(val as u16),
+        DType::U32 => u64::from(val as u32),
+        DType::U64 => val as u64,
         DType::I8 => u64::from((val as i8) as u8),
         DType::U8 => u64::from(val as u8),
         DType::Bool => u64::from(val != 0.0),
@@ -3169,6 +4095,99 @@ impl IgpuContext {
         dims: &[usize],
         keepdim: bool,
     ) -> FireResult<(Shape, IgpuBuffer, u64, bool)> {
+        if x.dtype.is_integer() {
+            let int_op = match op {
+                ReduceOp::Sum => 0u32,
+                ReduceOp::Max => 2u32,
+                ReduceOp::Mean | ReduceOp::Var => {
+                    return Err(FireError::DTypeMismatch(format!(
+                        "OpenCL iGPU integer reduce_dims does not support {op:?} for {}",
+                        x.dtype
+                    )));
+                }
+            };
+            let plan = plan_reduce_dims(x.shape, x.strides, dims, keepdim)?;
+            if plan.red_numel == 0 && int_op == 2 {
+                return Err(FireError::InvalidArgument(
+                    "Cannot compute max over an empty dimension".into(),
+                ));
+            }
+            if plan.out_shape.numel() == 0 {
+                return Ok((plan.out_shape, self.pool.alloc_zeroed(0)?, 0, true));
+            }
+            if plan.red_numel == 0 {
+                return Ok((
+                    plan.out_shape.clone(),
+                    self.pool
+                        .alloc_zeroed(plan.out_shape.numel() * x.dtype.byte_size())?,
+                    0,
+                    true,
+                ));
+            }
+            if dims.is_empty() {
+                if x.shape.rank() == 0 {
+                    return match self.materialize_contiguous(x)? {
+                        Some((buf, cu, hit)) => Ok((plan.out_shape, buf, cu, hit)),
+                        None => Err(FireError::BackendError(
+                            "Failed to materialize 0-D integer tensor on iGPU".into(),
+                        )),
+                    };
+                }
+                let (flat_buf, cu0, hit0) = match self.materialize_contiguous(x)? {
+                    Some(v) => v,
+                    None => {
+                        return Err(FireError::BackendError(
+                            "Failed to materialize integer tensor on iGPU".into(),
+                        ))
+                    }
+                };
+                let flat_shape = Shape::new(&[x.shape.numel()]);
+                let flat_strides = Strides::contiguous(&flat_shape);
+                let flat_storage = crate::StorageBuffer::Igpu(flat_buf);
+                let flat_view = TensorView {
+                    buf: &flat_storage,
+                    shape: &flat_shape,
+                    strides: &flat_strides,
+                    offset: 0,
+                    dtype: x.dtype,
+                };
+                let (_, out, cu1, hit1) =
+                    self.run_int_reduce(flat_view, 0, false, int_op, x.dtype)?;
+                return Ok((plan.out_shape, out, cu0 + cu1, hit0 && hit1));
+            }
+            let mut axes: Vec<usize> = dims.to_vec();
+            axes.sort_unstable_by(|a, b| b.cmp(a));
+            let mut cur_shape = x.shape.clone();
+            let mut cur_buf: Option<IgpuBuffer> = None;
+            let mut total_cu = 0u64;
+            let mut all_hit = true;
+            for &ax in &axes {
+                let (next_shape, next_buf, cu, hit) = match cur_buf.take() {
+                    None => self.run_int_reduce(x, ax, keepdim, int_op, x.dtype)?,
+                    Some(buf) => {
+                        let st = Strides::contiguous(&cur_shape);
+                        let storage = crate::StorageBuffer::Igpu(buf);
+                        let view = TensorView {
+                            buf: &storage,
+                            shape: &cur_shape,
+                            strides: &st,
+                            offset: 0,
+                            dtype: x.dtype,
+                        };
+                        self.run_int_reduce(view, ax, keepdim, int_op, x.dtype)?
+                    }
+                };
+                cur_shape = next_shape;
+                cur_buf = Some(next_buf);
+                total_cu += cu;
+                all_hit &= hit;
+            }
+            let out = cur_buf.ok_or_else(|| {
+                FireError::BackendError("Empty integer reduction axis loop".into())
+            })?;
+            return Ok((cur_shape, out, total_cu, all_hit));
+        }
+
         let op_mode: u32 = match op {
             ReduceOp::Sum => 0,
             ReduceOp::Mean => 1,
@@ -3366,7 +4385,6 @@ impl IgpuContext {
         dim: usize,
         keepdim: bool,
     ) -> FireResult<(Shape, IgpuBuffer, IgpuBuffer, u64, bool)> {
-        let dtype_code = float_dtype_code(x.dtype)?;
         let out_shape = reduce_output_shape_local(x.shape, dim, keepdim)?;
         let dims = x.shape.dims();
         let reduce_len = dims[dim];
@@ -3400,6 +4418,30 @@ impl IgpuContext {
         let len_u32 = to_u32(reduce_len, "min_dim len")?;
         let inner_u32 = to_u32(inner, "min_dim inner")?;
 
+        if x.dtype.is_integer() {
+            let int_code = int_dtype_code(x.dtype)?;
+            let (compile_us, hit) = self.launch_cached_kernel(
+                "argextremum_int",
+                REDUCE_INT_SRC,
+                &[total],
+                None,
+                |ctx, k| {
+                    ctx.set_arg_mem(k, 0, x_mem)?;
+                    ctx.set_arg_mem(k, 1, vals_mem)?;
+                    ctx.set_arg_mem(k, 2, idxs_mem)?;
+                    ctx.set_arg_u32(k, 3, x_off)?;
+                    ctx.set_arg_u32(k, 4, outer_u32)?;
+                    ctx.set_arg_u32(k, 5, len_u32)?;
+                    ctx.set_arg_u32(k, 6, inner_u32)?;
+                    ctx.set_arg_u32(k, 7, 1u32)?;
+                    ctx.set_arg_u32(k, 8, 1u32)?;
+                    ctx.set_arg_i32(k, 9, int_code)
+                },
+            )?;
+            return Ok((out_shape, vals, idxs, compile_us, hit));
+        }
+
+        let dtype_code = float_dtype_code(x.dtype)?;
         let (compile_us, hit) =
             self.launch_cached_kernel("min_dim_float", MIN_DIM_SRC, &[total], None, |ctx, k| {
                 ctx.set_arg_mem(k, 0, x_mem)?;
@@ -3422,7 +4464,6 @@ impl IgpuContext {
         dim: usize,
         keepdim: bool,
     ) -> FireResult<(Shape, IgpuBuffer, IgpuBuffer, u64, bool)> {
-        let dtype_code = float_dtype_code(x.dtype)?;
         let out_shape = reduce_output_shape_local(x.shape, dim, keepdim)?;
         let dims = x.shape.dims();
         let reduce_len = dims[dim];
@@ -3456,6 +4497,30 @@ impl IgpuContext {
         let len_u32 = to_u32(reduce_len, "max_dim len")?;
         let inner_u32 = to_u32(inner, "max_dim inner")?;
 
+        if x.dtype.is_integer() {
+            let int_code = int_dtype_code(x.dtype)?;
+            let (compile_us, hit) = self.launch_cached_kernel(
+                "argextremum_int",
+                REDUCE_INT_SRC,
+                &[total],
+                None,
+                |ctx, k| {
+                    ctx.set_arg_mem(k, 0, x_mem)?;
+                    ctx.set_arg_mem(k, 1, vals_mem)?;
+                    ctx.set_arg_mem(k, 2, idxs_mem)?;
+                    ctx.set_arg_u32(k, 3, x_off)?;
+                    ctx.set_arg_u32(k, 4, outer_u32)?;
+                    ctx.set_arg_u32(k, 5, len_u32)?;
+                    ctx.set_arg_u32(k, 6, inner_u32)?;
+                    ctx.set_arg_u32(k, 7, 0u32)?;
+                    ctx.set_arg_u32(k, 8, 1u32)?;
+                    ctx.set_arg_i32(k, 9, int_code)
+                },
+            )?;
+            return Ok((out_shape, vals, idxs, compile_us, hit));
+        }
+
+        let dtype_code = float_dtype_code(x.dtype)?;
         let (compile_us, hit) =
             self.launch_cached_kernel("max_dim_float", MAX_DIM_SRC, &[total], None, |ctx, k| {
                 ctx.set_arg_mem(k, 0, x_mem)?;
@@ -3477,7 +4542,6 @@ impl IgpuContext {
         dim: usize,
         keepdim: bool,
     ) -> FireResult<(Shape, IgpuBuffer, u64, bool)> {
-        let dtype_code = float_dtype_code(x.dtype)?;
         let out_shape = reduce_output_shape_local(x.shape, dim, keepdim)?;
         let dims = x.shape.dims();
         let reduce_len = dims[dim];
@@ -3503,6 +4567,30 @@ impl IgpuContext {
         let len_u32 = to_u32(reduce_len, "argmin len")?;
         let inner_u32 = to_u32(inner, "argmin inner")?;
 
+        if x.dtype.is_integer() {
+            let int_code = int_dtype_code(x.dtype)?;
+            let (compile_us, hit) = self.launch_cached_kernel(
+                "argextremum_int",
+                REDUCE_INT_SRC,
+                &[total],
+                None,
+                |ctx, k| {
+                    ctx.set_arg_mem(k, 0, x_mem)?;
+                    ctx.set_arg_mem(k, 1, idxs_mem)?;
+                    ctx.set_arg_mem(k, 2, idxs_mem)?;
+                    ctx.set_arg_u32(k, 3, x_off)?;
+                    ctx.set_arg_u32(k, 4, outer_u32)?;
+                    ctx.set_arg_u32(k, 5, len_u32)?;
+                    ctx.set_arg_u32(k, 6, inner_u32)?;
+                    ctx.set_arg_u32(k, 7, 1u32)?;
+                    ctx.set_arg_u32(k, 8, 0u32)?;
+                    ctx.set_arg_i32(k, 9, int_code)
+                },
+            )?;
+            return Ok((out_shape, idxs, compile_us, hit));
+        }
+
+        let dtype_code = float_dtype_code(x.dtype)?;
         let (compile_us, hit) =
             self.launch_cached_kernel("min_dim_float", MIN_DIM_SRC, &[total], None, |ctx, k| {
                 ctx.set_arg_mem(k, 0, x_mem)?;
@@ -6115,20 +7203,15 @@ __kernel void strided_write_bytes(
         )
     }
 
-    /// Casts a tensor view on iGPU across any pair in `{F32, F16, BF16, I32, I64, I8, U8, Bool}`
-    /// with zero host fallback.
+    /// Casts a tensor view on iGPU across ALL 17x17 dtype pairs (including `I16`, `U16`, `U32`,
+    /// `U64`, `F8E4M3Fn`, `F8E5M2`, `F64`, `Complex64`, `Complex128`) with zero host fallback.
     pub fn run_cast(
         &self,
         x: TensorView<'_>,
         dst_dtype: DType,
     ) -> FireResult<(IgpuBuffer, u64, bool)> {
-        if matches!(x.dtype, DType::F8E4M3Fn | DType::F8E5M2)
-            || matches!(dst_dtype, DType::F8E4M3Fn | DType::F8E5M2)
-        {
-            return self.run_cast_fp8(x, dst_dtype);
-        }
-        let src_code = any_igpu_dtype_code(x.dtype, "cast")?;
-        let dst_code = any_igpu_dtype_code(dst_dtype, "cast")?;
+        let src_code = all17_dtype_code(x.dtype);
+        let dst_code = all17_dtype_code(dst_dtype);
         let numel = x.shape.numel();
         if numel == 0 {
             return Ok((self.pool.alloc_zeroed(0)?, 0, true));
@@ -6162,15 +7245,24 @@ __kernel void strided_write_bytes(
         let out_mem = require_raw_mem(&out)?;
         let numel_u32 = to_u32(numel, "cast numel")?;
 
-        let (cu, hit) =
-            self.launch_cached_kernel("cast_any", CAST_ANY_SRC, &[numel], None, |ctx, k| {
-                ctx.set_arg_mem(k, 0, src_mem)?;
-                ctx.set_arg_mem(k, 1, out_mem)?;
-                ctx.set_arg_u32(k, 2, src_off)?;
-                ctx.set_arg_u32(k, 3, numel_u32)?;
-                ctx.set_arg_i32(k, 4, src_code)?;
-                ctx.set_arg_i32(k, 5, dst_code)
-            })?;
+        let needs_f64 = matches!(x.dtype, DType::F64 | DType::Complex128)
+            || matches!(dst_dtype, DType::F64 | DType::Complex128);
+        let (kname, ksrc) = if !needs_f64 {
+            ("cast_any", CAST_ANY_SRC)
+        } else if self.supports_fp64() {
+            ("cast_all17_fp64", CAST_ALL17_FP64_SRC)
+        } else {
+            ("cast_all17_soft_f64", CAST_ALL17_SOFT_F64_SRC)
+        };
+
+        let (cu, hit) = self.launch_cached_kernel(kname, ksrc, &[numel], None, |ctx, k| {
+            ctx.set_arg_mem(k, 0, src_mem)?;
+            ctx.set_arg_mem(k, 1, out_mem)?;
+            ctx.set_arg_u32(k, 2, src_off)?;
+            ctx.set_arg_u32(k, 3, numel_u32)?;
+            ctx.set_arg_i32(k, 4, src_code)?;
+            ctx.set_arg_i32(k, 5, dst_code)
+        })?;
         Ok((out, cu, hit))
     }
 
@@ -6691,16 +7783,36 @@ __kernel void strided_write_bytes(
         let out = self.pool.alloc_uninit(numel)?;
         let out_mem = require_raw_mem(&out)?;
 
-        let (scalar_i64_floor, scalar_mode): (i64, u32) = if scalar.is_nan() {
-            (0, 3)
-        } else if scalar < -9_223_372_036_854_775_808.0 {
-            (0, 4)
-        } else if scalar >= 9_223_372_036_854_775_808.0 {
-            (0, 5)
-        } else {
-            let fl = scalar.floor();
-            (fl as i64, u32::from(scalar != fl))
-        };
+        if matches!(a.dtype, DType::Complex64 | DType::Complex128) && op_code > 1 {
+            return Err(FireError::DTypeMismatch(format!(
+                "compare_igpu ordering op {op_code} is unsupported for complex dtype {}",
+                a.dtype
+            )));
+        }
+        let (scalar_i64_floor, scalar_mode): (i64, u32) =
+            if matches!(a.dtype, DType::F64 | DType::Complex128) {
+                (scalar.to_bits() as i64, 0)
+            } else if a.dtype == DType::U64 {
+                if scalar.is_nan() {
+                    (0, 3)
+                } else if scalar < 0.0 {
+                    (0, 4)
+                } else if scalar >= 18_446_744_073_709_551_616.0 {
+                    (0, 5)
+                } else {
+                    let fl = scalar.floor();
+                    ((fl as u64) as i64, u32::from(scalar != fl))
+                }
+            } else if scalar.is_nan() {
+                (0, 3)
+            } else if scalar < -9_223_372_036_854_775_808.0 {
+                (0, 4)
+            } else if scalar >= 9_223_372_036_854_775_808.0 {
+                (0, 5)
+            } else {
+                let fl = scalar.floor();
+                (fl as i64, u32::from(scalar != fl))
+            };
         let scalar_f32 = scalar as f32;
         let has_b = u32::from(b_exp.is_some());
 
@@ -7068,5 +8180,637 @@ __kernel void strided_write_bytes(
         )?;
         drop((a_tmp, b_tmp));
         Ok((out, cu + cu_m, hit && hit_m))
+    }
+
+    /// Runs `any` (`is_all = false`) or `all` (`is_all = true`) over all elements (`dim = None`) or
+    /// along `dim = Some(d)` natively on iGPU for all 17 dtypes, returning a `DType::Bool` buffer.
+    pub fn run_any_all(
+        &self,
+        x: TensorView<'_>,
+        dim: Option<usize>,
+        keepdim: bool,
+        is_all: bool,
+    ) -> FireResult<(Shape, IgpuBuffer, u64, bool)> {
+        let dtype_code = all17_dtype_code(x.dtype);
+        let (out_shape, outer, reduce_len, inner) = match dim {
+            None => (
+                if keepdim {
+                    Shape::from(vec![1usize; x.shape.rank()])
+                } else {
+                    Shape::scalar()
+                },
+                1usize,
+                x.shape.numel(),
+                1usize,
+            ),
+            Some(d) => {
+                let sh = reduce_output_shape_local(x.shape, d, keepdim)?;
+                let dims = x.shape.dims();
+                (
+                    sh,
+                    dims[..d].iter().product(),
+                    dims[d],
+                    dims[d + 1..].iter().product(),
+                )
+            }
+        };
+        let out_numel = out_shape.numel();
+        if out_numel == 0 {
+            return Ok((out_shape, self.pool.alloc_zeroed(0)?, 0, true));
+        }
+        if reduce_len == 0 {
+            let fill_byte = u8::from(is_all);
+            let buf = self.pool.alloc_from_bytes(&vec![fill_byte; out_numel])?;
+            return Ok((out_shape, buf, 0, true));
+        }
+
+        let (x_mem, x_off, _xt) = self.ensure_contiguous_igpu(x)?;
+        let out = self.pool.alloc_uninit(out_numel)?;
+        let out_mem = require_raw_mem(&out)?;
+        let total = outer * inner;
+        let outer_u32 = to_u32(outer, "any_all outer")?;
+        let len_u32 = to_u32(reduce_len, "any_all reduce_len")?;
+        let inner_u32 = to_u32(inner, "any_all inner")?;
+        let _ = to_u32(total, "any_all total")?;
+
+        let (cu, hit) = self.launch_cached_kernel(
+            "any_all_dim_any",
+            LOGICAL_IGPU_SRC,
+            &[total],
+            None,
+            |ctx, k| {
+                ctx.set_arg_mem(k, 0, x_mem)?;
+                ctx.set_arg_mem(k, 1, out_mem)?;
+                ctx.set_arg_u32(k, 2, x_off)?;
+                ctx.set_arg_u32(k, 3, outer_u32)?;
+                ctx.set_arg_u32(k, 4, len_u32)?;
+                ctx.set_arg_u32(k, 5, inner_u32)?;
+                ctx.set_arg_u32(k, 6, u32::from(is_all))?;
+                ctx.set_arg_i32(k, 7, dtype_code)
+            },
+        )?;
+        Ok((out_shape, out, cu, hit))
+    }
+
+    /// Runs N-D `gather(x, dim, index)` natively on iGPU across all 17 dtypes with bounds validation.
+    pub fn run_gather(
+        &self,
+        x: TensorView<'_>,
+        dim: usize,
+        index: TensorView<'_>,
+    ) -> FireResult<(IgpuBuffer, u64, bool)> {
+        let idx_is_i64 = index_is_i64(index.dtype, "gather")?;
+        let rank = x.shape.rank();
+        if rank == 0 || dim >= rank {
+            return Err(FireError::InvalidArgument(format!(
+                "gather dim {dim} out of range for shape {}",
+                x.shape
+            )));
+        }
+        if index.shape.rank() != rank {
+            return Err(FireError::ShapeMismatch(format!(
+                "gather index rank {} must match input rank {rank}",
+                index.shape.rank()
+            )));
+        }
+        for (ax, (&xd, &id)) in x
+            .shape
+            .dims()
+            .iter()
+            .zip(index.shape.dims().iter())
+            .enumerate()
+        {
+            if ax != dim && id > xd {
+                return Err(FireError::ShapeMismatch(format!(
+                    "gather index dim {ax} ({id}) exceeds input dim ({xd})"
+                )));
+            }
+        }
+        let numel = index.shape.numel();
+        let elem_bytes = x.dtype.byte_size();
+        if numel == 0 {
+            return Ok((self.pool.alloc_zeroed(0)?, 0, true));
+        }
+
+        let x_buf = require_igpu_buf(&x)?;
+        validate_view_bounds(x.offset, x.shape, x.strides, elem_bytes, x_buf.len())?;
+        let x_mem = require_raw_mem(x_buf)?;
+        let (idx_mem, idx_off, _idx_tmp) = self.ensure_contiguous_igpu(index)?;
+
+        let out = self.pool.alloc_uninit(numel * elem_bytes)?;
+        let out_mem = require_raw_mem(&out)?;
+        let oob_buf = self.pool.alloc_zeroed(4)?;
+        let oob_mem = require_raw_mem(&oob_buf)?;
+
+        let mut meta_bytes = Vec::with_capacity(rank * 8);
+        for &d in index.shape.dims() {
+            meta_bytes.extend_from_slice(&to_u32(d, "gather idx dim")?.to_le_bytes());
+        }
+        for &s in x.strides.as_slice() {
+            meta_bytes.extend_from_slice(&to_u32(s, "gather src stride")?.to_le_bytes());
+        }
+        let meta_buf = self.pool.alloc_from_bytes(&meta_bytes)?;
+        let meta_mem = require_raw_mem(&meta_buf)?;
+
+        let src_off = to_u32(x.offset, "gather src_off")?;
+        let numel_u32 = to_u32(numel, "gather numel")?;
+        let rank_u32 = to_u32(rank, "gather rank")?;
+        let dim_u32 = to_u32(dim, "gather dim")?;
+        let axis_u32 = to_u32(x.shape.dims()[dim], "gather axis_len")?;
+        let eb_u32 = to_u32(elem_bytes, "gather elem_bytes")?;
+
+        let (cu, hit) = self.launch_cached_kernel(
+            "gather_bytes_nd",
+            GATHER_SELECT_TRI_SRC,
+            &[numel],
+            None,
+            |ctx, k| {
+                ctx.set_arg_mem(k, 0, x_mem)?;
+                ctx.set_arg_mem(k, 1, idx_mem)?;
+                ctx.set_arg_mem(k, 2, out_mem)?;
+                ctx.set_arg_mem(k, 3, meta_mem)?;
+                ctx.set_arg_mem(k, 4, oob_mem)?;
+                ctx.set_arg_u32(k, 5, src_off)?;
+                ctx.set_arg_u32(k, 6, idx_off)?;
+                ctx.set_arg_u32(k, 7, numel_u32)?;
+                ctx.set_arg_u32(k, 8, rank_u32)?;
+                ctx.set_arg_u32(k, 9, dim_u32)?;
+                ctx.set_arg_u32(k, 10, axis_u32)?;
+                ctx.set_arg_u32(k, 11, eb_u32)?;
+                ctx.set_arg_i32(k, 12, idx_is_i64)
+            },
+        )?;
+        drop(meta_buf);
+        if self.pool.read_u32_scalar(&oob_buf)? != 0 {
+            return Err(FireError::OutOfBounds(format!(
+                "gather index out of bounds for dim {dim} of size {}",
+                x.shape.dims()[dim]
+            )));
+        }
+        Ok((out, cu, hit))
+    }
+
+    /// Runs `index_select(x, dim, index)` natively on iGPU across all 17 dtypes with bounds validation.
+    pub fn run_index_select(
+        &self,
+        x: TensorView<'_>,
+        dim: usize,
+        index: TensorView<'_>,
+    ) -> FireResult<(Shape, IgpuBuffer, u64, bool)> {
+        let idx_is_i64 = index_is_i64(index.dtype, "index_select")?;
+        let rank = x.shape.rank();
+        if rank == 0 || dim >= rank {
+            return Err(FireError::InvalidArgument(format!(
+                "index_select dim {dim} out of range for shape {}",
+                x.shape
+            )));
+        }
+        if index.shape.rank() != 1 {
+            return Err(FireError::ShapeMismatch(format!(
+                "index_select index must be 1-D, got {}",
+                index.shape
+            )));
+        }
+        let dims = x.shape.dims();
+        let src_dim = dims[dim];
+        let out_dim = index.shape.dims()[0];
+        let mut out_dims = dims.to_vec();
+        out_dims[dim] = out_dim;
+        let out_shape = Shape::try_new(&out_dims)?;
+        let total = out_shape.numel();
+        let elem_bytes = x.dtype.byte_size();
+        if total == 0 {
+            return Ok((out_shape, self.pool.alloc_zeroed(0)?, 0, true));
+        }
+
+        let (x_mem, x_off, _x_tmp) = self.ensure_contiguous_igpu(x)?;
+        let (idx_mem, idx_off, _idx_tmp) = self.ensure_contiguous_igpu(index)?;
+        let out = self.pool.alloc_uninit(total * elem_bytes)?;
+        let out_mem = require_raw_mem(&out)?;
+        let oob_buf = self.pool.alloc_zeroed(4)?;
+        let oob_mem = require_raw_mem(&oob_buf)?;
+
+        let outer: usize = dims[..dim].iter().product();
+        let inner: usize = dims[dim + 1..].iter().product();
+        let outer_u32 = to_u32(outer, "index_select outer")?;
+        let src_dim_u32 = to_u32(src_dim, "index_select src_dim")?;
+        let out_dim_u32 = to_u32(out_dim, "index_select out_dim")?;
+        let inner_u32 = to_u32(inner, "index_select inner")?;
+        let eb_u32 = to_u32(elem_bytes, "index_select elem_bytes")?;
+
+        let (cu, hit) = self.launch_cached_kernel(
+            "index_select_bytes",
+            GATHER_SELECT_TRI_SRC,
+            &[total],
+            None,
+            |ctx, k| {
+                ctx.set_arg_mem(k, 0, x_mem)?;
+                ctx.set_arg_mem(k, 1, idx_mem)?;
+                ctx.set_arg_mem(k, 2, out_mem)?;
+                ctx.set_arg_mem(k, 3, oob_mem)?;
+                ctx.set_arg_u32(k, 4, x_off)?;
+                ctx.set_arg_u32(k, 5, idx_off)?;
+                ctx.set_arg_u32(k, 6, outer_u32)?;
+                ctx.set_arg_u32(k, 7, src_dim_u32)?;
+                ctx.set_arg_u32(k, 8, out_dim_u32)?;
+                ctx.set_arg_u32(k, 9, inner_u32)?;
+                ctx.set_arg_u32(k, 10, eb_u32)?;
+                ctx.set_arg_i32(k, 11, idx_is_i64)
+            },
+        )?;
+        if self.pool.read_u32_scalar(&oob_buf)? != 0 {
+            return Err(FireError::OutOfBounds(format!(
+                "index_select index out of bounds for dim {dim} of size {src_dim}"
+            )));
+        }
+        Ok((out_shape, out, cu, hit))
+    }
+
+    /// Runs broadcasted `masked_fill(x, mask, value)` natively on iGPU across all 17 dtypes.
+    pub fn run_masked_fill(
+        &self,
+        x: TensorView<'_>,
+        mask: TensorView<'_>,
+        value: f64,
+        out_shape: &Shape,
+    ) -> FireResult<(IgpuBuffer, u64, bool)> {
+        let elem_bytes = x.dtype.byte_size();
+        let bits = encode_scalar_raw_bits(x.dtype, value);
+        let mut scalar_bytes = vec![0u8; elem_bytes];
+        if elem_bytes <= 8 {
+            scalar_bytes.copy_from_slice(&bits.to_le_bytes()[..elem_bytes]);
+        } else {
+            scalar_bytes[..8].copy_from_slice(&bits.to_le_bytes());
+        }
+        let fill_buf = self.pool.alloc_from_bytes(&scalar_bytes)?;
+        let fill_storage = crate::StorageBuffer::Igpu(fill_buf);
+        let scalar_shape = Shape::scalar();
+        let scalar_strides = Strides::contiguous(&scalar_shape);
+        let fill_view = TensorView {
+            buf: &fill_storage,
+            shape: &scalar_shape,
+            strides: &scalar_strides,
+            offset: 0,
+            dtype: x.dtype,
+        };
+        self.run_where(mask, fill_view, x, out_shape)
+    }
+
+    /// Runs `tril` (`upper = false`) or `triu` (`upper = true`) natively on iGPU across all 17 dtypes.
+    pub fn run_tril_triu(
+        &self,
+        x: TensorView<'_>,
+        diagonal: isize,
+        upper: bool,
+    ) -> FireResult<(IgpuBuffer, u64, bool)> {
+        let dims = x.shape.dims();
+        if dims.len() < 2 {
+            return Err(FireError::ShapeMismatch(format!(
+                "tril/triu requires input rank >= 2, got {}",
+                x.shape
+            )));
+        }
+        let total = x.shape.numel();
+        let elem_bytes = x.dtype.byte_size();
+        if total == 0 {
+            return Ok((self.pool.alloc_zeroed(0)?, 0, true));
+        }
+        let rows = dims[dims.len() - 2];
+        let cols = dims[dims.len() - 1];
+        let batch: usize = dims[..dims.len() - 2].iter().product();
+
+        let (x_mem, x_off, _x_tmp) = self.ensure_contiguous_igpu(x)?;
+        let out = self.pool.alloc_uninit(total * elem_bytes)?;
+        let out_mem = require_raw_mem(&out)?;
+        let batch_u32 = to_u32(batch, "tril_triu batch")?;
+        let rows_u32 = to_u32(rows, "tril_triu rows")?;
+        let cols_u32 = to_u32(cols, "tril_triu cols")?;
+        let eb_u32 = to_u32(elem_bytes, "tril_triu elem_bytes")?;
+
+        let (cu, hit) = self.launch_cached_kernel(
+            "tril_triu_bytes",
+            GATHER_SELECT_TRI_SRC,
+            &[total],
+            None,
+            |ctx, k| {
+                ctx.set_arg_mem(k, 0, x_mem)?;
+                ctx.set_arg_mem(k, 1, out_mem)?;
+                ctx.set_arg_u32(k, 2, x_off)?;
+                ctx.set_arg_u32(k, 3, batch_u32)?;
+                ctx.set_arg_u32(k, 4, rows_u32)?;
+                ctx.set_arg_u32(k, 5, cols_u32)?;
+                ctx.set_arg_i64(k, 6, diagonal as i64)?;
+                ctx.set_arg_u32(k, 7, u32::from(upper))?;
+                ctx.set_arg_u32(k, 8, eb_u32)
+            },
+        )?;
+        Ok((out, cu, hit))
+    }
+
+    /// Runs stable `topk` along `dim` natively on iGPU across all 15 non-complex dtypes
+    /// (including `I16`, `U16`, `U32`, `U64`, `F64`), returning `(out_shape, values, i32_indices, cu, hit)`.
+    pub fn run_topk(
+        &self,
+        x: TensorView<'_>,
+        k: usize,
+        dim: usize,
+        largest: bool,
+        _sorted: bool,
+    ) -> FireResult<(Shape, IgpuBuffer, IgpuBuffer, u64, bool)> {
+        if matches!(x.dtype, DType::Complex64 | DType::Complex128) {
+            return Err(FireError::DTypeMismatch(format!(
+                "sort/topk does not support complex dtype {}",
+                x.dtype
+            )));
+        }
+        let dims = x.shape.dims();
+        if dim >= dims.len() {
+            return Err(FireError::InvalidArgument(format!(
+                "topk dim {dim} out of range for shape {}",
+                x.shape
+            )));
+        }
+        let axis = dims[dim];
+        if k > axis {
+            return Err(FireError::OutOfBounds(format!(
+                "selected index k ({k}) out of range for dim {dim} (size {axis})"
+            )));
+        }
+        if axis > i32::MAX as usize {
+            return Err(FireError::OutOfBounds(format!(
+                "topk dim {dim} size {axis} exceeds I32"
+            )));
+        }
+        let mut out_dims = dims.to_vec();
+        out_dims[dim] = k;
+        let out_shape = Shape::try_new(&out_dims)?;
+        let out_numel = out_shape.numel();
+        let elem_bytes = x.dtype.byte_size();
+        if out_numel == 0 {
+            return Ok((
+                out_shape,
+                self.pool.alloc_zeroed(0)?,
+                self.pool.alloc_zeroed(0)?,
+                0,
+                true,
+            ));
+        }
+
+        let (x_mem, x_off, _x_tmp) = self.ensure_contiguous_igpu(x)?;
+        let outer: usize = dims[..dim].iter().product();
+        let inner: usize = dims[dim + 1..].iter().product();
+        let slices = outer * inner;
+
+        let vals = self.pool.alloc_uninit(out_numel * elem_bytes)?;
+        let idxs = self.pool.alloc_uninit(out_numel * 4)?;
+        let scratch = self.pool.alloc_uninit(slices * axis * 4)?;
+        let vals_mem = require_raw_mem(&vals)?;
+        let idxs_mem = require_raw_mem(&idxs)?;
+        let scratch_mem = require_raw_mem(&scratch)?;
+
+        let outer_u32 = to_u32(outer, "topk outer")?;
+        let axis_u32 = to_u32(axis, "topk axis")?;
+        let inner_u32 = to_u32(inner, "topk inner")?;
+        let k_u32 = to_u32(k, "topk k")?;
+        let eb_u32 = to_u32(elem_bytes, "topk elem_bytes")?;
+        let dtype_code = all17_dtype_code(x.dtype);
+
+        let (cu, hit) = self.launch_cached_kernel(
+            "sort_heapsort_any",
+            SORT_TOPK_UNIQUE_SRC,
+            &[slices],
+            None,
+            |ctx, kh| {
+                ctx.set_arg_mem(kh, 0, x_mem)?;
+                ctx.set_arg_mem(kh, 1, vals_mem)?;
+                ctx.set_arg_mem(kh, 2, idxs_mem)?;
+                ctx.set_arg_mem(kh, 3, scratch_mem)?;
+                ctx.set_arg_u32(kh, 4, x_off)?;
+                ctx.set_arg_u32(kh, 5, outer_u32)?;
+                ctx.set_arg_u32(kh, 6, axis_u32)?;
+                ctx.set_arg_u32(kh, 7, inner_u32)?;
+                ctx.set_arg_u32(kh, 8, k_u32)?;
+                ctx.set_arg_u32(kh, 9, u32::from(largest))?;
+                ctx.set_arg_u32(kh, 10, eb_u32)?;
+                ctx.set_arg_i32(kh, 11, dtype_code)
+            },
+        )?;
+        drop(scratch);
+        Ok((out_shape, vals, idxs, cu, hit))
+    }
+
+    /// Runs stable `sort` along `dim` natively on iGPU across all 15 non-complex dtypes,
+    /// returning `(sorted_values, i32_indices, compile_us, hit)`.
+    pub fn run_sort(
+        &self,
+        x: TensorView<'_>,
+        dim: usize,
+        descending: bool,
+    ) -> FireResult<(IgpuBuffer, IgpuBuffer, u64, bool)> {
+        let dims = x.shape.dims();
+        if dim >= dims.len() {
+            return Err(FireError::InvalidArgument(format!(
+                "sort dim {dim} out of range for shape {}",
+                x.shape
+            )));
+        }
+        let (_, vals, idxs, cu, hit) = self.run_topk(x, dims[dim], dim, descending, true)?;
+        Ok((vals, idxs, cu, hit))
+    }
+
+    /// Runs `unique` natively on iGPU across all 15 non-complex dtypes, returning
+    /// `(unique_vals, unique_len, optional_i64_inverse, optional_i64_counts, compile_us, hit)`.
+    #[allow(clippy::type_complexity)]
+    pub fn run_unique(
+        &self,
+        x: TensorView<'_>,
+        sorted: bool,
+        return_inverse: bool,
+        return_counts: bool,
+    ) -> FireResult<(
+        IgpuBuffer,
+        usize,
+        Option<IgpuBuffer>,
+        Option<IgpuBuffer>,
+        u64,
+        bool,
+    )> {
+        if matches!(x.dtype, DType::Complex64 | DType::Complex128) {
+            return Err(FireError::DTypeMismatch(format!(
+                "unique does not support complex dtype {}",
+                x.dtype
+            )));
+        }
+        let numel = x.shape.numel();
+        let elem_bytes = x.dtype.byte_size();
+        if numel == 0 {
+            let inv = if return_inverse {
+                Some(self.pool.alloc_zeroed(0)?)
+            } else {
+                None
+            };
+            let cnt = if return_counts {
+                Some(self.pool.alloc_zeroed(0)?)
+            } else {
+                None
+            };
+            return Ok((self.pool.alloc_zeroed(0)?, 0, inv, cnt, 0, true));
+        }
+
+        let (flat_buf, cu0, hit0) = match self.materialize_contiguous(x)? {
+            Some(v) => v,
+            None => {
+                return Err(FireError::BackendError(
+                    "Failed to materialize tensor for unique on iGPU".into(),
+                ))
+            }
+        };
+        let flat_shape = Shape::new(&[numel]);
+        let flat_strides = Strides::contiguous(&flat_shape);
+        let flat_storage = crate::StorageBuffer::Igpu(flat_buf);
+        let flat_view = TensorView {
+            buf: &flat_storage,
+            shape: &flat_shape,
+            strides: &flat_strides,
+            offset: 0,
+            dtype: x.dtype,
+        };
+        let (sorted_vals, sorted_idxs, cu1, hit1) = self.run_sort(flat_view, 0, false)?;
+
+        let uniq_vals_full = self.pool.alloc_uninit(numel * elem_bytes)?;
+        let inv_buf = self
+            .pool
+            .alloc_uninit(if return_inverse { numel * 8 } else { 8 })?;
+        let counts_full = self
+            .pool
+            .alloc_uninit(if return_counts { numel * 8 } else { 8 })?;
+        let first_pos_buf = self.pool.alloc_uninit(numel * 4)?;
+        let uniq_len_buf = self.pool.alloc_zeroed(4)?;
+
+        let sv_mem = require_raw_mem(&sorted_vals)?;
+        let si_mem = require_raw_mem(&sorted_idxs)?;
+        let uv_mem = require_raw_mem(&uniq_vals_full)?;
+        let inv_mem = require_raw_mem(&inv_buf)?;
+        let cnt_mem = require_raw_mem(&counts_full)?;
+        let fp_mem = require_raw_mem(&first_pos_buf)?;
+        let ul_mem = require_raw_mem(&uniq_len_buf)?;
+
+        let numel_u32 = to_u32(numel, "unique numel")?;
+        let eb_u32 = to_u32(elem_bytes, "unique elem_bytes")?;
+        let dtype_code = all17_dtype_code(x.dtype);
+
+        let (cu2, hit2) = self.launch_cached_kernel(
+            "unique_compact_sorted",
+            SORT_TOPK_UNIQUE_SRC,
+            &[1],
+            None,
+            |ctx, k| {
+                ctx.set_arg_mem(k, 0, sv_mem)?;
+                ctx.set_arg_mem(k, 1, si_mem)?;
+                ctx.set_arg_mem(k, 2, uv_mem)?;
+                ctx.set_arg_mem(k, 3, inv_mem)?;
+                ctx.set_arg_mem(k, 4, cnt_mem)?;
+                ctx.set_arg_mem(k, 5, fp_mem)?;
+                ctx.set_arg_mem(k, 6, ul_mem)?;
+                ctx.set_arg_u32(k, 7, numel_u32)?;
+                ctx.set_arg_u32(k, 8, eb_u32)?;
+                ctx.set_arg_i32(k, 9, dtype_code)?;
+                ctx.set_arg_u32(k, 10, u32::from(return_inverse))?;
+                ctx.set_arg_u32(k, 11, u32::from(return_counts))
+            },
+        )?;
+        let uniq_len = self.pool.read_u32_scalar(&uniq_len_buf)? as usize;
+
+        if sorted || uniq_len <= 1 {
+            let out_vals = self.pool.alloc_uninit(uniq_len * elem_bytes)?;
+            self.pool
+                .copy_buffer_range(&uniq_vals_full, 0, &out_vals, 0, uniq_len * elem_bytes)?;
+            let out_counts = if return_counts {
+                let c = self.pool.alloc_uninit(uniq_len * 8)?;
+                self.pool
+                    .copy_buffer_range(&counts_full, 0, &c, 0, uniq_len * 8)?;
+                Some(c)
+            } else {
+                None
+            };
+            let out_inv = if return_inverse { Some(inv_buf) } else { None };
+            return Ok((
+                out_vals,
+                uniq_len,
+                out_inv,
+                out_counts,
+                cu0 + cu1 + cu2,
+                hit0 && hit1 && hit2,
+            ));
+        }
+
+        // Preserve first-occurrence order when `sorted == false` by sorting `first_pos[0..uniq_len]`.
+        let fp_shape = Shape::new(&[uniq_len]);
+        let fp_strides = Strides::contiguous(&fp_shape);
+        let fp_storage = crate::StorageBuffer::Igpu(first_pos_buf);
+        let fp_view = TensorView {
+            buf: &fp_storage,
+            shape: &fp_shape,
+            strides: &fp_strides,
+            offset: 0,
+            dtype: DType::I32,
+        };
+        let (_, order_buf, cu3, hit3) = self.run_sort(fp_view, 0, false)?;
+
+        let out_vals = self.pool.alloc_uninit(uniq_len * elem_bytes)?;
+        let out_counts_buf =
+            self.pool
+                .alloc_uninit(if return_counts { uniq_len * 8 } else { 8 })?;
+        let old_to_new = self.pool.alloc_uninit(uniq_len * 4)?;
+        let ord_mem = require_raw_mem(&order_buf)?;
+        let ov_mem = require_raw_mem(&out_vals)?;
+        let oc_mem = require_raw_mem(&out_counts_buf)?;
+        let otn_mem = require_raw_mem(&old_to_new)?;
+        let ul_u32 = to_u32(uniq_len, "unique uniq_len")?;
+
+        let (cu4, hit4) = self.launch_cached_kernel(
+            "unique_reorder_unsorted",
+            SORT_TOPK_UNIQUE_SRC,
+            &[uniq_len],
+            None,
+            |ctx, k| {
+                ctx.set_arg_mem(k, 0, uv_mem)?;
+                ctx.set_arg_mem(k, 1, cnt_mem)?;
+                ctx.set_arg_mem(k, 2, ord_mem)?;
+                ctx.set_arg_mem(k, 3, ov_mem)?;
+                ctx.set_arg_mem(k, 4, oc_mem)?;
+                ctx.set_arg_mem(k, 5, otn_mem)?;
+                ctx.set_arg_u32(k, 6, ul_u32)?;
+                ctx.set_arg_u32(k, 7, eb_u32)?;
+                ctx.set_arg_u32(k, 8, u32::from(return_counts))
+            },
+        )?;
+
+        let mut total_cu = cu0 + cu1 + cu2 + cu3 + cu4;
+        let mut all_hit = hit0 && hit1 && hit2 && hit3 && hit4;
+        let out_inv = if return_inverse {
+            let (cu5, hit5) = self.launch_cached_kernel(
+                "unique_remap_inverse",
+                SORT_TOPK_UNIQUE_SRC,
+                &[numel],
+                None,
+                |ctx, k| {
+                    ctx.set_arg_mem(k, 0, inv_mem)?;
+                    ctx.set_arg_mem(k, 1, otn_mem)?;
+                    ctx.set_arg_u32(k, 2, numel_u32)
+                },
+            )?;
+            total_cu += cu5;
+            all_hit &= hit5;
+            Some(inv_buf)
+        } else {
+            None
+        };
+        let out_counts = if return_counts {
+            Some(out_counts_buf)
+        } else {
+            None
+        };
+        Ok((out_vals, uniq_len, out_inv, out_counts, total_cu, all_hit))
     }
 }

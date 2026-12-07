@@ -622,7 +622,8 @@ extern "C" __global__ void fire_hip_wave12_scatter_reduce_fwd(
     unsigned int mode,
     unsigned int include_self,
     int idx_is_i64,
-    int dtype_code
+    int dtype_code,
+    int unsigned_div
 ) {
     unsigned long long sid = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (sid >= slices_dst) return;
@@ -732,7 +733,13 @@ extern "C" __global__ void fire_hip_wave12_scatter_reduce_fwd(
         } else {
             long long v = acc_i64[pos];
             if (mode == 2u && counts[pos] > 0u) {
-                v /= (long long)(counts[pos] + include_self);
+                unsigned long long denom =
+                    (unsigned long long)counts[pos] + (unsigned long long)include_self;
+                if (unsigned_div != 0) {
+                    v = (long long)(((unsigned long long)v) / denom);
+                } else {
+                    v /= (long long)denom;
+                }
             }
             fire_w12_store_i64(out, pos, dtype_code, v);
         }

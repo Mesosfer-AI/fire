@@ -76,6 +76,23 @@ def matrix_exp(A: Tensor) -> Tensor:
     return Tensor._from_handle(_ffi.get_lib().fire_linalg_matrix_exp(A.handle))
 
 
+def matrix_sqrth(A: Tensor, *, out: Tensor | None = None) -> Tensor:
+    """Computes the Hermitian / symmetric PSD matrix square root (`torch.linalg.matrix_sqrth`)."""
+    from . import _ffi_longtail_tensor
+    res = Tensor._from_handle(_ffi_longtail_tensor.get_lib().fire_linalg_matrix_sqrth(A.handle))
+    if out is None:
+        return res
+    if not isinstance(out, Tensor):
+        raise _ffi.FireError(f"matrix_sqrth(): 'out' must be a Tensor, got {type(out).__name__}", code="INVALID_ARGUMENT")
+    if tuple(out.shape) != tuple(res.shape):
+        raise _ffi.FireError(
+            f"matrix_sqrth(): out tensor shape {tuple(out.shape)} does not match result shape {tuple(res.shape)}",
+            code="SHAPE_MISMATCH",
+        )
+    out.copy_(res)
+    return out
+
+
 def matrix_power(A: Tensor, n: int) -> Tensor:
     return Tensor._from_handle(_ffi.get_lib().fire_linalg_matrix_power(A.handle, _ffi.check_ssize_t(n, "n")))
 
@@ -298,7 +315,7 @@ def lobpcg(
 __all__ = [
     "LinAlgError", "GeqrfResult", "LdlFactorResult", "LdlFactorExResult",
     "CholeskyExResult", "LuFactorExResult", "SolveExResult",
-    "matrix_exp", "matrix_power", "matrix_rank", "multi_dot", "vecdot", "norm",
+    "matrix_exp", "matrix_sqrth", "matrix_power", "matrix_rank", "multi_dot", "vecdot", "norm",
     "diagonal", "matmul", "vander",
     "geqrf", "householder_product", "ormqr",
     "ldl_factor", "ldl_factor_ex", "ldl_solve",

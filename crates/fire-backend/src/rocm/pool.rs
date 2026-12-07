@@ -361,6 +361,60 @@ impl RocmSlabPool {
         Ok(out)
     }
 
+    /// # Safety
+    /// `dptr` must be a valid HIP device allocation with capacity >= `data.len()`, `stream` must
+    /// be null or a valid `hipStream_t` on this device, and both `data` and `dptr` must stay valid
+    /// and unaliased until `stream` completes.
+    pub(crate) unsafe fn write_htod_async(
+        &self,
+        dptr: HipDevicePtr,
+        data: &[u8],
+        stream: HipStream,
+    ) -> FireResult<()> {
+        if data.is_empty() || dptr.is_null() {
+            return Ok(());
+        }
+        self.handle.set_device()?;
+        // SAFETY: Device is bound and caller upholds `dptr`, `data`, and `stream` async DMA
+        // lifetime and capacity invariants.
+        let res = unsafe {
+            (self.handle.driver.symbols.hip_memcpy_htod_async)(
+                dptr,
+                data.as_ptr().cast(),
+                data.len(),
+                stream,
+            )
+        };
+        hip_check(res, "hipMemcpyHtoDAsync")
+    }
+
+    /// # Safety
+    /// `dptr` must be a valid HIP device allocation with capacity >= `dst.len()`, `stream` must be
+    /// null or a valid `hipStream_t` on this device, and both `dst` and `dptr` must stay valid and
+    /// exclusively reserved until `stream` completes.
+    pub(crate) unsafe fn read_dtoh_async(
+        &self,
+        dptr: HipDevicePtr,
+        dst: &mut [u8],
+        stream: HipStream,
+    ) -> FireResult<()> {
+        if dst.is_empty() || dptr.is_null() {
+            return Ok(());
+        }
+        self.handle.set_device()?;
+        // SAFETY: Device is bound and caller upholds `dptr`, `dst`, and `stream` async DMA
+        // lifetime and capacity invariants.
+        let res = unsafe {
+            (self.handle.driver.symbols.hip_memcpy_dtoh_async)(
+                dst.as_mut_ptr().cast(),
+                dptr,
+                dst.len(),
+                stream,
+            )
+        };
+        hip_check(res, "hipMemcpyDtoHAsync")
+    }
+
     pub(crate) fn copy_dtod(
         &self,
         dst: HipDevicePtr,
@@ -513,6 +567,59 @@ impl RocmBuffer {
         self.pool.write_htod(self.ptr, bytes)
     }
 
+    /// Asynchronously copies all logical bytes from host slice `src` to ROCm VRAM on `stream`
+    /// via `hipMemcpyHtoDAsync` without synchronizing the host thread.
+    ///
+    /// # Safety
+    /// - `stream` must be null (HIP default stream) or a valid, live `hipStream_t` belonging to
+    ///   `self.ordinal()`.
+    /// - Because the DMA transfer is asynchronous, the memory backing `src` must remain valid and
+    ///   unmodified and `self` must remain live (not dropped or recycled) until `stream` completes.
+    pub unsafe fn write_from_host_async(
+        &mut self,
+        src: &[u8],
+        stream: HipStream,
+    ) -> FireResult<()> {
+        if src.len() != self.byte_len {
+            return Err(FireError::ShapeMismatch(format!(
+                "RocmBuffer::write_from_host_async length mismatch: buffer {} bytes vs input {} bytes",
+                self.byte_len,
+                src.len()
+            )));
+        }
+        if self.byte_len == 0 || self.ptr.is_null() {
+            return Ok(());
+        }
+        // SAFETY: Length matches `self.byte_len <= self.capacity` and caller upholds `stream`,
+        // `src`, and `self` async DMA lifetime invariants.
+        unsafe { self.pool.write_htod_async(self.ptr, src, stream) }
+    }
+
+    /// Asynchronously copies all logical bytes from ROCm VRAM into host slice `dst` on `stream`
+    /// via `hipMemcpyDtoHAsync` without synchronizing the host thread.
+    ///
+    /// # Safety
+    /// - `stream` must be null (HIP default stream) or a valid, live `hipStream_t` belonging to
+    ///   `self.ordinal()`.
+    /// - Because the DMA transfer is asynchronous, the memory backing `dst` must remain valid and
+    ///   exclusively reserved (neither read nor written) and `self` must remain live until `stream`
+    ///   completes.
+    pub unsafe fn read_to_host_async(&self, dst: &mut [u8], stream: HipStream) -> FireResult<()> {
+        if dst.len() != self.byte_len {
+            return Err(FireError::ShapeMismatch(format!(
+                "RocmBuffer::read_to_host_async length mismatch: buffer {} bytes vs output {} bytes",
+                self.byte_len,
+                dst.len()
+            )));
+        }
+        if self.byte_len == 0 || self.ptr.is_null() {
+            return Ok(());
+        }
+        // SAFETY: Length matches `self.byte_len <= self.capacity` and caller upholds `stream`,
+        // `dst`, and `self` async DMA lifetime invariants.
+        unsafe { self.pool.read_dtoh_async(self.ptr, dst, stream) }
+    }
+
     /// Copies all logical bytes from `src` on the same ROCm pool/device via `hipMemcpyDtoDAsync`.
     pub fn copy_from_device(&mut self, src: &RocmBuffer) -> FireResult<()> {
         if !Arc::ptr_eq(&self.pool, &src.pool) {
@@ -555,6 +662,7 @@ impl fmt::Debug for RocmBuffer {
 /// Host-RAM-backed mock AMD ROCm HIP VRAM and runtime C-ABI symbol table enabling deterministic
 /// allocation, pooling, H2D/D2H/D2D transfer, kernel launch, and teardown tests without AMD GPUs.
 pub mod mock_vram {
+    use std::alloc::{alloc, dealloc, Layout};
     use std::collections::HashMap;
     use std::ffi::{c_char, c_int, c_uint, c_void};
     use std::ptr;
@@ -562,13 +670,15 @@ pub mod mock_vram {
     use std::sync::{Arc, Mutex, OnceLock};
 
     use crate::rocm::driver::{
-        HipDevicePtr, HipError, HipFunction, HipModule, HipRuntimeSymbols, HipStream,
-        HipblasHandle, HipblasOperation, HipblasStatus, HipblasSymbols, LoadedHipDriver,
-        LoadedHipblas, HIPBLAS_OP_C, HIPBLAS_OP_N, HIPBLAS_OP_T, HIPBLAS_STATUS_SUCCESS,
-        HIP_ERROR_INVALID_DEVICE, HIP_SUCCESS,
+        HipAsyncSymbols, HipDevicePtr, HipError, HipEvent, HipFunction, HipGraphExecRaw,
+        HipGraphRaw, HipModule, HipRuntimeSymbols, HipStream, HipStreamCaptureMode, HipblasHandle,
+        HipblasOperation, HipblasStatus, HipblasSymbols, LoadedHipDriver, LoadedHipblas,
+        HIPBLAS_OP_C, HIPBLAS_OP_N, HIPBLAS_OP_T, HIPBLAS_STATUS_SUCCESS, HIP_ERROR_INVALID_DEVICE,
+        HIP_SUCCESS,
     };
 
     const POISON_BYTE: u8 = 0xCD;
+    const HOST_PINNED_POISON_BYTE: u8 = 0xA7;
     const MOCK_DEVICE_COUNT: c_int = 2;
 
     const MOCK_TOTAL_MEM_BYTES: usize = if usize::BITS >= 64 {
@@ -584,11 +694,34 @@ pub mod mock_vram {
     pub static MODULE_LOAD_CALLS: AtomicUsize = AtomicUsize::new(0);
     pub static MODULE_UNLOAD_CALLS: AtomicUsize = AtomicUsize::new(0);
     pub static STREAM_DESTROY_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub static STREAM_WAIT_EVENT_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub static EVENT_DESTROY_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub static HOST_FREE_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub static GRAPH_LAUNCH_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub static GRAPH_DESTROY_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub static GRAPH_EXEC_DESTROY_CALLS: AtomicUsize = AtomicUsize::new(0);
     pub static HIPBLAS_SGEMM_CALLS: AtomicUsize = AtomicUsize::new(0);
 
     fn vram_table() -> &'static Mutex<HashMap<usize, Vec<u8>>> {
         static TABLE: OnceLock<Mutex<HashMap<usize, Vec<u8>>>> = OnceLock::new();
         TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn host_pinned_table() -> &'static Mutex<HashMap<usize, Layout>> {
+        static TABLE: OnceLock<Mutex<HashMap<usize, Layout>>> = OnceLock::new();
+        TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// Returns `true` if `ptr` currently corresponds to a live mock HIP pinned host allocation.
+    pub fn is_live_host_pinned_ptr(ptr: *const u8) -> bool {
+        let addr = ptr as usize;
+        if addr == 0 {
+            return false;
+        }
+        host_pinned_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&addr)
     }
 
     /// Returns `true` if `ptr` currently corresponds to a live mock HIP VRAM allocation.
@@ -982,9 +1115,257 @@ pub mod mock_vram {
         }
     }
 
+    unsafe extern "C" fn mock_hip_stream_create_with_flags(
+        stream: *mut HipStream,
+        _flags: c_uint,
+    ) -> HipError {
+        if stream.is_null() {
+            return 1;
+        }
+        let id = NEXT_HANDLE.fetch_add(16, Ordering::Relaxed);
+        // SAFETY: Checked non-null.
+        unsafe { *stream = id as HipStream };
+        HIP_SUCCESS
+    }
+
+    unsafe extern "C" fn mock_hip_stream_create_with_priority(
+        stream: *mut HipStream,
+        _flags: c_uint,
+        _priority: c_int,
+    ) -> HipError {
+        if stream.is_null() {
+            return 1;
+        }
+        let id = NEXT_HANDLE.fetch_add(16, Ordering::Relaxed);
+        // SAFETY: Checked non-null.
+        unsafe { *stream = id as HipStream };
+        HIP_SUCCESS
+    }
+
+    unsafe extern "C" fn mock_hip_stream_synchronize_any(_stream: HipStream) -> HipError {
+        SYNC_CALLS.fetch_add(1, Ordering::Relaxed);
+        HIP_SUCCESS
+    }
+
+    unsafe extern "C" fn mock_hip_stream_query(_stream: HipStream) -> HipError {
+        HIP_SUCCESS
+    }
+
+    unsafe extern "C" fn mock_hip_stream_wait_event(
+        _stream: HipStream,
+        event: HipEvent,
+        _flags: c_uint,
+    ) -> HipError {
+        if event.is_null() {
+            return 1;
+        }
+        STREAM_WAIT_EVENT_CALLS.fetch_add(1, Ordering::Relaxed);
+        HIP_SUCCESS
+    }
+
+    unsafe extern "C" fn mock_hip_event_create_with_flags(
+        event: *mut HipEvent,
+        _flags: c_uint,
+    ) -> HipError {
+        if event.is_null() {
+            return 1;
+        }
+        let id = NEXT_HANDLE.fetch_add(16, Ordering::Relaxed);
+        // SAFETY: Checked non-null.
+        unsafe { *event = id as HipEvent };
+        HIP_SUCCESS
+    }
+
+    unsafe extern "C" fn mock_hip_event_destroy(event: HipEvent) -> HipError {
+        if event.is_null() {
+            return 1;
+        }
+        EVENT_DESTROY_CALLS.fetch_add(1, Ordering::Relaxed);
+        HIP_SUCCESS
+    }
+
+    unsafe extern "C" fn mock_hip_event_record(event: HipEvent, _stream: HipStream) -> HipError {
+        if event.is_null() {
+            return 1;
+        }
+        HIP_SUCCESS
+    }
+
+    unsafe extern "C" fn mock_hip_event_synchronize(event: HipEvent) -> HipError {
+        if event.is_null() {
+            return 1;
+        }
+        HIP_SUCCESS
+    }
+
+    unsafe extern "C" fn mock_hip_event_query(event: HipEvent) -> HipError {
+        if event.is_null() {
+            return 1;
+        }
+        HIP_SUCCESS
+    }
+
+    unsafe extern "C" fn mock_hip_event_elapsed_time(
+        ms: *mut f32,
+        start: HipEvent,
+        stop: HipEvent,
+    ) -> HipError {
+        if ms.is_null() || start.is_null() || stop.is_null() {
+            return 1;
+        }
+        // SAFETY: Checked non-null.
+        unsafe { *ms = 1.25f32 };
+        HIP_SUCCESS
+    }
+
+    unsafe extern "C" fn mock_hip_host_malloc(
+        out_ptr: *mut *mut c_void,
+        size: usize,
+        _flags: c_uint,
+    ) -> HipError {
+        if out_ptr.is_null() || size == 0 {
+            return 1;
+        }
+        let Ok(layout) = Layout::from_size_align(size, 64) else {
+            return 2;
+        };
+        // SAFETY: `layout` has non-zero size (`size > 0`) and power-of-2 alignment `64`.
+        let raw = unsafe { alloc(layout) };
+        if raw.is_null() {
+            return 2;
+        }
+        // SAFETY: `raw` is non-null with `size` writable bytes; poison to verify callers initialize it.
+        unsafe {
+            ptr::write_bytes(raw, HOST_PINNED_POISON_BYTE, size);
+        }
+        host_pinned_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(raw as usize, layout);
+        // SAFETY: Checked non-null.
+        unsafe { *out_ptr = raw.cast::<c_void>() };
+        HIP_SUCCESS
+    }
+
+    unsafe extern "C" fn mock_hip_host_free(raw_ptr: *mut c_void) -> HipError {
+        if raw_ptr.is_null() {
+            return HIP_SUCCESS;
+        }
+        let removed = host_pinned_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(raw_ptr as usize));
+        let Some(layout) = removed else {
+            return 1;
+        };
+        // SAFETY: `raw_ptr` was allocated via `alloc(layout)` in `mock_hip_host_malloc` and removed once.
+        unsafe { dealloc(raw_ptr.cast::<u8>(), layout) };
+        HOST_FREE_CALLS.fetch_add(1, Ordering::Relaxed);
+        HIP_SUCCESS
+    }
+
+    unsafe extern "C" fn mock_hip_stream_begin_capture(
+        _stream: HipStream,
+        _mode: HipStreamCaptureMode,
+    ) -> HipError {
+        HIP_SUCCESS
+    }
+
+    unsafe extern "C" fn mock_hip_stream_end_capture(
+        _stream: HipStream,
+        p_graph: *mut HipGraphRaw,
+    ) -> HipError {
+        if p_graph.is_null() {
+            return 1;
+        }
+        let id = NEXT_HANDLE.fetch_add(16, Ordering::Relaxed);
+        // SAFETY: Checked non-null.
+        unsafe { *p_graph = id as HipGraphRaw };
+        HIP_SUCCESS
+    }
+
+    unsafe extern "C" fn mock_hip_graph_instantiate(
+        p_graph_exec: *mut HipGraphExecRaw,
+        graph: HipGraphRaw,
+        _p_error_node: *mut *mut c_void,
+        _p_log_buffer: *mut c_char,
+        _buffer_size: usize,
+    ) -> HipError {
+        if p_graph_exec.is_null() || graph.is_null() {
+            return 1;
+        }
+        let id = NEXT_HANDLE.fetch_add(16, Ordering::Relaxed);
+        // SAFETY: Checked non-null.
+        unsafe { *p_graph_exec = id as HipGraphExecRaw };
+        HIP_SUCCESS
+    }
+
+    unsafe extern "C" fn mock_hip_graph_launch(
+        graph_exec: HipGraphExecRaw,
+        _stream: HipStream,
+    ) -> HipError {
+        if graph_exec.is_null() {
+            return 1;
+        }
+        GRAPH_LAUNCH_CALLS.fetch_add(1, Ordering::Relaxed);
+        HIP_SUCCESS
+    }
+
+    unsafe extern "C" fn mock_hip_graph_destroy(graph: HipGraphRaw) -> HipError {
+        if graph.is_null() {
+            return 1;
+        }
+        GRAPH_DESTROY_CALLS.fetch_add(1, Ordering::Relaxed);
+        HIP_SUCCESS
+    }
+
+    unsafe extern "C" fn mock_hip_graph_exec_destroy(graph_exec: HipGraphExecRaw) -> HipError {
+        if graph_exec.is_null() {
+            return 1;
+        }
+        GRAPH_EXEC_DESTROY_CALLS.fetch_add(1, Ordering::Relaxed);
+        HIP_SUCCESS
+    }
+
+    /// Returns a full host-RAM-backed [`HipAsyncSymbols`] table for unit testing without AMD GPUs.
+    pub fn mock_async_symbols() -> HipAsyncSymbols {
+        HipAsyncSymbols {
+            hip_stream_create_with_flags: Some(mock_hip_stream_create_with_flags),
+            hip_stream_create_with_priority: Some(mock_hip_stream_create_with_priority),
+            hip_stream_destroy: Some(mock_hip_stream_destroy),
+            hip_stream_synchronize: Some(mock_hip_stream_synchronize_any),
+            hip_stream_query: Some(mock_hip_stream_query),
+            hip_stream_wait_event: Some(mock_hip_stream_wait_event),
+            hip_event_create_with_flags: Some(mock_hip_event_create_with_flags),
+            hip_event_destroy: Some(mock_hip_event_destroy),
+            hip_event_record: Some(mock_hip_event_record),
+            hip_event_synchronize: Some(mock_hip_event_synchronize),
+            hip_event_query: Some(mock_hip_event_query),
+            hip_event_elapsed_time: Some(mock_hip_event_elapsed_time),
+            hip_host_malloc: Some(mock_hip_host_malloc),
+            hip_host_free: Some(mock_hip_host_free),
+            hip_memcpy_htod_async: Some(mock_hip_memcpy_htod_async),
+            hip_memcpy_dtoh_async: Some(mock_hip_memcpy_dtoh_async),
+            hip_stream_begin_capture: Some(mock_hip_stream_begin_capture),
+            hip_stream_end_capture: Some(mock_hip_stream_end_capture),
+            hip_graph_instantiate: Some(mock_hip_graph_instantiate),
+            hip_graph_launch: Some(mock_hip_graph_launch),
+            hip_graph_destroy: Some(mock_hip_graph_destroy),
+            hip_graph_exec_destroy: Some(mock_hip_graph_exec_destroy),
+        }
+    }
+
     /// Constructs a [`LoadedHipDriver`] backed by [`mock_runtime_symbols`].
     pub fn mock_driver() -> Arc<LoadedHipDriver> {
         Arc::new(LoadedHipDriver::from_symbols(mock_runtime_symbols()))
+    }
+
+    /// Constructs a [`LoadedHipDriver`] backed by both [`mock_runtime_symbols`] and [`mock_async_symbols`].
+    pub fn mock_driver_with_async() -> Arc<LoadedHipDriver> {
+        Arc::new(LoadedHipDriver::from_symbols_with_async(
+            mock_runtime_symbols(),
+            mock_async_symbols(),
+        ))
     }
 
     /// Returns a mock [`HipblasSymbols`] table for unit testing without AMD GPUs.
@@ -1155,5 +1536,89 @@ mod tests {
         pool1.empty_cache();
         assert!(!is_live_ptr(src_ptr));
         assert!(!is_live_ptr(dst_ptr));
+    }
+
+    #[test]
+    fn rocm_buffer_async_h2d_and_d2h_transfers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static LOCAL_SYNCS: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn track_sync(stream: HipStream) -> crate::rocm::driver::HipError {
+            LOCAL_SYNCS.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: Forwarding to baseline mock symbol.
+            unsafe { (mock_vram::mock_runtime_symbols().hip_stream_synchronize)(stream) }
+        }
+
+        let mut syms = mock_vram::mock_runtime_symbols();
+        syms.hip_stream_synchronize = track_sync;
+        let driver = Arc::new(LoadedHipDriver::from_symbols_with_async(
+            syms,
+            mock_vram::mock_async_symbols(),
+        ));
+        let handle = RocmRuntimeHandle::new(0, driver, 0x7777usize as HipStream)
+            .expect("create mock handle");
+        let pool = RocmSlabPool::new(handle);
+
+        let mut buf = pool.alloc_zeroed(64).expect("alloc 64B");
+        let payload: Vec<u8> = (0..64).map(|i| ((i * 17 + 3) & 0xFF) as u8).collect();
+        let custom_stream = 0x8888usize as HipStream;
+
+        let syncs_before = LOCAL_SYNCS.load(Ordering::Relaxed);
+        // SAFETY: Mock HIP memcpy executes synchronously inline while `payload` and `buf` are live.
+        unsafe {
+            buf.write_from_host_async(&payload, custom_stream)
+                .expect("async h2d");
+        }
+        let mut out = vec![0u8; 64];
+        // SAFETY: Mock HIP memcpy executes synchronously inline while `out` and `buf` are live.
+        unsafe {
+            buf.read_to_host_async(&mut out, custom_stream)
+                .expect("async d2h");
+        }
+        assert_eq!(out, payload);
+        assert_eq!(
+            LOCAL_SYNCS.load(Ordering::Relaxed),
+            syncs_before,
+            "async H2D/D2H must not invoke synchronous hipStreamSynchronize"
+        );
+
+        // Default (null) stream also transfers cleanly.
+        let mut out_default = vec![0u8; 64];
+        // SAFETY: Mock HIP memcpy executes synchronously inline on null default stream.
+        unsafe {
+            buf.read_to_host_async(&mut out_default, ptr::null_mut())
+                .expect("async d2h on default stream");
+        }
+        assert_eq!(out_default, payload);
+
+        // Length mismatches return ShapeMismatch.
+        // SAFETY: Length mismatch errors out before issuing any DMA transfer.
+        unsafe {
+            assert!(matches!(
+                buf.write_from_host_async(&[1, 2, 3], custom_stream),
+                Err(FireError::ShapeMismatch(_))
+            ));
+        }
+        let mut wrong_dst = vec![0u8; 16];
+        // SAFETY: Length mismatch errors out before issuing any DMA transfer.
+        unsafe {
+            assert!(matches!(
+                buf.read_to_host_async(&mut wrong_dst, custom_stream),
+                Err(FireError::ShapeMismatch(_))
+            ));
+        }
+
+        // Zero-length async H2D/D2H succeeds cleanly.
+        let mut empty = pool.alloc_zeroed(0).expect("empty");
+        // SAFETY: Zero-length transfer is a no-op.
+        unsafe {
+            empty
+                .write_from_host_async(&[], custom_stream)
+                .expect("empty async h2d");
+            empty
+                .read_to_host_async(&mut [], custom_stream)
+                .expect("empty async d2h");
+        }
     }
 }

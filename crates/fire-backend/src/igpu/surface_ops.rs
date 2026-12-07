@@ -26,7 +26,8 @@ use crate::igpu::{require_igpu_buf, require_raw_mem, to_u32, validate_view_bound
 use crate::TensorView;
 
 /// Maps native iGPU integer or `Bool` dtypes to their OpenCL surface kernel code
-/// (`3=I32, 4=I8, 5=U8, 6=Bool, 7=I64`), rejecting floating-point and complex dtypes.
+/// (`3=I32, 4=I8, 5=U8, 6=Bool, 7=I64, 11=I16, 12=U16, 13=U32, 14=U64`), rejecting
+/// floating-point and complex dtypes.
 #[inline]
 fn surface_int_or_bool_dtype_code(dtype: DType) -> FireResult<i32> {
     match dtype {
@@ -35,8 +36,12 @@ fn surface_int_or_bool_dtype_code(dtype: DType) -> FireResult<i32> {
         DType::U8 => Ok(5),
         DType::Bool => Ok(6),
         DType::I64 => Ok(7),
+        DType::I16 => Ok(11),
+        DType::U16 => Ok(12),
+        DType::U32 => Ok(13),
+        DType::U64 => Ok(14),
         other => Err(FireError::DTypeMismatch(format!(
-            "OpenCL iGPU integer/bool surface kernel requires I64, I32, I8, U8, or Bool, got {other}"
+            "OpenCL iGPU integer/bool surface kernel requires I64, U64, I32, U32, I16, U16, I8, U8, or Bool, got {other}"
         ))),
     }
 }
@@ -651,7 +656,11 @@ impl IgpuContext {
             )?
         } else {
             let dtype_code = surface_int_or_bool_dtype_code(input.dtype)?;
-            let val_i64 = value as i64;
+            let val_i64 = if input.dtype == DType::U64 && value >= 0.0 {
+                (value as u64) as i64
+            } else {
+                (value as i128) as i64
+            };
             self.launch_cached_kernel(
                 "surface_addcmul_i64",
                 SURFACE_ADDCMUL_ADDCDIV_SRC,
@@ -802,6 +811,8 @@ impl IgpuContext {
         let val_f32 = fill_value as f32;
         let val_i64 = if x.dtype == DType::Bool {
             i64::from(fill_value != 0.0)
+        } else if x.dtype == DType::U64 {
+            (fill_value as u64) as i64
         } else {
             fill_value as i64
         };

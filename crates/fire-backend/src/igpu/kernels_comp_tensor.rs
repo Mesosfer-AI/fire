@@ -26,8 +26,8 @@ use crate::TensorView;
 // ============================================================================
 
 /// Unified OpenCL scalar dtype code matching `load_elem`/`store_elem` (`0..=2`) and
-/// integer/bool helpers (`3..=7`):
-/// `0=F32, 1=F16, 2=BF16, 3=I32, 4=I8, 5=U8, 6=Bool, 7=I64`.
+/// integer/bool helpers (`3..=7`, `10..=13`):
+/// `0=F32, 1=F16, 2=BF16, 3=I32, 4=I8, 5=U8, 6=Bool, 7=I64, 10=I16, 11=U16, 12=U32, 13=U64`.
 #[inline]
 pub(crate) fn igpu_scalar_dtype_code(dtype: DType) -> FireResult<i32> {
     match dtype {
@@ -39,8 +39,12 @@ pub(crate) fn igpu_scalar_dtype_code(dtype: DType) -> FireResult<i32> {
         DType::U8 => Ok(5),
         DType::Bool => Ok(6),
         DType::I64 => Ok(7),
+        DType::I16 => Ok(10),
+        DType::U16 => Ok(11),
+        DType::U32 => Ok(12),
+        DType::U64 => Ok(13),
         other => Err(FireError::DTypeMismatch(format!(
-            "OpenCL iGPU kernel requires F32/F16/BF16/I8/U8/I32/I64/Bool, got {other}"
+            "OpenCL iGPU kernel requires F32/F16/BF16/I8/U8/I16/U16/I32/U32/I64/U64/Bool, got {other}"
         ))),
     }
 }
@@ -54,8 +58,12 @@ pub(crate) fn is_igpu_native_scalar(dtype: DType) -> bool {
             | DType::BF16
             | DType::I8
             | DType::U8
+            | DType::I16
+            | DType::U16
             | DType::I32
+            | DType::U32
             | DType::I64
+            | DType::U64
             | DType::Bool
     )
 }
@@ -68,8 +76,16 @@ macro_rules! comp_tensor_header_str {
 static inline long load_int_i64(const __global uchar* buf, ulong idx, int dtype_code) {
     if (dtype_code == 7) {
         return ((const __global long*)buf)[idx];
+    } else if (dtype_code == 13) {
+        return (long)(((const __global ulong*)buf)[idx]);
     } else if (dtype_code == 3) {
         return (long)(((const __global int*)buf)[idx]);
+    } else if (dtype_code == 12) {
+        return (long)(ulong)(((const __global uint*)buf)[idx]);
+    } else if (dtype_code == 10) {
+        return (long)(((const __global short*)buf)[idx]);
+    } else if (dtype_code == 11) {
+        return (long)(((const __global ushort*)buf)[idx]);
     } else if (dtype_code == 4) {
         return (long)(((const __global char*)buf)[idx]);
     } else if (dtype_code == 5) {
@@ -82,8 +98,16 @@ static inline long load_int_i64(const __global uchar* buf, ulong idx, int dtype_
 static inline void store_int_i64(__global uchar* buf, ulong idx, int dtype_code, long val) {
     if (dtype_code == 7) {
         ((__global long*)buf)[idx] = val;
+    } else if (dtype_code == 13) {
+        ((__global ulong*)buf)[idx] = (ulong)val;
     } else if (dtype_code == 3) {
         ((__global int*)buf)[idx] = (int)val;
+    } else if (dtype_code == 12) {
+        ((__global uint*)buf)[idx] = (uint)val;
+    } else if (dtype_code == 10) {
+        ((__global short*)buf)[idx] = (short)val;
+    } else if (dtype_code == 11) {
+        ((__global ushort*)buf)[idx] = (ushort)val;
     } else if (dtype_code == 4) {
         ((__global char*)buf)[idx] = (char)val;
     } else if (dtype_code == 5) {
@@ -97,12 +121,17 @@ static inline float load_any_f32(const __global uchar* buf, ulong idx, int dtype
     if (dtype_code <= 2) {
         return load_elem(buf, idx, dtype_code);
     }
+    if (dtype_code == 13) {
+        return (float)(((const __global ulong*)buf)[idx]);
+    }
     return (float)load_int_i64(buf, idx, dtype_code);
 }
 
 static inline void store_any_f32(__global uchar* buf, ulong idx, int dtype_code, float val) {
     if (dtype_code <= 2) {
         store_elem(buf, idx, dtype_code, val);
+    } else if (dtype_code == 13) {
+        ((__global ulong*)buf)[idx] = (val <= 0.0f || isnan(val)) ? 0UL : (ulong)val;
     } else {
         store_int_i64(buf, idx, dtype_code, (long)val);
     }
@@ -138,6 +167,51 @@ static inline int cmp_i64_f32(long i, float f) {
         return (i < fl_i) ? -1 : ((i > fl_i) ? 1 : 0);
     }
     return (i <= fl_i) ? -1 : 1;
+}
+
+// Exact comparison between unsigned 64-bit `ulong` and non-NaN IEEE-754 `float`.
+static inline int cmp_u64_f32(ulong u, float f) {
+    const float TWO_64 = as_float(0x5F800000u);
+    if (f >= TWO_64) {
+        return -1;
+    }
+    if (f < 0.0f) {
+        return 1;
+    }
+    float fl = floor(f);
+    ulong fl_u = (ulong)fl;
+    if (fl == f) {
+        return (u < fl_u) ? -1 : ((u > fl_u) ? 1 : 0);
+    }
+    return (u <= fl_u) ? -1 : 1;
+}
+
+static inline int cmp_int_f32_any(long raw, int code, float f) {
+    if (code == 13) {
+        return cmp_u64_f32((ulong)raw, f);
+    }
+    return cmp_i64_f32(raw, f);
+}
+
+static inline int cmp_int_any(long a, int a_code, long b, int b_code) {
+    if (a_code == 13 && b_code == 13) {
+        ulong ua = (ulong)a;
+        ulong ub = (ulong)b;
+        return (ua < ub) ? -1 : ((ua > ub) ? 1 : 0);
+    }
+    if (a_code == 13) {
+        if (b < 0L) return 1;
+        ulong ua = (ulong)a;
+        ulong ub = (ulong)b;
+        return (ua < ub) ? -1 : ((ua > ub) ? 1 : 0);
+    }
+    if (b_code == 13) {
+        if (a < 0L) return -1;
+        ulong ua = (ulong)a;
+        ulong ub = (ulong)b;
+        return (ua < ub) ? -1 : ((ua > ub) ? 1 : 0);
+    }
+    return (a < b) ? -1 : ((a > b) ? 1 : 0);
 }
 "#
         )
@@ -476,18 +550,11 @@ __kernel void searchsorted_any(
         while (lo < hi) {
             uint mid = lo + ((hi - lo) >> 1u);
             long bv = load_int_i64(boundaries, row_base + (ulong)mid, b_dtype);
-            if (right != 0u) {
-                if (bv <= val) {
-                    lo = mid + 1u;
-                } else {
-                    hi = mid;
-                }
+            int c = cmp_int_any(bv, b_dtype, val, v_dtype);
+            if ((right != 0u) ? (c <= 0) : (c < 0)) {
+                lo = mid + 1u;
             } else {
-                if (bv < val) {
-                    lo = mid + 1u;
-                } else {
-                    hi = mid;
-                }
+                hi = mid;
             }
         }
     } else if (b_dtype <= 2 && v_dtype <= 2) {
@@ -516,7 +583,7 @@ __kernel void searchsorted_any(
             }
         }
     } else if (b_dtype >= 3) {
-        // Int/Bool boundaries vs Float values: exact cmp_i64_f32 (no 24-bit truncation).
+        // Int/Bool boundaries vs Float values: exact cmp_int_f32_any (no 24-bit truncation).
         float val = load_elem(values, (ulong)v_off + gid, v_dtype);
         if (isnan(val)) {
             lo = seq_len;
@@ -524,7 +591,7 @@ __kernel void searchsorted_any(
             while (lo < hi) {
                 uint mid = lo + ((hi - lo) >> 1u);
                 long bv = load_int_i64(boundaries, row_base + (ulong)mid, b_dtype);
-                int c = cmp_i64_f32(bv, val);
+                int c = cmp_int_f32_any(bv, b_dtype, val);
                 if ((right != 0u) ? (c <= 0) : (c < 0)) {
                     lo = mid + 1u;
                 } else {
@@ -533,7 +600,7 @@ __kernel void searchsorted_any(
             }
         }
     } else {
-        // Float boundaries vs Int/Bool values: exact -cmp_i64_f32 (no 24-bit truncation).
+        // Float boundaries vs Int/Bool values: exact -cmp_int_f32_any (no 24-bit truncation).
         long val = load_int_i64(values, (ulong)v_off + gid, v_dtype);
         while (lo < hi) {
             uint mid = lo + ((hi - lo) >> 1u);
@@ -541,7 +608,7 @@ __kernel void searchsorted_any(
             if (isnan(bv)) {
                 hi = mid;
             } else {
-                int c = -cmp_i64_f32(val, bv);
+                int c = -cmp_int_f32_any(val, v_dtype, bv);
                 if ((right != 0u) ? (c <= 0) : (c < 0)) {
                     lo = mid + 1u;
                 } else {
@@ -650,8 +717,8 @@ __kernel void hist_minmax_int_stage1(
             lmax = v;
             has_any = 1u;
         } else {
-            if (v < lmin) lmin = v;
-            if (v > lmax) lmax = v;
+            if (cmp_int_any(v, dtype_code, lmin, dtype_code) < 0) lmin = v;
+            if (cmp_int_any(v, dtype_code, lmax, dtype_code) > 0) lmax = v;
         }
     }
 
@@ -667,8 +734,8 @@ __kernel void hist_minmax_int_stage1(
     for (uint off = lsize >> 1u; off > 0u; off >>= 1u) {
         if (lid < off) {
             if (s_any[lid + off] != 0u) {
-                if (s_any[lid] == 0u || s_min[lid + off] < s_min[lid]) s_min[lid] = s_min[lid + off];
-                if (s_any[lid] == 0u || s_max[lid + off] > s_max[lid]) s_max[lid] = s_max[lid + off];
+                if (s_any[lid] == 0u || cmp_int_any(s_min[lid + off], dtype_code, s_min[lid], dtype_code) < 0) s_min[lid] = s_min[lid + off];
+                if (s_any[lid] == 0u || cmp_int_any(s_max[lid + off], dtype_code, s_max[lid], dtype_code) > 0) s_max[lid] = s_max[lid + off];
                 s_any[lid] = 1u;
             }
         }
@@ -709,7 +776,7 @@ __kernel void histc_count_int(
     ulong gid = (ulong)get_global_id(0);
     if (gid >= (ulong)numel) return;
     long v = load_int_i64(x, (ulong)x_off + gid, dtype_code);
-    if (v < lo_i || v > hi_i) return;
+    if (cmp_int_any(v, dtype_code, lo_i, dtype_code) < 0 || cmp_int_any(v, dtype_code, hi_i, dtype_code) > 0) return;
     uint b;
     if (lo_i == hi_i) {
         b = bins >> 1u;
@@ -926,7 +993,8 @@ __kernel void isin_any(
     if (e_dtype >= 3 && t_dtype >= 3) {
         long ev = load_int_i64(elements, (ulong)e_off + gid, e_dtype);
         for (uint j = 0u; j < m; ++j) {
-            if (load_int_i64(test_elements, (ulong)t_off + (ulong)j, t_dtype) == ev) {
+            long tv = load_int_i64(test_elements, (ulong)t_off + (ulong)j, t_dtype);
+            if (cmp_int_any(ev, e_dtype, tv, t_dtype) == 0) {
                 found = 1u;
                 break;
             }
@@ -946,7 +1014,7 @@ __kernel void isin_any(
         long ev = load_int_i64(elements, (ulong)e_off + gid, e_dtype);
         for (uint j = 0u; j < m; ++j) {
             float tv = load_elem(test_elements, (ulong)t_off + (ulong)j, t_dtype);
-            if (!isnan(tv) && cmp_i64_f32(ev, tv) == 0) {
+            if (!isnan(tv) && cmp_int_f32_any(ev, e_dtype, tv) == 0) {
                 found = 1u;
                 break;
             }
@@ -956,7 +1024,7 @@ __kernel void isin_any(
         if (!isnan(ev)) {
             for (uint j = 0u; j < m; ++j) {
                 long tv = load_int_i64(test_elements, (ulong)t_off + (ulong)j, t_dtype);
-                if (cmp_i64_f32(tv, ev) == 0) {
+                if (cmp_int_f32_any(tv, t_dtype, ev) == 0) {
                     found = 1u;
                     break;
                 }
@@ -1019,7 +1087,8 @@ __kernel void cumextremum_fwd_any(
         for (uint k = 1u; k < axis_len; ++k) {
             ulong step = (ulong)k * (ulong)inner;
             long v = load_int_i64(x, base_in + step, dtype_code);
-            if ((is_max != 0u && v >= best) || (is_max == 0u && v <= best)) {
+            int c = cmp_int_any(v, dtype_code, best, dtype_code);
+            if ((is_max != 0u && c >= 0) || (is_max == 0u && c <= 0)) {
                 best = v;
                 best_idx = (long)k;
             }
@@ -1449,6 +1518,10 @@ __kernel void ldexp_dense(
     if (gid >= (ulong)numel) return;
     float xv = load_elem(x, (ulong)x_off + gid, x_dtype);
     long ev = load_int_i64(exp_buf, (ulong)e_off + gid, e_dtype);
+    if (e_dtype == 13) {
+        ulong ue = (ulong)ev;
+        ev = (ue > 512UL) ? 512L : (long)ue;
+    }
     store_elem(out, gid, x_dtype, fire_ldexp_f32(xv, ev));
 }
 
@@ -1486,6 +1559,10 @@ __kernel void ldexp_bcast(
     }
     float xv = load_elem(x, pos_x, x_dtype);
     long ev = load_int_i64(exp_buf, pos_e, e_dtype);
+    if (e_dtype == 13) {
+        ulong ue = (ulong)ev;
+        ev = (ue > 512UL) ? 512L : (long)ue;
+    }
     store_elem(out, gid, x_dtype, fire_ldexp_f32(xv, ev));
 }
 "#
@@ -1500,9 +1577,18 @@ static inline ulong fire_abs_to_u64(long v, int dtype_code) {
         return (c < (char)0) ? (ulong)(-(int)c) : (ulong)(int)c;
     } else if (dtype_code == 5) {
         return (ulong)(uchar)v;
+    } else if (dtype_code == 10) {
+        short s = (short)v;
+        return (s < (short)0) ? (ulong)(-(int)s) : (ulong)(int)s;
+    } else if (dtype_code == 11) {
+        return (ulong)(ushort)v;
     } else if (dtype_code == 3) {
         int x = (int)v;
         return (x < 0) ? (ulong)(-(long)x) : (ulong)(long)x;
+    } else if (dtype_code == 12) {
+        return (ulong)(uint)v;
+    } else if (dtype_code == 13) {
+        return (ulong)v;
     } else {
         return (v < 0L) ? (0UL - (ulong)v) : (ulong)v;
     }
@@ -1540,15 +1626,27 @@ static inline long eval_comp_int_bin(long a, long b, uint op_code, int dtype_cod
         } else if (dtype_code == 5) {
             if (b < 0L || b >= 8L) return 0L;
             return (long)(uchar)(((uchar)a) << (uint)b);
+        } else if (dtype_code == 10) {
+            if (b < 0L || b >= 16L) return 0L;
+            return (long)(short)((ushort)((short)a) << (uint)b);
+        } else if (dtype_code == 11) {
+            if (b < 0L || b >= 16L) return 0L;
+            return (long)(ushort)(((ushort)a) << (uint)b);
         } else if (dtype_code == 3) {
             if (b < 0L || b >= 32L) return 0L;
             return (long)(int)(((uint)(int)a) << (uint)b);
+        } else if (dtype_code == 12) {
+            if (b < 0L || b >= 32L) return 0L;
+            return (long)(ulong)(((uint)a) << (uint)b);
+        } else if (dtype_code == 13) {
+            if ((ulong)b >= 64UL) return 0L;
+            return (long)(((ulong)a) << (uint)(ulong)b);
         } else {
             if (b < 0L || b >= 64L) return 0L;
             return (long)(((ulong)a) << (uint)b);
         }
     } else if (op_code == 6u) {
-        // BitwiseRightShift (arithmetic on signed I8/I32/I64 clamping <0 or >=bitwidth to bitwidth-1; logical on U8)
+        // BitwiseRightShift (arithmetic on signed I8/I16/I32/I64 clamping <0 or >=bitwidth to bitwidth-1; logical on U8/U16/U32/U64)
         if (dtype_code == 4) {
             char x = (char)a;
             if (b < 0L || b >= 8L) return (x < (char)0) ? -1L : 0L;
@@ -1556,10 +1654,23 @@ static inline long eval_comp_int_bin(long a, long b, uint op_code, int dtype_cod
         } else if (dtype_code == 5) {
             if (b < 0L || b >= 8L) return 0L;
             return (long)(uchar)(((uchar)a) >> (uint)b);
+        } else if (dtype_code == 10) {
+            short x = (short)a;
+            if (b < 0L || b >= 16L) return (x < (short)0) ? -1L : 0L;
+            return (long)(short)(x >> (int)b);
+        } else if (dtype_code == 11) {
+            if (b < 0L || b >= 16L) return 0L;
+            return (long)(ushort)(((ushort)a) >> (uint)b);
         } else if (dtype_code == 3) {
             int x = (int)a;
             if (b < 0L || b >= 32L) return (x < 0) ? -1L : 0L;
             return (long)(x >> (int)b);
+        } else if (dtype_code == 12) {
+            if (b < 0L || b >= 32L) return 0L;
+            return (long)(ulong)(((uint)a) >> (uint)b);
+        } else if (dtype_code == 13) {
+            if ((ulong)b >= 64UL) return 0L;
+            return (long)(((ulong)a) >> (uint)(ulong)b);
         } else {
             if (b < 0L || b >= 64L) return (a < 0L) ? -1L : 0L;
             return a >> (int)b;
@@ -2142,11 +2253,22 @@ impl IgpuContext {
                 bytes[base + 23],
             ]);
             if g_any != 0 {
-                if !has_any || g_min < lo {
-                    lo = g_min;
-                }
-                if !has_any || g_max > hi {
-                    hi = g_max;
+                if dtype_code == 13 {
+                    let g_min_u = g_min as u64;
+                    let g_max_u = g_max as u64;
+                    if !has_any || g_min_u < (lo as u64) {
+                        lo = g_min;
+                    }
+                    if !has_any || g_max_u > (hi as u64) {
+                        hi = g_max;
+                    }
+                } else {
+                    if !has_any || g_min < lo {
+                        lo = g_min;
+                    }
+                    if !has_any || g_max > hi {
+                        hi = g_max;
+                    }
                 }
                 has_any = true;
             }
@@ -2190,6 +2312,17 @@ impl IgpuContext {
                 total_cu += cu;
                 all_hit &= hit;
                 Some((lo_i, hi_i))
+            } else if input.dtype == DType::U64 {
+                if min >= 0.0
+                    && max >= 0.0
+                    && min.fract() == 0.0
+                    && max.fract() == 0.0
+                    && max < 18_446_744_073_709_551_616.0
+                {
+                    Some(((min as u64) as i64, (max as u64) as i64))
+                } else {
+                    None
+                }
             } else if let (Some(lo_i), Some(hi_i)) = (f64_to_exact_i64(min), f64_to_exact_i64(max))
             {
                 Some((lo_i, hi_i))
@@ -2216,7 +2349,9 @@ impl IgpuContext {
                 )?;
                 total_cu += cu1;
                 all_hit &= hit1;
-            } else if matches!(input.dtype, DType::I8 | DType::U8) && f32_range_fits(min, max) {
+            } else if matches!(input.dtype, DType::I8 | DType::U8 | DType::I16 | DType::U16)
+                && f32_range_fits(min, max)
+            {
                 let (cu1, hit1) = self.launch_cached_kernel(
                     "histc_count_any",
                     HISTC_SRC,
@@ -3301,10 +3436,18 @@ pub(crate) fn is_igpu_native_histc(dtype: DType, min: f64, max: f64) -> bool {
         if min == max {
             return true;
         }
+        if dtype == DType::U64 {
+            return min >= 0.0
+                && max >= 0.0
+                && min.fract() == 0.0
+                && max.fract() == 0.0
+                && max < 18_446_744_073_709_551_616.0;
+        }
         if f64_to_exact_i64(min).is_some() && f64_to_exact_i64(max).is_some() {
             return true;
         }
-        return matches!(dtype, DType::I8 | DType::U8) && f32_range_fits(min, max);
+        return matches!(dtype, DType::I8 | DType::U8 | DType::I16 | DType::U16)
+            && f32_range_fits(min, max);
     }
     false
 }

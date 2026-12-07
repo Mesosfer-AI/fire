@@ -239,7 +239,7 @@ from .linalg_dropin import (
     CholeskyExResult, GeqrfResult, LdlFactorExResult, LdlFactorResult, LinAlgError,
     LuFactorExResult, SolveExResult, cholesky_ex, cholesky_solve, diagonal, geqrf,
     householder_product, ldl_factor, ldl_factor_ex, ldl_solve, lobpcg, lu_factor_ex,
-    matmul, matrix_exp, matrix_power, matrix_rank, multi_dot, norm, ormqr, pca_lowrank,
+    matmul, matrix_exp, matrix_power, matrix_rank, matrix_sqrth, multi_dot, norm, ormqr, pca_lowrank,
     solve_ex, svd_lowrank, tensorinv, tensorsolve, vander, vecdot,
 )
 
@@ -250,7 +250,7 @@ __all__ = [
     "qr", "svd", "svdvals", "cholesky", "cholesky_ex", "cholesky_solve", "lu_factor", "lu_factor_ex",
     "lu", "lu_solve", "solve", "solve_ex", "solve_triangular", "inv", "inv_ex", "pinv",
     "eig", "eigvals", "eigh", "eigvalsh", "det", "slogdet", "matrix_norm", "norm", "cond", "lstsq",
-    "cross", "polar", "vector_norm", "kron", "matmul", "diagonal", "vander", "matrix_exp", "matrix_power",
+    "cross", "polar", "vector_norm", "kron", "matmul", "diagonal", "vander", "matrix_exp", "matrix_sqrth", "matrix_power",
     "matrix_rank", "multi_dot", "vecdot", "geqrf", "householder_product", "ormqr",
     "ldl_factor", "ldl_factor_ex", "ldl_solve", "tensorsolve", "tensorinv",
     "svd_lowrank", "pca_lowrank", "lobpcg",

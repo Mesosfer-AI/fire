@@ -16,11 +16,13 @@ pub mod foreach;
 pub mod fp8_ops;
 pub mod gradcheck;
 pub mod gradgradcheck;
+pub mod grouped_mm;
 mod indexing;
 mod linalg;
 pub mod linalg_complex;
 pub mod linalg_dropin;
 pub mod linalg_full;
+pub mod longtail_ops;
 mod loss_embed;
 pub mod losses_ext;
 pub mod metric_pool_ops;
@@ -37,6 +39,8 @@ pub mod surface_math_reduce;
 mod unary;
 
 pub use compare::CompareOp;
+pub use grouped_mm::{grouped_mm, scaled_grouped_mm};
+pub use longtail_ops::{ger, hardshrink, matrix_sqrth, msort, renorm};
 
 use fire_types::{DType, Device, FireError, FireResult};
 

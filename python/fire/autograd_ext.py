@@ -407,10 +407,13 @@ def hvp(func: Callable[..., Any], inputs: Tensor | Sequence[Tensor], v: Tensor |
 
 
 def _build_autograd_modules() -> tuple[ModuleType, ModuleType]:
+    from . import forward_ad as _forward_ad
+
     func_mod = sys.modules.get("fire.autograd.functional") or ModuleType("fire.autograd.functional")
     for k, val in (("vjp", vjp), ("jvp", jvp), ("jacobian", jacobian), ("hessian", hessian), ("vhp", vhp), ("hvp", hvp)): setattr(func_mod, k, val)
     func_mod.__all__ = ["vjp", "jvp", "jacobian", "hessian", "vhp", "hvp"]  # type: ignore[attr-defined]
     sys.modules["fire.autograd.functional"] = func_mod
+    sys.modules["fire.autograd.forward_ad"] = _forward_ad
     ag_mod = sys.modules.get("fire.autograd") or ModuleType("fire.autograd")
     ag_mod.__path__ = []  # type: ignore[attr-defined]
     exports = (
@@ -419,7 +422,8 @@ def _build_autograd_modules() -> tuple[ModuleType, ModuleType]:
         ("no_grad", no_grad), ("enable_grad", enable_grad), ("set_grad_enabled", set_grad_enabled),
         ("is_grad_enabled", memory.is_grad_enabled), ("inference_mode", ops.inference_mode), ("is_inference_mode", ops.is_inference_mode),
         ("detect_anomaly", detect_anomaly), ("set_detect_anomaly", set_detect_anomaly),
-        ("is_anomaly_enabled", is_anomaly_enabled), ("is_anomaly_check_nan_enabled", is_anomaly_check_nan_enabled), ("functional", func_mod),
+        ("is_anomaly_enabled", is_anomaly_enabled), ("is_anomaly_check_nan_enabled", is_anomaly_check_nan_enabled),
+        ("functional", func_mod), ("forward_ad", _forward_ad),
     )
     for k, val in exports: setattr(ag_mod, k, val)
     ag_mod.__all__ = [k for k, _ in exports]  # type: ignore[attr-defined]

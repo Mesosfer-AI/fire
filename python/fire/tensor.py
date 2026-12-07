@@ -22,7 +22,7 @@ def _normalize_shape_args(shape: tuple[Any, ...]) -> list[int]:
 class Tensor(_tensor_ext.TensorHpMixin):
     """N-dimensional tensor backed by Fire's Rust storage, view algebra, and autograd engine."""
 
-    __slots__ = ("_handle",)
+    __slots__ = ("_handle", "__weakref__")
 
     def __init__(self, _handle: int) -> None:
         self._handle = int(_handle)

@@ -456,8 +456,8 @@ class FireSurfaceGpuCompileParityTest(unittest.TestCase):
         self.assertIs(figpu, sys.modules["fire.igpu"])
         self.assertIs(fmps, sys.modules["fire.backends.mps"])
         self.assertFalse(fmps.is_available())
-        self.assertEqual(fcuda.kernel_catalog_count(), 56)
-        self.assertEqual(frocm.kernel_catalog_count(), 56)
+        self.assertEqual(fcuda.kernel_catalog_count(), 68)
+        self.assertEqual(frocm.kernel_catalog_count(), 68)
         self.assertIsInstance(fcuda.is_available(), bool)
         self.assertIsInstance(frocm.is_available(), bool)
         self.assertIsInstance(figpu.is_available(), bool)
@@ -1622,19 +1622,19 @@ class FireSurfaceGpuCompileParityTest(unittest.TestCase):
         self._close(oh_p_f.grad, oh_p_t.grad, tol=1e-4)
 
     # ------------------------------------------------------------------
-    # 4. Group 30: 56 CUDA/ROCm Catalogs & All 15 New Wave 12 IrOps (Forward + AOT Backward)
+    # 4. Group 30: 68 CUDA/ROCm Catalogs & All 15 New Wave 12 IrOps (Forward + AOT Backward)
     # ------------------------------------------------------------------
 
     def test_group30_gpu_catalogs_and_compile_wave12_irops_parity(self) -> None:
-        # 1. Exact 56-kernel discrete GPU catalogs (CUDA & ROCm)
-        self.assertEqual(fcuda.kernel_catalog_count(), 56)
-        self.assertEqual(frocm.kernel_catalog_count(), 56)
+        # 1. Exact 68-kernel discrete GPU catalogs (CUDA & ROCm)
+        self.assertEqual(fcuda.kernel_catalog_count(), 68)
+        self.assertEqual(frocm.kernel_catalog_count(), 68)
         cuda_names = fire.cuda_kernel_names()
         rocm_names = fire.rocm_kernel_names()
-        self.assertEqual(len(cuda_names), 56)
-        self.assertEqual(len(rocm_names), 56)
-        self.assertEqual(len(set(cuda_names)), 56)
-        self.assertEqual(len(set(rocm_names)), 56)
+        self.assertEqual(len(cuda_names), 68)
+        self.assertEqual(len(rocm_names), 68)
+        self.assertEqual(len(set(cuda_names)), 68)
+        self.assertEqual(len(set(rocm_names)), 68)
 
         # Helper to verify both Graph.compile (forward) AND Graph.compile_training (AOT backward)
         def _verify_graph_fwd_and_aot_bwd(

@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 
 use fire_types::{DType, FireError, FireResult};
 
-use crate::collectives::{divide_inplace, reduce_pair_inplace, reduce_slices};
+use crate::collectives::{
+    divide_inplace, reduce_pair_inplace, reduce_slices, validate_reduce_dtype_op,
+};
 use crate::group::DistReduceOp;
 
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
@@ -43,6 +45,12 @@ const TAG_ALL_GATHER_RESULT: u32 = 0x0041;
 const TAG_REDUCE_SCATTER: u32 = 0x0050;
 const TAG_REDUCE_SCATTER_RESULT: u32 = 0x0051;
 const TAG_P2P: u32 = 0x0060;
+const TAG_ALL_TO_ALL: u32 = 0x0062;
+const TAG_GATHER: u32 = 0x0063;
+const TAG_GATHER_ACK: u32 = 0x0064;
+const TAG_SCATTER: u32 = 0x0065;
+const TAG_SCATTER_ACK: u32 = 0x0066;
+const TAG_SUBGROUP_INIT: u32 = 0x0070;
 const TAG_ERROR: u32 = 0xFFFF;
 
 // Wire error kind tags for structured cross-rank error propagation.
@@ -70,18 +78,70 @@ enum StarRole {
     },
 }
 
-struct PeerReader {
-    stream: TcpStream,
+struct PeerReaderState {
     pending: HashMap<u32, VecDeque<Vec<u8>>>,
+    pending_p2p: HashMap<u32, VecDeque<Vec<u8>>>,
     pending_count: usize,
+    reading: bool,
 }
 
-impl PeerReader {
+/// Leader-follower per-peer socket demultiplexer.
+///
+/// At most one thread reads from `stream` at a time (`state.reading == true`) without holding
+/// `state` across blocking socket I/O. Concurrent callers waiting for different wire or P2P tags
+/// wait on `cv` and wake immediately when the active leader deposits a frame or finishes reading.
+struct PeerReaderDemux {
+    stream: Mutex<TcpStream>,
+    state: Mutex<PeerReaderState>,
+    cv: Condvar,
+}
+
+impl PeerReaderDemux {
     fn new(stream: TcpStream) -> Self {
         Self {
-            stream,
-            pending: HashMap::new(),
-            pending_count: 0,
+            stream: Mutex::new(stream),
+            state: Mutex::new(PeerReaderState {
+                pending: HashMap::new(),
+                pending_p2p: HashMap::new(),
+                pending_count: 0,
+                reading: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+}
+
+struct ReadingGuard<'a> {
+    demux: &'a PeerReaderDemux,
+    active: bool,
+}
+
+impl<'a> ReadingGuard<'a> {
+    fn new(demux: &'a PeerReaderDemux) -> Self {
+        Self {
+            demux,
+            active: true,
+        }
+    }
+
+    fn disarm_with_state(&mut self, state: &mut PeerReaderState) {
+        if self.active {
+            state.reading = false;
+            self.active = false;
+            self.demux.cv.notify_all();
+        }
+    }
+}
+
+impl Drop for ReadingGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            if let Ok(mut state) = self.demux.state.lock() {
+                state.reading = false;
+                self.demux.cv.notify_all();
+            } else {
+                self.demux.cv.notify_all();
+            }
         }
     }
 }
@@ -151,13 +211,14 @@ impl Drop for SeqGuard<'_> {
 pub struct TcpTransport {
     rank: usize,
     world_size: usize,
+    local_host: String,
     star: StarRole,
-    /// Dedicated per-peer read halves with tag-demultiplexing queues (`None` at `peer == rank`).
-    peer_reads: Vec<Option<Mutex<PeerReader>>>,
+    /// Dedicated per-peer read halves with leader-follower tag demultiplexing (`None` at `peer == rank`).
+    peer_reads: Vec<Option<PeerReaderDemux>>,
     /// Dedicated per-peer write halves (`None` at `peer == rank`).
     peer_writes: Vec<Option<Mutex<TcpStream>>>,
-    /// Loopback queue for self-rank point-to-point send/recv.
-    self_p2p: Mutex<VecDeque<SelfP2pMessage>>,
+    /// Loopback queues keyed by P2P tag for self-rank point-to-point send/recv.
+    self_p2p: Mutex<HashMap<u32, VecDeque<SelfP2pMessage>>>,
     self_p2p_cv: Condvar,
     /// Strict FIFO collective sequencer so pipelined async ops never interleave on sockets.
     seq_gate: SeqGate,
@@ -169,13 +230,20 @@ impl TcpTransport {
         Self {
             rank: 0,
             world_size: 1,
+            local_host: "127.0.0.1".to_string(),
             star: StarRole::SingleRank,
             peer_reads: vec![None],
             peer_writes: vec![None],
-            self_p2p: Mutex::new(VecDeque::new()),
+            self_p2p: Mutex::new(HashMap::new()),
             self_p2p_cv: Condvar::new(),
             seq_gate: SeqGate::new(),
         }
+    }
+
+    /// Returns the local IP address suitable for binding an ephemeral subgroup rendezvous socket.
+    #[inline]
+    pub(crate) fn subgroup_bind_ip(&self) -> &str {
+        &self.local_host
     }
 
     /// Connects (or binds, for rank 0) into a TCP process group at `master_addr:master_port`.
@@ -275,6 +343,7 @@ impl TcpTransport {
             worker_streams[worker_rank - 1] = Some(stream);
             registered += 1;
         }
+        let local_host = rank0_ip.clone();
         peer_table[0] = (rank0_ip, my_peer_port);
 
         let table_bytes = encode_peer_table(&peer_table)?;
@@ -292,10 +361,11 @@ impl TcpTransport {
         Ok(Self {
             rank: 0,
             world_size,
+            local_host,
             star: StarRole::Master { workers },
             peer_reads,
             peer_writes,
-            self_p2p: Mutex::new(VecDeque::new()),
+            self_p2p: Mutex::new(HashMap::new()),
             self_p2p_cv: Condvar::new(),
             seq_gate: SeqGate::new(),
         })
@@ -319,6 +389,15 @@ impl TcpTransport {
 
         let mut master = connect_with_retry(target, CONNECT_RETRY_TIMEOUT)?;
         configure_stream(&master)?;
+        let mut local_host = master
+            .local_addr()
+            .map(|a| a.ip().to_string())
+            .unwrap_or_else(|_| "127.0.0.1".to_string());
+        if local_host == "0.0.0.0" {
+            local_host = "127.0.0.1".to_string();
+        } else if local_host == "::" {
+            local_host = "::1".to_string();
+        }
 
         let mut handshake = [0u8; 6];
         handshake[0..4].copy_from_slice(&(rank as u32).to_le_bytes());
@@ -341,12 +420,13 @@ impl TcpTransport {
         Ok(Self {
             rank,
             world_size,
+            local_host,
             star: StarRole::Worker {
                 master: Mutex::new(master),
             },
             peer_reads,
             peer_writes,
-            self_p2p: Mutex::new(VecDeque::new()),
+            self_p2p: Mutex::new(HashMap::new()),
             self_p2p_cv: Condvar::new(),
             seq_gate: SeqGate::new(),
         })
@@ -418,6 +498,7 @@ impl TcpTransport {
         op: DistReduceOp,
         bytes: &[u8],
     ) -> FireResult<Vec<u8>> {
+        validate_reduce_dtype_op(dtype, op)?;
         if self.world_size == 1 {
             return Ok(bytes.to_vec());
         }
@@ -537,11 +618,7 @@ impl TcpTransport {
     ) -> FireResult<Vec<u8>> {
         // Pre-validate metadata across all ranks via rank 0 before streaming on ring sockets.
         self.verify_collective_meta(dtype, op.to_wire_u8(), 0, dims)?;
-        if dtype == DType::Bool && op == DistReduceOp::Avg {
-            return Err(FireError::DTypeMismatch(
-                "Avg reduce_op is not supported for Bool tensors".into(),
-            ));
-        }
+        validate_reduce_dtype_op(dtype, op)?;
 
         let elem_size = dtype.byte_size();
         let numel = bytes.len() / elem_size;
@@ -872,6 +949,7 @@ impl TcpTransport {
         op: DistReduceOp,
         bytes: &[u8],
     ) -> FireResult<Vec<u8>> {
+        validate_reduce_dtype_op(dtype, op)?;
         if self.world_size == 1 {
             return Ok(bytes.to_vec());
         }
@@ -989,9 +1067,547 @@ impl TcpTransport {
         }
     }
 
+    pub(crate) fn all_to_all(
+        &self,
+        seq: u64,
+        dtype: DType,
+        send_items: &[(Vec<usize>, Vec<u8>)],
+        expected_recv_dims: &[Vec<usize>],
+    ) -> FireResult<Vec<Vec<u8>>> {
+        if send_items.len() != self.world_size || expected_recv_dims.len() != self.world_size {
+            return Err(FireError::ShapeMismatch(format!(
+                "all_to_all: send_items ({}) and expected_recv_dims ({}) must match world_size {}",
+                send_items.len(),
+                expected_recv_dims.len(),
+                self.world_size
+            )));
+        }
+        if send_items[self.rank].0 != expected_recv_dims[self.rank] {
+            return Err(FireError::ShapeMismatch(format!(
+                "all_to_all(self rank {}): shape mismatch (sent {:?}, expected {:?})",
+                self.rank, send_items[self.rank].0, expected_recv_dims[self.rank]
+            )));
+        }
+        if self.world_size == 1 {
+            return Ok(vec![send_items[0].1.clone()]);
+        }
+        let _guard = self.seq_gate.enter(seq)?;
+        let my_rank = self.rank;
+        let ws = self.world_size;
+
+        let mut results: Vec<Option<Vec<u8>>> = (0..ws).map(|_| None).collect();
+        results[my_rank] = Some(send_items[my_rank].1.clone());
+
+        let mut peer_channels = Vec::with_capacity(ws - 1);
+        for peer in 0..ws {
+            if peer == my_rank {
+                continue;
+            }
+            let write_lock = self.peer_writes[peer].as_ref().ok_or_else(|| {
+                FireError::BackendError(format!(
+                    "Missing TCP peer write channel {my_rank} -> {peer}"
+                ))
+            })?;
+            let read_lock = self.peer_reads[peer].as_ref().ok_or_else(|| {
+                FireError::BackendError(format!(
+                    "Missing TCP peer read channel {peer} -> {my_rank}"
+                ))
+            })?;
+            peer_channels.push((peer, write_lock, read_lock));
+        }
+
+        let scope_res: FireResult<Vec<(usize, Vec<u8>)>> = thread::scope(|scope| {
+            let mut send_handles = Vec::with_capacity(peer_channels.len());
+            let mut recv_handles = Vec::with_capacity(peer_channels.len());
+
+            for &(peer, write_lock, read_lock) in &peer_channels {
+                let s_dims = send_items[peer].0.as_slice();
+                let s_bytes = send_items[peer].1.as_slice();
+                send_handles.push((
+                    peer,
+                    scope.spawn(move || -> FireResult<()> {
+                        let mut stream = lock_stream(write_lock, "all_to_all send")?;
+                        let payload =
+                            encode_meta_and_data(dtype, 0, my_rank as u32, s_dims, s_bytes);
+                        write_frame(&mut stream, TAG_ALL_TO_ALL, &payload)
+                    }),
+                ));
+
+                let exp_dims = expected_recv_dims[peer].as_slice();
+                recv_handles.push((
+                    peer,
+                    scope.spawn(move || -> FireResult<Vec<u8>> {
+                        let payload =
+                            read_frame_matching_tag(read_lock, TAG_ALL_TO_ALL, "all_to_all recv")?;
+                        let (got_dtype, _op, _extra, got_dims, data) =
+                            decode_meta_and_data(&payload)?;
+                        if got_dtype != dtype {
+                            return Err(FireError::DTypeMismatch(format!(
+                                "all_to_all(from rank {peer}): dtype mismatch (expected {dtype}, received {got_dtype})"
+                            )));
+                        }
+                        if got_dims.as_slice() != exp_dims {
+                            return Err(FireError::ShapeMismatch(format!(
+                                "all_to_all(from rank {peer}): shape mismatch (expected {exp_dims:?}, received {got_dims:?})"
+                            )));
+                        }
+                        Ok(data.to_vec())
+                    }),
+                ));
+            }
+
+            let mut first_err: Option<FireError> = None;
+            let mut received = Vec::with_capacity(recv_handles.len());
+
+            for (peer, h) in send_handles {
+                match h.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                    Err(_) => {
+                        if first_err.is_none() {
+                            first_err = Some(FireError::BackendError(format!(
+                                "TCP all_to_all sender thread panicked for peer {peer}"
+                            )));
+                        }
+                    }
+                }
+            }
+
+            for (peer, h) in recv_handles {
+                match h.join() {
+                    Ok(Ok(bytes)) => received.push((peer, bytes)),
+                    Ok(Err(e)) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                    Err(_) => {
+                        if first_err.is_none() {
+                            first_err = Some(FireError::BackendError(format!(
+                                "TCP all_to_all receiver thread panicked for peer {peer}"
+                            )));
+                        }
+                    }
+                }
+            }
+
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+            Ok(received)
+        });
+
+        for (peer, bytes) in scope_res? {
+            results[peer] = Some(bytes);
+        }
+
+        results
+            .into_iter()
+            .collect::<Option<Vec<Vec<u8>>>>()
+            .ok_or_else(|| FireError::BackendError("Missing TCP all_to_all peer result".into()))
+    }
+
+    pub(crate) fn gather(
+        &self,
+        seq: u64,
+        dtype: DType,
+        dims: &[usize],
+        dst: usize,
+        bytes: &[u8],
+    ) -> FireResult<Option<Vec<Vec<u8>>>> {
+        if dst >= self.world_size {
+            return Err(FireError::OutOfBounds(format!(
+                "gather: dst rank {dst} out of bounds for world_size {}",
+                self.world_size
+            )));
+        }
+        if self.world_size == 1 {
+            return Ok(Some(vec![bytes.to_vec()]));
+        }
+        let _guard = self.seq_gate.enter(seq)?;
+        let my_rank = self.rank;
+        let ws = self.world_size;
+
+        if my_rank == dst {
+            let mut peer_channels = Vec::with_capacity(ws - 1);
+            for peer in 0..ws {
+                if peer == my_rank {
+                    continue;
+                }
+                let read_lock = self.peer_reads[peer].as_ref().ok_or_else(|| {
+                    FireError::BackendError(format!(
+                        "Missing TCP peer read channel {peer} -> {my_rank}"
+                    ))
+                })?;
+                let write_lock = self.peer_writes[peer].as_ref().ok_or_else(|| {
+                    FireError::BackendError(format!(
+                        "Missing TCP peer write channel {my_rank} -> {peer}"
+                    ))
+                })?;
+                peer_channels.push((peer, read_lock, write_lock));
+            }
+
+            let mut results: Vec<Option<Vec<u8>>> = (0..ws).map(|_| None).collect();
+            results[my_rank] = Some(bytes.to_vec());
+
+            let recv_outcome: FireResult<Vec<(usize, Vec<u8>)>> = thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(peer_channels.len());
+                for &(peer, read_lock, _write_lock) in &peer_channels {
+                    handles.push((
+                        peer,
+                        scope.spawn(move || -> FireResult<Vec<u8>> {
+                            let payload =
+                                read_frame_matching_tag(read_lock, TAG_GATHER, "gather recv")?;
+                            let (got_dtype, _op, _extra, got_dims, data) =
+                                decode_meta_and_data(&payload)?;
+                            if got_dtype != dtype {
+                                return Err(FireError::DTypeMismatch(format!(
+                                    "gather(from rank {peer}): dtype mismatch (expected {dtype}, received {got_dtype})"
+                                )));
+                            }
+                            if got_dims.as_slice() != dims {
+                                return Err(FireError::ShapeMismatch(format!(
+                                    "gather(from rank {peer}): shape mismatch (expected {dims:?}, received {got_dims:?})"
+                                )));
+                            }
+                            Ok(data.to_vec())
+                        }),
+                    ));
+                }
+
+                let mut first_err: Option<FireError> = None;
+                let mut received = Vec::with_capacity(handles.len());
+                for (peer, h) in handles {
+                    match h.join() {
+                        Ok(Ok(data)) => received.push((peer, data)),
+                        Ok(Err(e)) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                        Err(_) => {
+                            if first_err.is_none() {
+                                first_err = Some(FireError::BackendError(format!(
+                                    "TCP gather receiver thread panicked for peer {peer}"
+                                )));
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = first_err {
+                    return Err(err);
+                }
+                Ok(received)
+            });
+
+            match recv_outcome {
+                Ok(received) => {
+                    for &(_peer, _read_lock, write_lock) in &peer_channels {
+                        let mut stream = lock_stream(write_lock, "gather ack write")?;
+                        write_frame(&mut stream, TAG_GATHER_ACK, &[0u8])?;
+                    }
+                    for (peer, data) in received {
+                        results[peer] = Some(data);
+                    }
+                    let gathered = results
+                        .into_iter()
+                        .collect::<Option<Vec<Vec<u8>>>>()
+                        .ok_or_else(|| {
+                            FireError::BackendError("Missing TCP gather peer result".into())
+                        })?;
+                    Ok(Some(gathered))
+                }
+                Err(err) => {
+                    let mut err_ack = vec![1u8];
+                    err_ack.extend_from_slice(&encode_error_payload(&err));
+                    for &(_peer, _read_lock, write_lock) in &peer_channels {
+                        if let Ok(mut stream) = write_lock.lock() {
+                            let _ = write_frame(&mut stream, TAG_GATHER_ACK, &err_ack);
+                        }
+                    }
+                    Err(err)
+                }
+            }
+        } else {
+            let write_lock = self.peer_writes[dst].as_ref().ok_or_else(|| {
+                FireError::BackendError(format!(
+                    "Missing TCP peer write channel {my_rank} -> {dst}"
+                ))
+            })?;
+            let read_lock = self.peer_reads[dst].as_ref().ok_or_else(|| {
+                FireError::BackendError(format!("Missing TCP peer read channel {dst} -> {my_rank}"))
+            })?;
+            {
+                let mut stream = lock_stream(write_lock, "gather send")?;
+                let payload = encode_meta_and_data(dtype, 0, my_rank as u32, dims, bytes);
+                write_frame(&mut stream, TAG_GATHER, &payload)?;
+            }
+            let ack = read_frame_matching_tag(read_lock, TAG_GATHER_ACK, "gather ack read")?;
+            match ack.first().copied() {
+                Some(0) => Ok(None),
+                Some(1) => Err(decode_error_payload(&ack[1..])),
+                _ => Err(FireError::IoError(
+                    "Invalid TAG_GATHER_ACK frame payload".into(),
+                )),
+            }
+        }
+    }
+
+    pub(crate) fn scatter(
+        &self,
+        seq: u64,
+        dtype: DType,
+        expected_dims: &[usize],
+        src: usize,
+        scatter_chunks: &[(Vec<usize>, Vec<u8>)],
+    ) -> FireResult<Vec<u8>> {
+        if src >= self.world_size {
+            return Err(FireError::OutOfBounds(format!(
+                "scatter: src rank {src} out of bounds for world_size {}",
+                self.world_size
+            )));
+        }
+        if self.world_size == 1 {
+            let Some((chunk_dims, chunk_bytes)) = scatter_chunks.first() else {
+                return Err(FireError::ShapeMismatch(
+                    "scatter: missing scatter_chunks for single rank".into(),
+                ));
+            };
+            if chunk_dims.as_slice() != expected_dims {
+                return Err(FireError::ShapeMismatch(format!(
+                    "scatter: shape mismatch (sent {chunk_dims:?}, expected {expected_dims:?})"
+                )));
+            }
+            return Ok(chunk_bytes.clone());
+        }
+        let _guard = self.seq_gate.enter(seq)?;
+        let my_rank = self.rank;
+        let ws = self.world_size;
+
+        if my_rank == src {
+            if scatter_chunks.len() != ws {
+                return Err(FireError::ShapeMismatch(format!(
+                    "scatter: scatter_chunks length {} does not match world_size {ws}",
+                    scatter_chunks.len()
+                )));
+            }
+            if scatter_chunks[src].0.as_slice() != expected_dims {
+                return Err(FireError::ShapeMismatch(format!(
+                    "scatter(self rank {src}): shape mismatch (sent {:?}, expected {expected_dims:?})",
+                    scatter_chunks[src].0
+                )));
+            }
+
+            let mut peer_channels = Vec::with_capacity(ws - 1);
+            for peer in 0..ws {
+                if peer == my_rank {
+                    continue;
+                }
+                let write_lock = self.peer_writes[peer].as_ref().ok_or_else(|| {
+                    FireError::BackendError(format!(
+                        "Missing TCP peer write channel {my_rank} -> {peer}"
+                    ))
+                })?;
+                let read_lock = self.peer_reads[peer].as_ref().ok_or_else(|| {
+                    FireError::BackendError(format!(
+                        "Missing TCP peer read channel {peer} -> {my_rank}"
+                    ))
+                })?;
+                peer_channels.push((peer, write_lock, read_lock));
+            }
+
+            let send_outcome: FireResult<()> = thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(peer_channels.len());
+                for &(peer, write_lock, read_lock) in &peer_channels {
+                    let s_dims = scatter_chunks[peer].0.as_slice();
+                    let s_bytes = scatter_chunks[peer].1.as_slice();
+                    handles.push((
+                        peer,
+                        scope.spawn(move || -> FireResult<()> {
+                            {
+                                let mut stream = lock_stream(write_lock, "scatter send")?;
+                                let payload =
+                                    encode_meta_and_data(dtype, 0, src as u32, s_dims, s_bytes);
+                                write_frame(&mut stream, TAG_SCATTER, &payload)?;
+                            }
+                            let ack = read_frame_matching_tag(
+                                read_lock,
+                                TAG_SCATTER_ACK,
+                                "scatter ack read",
+                            )?;
+                            match ack.first().copied() {
+                                Some(0) => Ok(()),
+                                Some(1) => Err(decode_error_payload(&ack[1..])),
+                                _ => Err(FireError::IoError(
+                                    "Invalid TAG_SCATTER_ACK frame payload".into(),
+                                )),
+                            }
+                        }),
+                    ));
+                }
+
+                let mut first_err: Option<FireError> = None;
+                for (peer, h) in handles {
+                    match h.join() {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                        Err(_) => {
+                            if first_err.is_none() {
+                                first_err = Some(FireError::BackendError(format!(
+                                    "TCP scatter sender thread panicked for peer {peer}"
+                                )));
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = first_err {
+                    return Err(err);
+                }
+                Ok(())
+            });
+            send_outcome?;
+            Ok(scatter_chunks[src].1.clone())
+        } else {
+            let read_lock = self.peer_reads[src].as_ref().ok_or_else(|| {
+                FireError::BackendError(format!("Missing TCP peer read channel {src} -> {my_rank}"))
+            })?;
+            let write_lock = self.peer_writes[src].as_ref().ok_or_else(|| {
+                FireError::BackendError(format!(
+                    "Missing TCP peer write channel {my_rank} -> {src}"
+                ))
+            })?;
+            let payload = read_frame_matching_tag(read_lock, TAG_SCATTER, "scatter recv")?;
+            let (got_dtype, _op, _extra, got_dims, data) = decode_meta_and_data(&payload)?;
+            let check_res: FireResult<()> = if got_dtype != dtype {
+                Err(FireError::DTypeMismatch(format!(
+                    "scatter(from rank {src}): dtype mismatch (expected {dtype}, received {got_dtype})"
+                )))
+            } else if got_dims.as_slice() != expected_dims {
+                Err(FireError::ShapeMismatch(format!(
+                    "scatter(from rank {src}): shape mismatch (expected {expected_dims:?}, received {got_dims:?})"
+                )))
+            } else {
+                Ok(())
+            };
+            match check_res {
+                Ok(()) => {
+                    let mut stream = lock_stream(write_lock, "scatter ack write")?;
+                    write_frame(&mut stream, TAG_SCATTER_ACK, &[0u8])?;
+                    Ok(data.to_vec())
+                }
+                Err(err) => {
+                    let mut err_ack = vec![1u8];
+                    err_ack.extend_from_slice(&encode_error_payload(&err));
+                    if let Ok(mut stream) = write_lock.lock() {
+                        let _ = write_frame(&mut stream, TAG_SCATTER_ACK, &err_ack);
+                    }
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    pub(crate) fn send_subgroup_init(
+        &self,
+        dst: usize,
+        key_hash: u64,
+        port: u16,
+        host: &str,
+    ) -> FireResult<()> {
+        if dst >= self.world_size || dst == self.rank {
+            return Err(FireError::InvalidArgument(format!(
+                "send_subgroup_init: invalid destination peer {dst} from rank {} (world_size {})",
+                self.rank, self.world_size
+            )));
+        }
+        let host_bytes = host.as_bytes();
+        let host_len = u16::try_from(host_bytes.len())
+            .map_err(|_| FireError::InvalidArgument("Subgroup host string too long".into()))?;
+        let mut payload = Vec::with_capacity(12 + host_bytes.len());
+        payload.extend_from_slice(&key_hash.to_le_bytes());
+        payload.extend_from_slice(&port.to_le_bytes());
+        payload.extend_from_slice(&host_len.to_le_bytes());
+        payload.extend_from_slice(host_bytes);
+
+        let write_lock = self.peer_writes[dst].as_ref().ok_or_else(|| {
+            FireError::BackendError(format!(
+                "Missing TCP peer write channel {} -> {dst}",
+                self.rank
+            ))
+        })?;
+        let mut stream = lock_stream(write_lock, "subgroup init send")?;
+        write_frame(&mut stream, TAG_SUBGROUP_INIT, &payload)
+    }
+
+    pub(crate) fn recv_subgroup_init(
+        &self,
+        src: usize,
+        expected_key_hash: u64,
+    ) -> FireResult<(String, u16)> {
+        if src >= self.world_size || src == self.rank {
+            return Err(FireError::InvalidArgument(format!(
+                "recv_subgroup_init: invalid source peer {src} on rank {} (world_size {})",
+                self.rank, self.world_size
+            )));
+        }
+        let read_lock = self.peer_reads[src].as_ref().ok_or_else(|| {
+            FireError::BackendError(format!(
+                "Missing TCP peer read channel {src} -> {}",
+                self.rank
+            ))
+        })?;
+        let payload = read_frame_matching_tag(read_lock, TAG_SUBGROUP_INIT, "subgroup init recv")?;
+        if payload.len() < 12 {
+            return Err(FireError::IoError(
+                "Truncated TAG_SUBGROUP_INIT payload".into(),
+            ));
+        }
+        let key_hash = u64::from_le_bytes([
+            payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6],
+            payload[7],
+        ]);
+        if key_hash != expected_key_hash {
+            return Err(FireError::InvalidArgument(format!(
+                "Subgroup rendezvous key mismatch from rank {src}: expected {expected_key_hash:#x}, got {key_hash:#x}"
+            )));
+        }
+        let port = u16::from_le_bytes([payload[8], payload[9]]);
+        let host_len = u16::from_le_bytes([payload[10], payload[11]]) as usize;
+        let host_end = 12usize
+            .checked_add(host_len)
+            .ok_or_else(|| FireError::IoError("TAG_SUBGROUP_INIT host length overflow".into()))?;
+        if host_end != payload.len() {
+            return Err(FireError::IoError(
+                "Malformed TAG_SUBGROUP_INIT host length".into(),
+            ));
+        }
+        let host = String::from_utf8(payload[12..host_end].to_vec())
+            .map_err(|_| FireError::IoError("Non-UTF8 host in TAG_SUBGROUP_INIT".into()))?;
+        Ok((host, port))
+    }
+
     pub(crate) fn send(
         &self,
         dst: usize,
+        dtype: DType,
+        dims: &[usize],
+        bytes: &[u8],
+    ) -> FireResult<()> {
+        self.send_tagged(dst, 0, dtype, dims, bytes)
+    }
+
+    pub(crate) fn send_tagged(
+        &self,
+        dst: usize,
+        tag: u32,
         dtype: DType,
         dims: &[usize],
         bytes: &[u8],
@@ -1003,16 +1619,16 @@ impl TcpTransport {
             )));
         }
         if dst == self.rank {
-            let mut q = self
+            let mut map = self
                 .self_p2p
                 .lock()
                 .map_err(|_| FireError::BackendError("TCP self p2p mutex poisoned".into()))?;
-            q.push_back(SelfP2pMessage {
+            map.entry(tag).or_default().push_back(SelfP2pMessage {
                 dtype,
                 dims: dims.to_vec(),
                 bytes: bytes.to_vec(),
             });
-            self.self_p2p_cv.notify_one();
+            self.self_p2p_cv.notify_all();
             return Ok(());
         }
         let write_lock = self.peer_writes[dst].as_ref().ok_or_else(|| {
@@ -1022,13 +1638,23 @@ impl TcpTransport {
             ))
         })?;
         let mut stream = lock_stream(write_lock, "p2p send")?;
-        let payload = encode_meta_and_data(dtype, 0, self.rank as u32, dims, bytes);
+        let payload = encode_meta_and_data(dtype, 0, tag, dims, bytes);
         write_frame(&mut stream, TAG_P2P, &payload)
     }
 
     pub(crate) fn recv(
         &self,
         src: usize,
+        expected_dtype: DType,
+        expected_dims: &[usize],
+    ) -> FireResult<Vec<u8>> {
+        self.recv_tagged(src, 0, expected_dtype, expected_dims)
+    }
+
+    pub(crate) fn recv_tagged(
+        &self,
+        src: usize,
+        tag: u32,
         expected_dtype: DType,
         expected_dims: &[usize],
     ) -> FireResult<Vec<u8>> {
@@ -1039,12 +1665,12 @@ impl TcpTransport {
             )));
         }
         if src == self.rank {
-            let mut q = self
+            let mut map = self
                 .self_p2p
                 .lock()
                 .map_err(|_| FireError::BackendError("TCP self p2p mutex poisoned".into()))?;
             let deadline = Instant::now() + SOCKET_TIMEOUT;
-            while q.is_empty() {
+            while map.get(&tag).is_none_or(VecDeque::is_empty) {
                 let now = Instant::now();
                 if now >= deadline {
                     return Err(FireError::IoError(
@@ -1052,19 +1678,20 @@ impl TcpTransport {
                     ));
                 }
                 let remaining = deadline.saturating_duration_since(now);
-                let (next_q, wait_res) = self
+                let (next_map, wait_res) = self
                     .self_p2p_cv
-                    .wait_timeout(q, remaining)
+                    .wait_timeout(map, remaining)
                     .map_err(|_| FireError::BackendError("TCP self p2p condvar poisoned".into()))?;
-                q = next_q;
-                if wait_res.timed_out() && q.is_empty() {
+                map = next_map;
+                if wait_res.timed_out() && map.get(&tag).is_none_or(VecDeque::is_empty) {
                     return Err(FireError::IoError(
                         "TCP self-recv timed out waiting for message".into(),
                     ));
                 }
             }
-            let msg = q
-                .pop_front()
+            let msg = map
+                .get_mut(&tag)
+                .and_then(VecDeque::pop_front)
                 .ok_or_else(|| FireError::BackendError("TCP self p2p queue empty".into()))?;
             if msg.dtype != expected_dtype {
                 return Err(FireError::DTypeMismatch(format!(
@@ -1087,7 +1714,7 @@ impl TcpTransport {
                 self.rank
             ))
         })?;
-        let payload = read_frame_matching_tag(read_lock, TAG_P2P, "p2p recv")?;
+        let payload = read_p2p_frame_matching_tag(read_lock, tag, "p2p recv")?;
         let (got_dtype, _op, _extra, got_dims, data) = decode_meta_and_data(&payload)?;
         if got_dtype != expected_dtype {
             return Err(FireError::DTypeMismatch(format!(
@@ -1181,13 +1808,15 @@ impl TcpTransport {
 
 /// Returns `true` when in-place pairwise ring all-reduce matches full-precision star reduction.
 ///
-/// Only `F32`/`F64` (all ops) and `Min`/`Max` (any dtype) use the in-place narrow-dtype ring;
-/// `Avg`/`Sum`/`Product` on narrow or saturating dtypes (`U8`, `I8`, `I32`, `I64`, `F16`, `BF16`,
-/// `F8E4M3Fn`, `F8E5M2`, `Bool`) route through `all_reduce_star` so `reduce_slices` computes
-/// exact `f64`/`i128`/`u128` reductions without integer wrap-before-divide or FP8/FP16 saturation.
+/// Only `F32`/`F64` (all ops) and `Min`/`Max` (any non-complex dtype) use the in-place narrow-dtype
+/// ring; complex dtypes and `Avg`/`Sum`/`Product` on narrow or saturating dtypes (`U8`, `U16`,
+/// `U32`, `U64`, `I8`, `I16`, `I32`, `I64`, `F16`, `BF16`, `F8E4M3Fn`, `F8E5M2`, `Bool`) route
+/// through `all_reduce_star` so `reduce_slices` computes exact `f64`/`i128`/`u128` reductions
+/// without integer wrap-before-divide or FP8/FP16 saturation.
 #[inline]
 fn supports_ring_allreduce(dtype: DType, op: DistReduceOp) -> bool {
-    matches!(dtype, DType::F32 | DType::F64) || matches!(op, DistReduceOp::Min | DistReduceOp::Max)
+    matches!(dtype, DType::F32 | DType::F64)
+        || (!dtype.is_complex() && matches!(op, DistReduceOp::Min | DistReduceOp::Max))
 }
 
 #[inline]
@@ -1200,37 +1829,250 @@ fn peer_bind_ip_for(addr: SocketAddr) -> &'static str {
     }
 }
 
+fn peek_p2p_tag(payload: &[u8]) -> FireResult<u32> {
+    if payload.len() < 6 {
+        return Err(FireError::IoError(
+            "Truncated P2P frame metadata header".into(),
+        ));
+    }
+    Ok(u32::from_le_bytes([
+        payload[2], payload[3], payload[4], payload[5],
+    ]))
+}
+
+fn lock_reader_state<'a>(
+    demux: &'a PeerReaderDemux,
+    ctx: &str,
+) -> FireResult<std::sync::MutexGuard<'a, PeerReaderState>> {
+    demux
+        .state
+        .lock()
+        .map_err(|_| FireError::BackendError(format!("TCP peer reader mutex poisoned ({ctx})")))
+}
+
+fn pop_pending_frame(map: &mut HashMap<u32, VecDeque<Vec<u8>>>, key: u32) -> Option<Vec<u8>> {
+    let (frame, remove_key) = {
+        let queue = map.get_mut(&key)?;
+        let frame = queue.pop_front()?;
+        (frame, queue.is_empty())
+    };
+    if remove_key {
+        map.remove(&key);
+    }
+    Some(frame)
+}
+
+/// Drains buffered `TAG_P2P` frames from `state.pending` into `state.pending_p2p` in place.
+///
+/// On an invalid/truncated `TAG_P2P` frame, decrements `state.pending_count` and returns the error
+/// without dropping any remaining valid `TAG_P2P` frames in the queue.
+fn drain_pending_p2p(state: &mut PeerReaderState) -> FireResult<()> {
+    let mut err: Option<FireError> = None;
+    let mut remove_key = false;
+    if let Some(buffered) = state.pending.get_mut(&TAG_P2P) {
+        while let Some(payload) = buffered.pop_front() {
+            match peek_p2p_tag(&payload) {
+                Ok(p2p_tag) => {
+                    state
+                        .pending_p2p
+                        .entry(p2p_tag)
+                        .or_default()
+                        .push_back(payload);
+                }
+                Err(e) => {
+                    state.pending_count = state.pending_count.saturating_sub(1);
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+        remove_key = buffered.is_empty();
+    }
+    if remove_key {
+        state.pending.remove(&TAG_P2P);
+    }
+    match err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+fn read_p2p_frame_matching_tag(
+    demux: &PeerReaderDemux,
+    expected_p2p_tag: u32,
+    ctx: &str,
+) -> FireResult<Vec<u8>> {
+    read_p2p_frame_matching_tag_with_timeout(demux, expected_p2p_tag, SOCKET_TIMEOUT, ctx)
+}
+
+fn read_p2p_frame_matching_tag_with_timeout(
+    demux: &PeerReaderDemux,
+    expected_p2p_tag: u32,
+    timeout: Duration,
+    ctx: &str,
+) -> FireResult<Vec<u8>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let mut guard = {
+            let mut state = lock_reader_state(demux, ctx)?;
+            loop {
+                drain_pending_p2p(&mut state)?;
+                if let Some(payload) = pop_pending_frame(&mut state.pending_p2p, expected_p2p_tag) {
+                    state.pending_count = state.pending_count.saturating_sub(1);
+                    return Ok(payload);
+                }
+                if !state.reading {
+                    state.reading = true;
+                    break ReadingGuard::new(demux);
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(FireError::IoError(format!(
+                        "TCP peer reader timed out waiting for P2P tag {expected_p2p_tag} ({ctx})"
+                    )));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                let (next_state, wait_res) =
+                    demux.cv.wait_timeout(state, remaining).map_err(|_| {
+                        FireError::BackendError(format!("TCP peer reader condvar poisoned ({ctx})"))
+                    })?;
+                state = next_state;
+                if wait_res.timed_out() {
+                    drain_pending_p2p(&mut state)?;
+                    if let Some(payload) =
+                        pop_pending_frame(&mut state.pending_p2p, expected_p2p_tag)
+                    {
+                        state.pending_count = state.pending_count.saturating_sub(1);
+                        return Ok(payload);
+                    }
+                    return Err(FireError::IoError(format!(
+                        "TCP peer reader timed out waiting for P2P tag {expected_p2p_tag} ({ctx})"
+                    )));
+                }
+            }
+        };
+
+        let (tag, payload) = {
+            let mut stream = lock_stream(&demux.stream, ctx)?;
+            read_frame(&mut stream)?
+        };
+
+        if tag == TAG_ERROR {
+            drop(guard);
+            return Err(decode_error_payload(&payload));
+        }
+
+        if tag == TAG_P2P {
+            let p2p_tag = peek_p2p_tag(&payload)?;
+            if p2p_tag == expected_p2p_tag {
+                drop(guard);
+                return Ok(payload);
+            }
+            let mut state = lock_reader_state(demux, ctx)?;
+            if state.pending_count >= MAX_PENDING_PEER_FRAMES {
+                guard.disarm_with_state(&mut state);
+                return Err(FireError::IoError(format!(
+                    "TCP peer pending frame buffer exceeded limit ({MAX_PENDING_PEER_FRAMES}) while waiting for P2P tag {expected_p2p_tag}"
+                )));
+            }
+            state
+                .pending_p2p
+                .entry(p2p_tag)
+                .or_default()
+                .push_back(payload);
+            state.pending_count += 1;
+            guard.disarm_with_state(&mut state);
+            continue;
+        }
+
+        let mut state = lock_reader_state(demux, ctx)?;
+        if state.pending_count >= MAX_PENDING_PEER_FRAMES {
+            guard.disarm_with_state(&mut state);
+            return Err(FireError::IoError(format!(
+                "TCP peer pending frame buffer exceeded limit ({MAX_PENDING_PEER_FRAMES}) while waiting for P2P tag {expected_p2p_tag}"
+            )));
+        }
+        state.pending.entry(tag).or_default().push_back(payload);
+        state.pending_count += 1;
+        guard.disarm_with_state(&mut state);
+    }
+}
+
 fn read_frame_matching_tag(
-    reader_lock: &Mutex<PeerReader>,
+    demux: &PeerReaderDemux,
     expected_tag: u32,
     ctx: &str,
 ) -> FireResult<Vec<u8>> {
-    let mut reader = reader_lock
-        .lock()
-        .map_err(|_| FireError::BackendError(format!("TCP peer reader mutex poisoned ({ctx})")))?;
-    if let Some(payload) = reader
-        .pending
-        .get_mut(&expected_tag)
-        .and_then(VecDeque::pop_front)
-    {
-        reader.pending_count = reader.pending_count.saturating_sub(1);
-        return Ok(payload);
-    }
+    read_frame_matching_tag_with_timeout(demux, expected_tag, SOCKET_TIMEOUT, ctx)
+}
+
+fn read_frame_matching_tag_with_timeout(
+    demux: &PeerReaderDemux,
+    expected_tag: u32,
+    timeout: Duration,
+    ctx: &str,
+) -> FireResult<Vec<u8>> {
+    let deadline = Instant::now() + timeout;
     loop {
-        let (tag, payload) = read_frame(&mut reader.stream)?;
+        let mut guard = {
+            let mut state = lock_reader_state(demux, ctx)?;
+            loop {
+                if let Some(payload) = pop_pending_frame(&mut state.pending, expected_tag) {
+                    state.pending_count = state.pending_count.saturating_sub(1);
+                    return Ok(payload);
+                }
+                if !state.reading {
+                    state.reading = true;
+                    break ReadingGuard::new(demux);
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(FireError::IoError(format!(
+                        "TCP peer reader timed out waiting for tag {expected_tag:#x} ({ctx})"
+                    )));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                let (next_state, wait_res) =
+                    demux.cv.wait_timeout(state, remaining).map_err(|_| {
+                        FireError::BackendError(format!("TCP peer reader condvar poisoned ({ctx})"))
+                    })?;
+                state = next_state;
+                if wait_res.timed_out() {
+                    if let Some(payload) = pop_pending_frame(&mut state.pending, expected_tag) {
+                        state.pending_count = state.pending_count.saturating_sub(1);
+                        return Ok(payload);
+                    }
+                    return Err(FireError::IoError(format!(
+                        "TCP peer reader timed out waiting for tag {expected_tag:#x} ({ctx})"
+                    )));
+                }
+            }
+        };
+
+        let (tag, payload) = {
+            let mut stream = lock_stream(&demux.stream, ctx)?;
+            read_frame(&mut stream)?
+        };
+
         if tag == expected_tag {
+            drop(guard);
             return Ok(payload);
         }
         if tag == TAG_ERROR {
+            drop(guard);
             return Err(decode_error_payload(&payload));
         }
-        if reader.pending_count >= MAX_PENDING_PEER_FRAMES {
+
+        let mut state = lock_reader_state(demux, ctx)?;
+        if state.pending_count >= MAX_PENDING_PEER_FRAMES {
+            guard.disarm_with_state(&mut state);
             return Err(FireError::IoError(format!(
                 "TCP peer pending frame buffer exceeded limit ({MAX_PENDING_PEER_FRAMES}) while waiting for tag {expected_tag:#x}"
             )));
         }
-        reader.pending.entry(tag).or_default().push_back(payload);
-        reader.pending_count += 1;
+        state.pending.entry(tag).or_default().push_back(payload);
+        state.pending_count += 1;
+        guard.disarm_with_state(&mut state);
     }
 }
 
@@ -1249,7 +2091,7 @@ fn ring_chunk_bounds(
 
 fn ring_exchange(
     write_lock: &Mutex<TcpStream>,
-    read_lock: &Mutex<PeerReader>,
+    read_demux: &PeerReaderDemux,
     tag: u32,
     send_buf: &[u8],
 ) -> FireResult<Vec<u8>> {
@@ -1258,7 +2100,7 @@ fn ring_exchange(
             let mut write_stream = lock_stream(write_lock, "ring all_reduce write")?;
             write_frame(&mut write_stream, tag, send_buf)
         });
-        let recv_res = read_frame_matching_tag(read_lock, tag, "ring all_reduce read");
+        let recv_res = read_frame_matching_tag(read_demux, tag, "ring all_reduce read");
         let send_res = send_handle
             .join()
             .map_err(|_| FireError::BackendError("Ring TCP sender thread panicked".into()))?;
@@ -1267,7 +2109,7 @@ fn ring_exchange(
     })
 }
 
-type PeerReadHalf = Vec<Option<Mutex<PeerReader>>>;
+type PeerReadHalf = Vec<Option<PeerReaderDemux>>;
 type PeerWriteHalf = Vec<Option<Mutex<TcpStream>>>;
 type PeerMeshStreams = (PeerReadHalf, PeerWriteHalf);
 
@@ -1353,7 +2195,7 @@ fn establish_peer_mesh(
                     "Failed to clone TCP peer stream ({rank} <-> {peer_rank}): {e}"
                 ))
             })?;
-            reads.push(Some(Mutex::new(PeerReader::new(s))));
+            reads.push(Some(PeerReaderDemux::new(s)));
             writes.push(Some(Mutex::new(w_clone)));
         }
     }
@@ -1420,7 +2262,7 @@ fn connect_with_retry(target: SocketAddr, timeout: Duration) -> FireResult<TcpSt
     }
 }
 
-fn normalize_host(addr: &str) -> String {
+pub(crate) fn normalize_host(addr: &str) -> String {
     let trimmed = addr.trim();
     let unbracketed = trimmed
         .strip_prefix('[')
@@ -1559,28 +2401,12 @@ fn decode_peer_table(buf: &[u8], expected_world_size: usize) -> FireResult<Vec<(
 }
 
 fn dtype_to_wire_u8(dtype: DType) -> u8 {
-    dtype as u8
+    dtype.to_u8()
 }
 
 fn dtype_from_wire_u8(code: u8) -> FireResult<DType> {
-    match code {
-        0 => Ok(DType::F32),
-        1 => Ok(DType::F16),
-        2 => Ok(DType::BF16),
-        3 => Ok(DType::I32),
-        4 => Ok(DType::I8),
-        5 => Ok(DType::U8),
-        6 => Ok(DType::Bool),
-        7 => Ok(DType::I64),
-        8 => Ok(DType::F64),
-        9 => Ok(DType::F8E4M3Fn),
-        10 => Ok(DType::F8E5M2),
-        11 => Ok(DType::Complex64),
-        12 => Ok(DType::Complex128),
-        _ => Err(FireError::DTypeMismatch(format!(
-            "Unknown wire DType code {code}"
-        ))),
-    }
+    DType::from_u8(code)
+        .ok_or_else(|| FireError::DTypeMismatch(format!("Unknown wire DType code {code}")))
 }
 
 fn encode_meta_and_data(
@@ -1697,12 +2523,19 @@ fn broadcast_error_to_workers(workers: &[Mutex<TcpStream>], err: &FireError) -> 
 
 #[cfg(test)]
 mod tests {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::collections::{HashMap, VecDeque};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
     use std::time::Duration;
 
-    use fire_types::FireError;
+    use fire_types::{DType, FireError};
 
-    use super::{normalize_host, peer_bind_ip_for, SeqGate};
+    use crate::group::DistReduceOp;
+
+    use super::{
+        drain_pending_p2p, encode_meta_and_data, normalize_host, peer_bind_ip_for,
+        read_frame_matching_tag_with_timeout, read_p2p_frame_matching_tag_with_timeout,
+        supports_ring_allreduce, PeerReaderDemux, PeerReaderState, SeqGate, TAG_P2P, TAG_SCATTER,
+    };
 
     #[test]
     fn seq_gate_times_out_instead_of_deadlocking() {
@@ -1736,5 +2569,89 @@ mod tests {
         );
         assert_eq!(normalize_host("[::1]"), "::1");
         assert_eq!(normalize_host("localhost"), "127.0.0.1");
+    }
+
+    #[test]
+    fn supports_ring_allreduce_guards_complex_dtypes() {
+        for dtype in [DType::Complex64, DType::Complex128] {
+            for op in [
+                DistReduceOp::Sum,
+                DistReduceOp::Avg,
+                DistReduceOp::Min,
+                DistReduceOp::Max,
+                DistReduceOp::Product,
+            ] {
+                assert!(
+                    !supports_ring_allreduce(dtype, op),
+                    "complex dtype {dtype} with {op} must not use ring allreduce"
+                );
+            }
+        }
+        assert!(supports_ring_allreduce(DType::F32, DistReduceOp::Sum));
+        assert!(supports_ring_allreduce(DType::I32, DistReduceOp::Min));
+    }
+
+    #[test]
+    fn drain_pending_p2p_preserves_valid_frames_after_invalid_frame() {
+        let valid = encode_meta_and_data(DType::F32, 0, 77, &[1], &1.0f32.to_le_bytes());
+        let mut queue = VecDeque::new();
+        queue.push_back(vec![0u8; 3]); // truncated invalid frame (< 6 bytes)
+        queue.push_back(valid.clone());
+
+        let mut pending = HashMap::new();
+        pending.insert(TAG_P2P, queue);
+        let mut state = PeerReaderState {
+            pending,
+            pending_p2p: HashMap::new(),
+            pending_count: 2,
+            reading: false,
+        };
+
+        let err =
+            drain_pending_p2p(&mut state).expect_err("truncated TAG_P2P frame must return Err");
+        assert!(matches!(err, FireError::IoError(_)));
+        assert_eq!(state.pending_count, 1);
+
+        drain_pending_p2p(&mut state).expect("subsequent valid TAG_P2P frame must survive");
+        assert_eq!(state.pending_count, 1);
+        assert!(!state.pending.contains_key(&TAG_P2P));
+        let recovered = state
+            .pending_p2p
+            .get_mut(&77)
+            .and_then(VecDeque::pop_front)
+            .expect("valid frame with tag 77 must be preserved");
+        assert_eq!(recovered, valid);
+    }
+
+    #[test]
+    fn peer_reader_demux_follower_times_out_when_leader_active() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local_addr");
+        let client = TcpStream::connect(addr).expect("connect loopback");
+        let (_server, _) = listener.accept().expect("accept loopback");
+
+        let demux = PeerReaderDemux::new(client);
+        {
+            let mut st = demux.state.lock().expect("lock state");
+            st.reading = true;
+        }
+
+        let err_frame = read_frame_matching_tag_with_timeout(
+            &demux,
+            TAG_SCATTER,
+            Duration::from_millis(25),
+            "test frame timeout",
+        )
+        .expect_err("follower must time out waiting for frame");
+        assert!(matches!(err_frame, FireError::IoError(ref msg) if msg.contains("timed out")));
+
+        let err_p2p = read_p2p_frame_matching_tag_with_timeout(
+            &demux,
+            42,
+            Duration::from_millis(25),
+            "test p2p timeout",
+        )
+        .expect_err("follower must time out waiting for P2P frame");
+        assert!(matches!(err_p2p, FireError::IoError(ref msg) if msg.contains("timed out")));
     }
 }

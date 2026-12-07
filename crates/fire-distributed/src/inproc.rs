@@ -5,6 +5,7 @@
 //! cross-talk or deadlocks.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,11 @@ use crate::collectives::reduce_slices;
 use crate::group::DistReduceOp;
 
 const INPROC_TIMEOUT: Duration = Duration::from_secs(30);
+static NEXT_INPROC_GROUP_ID: AtomicU64 = AtomicU64::new(1);
+
+type SubgroupKey = (Vec<usize>, u64);
+type SubgroupEntry = (Arc<InProcTransport>, usize);
+type PeerChunks = Vec<(Vec<usize>, Vec<u8>)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CollectiveKind {
@@ -22,6 +28,9 @@ enum CollectiveKind {
     Broadcast,
     AllGather,
     ReduceScatter,
+    AllToAll,
+    Gather,
+    Scatter,
 }
 
 struct RankSubmission {
@@ -31,6 +40,8 @@ struct RankSubmission {
     reduce_op: Option<DistReduceOp>,
     src_rank: Option<usize>,
     bytes: Vec<u8>,
+    per_peer_chunks: PeerChunks,
+    expected_recv_dims: Vec<Vec<usize>>,
 }
 
 enum CollectiveOutput {
@@ -38,6 +49,7 @@ enum CollectiveOutput {
     Shared(Arc<Vec<u8>>),
     Gathered(Arc<Vec<Vec<u8>>>),
     Scattered(Vec<Option<Vec<u8>>>),
+    AllToAll(Vec<Option<Vec<Vec<u8>>>>),
 }
 
 struct SlotState {
@@ -93,25 +105,61 @@ impl P2pChannel {
 
 /// Shared multi-thread transport fabric backing [`crate::DistBackend::InProc`].
 pub struct InProcTransport {
+    group_id: u64,
     world_size: usize,
     slots: Mutex<BTreeMap<u64, SlotEntry>>,
-    p2p: Mutex<HashMap<(usize, usize), Arc<P2pChannel>>>,
+    p2p: Mutex<HashMap<(usize, usize, u32), Arc<P2pChannel>>>,
+    subgroups: Mutex<HashMap<SubgroupKey, SubgroupEntry>>,
 }
 
 impl InProcTransport {
     /// Creates a new in-process collective fabric for `world_size` participating ranks.
     pub fn new(world_size: usize) -> Self {
         Self {
+            group_id: NEXT_INPROC_GROUP_ID.fetch_add(1, Ordering::Relaxed),
             world_size,
             slots: Mutex::new(BTreeMap::new()),
             p2p: Mutex::new(HashMap::new()),
+            subgroups: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Returns the unique monotonic identifier of this fabric instance.
+    #[inline]
+    pub(crate) fn group_id(&self) -> u64 {
+        self.group_id
     }
 
     /// Returns the number of ranks bound to this fabric.
     #[inline]
     pub fn world_size(&self) -> usize {
         self.world_size
+    }
+
+    /// Joins or creates a dedicated isolated child [`InProcTransport`] for a subgroup
+    /// identified by `(sorted_ranks, sub_seq)`.
+    pub(crate) fn get_or_create_subgroup(
+        &self,
+        sorted_ranks: Vec<usize>,
+        sub_seq: u64,
+        sub_world_size: usize,
+    ) -> FireResult<Arc<Self>> {
+        if sub_world_size <= 1 {
+            return Ok(Arc::new(Self::new(sub_world_size)));
+        }
+        let key = (sorted_ranks, sub_seq);
+        let mut map = self.subgroups.lock().map_err(|_| {
+            FireError::BackendError("InProc subgroup rendezvous mutex poisoned".into())
+        })?;
+        let entry = map
+            .entry(key.clone())
+            .or_insert_with(|| (Arc::new(Self::new(sub_world_size)), 0));
+        let sub = Arc::clone(&entry.0);
+        entry.1 += 1;
+        if entry.1 >= sub_world_size {
+            map.remove(&key);
+        }
+        Ok(sub)
     }
 
     fn get_slot(&self, seq: u64) -> FireResult<Arc<CollectiveSlot>> {
@@ -131,13 +179,13 @@ impl InProcTransport {
         Ok(slot)
     }
 
-    fn get_p2p_channel(&self, src: usize, dst: usize) -> FireResult<Arc<P2pChannel>> {
+    fn get_p2p_channel(&self, src: usize, dst: usize, tag: u32) -> FireResult<Arc<P2pChannel>> {
         let mut map = self
             .p2p
             .lock()
             .map_err(|_| FireError::BackendError("InProc p2p map mutex poisoned".into()))?;
         let ch = map
-            .entry((src, dst))
+            .entry((src, dst, tag))
             .or_insert_with(|| Arc::new(P2pChannel::new()));
         Ok(Arc::clone(ch))
     }
@@ -178,7 +226,7 @@ impl InProcTransport {
                 .ok_or_else(|| {
                     FireError::BackendError("InProc collective slot missing rank input".into())
                 })?;
-            let result = compute_collective(&submissions, self.world_size);
+            let result = compute_collective(submissions, self.world_size);
             guard.outcome = Some(result);
             slot.cv.notify_all();
         } else {
@@ -223,6 +271,8 @@ impl InProcTransport {
             reduce_op: None,
             src_rank: None,
             bytes: Vec::new(),
+            per_peer_chunks: Vec::new(),
+            expected_recv_dims: Vec::new(),
         };
         self.execute_slot(seq, rank, sub, |out| match out {
             CollectiveOutput::Empty => Ok(()),
@@ -248,6 +298,8 @@ impl InProcTransport {
             reduce_op: Some(op),
             src_rank: None,
             bytes,
+            per_peer_chunks: Vec::new(),
+            expected_recv_dims: Vec::new(),
         };
         self.execute_slot(seq, rank, sub, |out| match out {
             CollectiveOutput::Shared(buf) => Ok(Arc::clone(buf)),
@@ -273,6 +325,8 @@ impl InProcTransport {
             reduce_op: None,
             src_rank: Some(src_rank),
             bytes,
+            per_peer_chunks: Vec::new(),
+            expected_recv_dims: Vec::new(),
         };
         self.execute_slot(seq, rank, sub, |out| match out {
             CollectiveOutput::Shared(buf) => Ok(Arc::clone(buf)),
@@ -297,6 +351,8 @@ impl InProcTransport {
             reduce_op: None,
             src_rank: None,
             bytes,
+            per_peer_chunks: Vec::new(),
+            expected_recv_dims: Vec::new(),
         };
         self.execute_slot(seq, rank, sub, |out| match out {
             CollectiveOutput::Gathered(chunks) => Ok(Arc::clone(chunks)),
@@ -322,6 +378,8 @@ impl InProcTransport {
             reduce_op: Some(op),
             src_rank: None,
             bytes,
+            per_peer_chunks: Vec::new(),
+            expected_recv_dims: Vec::new(),
         };
         self.execute_slot(seq, rank, sub, |out| match out {
             CollectiveOutput::Scattered(chunks) => {
@@ -337,10 +395,118 @@ impl InProcTransport {
         })
     }
 
+    pub(crate) fn all_to_all(
+        &self,
+        seq: u64,
+        rank: usize,
+        dtype: DType,
+        send_chunks: PeerChunks,
+        expected_recv_dims: Vec<Vec<usize>>,
+    ) -> FireResult<Vec<Vec<u8>>> {
+        let sub = RankSubmission {
+            kind: CollectiveKind::AllToAll,
+            dtype,
+            dims: Vec::new(),
+            reduce_op: None,
+            src_rank: None,
+            bytes: Vec::new(),
+            per_peer_chunks: send_chunks,
+            expected_recv_dims,
+        };
+        self.execute_slot(seq, rank, sub, |out| match out {
+            CollectiveOutput::AllToAll(rows) => {
+                rows.get_mut(rank).and_then(Option::take).ok_or_else(|| {
+                    FireError::BackendError(format!(
+                        "Missing InProc all_to_all output row for rank {rank}"
+                    ))
+                })
+            }
+            _ => Err(FireError::BackendError(
+                "Unexpected InProc all_to_all output".into(),
+            )),
+        })
+    }
+
+    pub(crate) fn gather(
+        &self,
+        seq: u64,
+        rank: usize,
+        dtype: DType,
+        dims: Vec<usize>,
+        dst: usize,
+        bytes: Vec<u8>,
+    ) -> FireResult<Option<Arc<Vec<Vec<u8>>>>> {
+        let sub = RankSubmission {
+            kind: CollectiveKind::Gather,
+            dtype,
+            dims,
+            reduce_op: None,
+            src_rank: Some(dst),
+            bytes,
+            per_peer_chunks: Vec::new(),
+            expected_recv_dims: Vec::new(),
+        };
+        self.execute_slot(seq, rank, sub, |out| match out {
+            CollectiveOutput::Gathered(chunks) => {
+                if rank == dst {
+                    Ok(Some(Arc::clone(chunks)))
+                } else {
+                    Ok(None)
+                }
+            }
+            _ => Err(FireError::BackendError(
+                "Unexpected InProc gather output".into(),
+            )),
+        })
+    }
+
+    pub(crate) fn scatter(
+        &self,
+        seq: u64,
+        rank: usize,
+        dtype: DType,
+        expected_dims: Vec<usize>,
+        src: usize,
+        scatter_chunks: PeerChunks,
+    ) -> FireResult<Vec<u8>> {
+        let sub = RankSubmission {
+            kind: CollectiveKind::Scatter,
+            dtype,
+            dims: expected_dims,
+            reduce_op: None,
+            src_rank: Some(src),
+            bytes: Vec::new(),
+            per_peer_chunks: scatter_chunks,
+            expected_recv_dims: Vec::new(),
+        };
+        self.execute_slot(seq, rank, sub, |out| match out {
+            CollectiveOutput::Scattered(chunks) => {
+                chunks.get_mut(rank).and_then(Option::take).ok_or_else(|| {
+                    FireError::BackendError(format!("Missing InProc scatter chunk for rank {rank}"))
+                })
+            }
+            _ => Err(FireError::BackendError(
+                "Unexpected InProc scatter output".into(),
+            )),
+        })
+    }
+
     pub(crate) fn send(
         &self,
         src: usize,
         dst: usize,
+        dtype: DType,
+        dims: Vec<usize>,
+        bytes: Vec<u8>,
+    ) -> FireResult<()> {
+        self.send_tagged(src, dst, 0, dtype, dims, bytes)
+    }
+
+    pub(crate) fn send_tagged(
+        &self,
+        src: usize,
+        dst: usize,
+        tag: u32,
         dtype: DType,
         dims: Vec<usize>,
         bytes: Vec<u8>,
@@ -357,7 +523,7 @@ impl InProcTransport {
                 self.world_size
             )));
         }
-        let ch = self.get_p2p_channel(src, dst)?;
+        let ch = self.get_p2p_channel(src, dst, tag)?;
         let mut queue = ch
             .queue
             .lock()
@@ -374,6 +540,17 @@ impl InProcTransport {
         expected_dtype: DType,
         expected_dims: &[usize],
     ) -> FireResult<Vec<u8>> {
+        self.recv_tagged(dst, src, 0, expected_dtype, expected_dims)
+    }
+
+    pub(crate) fn recv_tagged(
+        &self,
+        dst: usize,
+        src: usize,
+        tag: u32,
+        expected_dtype: DType,
+        expected_dims: &[usize],
+    ) -> FireResult<Vec<u8>> {
         if dst >= self.world_size {
             return Err(FireError::OutOfBounds(format!(
                 "recv: dst rank {dst} out of bounds for world_size {}",
@@ -386,7 +563,7 @@ impl InProcTransport {
                 self.world_size
             )));
         }
-        let ch = self.get_p2p_channel(src, dst)?;
+        let ch = self.get_p2p_channel(src, dst, tag)?;
         let mut queue = ch
             .queue
             .lock()
@@ -396,7 +573,7 @@ impl InProcTransport {
             let now = Instant::now();
             if now >= deadline {
                 return Err(FireError::IoError(format!(
-                    "InProc recv(src={src}, dst={dst}) timed out after {}s",
+                    "InProc recv(src={src}, dst={dst}, tag={tag}) timed out after {}s",
                     INPROC_TIMEOUT.as_secs()
                 )));
             }
@@ -408,7 +585,7 @@ impl InProcTransport {
             queue = next_q;
             if wait_res.timed_out() && queue.is_empty() {
                 return Err(FireError::IoError(format!(
-                    "InProc recv(src={src}, dst={dst}) timed out after {}s",
+                    "InProc recv(src={src}, dst={dst}, tag={tag}) timed out after {}s",
                     INPROC_TIMEOUT.as_secs()
                 )));
             }
@@ -433,84 +610,103 @@ impl InProcTransport {
 }
 
 fn compute_collective(
-    submissions: &[RankSubmission],
+    mut submissions: Vec<RankSubmission>,
     world_size: usize,
 ) -> FireResult<CollectiveOutput> {
-    let first = submissions
-        .first()
-        .ok_or_else(|| FireError::InvalidArgument("Empty collective submission set".into()))?;
-
-    for (r, sub) in submissions.iter().enumerate().skip(1) {
-        if sub.kind != first.kind {
-            return Err(FireError::InvalidArgument(format!(
-                "Collective mismatch across ranks: rank 0 called {:?}, rank {r} called {:?}",
-                first.kind, sub.kind
-            )));
-        }
-        if first.kind != CollectiveKind::Barrier {
-            if sub.dtype != first.dtype {
-                return Err(FireError::DTypeMismatch(format!(
-                    "Collective {:?} dtype mismatch: rank 0 has {}, rank {r} has {}",
-                    first.kind, first.dtype, sub.dtype
-                )));
-            }
-            if sub.dims != first.dims {
-                return Err(FireError::ShapeMismatch(format!(
-                    "Collective {:?} shape mismatch: rank 0 has {:?}, rank {r} has {:?}",
-                    first.kind, first.dims, sub.dims
-                )));
-            }
-            if sub.reduce_op != first.reduce_op {
-                return Err(FireError::InvalidArgument(format!(
-                    "Collective {:?} reduce_op mismatch: rank 0 has {:?}, rank {r} has {:?}",
-                    first.kind, first.reduce_op, sub.reduce_op
-                )));
-            }
-            if sub.src_rank != first.src_rank {
-                return Err(FireError::InvalidArgument(format!(
-                    "Collective {:?} src_rank mismatch: rank 0 has {:?}, rank {r} has {:?}",
-                    first.kind, first.src_rank, sub.src_rank
-                )));
-            }
-            if first.kind != CollectiveKind::Broadcast && sub.bytes.len() != first.bytes.len() {
-                return Err(FireError::ShapeMismatch(format!(
-                    "Collective {:?} byte length mismatch: rank 0 has {}, rank {r} has {}",
-                    first.kind,
-                    first.bytes.len(),
-                    sub.bytes.len()
-                )));
-            }
-        }
+    if submissions.len() != world_size {
+        return Err(FireError::BackendError(format!(
+            "InProc collective submission count {} does not match world_size {world_size}",
+            submissions.len()
+        )));
     }
+    let (first_kind, first_dtype, first_reduce_op, first_src_rank) = {
+        let Some((first, rest)) = submissions.split_first() else {
+            return Err(FireError::InvalidArgument(
+                "Empty collective submission set".into(),
+            ));
+        };
+        let check_uniform_shape = !matches!(
+            first.kind,
+            CollectiveKind::Barrier | CollectiveKind::AllToAll | CollectiveKind::Scatter
+        );
+        let check_uniform_bytes = check_uniform_shape && first.kind != CollectiveKind::Broadcast;
+        for (idx, sub) in rest.iter().enumerate() {
+            let r = idx + 1;
+            if sub.kind != first.kind {
+                return Err(FireError::InvalidArgument(format!(
+                    "Collective mismatch across ranks: rank 0 called {:?}, rank {r} called {:?}",
+                    first.kind, sub.kind
+                )));
+            }
+            if first.kind != CollectiveKind::Barrier {
+                if sub.dtype != first.dtype {
+                    return Err(FireError::DTypeMismatch(format!(
+                        "Collective {:?} dtype mismatch: rank 0 has {}, rank {r} has {}",
+                        first.kind, first.dtype, sub.dtype
+                    )));
+                }
+                if check_uniform_shape && sub.dims != first.dims {
+                    return Err(FireError::ShapeMismatch(format!(
+                        "Collective {:?} shape mismatch: rank 0 has {:?}, rank {r} has {:?}",
+                        first.kind, first.dims, sub.dims
+                    )));
+                }
+                if sub.reduce_op != first.reduce_op {
+                    return Err(FireError::InvalidArgument(format!(
+                        "Collective {:?} reduce_op mismatch: rank 0 has {:?}, rank {r} has {:?}",
+                        first.kind, first.reduce_op, sub.reduce_op
+                    )));
+                }
+                if sub.src_rank != first.src_rank {
+                    return Err(FireError::InvalidArgument(format!(
+                        "Collective {:?} src_rank mismatch: rank 0 has {:?}, rank {r} has {:?}",
+                        first.kind, first.src_rank, sub.src_rank
+                    )));
+                }
+                if check_uniform_bytes && sub.bytes.len() != first.bytes.len() {
+                    return Err(FireError::ShapeMismatch(format!(
+                        "Collective {:?} byte length mismatch: rank 0 has {}, rank {r} has {}",
+                        first.kind,
+                        first.bytes.len(),
+                        sub.bytes.len()
+                    )));
+                }
+            }
+        }
+        (first.kind, first.dtype, first.reduce_op, first.src_rank)
+    };
 
-    match first.kind {
+    match first_kind {
         CollectiveKind::Barrier => Ok(CollectiveOutput::Empty),
         CollectiveKind::AllReduce => {
-            let op = first
-                .reduce_op
+            let op = first_reduce_op
                 .ok_or_else(|| FireError::InvalidArgument("all_reduce missing reduce_op".into()))?;
             let slices: Vec<&[u8]> = submissions.iter().map(|s| s.bytes.as_slice()).collect();
-            let reduced = reduce_slices(&slices, first.dtype, op)?;
+            let reduced = reduce_slices(&slices, first_dtype, op)?;
             Ok(CollectiveOutput::Shared(Arc::new(reduced)))
         }
         CollectiveKind::Broadcast => {
-            let src = first
-                .src_rank
+            let src = first_src_rank
                 .ok_or_else(|| FireError::InvalidArgument("broadcast missing src_rank".into()))?;
-            let src_sub = submissions.get(src).ok_or_else(|| {
+            let src_sub = submissions.get_mut(src).ok_or_else(|| {
                 FireError::OutOfBounds(format!(
                     "broadcast src_rank {src} out of bounds for world_size {world_size}"
                 ))
             })?;
-            Ok(CollectiveOutput::Shared(Arc::new(src_sub.bytes.clone())))
+            Ok(CollectiveOutput::Shared(Arc::new(std::mem::take(
+                &mut src_sub.bytes,
+            ))))
         }
-        CollectiveKind::AllGather => {
-            let chunks: Vec<Vec<u8>> = submissions.iter().map(|s| s.bytes.clone()).collect();
+        CollectiveKind::AllGather | CollectiveKind::Gather => {
+            let chunks: Vec<Vec<u8>> = submissions.into_iter().map(|s| s.bytes).collect();
             Ok(CollectiveOutput::Gathered(Arc::new(chunks)))
         }
         CollectiveKind::ReduceScatter => {
-            let op = first.reduce_op.ok_or_else(|| {
+            let op = first_reduce_op.ok_or_else(|| {
                 FireError::InvalidArgument("reduce_scatter missing reduce_op".into())
+            })?;
+            let first = submissions.first().ok_or_else(|| {
+                FireError::InvalidArgument("Empty reduce_scatter submission set".into())
             })?;
             if first.dims.is_empty() || !first.dims[0].is_multiple_of(world_size) {
                 return Err(FireError::ShapeMismatch(format!(
@@ -530,9 +726,76 @@ fn compute_collective(
                 let start = target_rank * chunk_bytes;
                 let end = start + chunk_bytes;
                 let slices: Vec<&[u8]> = submissions.iter().map(|s| &s.bytes[start..end]).collect();
-                let reduced_chunk = reduce_slices(&slices, first.dtype, op)?;
+                let reduced_chunk = reduce_slices(&slices, first_dtype, op)?;
                 scattered.push(Some(reduced_chunk));
             }
+            Ok(CollectiveOutput::Scattered(scattered))
+        }
+        CollectiveKind::AllToAll => {
+            for (r, sub) in submissions.iter().enumerate() {
+                if sub.per_peer_chunks.len() != world_size {
+                    return Err(FireError::ShapeMismatch(format!(
+                        "all_to_all rank {r} send chunks length {} != world_size {world_size}",
+                        sub.per_peer_chunks.len()
+                    )));
+                }
+                if sub.expected_recv_dims.len() != world_size {
+                    return Err(FireError::ShapeMismatch(format!(
+                        "all_to_all rank {r} expected recv dims length {} != world_size {world_size}",
+                        sub.expected_recv_dims.len()
+                    )));
+                }
+            }
+            for (src, src_sub) in submissions.iter().enumerate() {
+                for (dst, dst_sub) in submissions.iter().enumerate() {
+                    let sent_dims = &src_sub.per_peer_chunks[dst].0;
+                    let exp_dims = &dst_sub.expected_recv_dims[src];
+                    if sent_dims != exp_dims {
+                        return Err(FireError::ShapeMismatch(format!(
+                            "all_to_all shape mismatch from rank {src} to rank {dst}: sent {sent_dims:?}, expected {exp_dims:?}"
+                        )));
+                    }
+                }
+            }
+            let mut matrix: Vec<Vec<Vec<u8>>> = (0..world_size)
+                .map(|_| Vec::with_capacity(world_size))
+                .collect();
+            for src_sub in submissions {
+                for (dst, (_dims, bytes)) in src_sub.per_peer_chunks.into_iter().enumerate() {
+                    matrix[dst].push(bytes);
+                }
+            }
+            let rows: Vec<Option<Vec<Vec<u8>>>> = matrix.into_iter().map(Some).collect();
+            Ok(CollectiveOutput::AllToAll(rows))
+        }
+        CollectiveKind::Scatter => {
+            let src = first_src_rank
+                .ok_or_else(|| FireError::InvalidArgument("scatter missing src_rank".into()))?;
+            if src >= world_size {
+                return Err(FireError::OutOfBounds(format!(
+                    "scatter src_rank {src} out of bounds for world_size {world_size}"
+                )));
+            }
+            if submissions[src].per_peer_chunks.len() != world_size {
+                return Err(FireError::ShapeMismatch(format!(
+                    "scatter src rank {src} chunks length {} != world_size {world_size}",
+                    submissions[src].per_peer_chunks.len()
+                )));
+            }
+            for (dst, dst_sub) in submissions.iter().enumerate() {
+                let sent_dims = &submissions[src].per_peer_chunks[dst].0;
+                if sent_dims != &dst_sub.dims {
+                    return Err(FireError::ShapeMismatch(format!(
+                        "scatter shape mismatch for rank {dst}: src {src} sent {sent_dims:?}, expected {:?}",
+                        dst_sub.dims
+                    )));
+                }
+            }
+            let src_chunks = std::mem::take(&mut submissions[src].per_peer_chunks);
+            let scattered: Vec<Option<Vec<u8>>> = src_chunks
+                .into_iter()
+                .map(|(_dims, bytes)| Some(bytes))
+                .collect();
             Ok(CollectiveOutput::Scattered(scattered))
         }
     }

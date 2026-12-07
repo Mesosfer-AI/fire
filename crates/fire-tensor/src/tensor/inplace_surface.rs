@@ -31,7 +31,11 @@ use crate::tensor::{checked_byte_len, Tensor};
 // ============================================================================
 
 /// Checks that `target` and `other` broadcast to exactly `target` (cannot expand in-place).
-fn check_inplace_broadcast_shape(op: &str, target: &Shape, other: &Shape) -> FireResult<()> {
+pub(crate) fn check_inplace_broadcast_shape(
+    op: &str,
+    target: &Shape,
+    other: &Shape,
+) -> FireResult<()> {
     let bcast = Shape::broadcast(target, other)?;
     if bcast != *target {
         return Err(FireError::ShapeMismatch(format!(
@@ -95,7 +99,7 @@ fn sample_i64_range(rng: &mut Generator, low: i64, high: i64) -> i64 {
     rng.next_i64_range(low, high)
 }
 
-/// Decodes any integer tensor (`I64`, `I32`, `I8`, `U8`) to logical row-major `Vec<i64>`.
+/// Decodes any integer tensor (`I64`, `U64`, `I32`, `U32`, `I16`, `U16`, `I8`, `U8`) to logical row-major `Vec<i64>`.
 fn decode_int_tensor_i64(t: &Tensor, op: &str) -> FireResult<Vec<i64>> {
     let bytes = t.to_bytes()?;
     match t.dtype() {
@@ -105,11 +109,35 @@ fn decode_int_tensor_i64(t: &Tensor, op: &str) -> FireResult<Vec<i64>> {
             .iter()
             .map(|&c| i64::from_le_bytes(c))
             .collect()),
+        DType::U64 => Ok(bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&c| u64::from_le_bytes(c) as i64)
+            .collect()),
         DType::I32 => Ok(bytes
             .as_chunks::<4>()
             .0
             .iter()
             .map(|&c| i64::from(i32::from_le_bytes(c)))
+            .collect()),
+        DType::U32 => Ok(bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| i64::from(u32::from_le_bytes(c)))
+            .collect()),
+        DType::I16 => Ok(bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| i64::from(i16::from_le_bytes(c)))
+            .collect()),
+        DType::U16 => Ok(bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| i64::from(u16::from_le_bytes(c)))
             .collect()),
         DType::I8 => Ok(bytes.iter().map(|&b| i64::from(b as i8)).collect()),
         DType::U8 => Ok(bytes.iter().map(|&b| i64::from(b)).collect()),
@@ -139,7 +167,11 @@ fn int_dtype_bounds(dtype: DType, op: &str) -> FireResult<(i64, i64)> {
     match dtype {
         DType::U8 => Ok((0, i64::from(u8::MAX))),
         DType::I8 => Ok((i64::from(i8::MIN), i64::from(i8::MAX))),
+        DType::U16 => Ok((0, i64::from(u16::MAX))),
+        DType::I16 => Ok((i64::from(i16::MIN), i64::from(i16::MAX))),
+        DType::U32 => Ok((0, i64::from(u32::MAX))),
         DType::I32 => Ok((i64::from(i32::MIN), i64::from(i32::MAX))),
+        DType::U64 => Ok((0, i64::MAX)),
         DType::I64 => Ok((i64::MIN, i64::MAX)),
         other => Err(FireError::DTypeMismatch(format!(
             "{op}: expected integer dtype, got {other}"
@@ -172,7 +204,7 @@ fn clamp_int_upper_bound(v: f64, dtype_min: i64, dtype_max: i64) -> i64 {
 }
 
 /// Validates that `v` is a finite, integral `f64` representable as `i64` for integer ops.
-fn validate_int_scalar_f64(op: &str, v: f64, dtype: DType) -> FireResult<i64> {
+pub(crate) fn validate_int_scalar_f64(op: &str, v: f64, dtype: DType) -> FireResult<i64> {
     if !v.is_finite() || v.fract() != 0.0 {
         return Err(FireError::DTypeMismatch(format!(
             "{op}: non-integer scalar {v} cannot be applied to integer dtype {dtype}"
@@ -195,11 +227,18 @@ fn resolve_random_bounds(dtype: DType, from: i64, to: Option<i64>) -> FireResult
             i64::from(i8::MAX) + 1,
             Some((i64::from(i8::MIN), i64::from(i8::MAX))),
         ),
+        DType::I16 => (
+            i64::from(i16::MAX) + 1,
+            Some((i64::from(i16::MIN), i64::from(i16::MAX))),
+        ),
+        DType::U16 => (i64::from(u16::MAX) + 1, Some((0, i64::from(u16::MAX)))),
         DType::I32 => (
             i64::from(i32::MAX) + 1,
             Some((i64::from(i32::MIN), i64::from(i32::MAX))),
         ),
+        DType::U32 => (i64::from(u32::MAX) + 1, Some((0, i64::from(u32::MAX)))),
         DType::I64 => (i64::MAX, Some((i64::MIN, i64::MAX))),
+        DType::U64 => (i64::MAX, Some((0, i64::MAX))),
         DType::F64 => ((1i64 << 53) + 1, None),
         DType::F32 => ((1i64 << 24) + 1, None),
         DType::F16 => ((1i64 << 11) + 1, None),
@@ -238,15 +277,15 @@ impl Tensor {
     ///   gradient tracking is enabled (`is_grad_enabled()`), matching PyTorch.
     /// - Allows non-leaf tensors (`grad_fn().is_some()`) and mutations under `no_grad()`,
     ///   relying on storage version bumping for `SavedTensor` safety.
-    fn ensure_surface_inplace_allowed(&self, op: &str) -> FireResult<()> {
+    pub(crate) fn ensure_surface_inplace_allowed(&self, op: &str) -> FireResult<()> {
         self.ensure_writable()?;
         if self.is_inference() && !is_inference_mode() {
             return Err(FireError::InvalidArgument(format!(
                 "{op}: in-place update to inference tensor outside inference_mode is not allowed"
             )));
         }
-        if is_grad_enabled() && self.requires_grad() {
-            if self.grad_fn().is_none() {
+        if is_grad_enabled() {
+            if self.requires_grad() && self.grad_fn().is_none() {
                 return Err(FireError::InvalidArgument(format!(
                     "{op}: a leaf Variable that requires grad is being used in an in-place operation"
                 )));
@@ -260,7 +299,18 @@ impl Tensor {
         Ok(())
     }
 
+    fn ensure_no_internal_overlap(&self) -> FireResult<()> {
+        if self.has_internal_overlap() {
+            return Err(FireError::InvalidArgument(
+                "unsupported operation: more than one element of the written-to tensor refers to a single memory location"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn int_unary_inplace(&self, op: &str, f: impl Fn(i64) -> i64) -> FireResult<Self> {
+        self.ensure_no_internal_overlap()?;
         if self.device() == Device::Meta || self.numel() == 0 {
             self.storage().bump_version();
             return Ok(self.clone());
@@ -281,6 +331,7 @@ impl Tensor {
         op: &str,
         f: impl Fn(i64, i64) -> i64,
     ) -> FireResult<Self> {
+        self.ensure_no_internal_overlap()?;
         if self.device() == Device::Meta || self.numel() == 0 {
             self.storage().bump_version();
             return Ok(self.clone());
@@ -313,6 +364,7 @@ impl Tensor {
         generator: Option<&mut Generator>,
         mut sample: impl FnMut(&mut Generator) -> f64,
     ) -> FireResult<Self> {
+        self.ensure_no_internal_overlap()?;
         if self.device() == Device::Meta || self.numel() == 0 {
             self.storage().bump_version();
             return Ok(self.clone());
@@ -977,6 +1029,7 @@ impl Tensor {
                 "geometric_: probability p must be finite and in (0, 1], got {p}"
             )));
         }
+        self.ensure_no_internal_overlap()?;
         if self.device() == Device::Meta || self.numel() == 0 {
             self.storage().bump_version();
             return Ok(self.clone());
@@ -1029,6 +1082,7 @@ impl Tensor {
         self.ensure_surface_inplace_allowed("random_")?;
         let dt = self.dtype();
         let (lo, hi) = resolve_random_bounds(dt, from, to)?;
+        self.ensure_no_internal_overlap()?;
         if self.device() == Device::Meta || self.numel() == 0 {
             self.storage().bump_version();
             return Ok(self.clone());
@@ -1642,6 +1696,62 @@ mod tests {
             z_plain_inf_real.add_scalar_(1.0),
             Err(FireError::InvalidArgument(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn inplace_meta_overlap_rejected_without_version_bump() -> FireResult<()> {
+        // Expanded Meta float tensor: bernoulli_, geometric_, random_ reject without bumping version.
+        let base_f = Tensor::zeros(&[1, 4], DType::F32, Device::Meta)?;
+        let exp_f = base_f.expand(&[3, 4])?;
+        assert!(exp_f.has_internal_overlap());
+        let vf0 = exp_f.storage_version();
+        assert!(matches!(
+            exp_f.bernoulli_(0.5, None),
+            Err(FireError::InvalidArgument(_))
+        ));
+        assert_eq!(exp_f.storage_version(), vf0);
+        assert!(matches!(
+            exp_f.geometric_(0.5, None),
+            Err(FireError::InvalidArgument(_))
+        ));
+        assert_eq!(exp_f.storage_version(), vf0);
+        assert!(matches!(
+            exp_f.random_(0, Some(10), None),
+            Err(FireError::InvalidArgument(_))
+        ));
+        assert_eq!(exp_f.storage_version(), vf0);
+
+        // Expanded Meta integer tensor: int_unary_inplace (add_scalar_) and int_binary_inplace
+        // (add_) reject without bumping version.
+        let base_i = Tensor::zeros(&[1, 4], DType::I64, Device::Meta)?;
+        let exp_i = base_i.expand(&[3, 4])?;
+        let rhs_i = Tensor::zeros(&[3, 4], DType::I64, Device::Meta)?;
+        let vi0 = exp_i.storage_version();
+        assert!(matches!(
+            exp_i.add_scalar_(1.0),
+            Err(FireError::InvalidArgument(_))
+        ));
+        assert_eq!(exp_i.storage_version(), vi0);
+        assert!(matches!(
+            exp_i.add_(&rhs_i, 1.0),
+            Err(FireError::InvalidArgument(_))
+        ));
+        assert_eq!(exp_i.storage_version(), vi0);
+
+        // Non-overlapping transposed Meta tensors still succeed and bump version.
+        let non_ov_f = Tensor::zeros(&[4, 3], DType::F32, Device::Meta)?.t()?;
+        let nvf0 = non_ov_f.storage_version();
+        non_ov_f.bernoulli_(0.5, None)?;
+        non_ov_f.geometric_(0.5, None)?;
+        non_ov_f.random_(0, Some(10), None)?;
+        assert_eq!(non_ov_f.storage_version(), nvf0 + 3);
+
+        let non_ov_i = Tensor::zeros(&[4, 3], DType::I64, Device::Meta)?.t()?;
+        let nvi0 = non_ov_i.storage_version();
+        non_ov_i.add_scalar_(1.0)?;
+        non_ov_i.add_(&rhs_i, 1.0)?;
+        assert_eq!(non_ov_i.storage_version(), nvi0 + 2);
         Ok(())
     }
 }

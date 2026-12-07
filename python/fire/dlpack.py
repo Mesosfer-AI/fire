@@ -11,7 +11,7 @@ import itertools
 import sys
 from typing import TYPE_CHECKING, Any
 
-from . import _ffi
+from . import _ffi, types_surface
 
 if TYPE_CHECKING:
     from .tensor import Tensor
@@ -144,13 +144,15 @@ K_DL_COMPLEX: int = 5
 _NATIVE_ENDIAN: str = "<" if sys.byteorder == "little" else ">"
 _FIRE_TO_NUMPY_TYPESTR: dict[str, str] = {
     "f32": f"{_NATIVE_ENDIAN}f4", "f64": f"{_NATIVE_ENDIAN}f8", "f16": f"{_NATIVE_ENDIAN}f2",
-    "i32": f"{_NATIVE_ENDIAN}i4", "i64": f"{_NATIVE_ENDIAN}i8", "i8": "|i1", "u8": "|u1", "bool": "|b1",
+    "i32": f"{_NATIVE_ENDIAN}i4", "i64": f"{_NATIVE_ENDIAN}i8", "i16": f"{_NATIVE_ENDIAN}i2",
+    "i8": "|i1", "u8": "|u1", "u16": f"{_NATIVE_ENDIAN}u2", "u32": f"{_NATIVE_ENDIAN}u4",
+    "u64": f"{_NATIVE_ENDIAN}u8", "bool": "|b1",
     "c64": f"{_NATIVE_ENDIAN}c8", "c128": f"{_NATIVE_ENDIAN}c16",
 }
 _NUMPY_KIND_BITS_TO_FIRE: dict[tuple[str, int], str] = {
     ("f", 4): "f32", ("f", 8): "f64", ("f", 2): "f16",
-    ("i", 4): "i32", ("i", 8): "i64", ("i", 1): "i8",
-    ("u", 1): "u8", ("b", 1): "bool",
+    ("i", 4): "i32", ("i", 8): "i64", ("i", 2): "i16", ("i", 1): "i8",
+    ("u", 1): "u8", ("u", 2): "u16", ("u", 4): "u32", ("u", 8): "u64", ("b", 1): "bool",
     ("c", 8): "c64", ("c", 16): "c128",
 }
 
@@ -320,7 +322,7 @@ def tensor_to_numpy(t: Tensor) -> Any:
             "Can't call numpy() on Tensor that requires grad. Use tensor.detach().numpy() instead.",
             code="INVALID_ARGUMENT",
         )
-    dt = t.dtype
+    dt = str(types_surface.normalize_dtype(t.dtype))
     typestr = _FIRE_TO_NUMPY_TYPESTR.get(dt)
     if typestr is None:
         raise _ffi.FireError(f"Unsupported dtype '{dt}' for numpy()", code="DTYPE_MISMATCH")

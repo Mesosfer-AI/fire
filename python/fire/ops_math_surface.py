@@ -14,11 +14,6 @@ from .tensor import Tensor
 AminmaxResult = collections.namedtuple("aminmax", ["min", "max"])
 
 _FLOAT_DTYPES: frozenset[str] = frozenset({"f32", "f64", "f16", "bf16", "f8e4m3fn", "f8e5m2"})
-_SIGNED_DTYPES: frozenset[str] = frozenset({
-    "f32", "f64", "f16", "bf16", "f8e4m3fn", "f8e5m2", "i32", "i64", "i8", "c64", "c128",
-})
-_INT_RANK: dict[str, int] = {"bool": 0, "u8": 1, "i8": 2, "i32": 3, "i64": 4}
-_FLOAT_RANK: dict[str, int] = {"f8e4m3fn": 0, "f8e5m2": 0, "f16": 1, "bf16": 2, "f32": 3, "f64": 4}
 
 
 def _check_i64(val: Any, name: str) -> int:
@@ -74,20 +69,7 @@ def _is_ndarray(obj: Any) -> bool:
     return hasattr(obj, "__array_interface__") and hasattr(obj, "dtype") and hasattr(obj, "strides") and hasattr(obj, "flags")
 
 def _promote_dtype(dt_a: str, dt_b: str) -> str:
-    if dt_a == dt_b:
-        return dt_a
-    if dt_a in _ffi.COMPLEX_DTYPES or dt_b in _ffi.COMPLEX_DTYPES:
-        return "c128" if ("c128" in (dt_a, dt_b) or "f64" in (dt_a, dt_b)) else "c64"
-    a_flt, b_flt = dt_a in _FLOAT_DTYPES, dt_b in _FLOAT_DTYPES
-    if a_flt and b_flt:
-        if {dt_a, dt_b} in ({"f16", "bf16"}, {"f8e4m3fn", "f8e5m2"}):
-            return "f32"
-        return dt_a if _FLOAT_RANK[dt_a] >= _FLOAT_RANK[dt_b] else dt_b
-    if a_flt or b_flt:
-        return dt_a if a_flt else dt_b
-    if {dt_a, dt_b} == {"u8", "i8"}:
-        return "i32"
-    return dt_a if _INT_RANK[dt_a] >= _INT_RANK[dt_b] else dt_b
+    return str(types_surface.promote_types(dt_a, dt_b))
 
 
 # ============================================================================
@@ -122,10 +104,14 @@ def aminmax(input: Tensor, *, dim: int | None = None, keepdim: bool = False) -> 
 def prod(input: Tensor, dim: int | None = None, keepdim: bool = False, *, dtype: Any = None) -> Tensor:
     if dtype is not None:
         x = input.to(dtype=_canon_dtype(dtype))
-    elif _canon_dtype(input.dtype) in ("bool", "u8", "i8", "i32"):
-        x = input.to(dtype="i64")
     else:
-        x = input
+        dt = _canon_dtype(input.dtype)
+        if dt in ("bool", "u8", "i8", "i16", "i32"):
+            x = input.to(dtype="i64")
+        elif dt in ("u16", "u32"):
+            x = input.to(dtype="u64")
+        else:
+            x = input
     lib = _ffi.get_lib()
     if dim is None:
         out = Tensor._from_handle(lib.fire_tensor_prod_all(x.handle))
@@ -282,7 +268,7 @@ def as_tensor(data: Any, dtype: Any = None, device: Any = None) -> Tensor:
 def is_tensor(obj: Any) -> bool: return isinstance(obj, Tensor)
 def is_floating_point(input: Tensor) -> bool: return _canon_dtype(_require_tensor(input, "is_floating_point").dtype) in _FLOAT_DTYPES
 def is_complex(input: Tensor) -> bool: return _canon_dtype(_require_tensor(input, "is_complex").dtype) in _ffi.COMPLEX_DTYPES
-def is_signed(input: Tensor) -> bool: return _canon_dtype(_require_tensor(input, "is_signed").dtype) in _SIGNED_DTYPES
+def is_signed(input: Tensor) -> bool: return bool(types_surface.normalize_dtype(_require_tensor(input, "is_signed").dtype).is_signed)
 def is_inference_mode_enabled() -> bool: return ops.is_inference_mode()
 
 
@@ -375,18 +361,24 @@ def divide(input: Tensor | float | int, other: Tensor | float | int, *, rounding
         return _rounded_divide(input, other, rounding_mode)
     raise _ffi.FireError(f"divide(): expected rounding_mode None, 'trunc', or 'floor', got {rounding_mode!r}", code="INVALID_ARGUMENT")
 
+def _exec_arith(op_fn: Any, a: Tensor, b: Tensor) -> Tensor:
+    dt = _canon_dtype(a.dtype)
+    if dt in _FLOAT_DTYPES or dt in _ffi.COMPLEX_DTYPES or dt == "i16":
+        return op_fn(a, b)
+    return op_fn(a.to(dtype="f64"), b.to(dtype="f64")).to(dtype=dt)
+
 def multiply(input: Tensor | float | int, other: Tensor | float | int) -> Tensor:
     if isinstance(input, Tensor) and isinstance(other, Tensor) and _canon_dtype(input.dtype) == _canon_dtype(other.dtype):
-        return ops.mul(input, other)
+        return _exec_arith(ops.mul, input, other)
     a, b = _pair_tensors(input, other)
-    return ops.mul(a, b)
+    return _exec_arith(ops.mul, a, b)
 
 def subtract(input: Tensor | float | int, other: Tensor | float | int, *, alpha: float | int = 1) -> Tensor:
     rhs = other if alpha == 1 else (multiply(other, alpha) if isinstance(other, Tensor) else other * alpha)
     if isinstance(input, Tensor) and isinstance(rhs, Tensor) and _canon_dtype(input.dtype) == _canon_dtype(rhs.dtype):
-        return ops.sub(input, rhs)
+        return _exec_arith(ops.sub, input, rhs)
     a, b = _pair_tensors(input, rhs)
-    return ops.sub(a, b)
+    return _exec_arith(ops.sub, a, b)
 
 
 def negative(input: Tensor) -> Tensor: return ops.neg(input)

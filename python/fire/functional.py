@@ -7,14 +7,18 @@ from typing import Callable, Sequence
 
 from . import _ffi, _ffi_dropin, _ffi_med, grid_metric_ops, memory, ops, ops_stats_scatter, serialization_state
 from .functional_spatial import (
-    adaptive_avg_pool2d, adaptive_max_pool2d, batch_norm1d, conv3d, conv_transpose1d,
-    conv_transpose2d, conv_transpose3d, embedding_bag, fold, instance_norm, interpolate,
-    pixel_shuffle, pixel_unshuffle, unfold,
+    adaptive_avg_pool2d, batch_norm1d, conv3d, conv_transpose1d, conv_transpose2d, conv_transpose3d,
+    embedding_bag, fold, instance_norm, interpolate, pixel_shuffle, pixel_unshuffle, unfold,
+)
+from .functional_longtail import (
+    adaptive_max_pool1d, adaptive_max_pool1d_with_indices, adaptive_max_pool2d, adaptive_max_pool2d_with_indices,
+    adaptive_max_pool3d, adaptive_max_pool3d_with_indices, feature_alpha_dropout, grouped_mm, hardshrink,
+    linear_cross_entropy, max_pool1d, max_pool1d_with_indices, max_pool2d, max_pool2d_with_indices,
+    max_pool3d, max_pool3d_with_indices, scaled_grouped_mm,
 )
 from .ops import (
-    avg_pool2d, batch_norm2d, conv1d, conv2d, embedding, gelu, group_norm,
-    layer_norm, log_softmax, max_pool2d, one_hot, relu, rms_norm, scaled_dot_product_attention,
-    sigmoid, silu, softmax, tanh,
+    avg_pool2d, batch_norm2d, conv1d, conv2d, embedding, gelu, group_norm, layer_norm, log_softmax,
+    one_hot, relu, rms_norm, scaled_dot_product_attention, sigmoid, silu, softmax, tanh,
 )
 from .ops_stats_scatter import pdist
 from .tensor import Generator, Tensor
@@ -25,35 +29,16 @@ from .tensor import Generator, Tensor
 # ============================================================================
 
 def mse_loss(input: Tensor, target: Tensor, reduction: str = "mean") -> Tensor:
-    return Tensor._from_handle(
-        _ffi.get_lib().fire_loss_mse(input.handle, target.handle, _ffi_med.parse_loss_reduction(reduction))
-    )
-
+    return Tensor._from_handle(_ffi.get_lib().fire_loss_mse(input.handle, target.handle, _ffi_med.parse_loss_reduction(reduction)))
 
 def l1_loss(input: Tensor, target: Tensor, reduction: str = "mean") -> Tensor:
-    return Tensor._from_handle(
-        _ffi.get_lib().fire_loss_l1(input.handle, target.handle, _ffi_med.parse_loss_reduction(reduction))
-    )
+    return Tensor._from_handle(_ffi.get_lib().fire_loss_l1(input.handle, target.handle, _ffi_med.parse_loss_reduction(reduction)))
 
+def smooth_l1_loss(input: Tensor, target: Tensor, reduction: str = "mean", beta: float = 1.0) -> Tensor:
+    return Tensor._from_handle(_ffi.get_lib().fire_loss_smooth_l1(input.handle, target.handle, float(beta), _ffi_med.parse_loss_reduction(reduction)))
 
-def smooth_l1_loss(
-    input: Tensor, target: Tensor, reduction: str = "mean", beta: float = 1.0
-) -> Tensor:
-    return Tensor._from_handle(
-        _ffi.get_lib().fire_loss_smooth_l1(
-            input.handle, target.handle, float(beta), _ffi_med.parse_loss_reduction(reduction)
-        )
-    )
-
-
-def huber_loss(
-    input: Tensor, target: Tensor, reduction: str = "mean", delta: float = 1.0
-) -> Tensor:
-    return Tensor._from_handle(
-        _ffi.get_lib().fire_loss_huber(
-            input.handle, target.handle, float(delta), _ffi_med.parse_loss_reduction(reduction)
-        )
-    )
+def huber_loss(input: Tensor, target: Tensor, reduction: str = "mean", delta: float = 1.0) -> Tensor:
+    return Tensor._from_handle(_ffi.get_lib().fire_loss_huber(input.handle, target.handle, float(delta), _ffi_med.parse_loss_reduction(reduction)))
 
 
 def binary_cross_entropy_with_logits(
@@ -210,7 +195,6 @@ def glu(input: Tensor, dim: int = -1) -> Tensor: return Tensor._from_handle(_ffi
 def relu6(input: Tensor, inplace: bool = False) -> Tensor: return _dropin_act("relu6", input)
 def rrelu(input: Tensor, lower: float = 1.0 / 8.0, upper: float = 1.0 / 3.0, training: bool = False, inplace: bool = False, *, generator: Generator | None = None) -> Tensor:
     return _dropin_act("rrelu", input, lower, upper, 0, training, generator)
-def hardshrink(input: Tensor, lambd: float = 0.5) -> Tensor: return _dropin_act("hardshrink", input, lambd)
 def softshrink(input: Tensor, lambd: float = 0.5) -> Tensor: return _dropin_act("softshrink", input, lambd)
 def tanhshrink(input: Tensor) -> Tensor: return _dropin_act("tanhshrink", input)
 def threshold(input: Tensor, threshold: float, value: float, inplace: bool = False) -> Tensor:
@@ -424,15 +408,19 @@ __all__ = [
     "leaky_relu", "elu", "selu", "celu", "mish", "hardswish", "hardsigmoid",
     "hardtanh", "softplus", "softsign", "logsigmoid", "prelu", "glu",
     "relu6", "rrelu", "hardshrink", "softshrink", "tanhshrink", "threshold", "softmin",
-    "linear", "dropout", "dropout1d", "dropout2d", "dropout3d", "alpha_dropout",
+    "linear", "grouped_mm", "scaled_grouped_mm", "linear_cross_entropy",
+    "dropout", "dropout1d", "dropout2d", "dropout3d", "alpha_dropout", "feature_alpha_dropout",
     "batch_norm", "normalize", "pad", "pdist",
     "lp_pool1d", "lp_pool2d", "lp_pool3d", "fractional_max_pool2d", "fractional_max_pool3d",
+    "max_pool1d", "max_pool2d", "max_pool3d", "max_pool1d_with_indices", "max_pool2d_with_indices", "max_pool3d_with_indices",
+    "adaptive_max_pool1d", "adaptive_max_pool2d", "adaptive_max_pool3d",
+    "adaptive_max_pool1d_with_indices", "adaptive_max_pool2d_with_indices", "adaptive_max_pool3d_with_indices",
     "max_unpool1d", "max_unpool3d",
     "conv3d", "conv_transpose1d", "conv_transpose2d", "conv_transpose3d",
-    "adaptive_avg_pool2d", "adaptive_max_pool2d", "interpolate",
+    "adaptive_avg_pool2d", "interpolate",
     "unfold", "fold", "pixel_shuffle", "pixel_unshuffle",
     "batch_norm1d", "instance_norm", "embedding_bag",
     "relu", "gelu", "silu", "sigmoid", "tanh", "softmax", "log_softmax", "cross_entropy",
-    "conv1d", "conv2d", "max_pool2d", "avg_pool2d", "layer_norm", "rms_norm",
+    "conv1d", "conv2d", "avg_pool2d", "layer_norm", "rms_norm",
     "batch_norm2d", "group_norm", "embedding", "scaled_dot_product_attention", "one_hot",
 ]

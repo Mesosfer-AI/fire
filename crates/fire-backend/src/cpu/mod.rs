@@ -10,6 +10,7 @@ pub mod fused;
 pub mod grid_pool_adv;
 pub mod linalg_complex;
 pub mod linalg_decomp;
+pub mod longtail_ops;
 pub mod losses_act;
 pub mod matmul;
 pub mod quant_adv;
@@ -109,6 +110,70 @@ pub(crate) fn bytes_to_i64_vec(bytes: &[u8]) -> FireResult<Vec<i64>> {
     let (chunks, _) = bytes.as_chunks::<8>();
     for &chunk in chunks {
         out.push(i64::from_le_bytes(chunk));
+    }
+    Ok(out)
+}
+
+/// Converts little-endian bytes into `Vec<i16>`, checking length is a multiple of 2.
+pub fn bytes_to_i16_vec(bytes: &[u8]) -> FireResult<Vec<i16>> {
+    if !bytes.len().is_multiple_of(2) {
+        return Err(FireError::DTypeMismatch(format!(
+            "Cannot reinterpret {} bytes as i16 (not a multiple of 2)",
+            bytes.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let (chunks, _) = bytes.as_chunks::<2>();
+    for &chunk in chunks {
+        out.push(i16::from_le_bytes(chunk));
+    }
+    Ok(out)
+}
+
+/// Converts little-endian bytes into `Vec<u16>`, checking length is a multiple of 2.
+pub fn bytes_to_u16_vec(bytes: &[u8]) -> FireResult<Vec<u16>> {
+    if !bytes.len().is_multiple_of(2) {
+        return Err(FireError::DTypeMismatch(format!(
+            "Cannot reinterpret {} bytes as u16 (not a multiple of 2)",
+            bytes.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let (chunks, _) = bytes.as_chunks::<2>();
+    for &chunk in chunks {
+        out.push(u16::from_le_bytes(chunk));
+    }
+    Ok(out)
+}
+
+/// Converts little-endian bytes into `Vec<u32>`, checking length is a multiple of 4.
+pub fn bytes_to_u32_vec(bytes: &[u8]) -> FireResult<Vec<u32>> {
+    if !bytes.len().is_multiple_of(4) {
+        return Err(FireError::DTypeMismatch(format!(
+            "Cannot reinterpret {} bytes as u32 (not a multiple of 4)",
+            bytes.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4);
+    let (chunks, _) = bytes.as_chunks::<4>();
+    for &chunk in chunks {
+        out.push(u32::from_le_bytes(chunk));
+    }
+    Ok(out)
+}
+
+/// Converts little-endian bytes into `Vec<u64>`, checking length is a multiple of 8.
+pub fn bytes_to_u64_vec(bytes: &[u8]) -> FireResult<Vec<u64>> {
+    if !bytes.len().is_multiple_of(8) {
+        return Err(FireError::DTypeMismatch(format!(
+            "Cannot reinterpret {} bytes as u64 (not a multiple of 8)",
+            bytes.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 8);
+    let (chunks, _) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        out.push(u64::from_le_bytes(chunk));
     }
     Ok(out)
 }

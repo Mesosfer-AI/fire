@@ -1,5 +1,6 @@
-//! Materializing shape operations (`cat`, `stack`, `chunk`, `split`, `repeat_interleave`,
-//! `triu`, `tril`) and their differentiable autograd backward nodes.
+//! Materializing shape operations (`cat`, `stack`, `chunk`, `split`, `split_with_sizes`,
+//! `sum_to_size`, `isreal`, `repeat_interleave`, `triu`, `tril`) and their differentiable
+//! autograd backward nodes.
 
 use std::sync::Arc;
 
@@ -63,9 +64,21 @@ impl GradNode for RepeatInterleaveBackward {
         }
         let mut reshaped_dims = self.input_shape.dims().to_vec();
         reshaped_dims.insert(self.dim + 1, self.repeats);
-        let grad_in = grad_output
-            .reshape(&reshaped_dims)?
-            .sum_dim((self.dim + 1) as isize, false)?;
+        let grad_in = if grad_output.dtype().is_complex() {
+            let re = grad_output
+                .real()?
+                .reshape(&reshaped_dims)?
+                .sum_dim((self.dim + 1) as isize, false)?;
+            let im = grad_output
+                .imag()?
+                .reshape(&reshaped_dims)?
+                .sum_dim((self.dim + 1) as isize, false)?;
+            crate::ops::complex_fft::complex(&re, &im)?
+        } else {
+            grad_output
+                .reshape(&reshaped_dims)?
+                .sum_dim((self.dim + 1) as isize, false)?
+        };
         Ok(vec![Some(grad_in)])
     }
 
@@ -204,7 +217,7 @@ impl Tensor {
         };
 
         let grad_fn: Option<Arc<dyn GradNode>> = if is_grad_enabled()
-            && dtype.is_floating_point()
+            && dtype.supports_autograd()
             && tensors.iter().any(|t| t.requires_grad())
         {
             Some(Arc::new(CatBackward {
@@ -279,6 +292,99 @@ impl Tensor {
         Ok(out)
     }
 
+    /// Splits this tensor along `dim` into zero-copy views whose sizes are specified by
+    /// `split_sizes` (allowing `0`-length chunks; matching `torch.Tensor.split_with_sizes`).
+    pub fn split_with_sizes(&self, split_sizes: &[usize], dim: isize) -> FireResult<Vec<Self>> {
+        let d = self.shape().resolve_dim(dim)?;
+        let dim_size = self.dims()[d];
+        let mut total = 0usize;
+        for &sz in split_sizes {
+            total = total.checked_add(sz).ok_or_else(|| {
+                FireError::InvalidArgument("split_with_sizes(): split sizes sum overflow".into())
+            })?;
+        }
+        if total != dim_size {
+            return Err(FireError::InvalidArgument(format!(
+                "split_with_sizes(): expected split_sizes to sum to dim {d} length {dim_size}, got {total}"
+            )));
+        }
+        let mut out = Vec::with_capacity(split_sizes.len());
+        let mut offset = 0usize;
+        for &sz in split_sizes {
+            out.push(self.narrow(d as isize, offset, sz)?);
+            offset += sz;
+        }
+        Ok(out)
+    }
+
+    /// Sums this tensor down to `target_dims` (the inverse of broadcasting, matching
+    /// `torch.Tensor.sum_to_size`).
+    ///
+    /// Validates `target_dims.len() <= self.rank()` and that every right-aligned dimension
+    /// either matches `self`'s dimension or equals `1`.
+    pub fn sum_to_size(&self, target_dims: &[usize]) -> FireResult<Self> {
+        let target_shape = Shape::try_new(target_dims)?;
+        let self_dims = self.dims();
+        if target_dims.len() > self_dims.len() {
+            return Err(FireError::ShapeMismatch(format!(
+                "sum_to_size: size {target_shape} is not expandable to size {}",
+                self.shape()
+            )));
+        }
+        let lead = self_dims.len() - target_dims.len();
+        let mut reduce_axes: Vec<isize> = Vec::new();
+        for (d, &s_dim) in self_dims.iter().enumerate().take(lead) {
+            if s_dim != 1 {
+                reduce_axes.push(d as isize);
+            }
+        }
+        for (i, &t_dim) in target_dims.iter().enumerate() {
+            let s_dim = self_dims[lead + i];
+            if t_dim == s_dim {
+                continue;
+            }
+            if t_dim == 1 {
+                reduce_axes.push((lead + i) as isize);
+            } else {
+                return Err(FireError::ShapeMismatch(format!(
+                    "sum_to_size: size {target_shape} is not expandable to size {}",
+                    self.shape()
+                )));
+            }
+        }
+        if self_dims == target_dims {
+            return Ok(self.clone());
+        }
+        if reduce_axes.is_empty() {
+            return self.reshape(target_dims);
+        }
+        if self.dtype().is_complex() {
+            let re = self.real()?.sum_to_size(target_dims)?;
+            let im = self.imag()?.sum_to_size(target_dims)?;
+            return crate::ops::complex_fft::complex(&re, &im);
+        }
+        if target_dims.is_empty() {
+            return self.sum_dims(&[], false);
+        }
+        let summed = self.sum_dims(&reduce_axes, true)?;
+        if summed.dims() == target_dims {
+            Ok(summed)
+        } else {
+            summed.reshape(target_dims)
+        }
+    }
+
+    /// Returns a `DType::Bool` tensor indicating which elements are real-valued
+    /// (always `true` for non-complex dtypes; `imag == 0` for `Complex64`/`Complex128`,
+    /// matching `torch.isreal`).
+    pub fn isreal(&self) -> FireResult<Self> {
+        if self.dtype().is_complex() {
+            crate::autograd::no_grad(|| self.imag())?.eq_scalar(0.0)
+        } else {
+            Tensor::ones(self.dims(), DType::Bool, self.device())
+        }
+    }
+
     /// Repeats each slice along `dim` `repeats` times (supporting all dtypes and `Meta`).
     pub fn repeat_interleave(&self, repeats: usize, dim: isize) -> FireResult<Tensor> {
         let d = self.shape().resolve_dim(dim)?;
@@ -319,7 +425,7 @@ impl Tensor {
         };
 
         let grad_fn: Option<Arc<dyn GradNode>> =
-            if is_grad_enabled() && self.requires_grad() && dtype.is_floating_point() {
+            if is_grad_enabled() && self.requires_grad() && dtype.supports_autograd() {
                 Some(Arc::new(RepeatInterleaveBackward {
                     input: SavedSlot::new(self.clone()),
                     input_shape: self.shape().clone(),
@@ -387,7 +493,7 @@ impl Tensor {
         };
 
         let grad_fn: Option<Arc<dyn GradNode>> =
-            if is_grad_enabled() && self.requires_grad() && dtype.is_floating_point() {
+            if is_grad_enabled() && self.requires_grad() && dtype.supports_autograd() {
                 Some(Arc::new(TriuTrilBackward {
                     input: SavedSlot::new(self.clone()),
                     diagonal,
@@ -402,5 +508,213 @@ impl Tensor {
             dtype,
             grad_fn,
         ))
+    }
+}
+
+#[cfg(test)]
+mod longtail_shape_ops_tests {
+    use fire_types::{DType, Device, FireError, FireResult};
+
+    use crate::tensor::Tensor;
+
+    #[test]
+    fn split_with_sizes_sum_to_size_is_same_size_and_isreal() -> FireResult<()> {
+        let x = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0], &[5], Device::Cpu)?
+            .with_requires_grad(true);
+        let chunks = x.split_with_sizes(&[2, 0, 3], 0)?;
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].dims(), &[2]);
+        assert_eq!(chunks[1].dims(), &[0]);
+        assert_eq!(chunks[2].dims(), &[3]);
+        assert_eq!(chunks[0].to_f32_vec()?, vec![1.0, 2.0]);
+        assert_eq!(chunks[2].to_f32_vec()?, vec![3.0, 4.0, 5.0]);
+        assert!(matches!(
+            x.split_with_sizes(&[2, 2], 0),
+            Err(FireError::InvalidArgument(_))
+        ));
+
+        let m = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3], Device::Cpu)?
+            .with_requires_grad(true);
+        let s1 = m.sum_to_size(&[1, 3])?;
+        assert_eq!(s1.dims(), &[1, 3]);
+        assert_eq!(s1.to_f32_vec()?, vec![5.0, 7.0, 9.0]);
+        let s2 = m.sum_to_size(&[3])?;
+        assert_eq!(s2.dims(), &[3]);
+        assert_eq!(s2.to_f32_vec()?, vec![5.0, 7.0, 9.0]);
+        s2.sum_dims(&[], false)?.backward()?;
+        assert_eq!(m.grad().expect("grad").to_f32_vec()?, vec![1.0; 6]);
+        assert!(matches!(
+            m.sum_to_size(&[2, 3, 1]),
+            Err(FireError::ShapeMismatch(_))
+        ));
+        assert!(matches!(
+            m.sum_to_size(&[2, 2]),
+            Err(FireError::ShapeMismatch(_))
+        ));
+
+        let same = Tensor::zeros(&[2, 3], DType::I16, Device::Cpu)?;
+        assert!(m.is_same_size(&same));
+        assert!(!m.is_same_size(&s2));
+
+        let real_t = Tensor::from_i16(&[-2, 0, 5], &[3], Device::Cpu)?;
+        assert_eq!(real_t.isreal()?.to_bool_vec()?, vec![true, true, true]);
+        let c = Tensor::from_c64(&[(1.0, 0.0), (2.0, -0.0), (3.0, 0.5)], &[3], Device::Cpu)?;
+        assert_eq!(c.isreal()?.to_bool_vec()?, vec![true, true, false]);
+        Ok(())
+    }
+
+    #[test]
+    fn complex64_autograd_for_cat_stack_triu_tril_and_repeat_interleave() -> FireResult<()> {
+        // 1. cat
+        let a = Tensor::from_c64(&[(1.0, 2.0), (3.0, -4.0)], &[1, 2], Device::Cpu)?
+            .with_requires_grad(true);
+        let b = Tensor::from_c64(&[(5.0, 6.0), (-7.0, 8.0)], &[1, 2], Device::Cpu)?
+            .with_requires_grad(true);
+        let c = Tensor::cat(&[&a, &b], 0)?;
+        assert_eq!(c.dims(), &[2, 2]);
+        assert_eq!(c.dtype(), DType::Complex64);
+        assert!(c.requires_grad());
+        assert_eq!(
+            c.to_c64_vec()?,
+            vec![(1.0, 2.0), (3.0, -4.0), (5.0, 6.0), (-7.0, 8.0)]
+        );
+        let go_cat = Tensor::from_c64(
+            &[(10.0, -1.0), (20.0, -2.0), (30.0, -3.0), (40.0, -4.0)],
+            &[2, 2],
+            Device::Cpu,
+        )?;
+        c.backward_with_options(Some(go_cat), false, false)?;
+        assert_eq!(
+            a.grad().expect("cat a grad").to_c64_vec()?,
+            vec![(10.0, -1.0), (20.0, -2.0)]
+        );
+        assert_eq!(
+            b.grad().expect("cat b grad").to_c64_vec()?,
+            vec![(30.0, -3.0), (40.0, -4.0)]
+        );
+
+        // 2. stack
+        let sa = Tensor::from_c64(&[(1.0, -1.0), (2.0, -2.0)], &[2], Device::Cpu)?
+            .with_requires_grad(true);
+        let sb = Tensor::from_c64(&[(3.0, 4.0), (5.0, 6.0)], &[2], Device::Cpu)?
+            .with_requires_grad(true);
+        let st = Tensor::stack(&[&sa, &sb], 1)?;
+        assert_eq!(st.dims(), &[2, 2]);
+        assert_eq!(st.dtype(), DType::Complex64);
+        assert!(st.requires_grad());
+        assert_eq!(
+            st.to_c64_vec()?,
+            vec![(1.0, -1.0), (3.0, 4.0), (2.0, -2.0), (5.0, 6.0)]
+        );
+        let go_stack = Tensor::from_c64(
+            &[(0.5, 1.5), (2.5, -3.5), (4.5, 5.5), (-6.5, 7.5)],
+            &[2, 2],
+            Device::Cpu,
+        )?;
+        st.backward_with_options(Some(go_stack), false, false)?;
+        assert_eq!(
+            sa.grad().expect("stack a grad").to_c64_vec()?,
+            vec![(0.5, 1.5), (4.5, 5.5)]
+        );
+        assert_eq!(
+            sb.grad().expect("stack b grad").to_c64_vec()?,
+            vec![(2.5, -3.5), (-6.5, 7.5)]
+        );
+
+        // 3. triu
+        let m_up = Tensor::from_c64(
+            &[(1.0, 2.0), (3.0, 4.0), (5.0, 6.0), (7.0, 8.0)],
+            &[2, 2],
+            Device::Cpu,
+        )?
+        .with_requires_grad(true);
+        let u = m_up.triu(0)?;
+        assert_eq!(u.dtype(), DType::Complex64);
+        assert!(u.requires_grad());
+        assert_eq!(
+            u.to_c64_vec()?,
+            vec![(1.0, 2.0), (3.0, 4.0), (0.0, 0.0), (7.0, 8.0)]
+        );
+        let go_up = Tensor::from_c64(
+            &[(11.0, -1.0), (12.0, -2.0), (13.0, -3.0), (14.0, -4.0)],
+            &[2, 2],
+            Device::Cpu,
+        )?;
+        u.backward_with_options(Some(go_up), false, false)?;
+        assert_eq!(
+            m_up.grad().expect("triu grad").to_c64_vec()?,
+            vec![(11.0, -1.0), (12.0, -2.0), (0.0, 0.0), (14.0, -4.0)]
+        );
+
+        // 4. tril
+        let m_lo = Tensor::from_c64(
+            &[(1.0, 2.0), (3.0, 4.0), (5.0, 6.0), (7.0, 8.0)],
+            &[2, 2],
+            Device::Cpu,
+        )?
+        .with_requires_grad(true);
+        let l = m_lo.tril(0)?;
+        assert_eq!(l.dtype(), DType::Complex64);
+        assert!(l.requires_grad());
+        assert_eq!(
+            l.to_c64_vec()?,
+            vec![(1.0, 2.0), (0.0, 0.0), (5.0, 6.0), (7.0, 8.0)]
+        );
+        let go_lo = Tensor::from_c64(
+            &[(21.0, 1.0), (22.0, 2.0), (23.0, 3.0), (24.0, 4.0)],
+            &[2, 2],
+            Device::Cpu,
+        )?;
+        l.backward_with_options(Some(go_lo), false, false)?;
+        assert_eq!(
+            m_lo.grad().expect("tril grad").to_c64_vec()?,
+            vec![(21.0, 1.0), (0.0, 0.0), (23.0, 3.0), (24.0, 4.0)]
+        );
+
+        // 5. repeat_interleave
+        let r = Tensor::from_c64(
+            &[(1.0, -2.0), (3.0, 4.0), (5.0, -6.0), (7.0, 8.0)],
+            &[2, 2],
+            Device::Cpu,
+        )?
+        .with_requires_grad(true);
+        let rep = r.repeat_interleave(2, 1)?;
+        assert_eq!(rep.dims(), &[2, 4]);
+        assert_eq!(rep.dtype(), DType::Complex64);
+        assert!(rep.requires_grad());
+        assert_eq!(
+            rep.to_c64_vec()?,
+            vec![
+                (1.0, -2.0),
+                (1.0, -2.0),
+                (3.0, 4.0),
+                (3.0, 4.0),
+                (5.0, -6.0),
+                (5.0, -6.0),
+                (7.0, 8.0),
+                (7.0, 8.0),
+            ]
+        );
+        let go_rep = Tensor::from_c64(
+            &[
+                (1.0, 10.0),
+                (2.0, 20.0),
+                (3.0, 30.0),
+                (4.0, 40.0),
+                (5.0, -1.0),
+                (6.0, -2.0),
+                (7.0, -3.0),
+                (8.0, -4.0),
+            ],
+            &[2, 4],
+            Device::Cpu,
+        )?;
+        rep.backward_with_options(Some(go_rep), false, false)?;
+        assert_eq!(
+            r.grad().expect("repeat_interleave grad").to_c64_vec()?,
+            vec![(3.0, 30.0), (7.0, 70.0), (11.0, -3.0), (15.0, -7.0)]
+        );
+
+        Ok(())
     }
 }

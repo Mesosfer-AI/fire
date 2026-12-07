@@ -445,7 +445,9 @@ impl GradNode for VectorNormBackward {
 impl Tensor {
     /// Sums elements along `dim` (supporting negative Python-style indices).
     pub fn sum_dim(&self, dim: isize, keepdim: bool) -> FireResult<Self> {
-        validate_float_dtype("sum_dim", self)?;
+        if self.dtype() != DType::I16 {
+            validate_float_dtype("sum_dim", self)?;
+        }
         let d = self.shape().resolve_dim(dim)?;
         let (out_shape, out_buf) =
             self.with_view(|vx| fire_backend::run_reduce(ReduceOp::Sum, vx, d, keepdim))?;
@@ -518,7 +520,9 @@ impl Tensor {
 
     /// Computes maximum values along `dim` with NaN-propagating forward/backward parity.
     pub fn max_dim(&self, dim: isize, keepdim: bool) -> FireResult<Self> {
-        validate_float_dtype("max_dim", self)?;
+        if self.dtype() != DType::I16 {
+            validate_float_dtype("max_dim", self)?;
+        }
         let d = self.shape().resolve_dim(dim)?;
         let (out_shape, val_buf, idx_buf) =
             self.with_view(|vx| fire_backend::run_max_dim(vx, d, keepdim))?;
@@ -596,7 +600,11 @@ impl Tensor {
         keepdim: bool,
         name: &str,
     ) -> FireResult<Self> {
-        validate_float_dtype(name, self)?;
+        let i16_supported =
+            self.dtype() == DType::I16 && matches!(op, ReduceOp::Sum | ReduceOp::Max);
+        if !i16_supported {
+            validate_float_dtype(name, self)?;
+        }
         let resolved = resolve_reduce_dims(self.shape(), dims)?;
         let (out_shape, out_buf) =
             self.with_view(|vx| fire_backend::run_reduce_dims(op, vx, &resolved, keepdim))?;
@@ -655,7 +663,9 @@ impl Tensor {
 
     /// Computes minimum values and `I32` argmin indices along `dim` (differentiable wrt values).
     pub fn min_dim(&self, dim: isize, keepdim: bool) -> FireResult<(Self, Self)> {
-        validate_float_dtype("min_dim", self)?;
+        if self.dtype() != DType::I16 {
+            validate_float_dtype("min_dim", self)?;
+        }
         let d = self.shape().resolve_dim(dim)?;
         let (out_shape, val_buf, idx_buf) =
             self.with_view(|vx| fire_backend::run_min_dim(vx, d, keepdim))?;
@@ -676,7 +686,9 @@ impl Tensor {
 
     /// Returns indices (`DType::I32`) of minimum elements along `dim` (non-differentiable).
     pub fn argmin(&self, dim: isize, keepdim: bool) -> FireResult<Self> {
-        validate_float_dtype("argmin", self)?;
+        if self.dtype() != DType::I16 {
+            validate_float_dtype("argmin", self)?;
+        }
         let d = self.shape().resolve_dim(dim)?;
         let (out_shape, out_buf) = self.with_view(|vx| fire_backend::run_argmin(vx, d, keepdim))?;
         Ok(Self::from_storage_buffer(out_buf, out_shape, DType::I32))

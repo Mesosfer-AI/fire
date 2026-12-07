@@ -5,6 +5,7 @@
 
 use std::ffi::{c_char, c_int, c_uint, c_void};
 use std::fmt;
+use std::ptr;
 
 use fire_types::{FireError, FireResult};
 use libloading::Library;
@@ -17,6 +18,18 @@ pub type HipDevicePtr = *mut c_void;
 
 /// Opaque HIP stream handle (`hipStream_t`).
 pub type HipStream = *mut c_void;
+
+/// Opaque HIP event handle (`hipEvent_t`).
+pub type HipEvent = *mut c_void;
+
+/// Opaque HIP graph handle (`hipGraph_t`).
+pub type HipGraphRaw = *mut c_void;
+
+/// Opaque HIP executable graph handle (`hipGraphExec_t`).
+pub type HipGraphExecRaw = *mut c_void;
+
+/// HIP stream capture mode enum (`hipStreamCaptureMode`).
+pub type HipStreamCaptureMode = c_int;
 
 /// Opaque HIP loaded module handle (`hipModule_t`).
 pub type HipModule = *mut c_void;
@@ -44,6 +57,36 @@ pub const HIP_ERROR_NO_DEVICE: HipError = 100;
 
 /// HIP error `hipErrorInvalidDevice`.
 pub const HIP_ERROR_INVALID_DEVICE: HipError = 101;
+
+/// HIP error `hipErrorNotReady` (asynchronous stream or event work has not yet completed).
+pub const HIP_ERROR_NOT_READY: HipError = 600;
+
+/// Default HIP stream creation flag (`hipStreamDefault`).
+pub const HIP_STREAM_DEFAULT: c_uint = 0x00;
+
+/// Non-blocking HIP stream creation flag (`hipStreamNonBlocking`).
+pub const HIP_STREAM_NON_BLOCKING: c_uint = 0x01;
+
+/// Default HIP event creation flag with timing enabled (`hipEventDefault`).
+pub const HIP_EVENT_DEFAULT: c_uint = 0x00;
+
+/// Blocking-sync HIP event creation flag (`hipEventBlockingSync`).
+pub const HIP_EVENT_BLOCKING_SYNC: c_uint = 0x01;
+
+/// Timing-disabled HIP event creation flag (`hipEventDisableTiming`).
+pub const HIP_EVENT_DISABLE_TIMING: c_uint = 0x02;
+
+/// Default pinned host memory allocation flag (`hipHostMallocDefault`).
+pub const HIP_HOST_MALLOC_DEFAULT: c_uint = 0x00;
+
+/// Global HIP stream capture mode (`hipStreamCaptureModeGlobal`).
+pub const HIP_STREAM_CAPTURE_MODE_GLOBAL: HipStreamCaptureMode = 0;
+
+/// Thread-local HIP stream capture mode (`hipStreamCaptureModeThreadLocal`).
+pub const HIP_STREAM_CAPTURE_MODE_THREAD_LOCAL: HipStreamCaptureMode = 1;
+
+/// Relaxed HIP stream capture mode (`hipStreamCaptureModeRelaxed`).
+pub const HIP_STREAM_CAPTURE_MODE_RELAXED: HipStreamCaptureMode = 2;
 
 /// hipBLAS success status (`HIPBLAS_STATUS_SUCCESS`).
 pub const HIPBLAS_STATUS_SUCCESS: HipblasStatus = 0;
@@ -97,8 +140,44 @@ pub type FnHipMemsetD8Async = unsafe extern "C" fn(
 ) -> HipError;
 
 pub type FnHipStreamCreate = unsafe extern "C" fn(stream: *mut HipStream) -> HipError;
+pub type FnHipStreamCreateWithFlags =
+    unsafe extern "C" fn(stream: *mut HipStream, flags: c_uint) -> HipError;
+pub type FnHipStreamCreateWithPriority =
+    unsafe extern "C" fn(stream: *mut HipStream, flags: c_uint, priority: c_int) -> HipError;
 pub type FnHipStreamDestroy = unsafe extern "C" fn(stream: HipStream) -> HipError;
 pub type FnHipStreamSynchronize = unsafe extern "C" fn(stream: HipStream) -> HipError;
+pub type FnHipStreamQuery = unsafe extern "C" fn(stream: HipStream) -> HipError;
+pub type FnHipStreamWaitEvent =
+    unsafe extern "C" fn(stream: HipStream, event: HipEvent, flags: c_uint) -> HipError;
+
+pub type FnHipEventCreateWithFlags =
+    unsafe extern "C" fn(event: *mut HipEvent, flags: c_uint) -> HipError;
+pub type FnHipEventDestroy = unsafe extern "C" fn(event: HipEvent) -> HipError;
+pub type FnHipEventRecord = unsafe extern "C" fn(event: HipEvent, stream: HipStream) -> HipError;
+pub type FnHipEventSynchronize = unsafe extern "C" fn(event: HipEvent) -> HipError;
+pub type FnHipEventQuery = unsafe extern "C" fn(event: HipEvent) -> HipError;
+pub type FnHipEventElapsedTime =
+    unsafe extern "C" fn(ms: *mut f32, start: HipEvent, stop: HipEvent) -> HipError;
+
+pub type FnHipHostMalloc =
+    unsafe extern "C" fn(ptr: *mut *mut c_void, size: usize, flags: c_uint) -> HipError;
+pub type FnHipHostFree = unsafe extern "C" fn(ptr: *mut c_void) -> HipError;
+
+pub type FnHipStreamBeginCapture =
+    unsafe extern "C" fn(stream: HipStream, mode: HipStreamCaptureMode) -> HipError;
+pub type FnHipStreamEndCapture =
+    unsafe extern "C" fn(stream: HipStream, p_graph: *mut HipGraphRaw) -> HipError;
+pub type FnHipGraphInstantiate = unsafe extern "C" fn(
+    p_graph_exec: *mut HipGraphExecRaw,
+    graph: HipGraphRaw,
+    p_error_node: *mut *mut c_void,
+    p_log_buffer: *mut c_char,
+    buffer_size: usize,
+) -> HipError;
+pub type FnHipGraphLaunch =
+    unsafe extern "C" fn(graph_exec: HipGraphExecRaw, stream: HipStream) -> HipError;
+pub type FnHipGraphDestroy = unsafe extern "C" fn(graph: HipGraphRaw) -> HipError;
+pub type FnHipGraphExecDestroy = unsafe extern "C" fn(graph_exec: HipGraphExecRaw) -> HipError;
 
 pub type FnHipModuleLoadData =
     unsafe extern "C" fn(module: *mut HipModule, image: *const c_void) -> HipError;
@@ -191,18 +270,83 @@ impl fmt::Debug for HipRuntimeSymbols {
     }
 }
 
+/// Optional dynamically-loaded AMD HIP async stream, event, pinned host memory, async memcpy,
+/// and HIP Graph function pointers.
+#[derive(Clone, Copy, Default)]
+pub struct HipAsyncSymbols {
+    // Streams
+    pub hip_stream_create_with_flags: Option<FnHipStreamCreateWithFlags>,
+    pub hip_stream_create_with_priority: Option<FnHipStreamCreateWithPriority>,
+    pub hip_stream_destroy: Option<FnHipStreamDestroy>,
+    pub hip_stream_synchronize: Option<FnHipStreamSynchronize>,
+    pub hip_stream_query: Option<FnHipStreamQuery>,
+    pub hip_stream_wait_event: Option<FnHipStreamWaitEvent>,
+    // Events
+    pub hip_event_create_with_flags: Option<FnHipEventCreateWithFlags>,
+    pub hip_event_destroy: Option<FnHipEventDestroy>,
+    pub hip_event_record: Option<FnHipEventRecord>,
+    pub hip_event_synchronize: Option<FnHipEventSynchronize>,
+    pub hip_event_query: Option<FnHipEventQuery>,
+    pub hip_event_elapsed_time: Option<FnHipEventElapsedTime>,
+    // Pinned host memory & async memcpy
+    pub hip_host_malloc: Option<FnHipHostMalloc>,
+    pub hip_host_free: Option<FnHipHostFree>,
+    pub hip_memcpy_htod_async: Option<FnHipMemcpyHtoDAsync>,
+    pub hip_memcpy_dtoh_async: Option<FnHipMemcpyDtoHAsync>,
+    // HIP Graphs
+    pub hip_stream_begin_capture: Option<FnHipStreamBeginCapture>,
+    pub hip_stream_end_capture: Option<FnHipStreamEndCapture>,
+    pub hip_graph_instantiate: Option<FnHipGraphInstantiate>,
+    pub hip_graph_launch: Option<FnHipGraphLaunch>,
+    pub hip_graph_destroy: Option<FnHipGraphDestroy>,
+    pub hip_graph_exec_destroy: Option<FnHipGraphExecDestroy>,
+}
+
+impl fmt::Debug for HipAsyncSymbols {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HipAsyncSymbols")
+            .field(
+                "has_stream_create_with_flags",
+                &self.hip_stream_create_with_flags.is_some(),
+            )
+            .field(
+                "has_stream_create_with_priority",
+                &self.hip_stream_create_with_priority.is_some(),
+            )
+            .field("has_stream_query", &self.hip_stream_query.is_some())
+            .field("has_events", &self.hip_event_create_with_flags.is_some())
+            .field(
+                "has_pinned_host",
+                &(self.hip_host_malloc.is_some() && self.hip_host_free.is_some()),
+            )
+            .field(
+                "has_graphs",
+                &(self.hip_stream_begin_capture.is_some()
+                    && self.hip_stream_end_capture.is_some()
+                    && self.hip_graph_instantiate.is_some()
+                    && self.hip_graph_launch.is_some()),
+            )
+            .finish()
+    }
+}
+
 /// Owned AMD HIP runtime library handle keeping the dynamically loaded shared library alive for
-/// the lifetime of all resolved function pointers in [`HipRuntimeSymbols`].
+/// the lifetime of all resolved function pointers in [`HipRuntimeSymbols`] and [`HipAsyncSymbols`].
 pub struct LoadedHipDriver {
     pub symbols: HipRuntimeSymbols,
+    pub async_symbols: HipAsyncSymbols,
     _lib: Option<Library>,
 }
+
+/// Alias for [`LoadedHipDriver`] providing ergonomic ROCm driver naming across async runtime callers.
+pub type RocmDriver = LoadedHipDriver;
 
 impl fmt::Debug for LoadedHipDriver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LoadedHipDriver")
             .field("dynamic_lib_loaded", &self._lib.is_some())
             .field("symbols", &self.symbols)
+            .field("async_symbols", &self.async_symbols)
             .finish()
     }
 }
@@ -383,19 +527,609 @@ impl LoadedHipDriver {
             ),
         };
 
+        let async_symbols = HipAsyncSymbols {
+            hip_stream_create_with_flags: load_hip_sym_opt!(
+                lib,
+                b"hipStreamCreateWithFlags\0",
+                FnHipStreamCreateWithFlags
+            ),
+            hip_stream_create_with_priority: load_hip_sym_opt!(
+                lib,
+                b"hipStreamCreateWithPriority\0",
+                FnHipStreamCreateWithPriority
+            ),
+            hip_stream_destroy: Some(symbols.hip_stream_destroy),
+            hip_stream_synchronize: Some(symbols.hip_stream_synchronize),
+            hip_stream_query: load_hip_sym_opt!(lib, b"hipStreamQuery\0", FnHipStreamQuery),
+            hip_stream_wait_event: load_hip_sym_opt!(
+                lib,
+                b"hipStreamWaitEvent\0",
+                FnHipStreamWaitEvent
+            ),
+            hip_event_create_with_flags: load_hip_sym_opt!(
+                lib,
+                b"hipEventCreateWithFlags\0",
+                FnHipEventCreateWithFlags
+            ),
+            hip_event_destroy: load_hip_sym_opt!(lib, b"hipEventDestroy\0", FnHipEventDestroy),
+            hip_event_record: load_hip_sym_opt!(lib, b"hipEventRecord\0", FnHipEventRecord),
+            hip_event_synchronize: load_hip_sym_opt!(
+                lib,
+                b"hipEventSynchronize\0",
+                FnHipEventSynchronize
+            ),
+            hip_event_query: load_hip_sym_opt!(lib, b"hipEventQuery\0", FnHipEventQuery),
+            hip_event_elapsed_time: load_hip_sym_opt!(
+                lib,
+                b"hipEventElapsedTime\0",
+                FnHipEventElapsedTime
+            ),
+            hip_host_malloc: load_hip_sym_opt!(lib, b"hipHostMalloc\0", FnHipHostMalloc),
+            hip_host_free: load_hip_sym_opt!(lib, b"hipHostFree\0", FnHipHostFree),
+            hip_memcpy_htod_async: Some(symbols.hip_memcpy_htod_async),
+            hip_memcpy_dtoh_async: Some(symbols.hip_memcpy_dtoh_async),
+            hip_stream_begin_capture: load_hip_sym_opt!(
+                lib,
+                b"hipStreamBeginCapture\0",
+                FnHipStreamBeginCapture
+            ),
+            hip_stream_end_capture: load_hip_sym_opt!(
+                lib,
+                b"hipStreamEndCapture\0",
+                FnHipStreamEndCapture
+            ),
+            hip_graph_instantiate: load_hip_sym_opt!(
+                lib,
+                b"hipGraphInstantiate\0",
+                FnHipGraphInstantiate
+            ),
+            hip_graph_launch: load_hip_sym_opt!(lib, b"hipGraphLaunch\0", FnHipGraphLaunch),
+            hip_graph_destroy: load_hip_sym_opt!(lib, b"hipGraphDestroy\0", FnHipGraphDestroy),
+            hip_graph_exec_destroy: load_hip_sym_opt!(
+                lib,
+                b"hipGraphExecDestroy\0",
+                FnHipGraphExecDestroy
+            ),
+        };
+
         Ok(Self {
             symbols,
+            async_symbols,
             _lib: Some(lib),
         })
     }
 
     /// Constructs a [`LoadedHipDriver`] from an injected [`HipRuntimeSymbols`] table (for unit tests).
     pub fn from_symbols(symbols: HipRuntimeSymbols) -> Self {
+        let async_symbols = HipAsyncSymbols {
+            hip_stream_destroy: Some(symbols.hip_stream_destroy),
+            hip_stream_synchronize: Some(symbols.hip_stream_synchronize),
+            hip_memcpy_htod_async: Some(symbols.hip_memcpy_htod_async),
+            hip_memcpy_dtoh_async: Some(symbols.hip_memcpy_dtoh_async),
+            ..HipAsyncSymbols::default()
+        };
         Self {
             symbols,
+            async_symbols,
             _lib: None,
         }
     }
+
+    /// Constructs a [`LoadedHipDriver`] from injected [`HipRuntimeSymbols`] and [`HipAsyncSymbols`]
+    /// tables (for deterministic async/event/pinned/graph unit tests without AMD hardware).
+    pub fn from_symbols_with_async(
+        symbols: HipRuntimeSymbols,
+        async_symbols: HipAsyncSymbols,
+    ) -> Self {
+        Self {
+            symbols,
+            async_symbols,
+            _lib: None,
+        }
+    }
+
+    /// Replaces the optional [`HipAsyncSymbols`] table on this driver handle.
+    pub fn with_async_symbols(mut self, async_symbols: HipAsyncSymbols) -> Self {
+        self.async_symbols = async_symbols;
+        self
+    }
+
+    /// Binds `rocm:<ordinal>` as the calling thread's active HIP device (`hipSetDevice`).
+    pub fn set_device(&self, ordinal: usize) -> FireResult<()> {
+        let device_id = c_int::try_from(ordinal).map_err(|_| {
+            FireError::InvalidArgument(format!("ROCm device ordinal {ordinal} overflows c_int"))
+        })?;
+        // SAFETY: `hip_set_device` is a valid entry point kept alive by `self`.
+        let res = unsafe { (self.symbols.hip_set_device)(device_id) };
+        hip_check(res, "hipSetDevice")
+    }
+
+    /// Creates a HIP stream with explicit `flags` (`hipStreamCreateWithFlags`).
+    pub fn stream_create_with_flags(&self, flags: c_uint) -> FireResult<HipStream> {
+        let f = self
+            .async_symbols
+            .hip_stream_create_with_flags
+            .ok_or_else(|| missing_hip_symbol("hipStreamCreateWithFlags"))?;
+        let mut stream: HipStream = ptr::null_mut();
+        // SAFETY: `f` is a resolved `hipStreamCreateWithFlags` entry point and `&mut stream` is valid.
+        let res = unsafe { f(&mut stream, flags) };
+        hip_check(res, "hipStreamCreateWithFlags")?;
+        if stream.is_null() {
+            return Err(FireError::BackendError(
+                "hipStreamCreateWithFlags returned null hipStream_t".into(),
+            ));
+        }
+        Ok(stream)
+    }
+
+    /// Creates a HIP stream with explicit `flags` and `priority` (`hipStreamCreateWithPriority`).
+    pub fn stream_create_with_priority(
+        &self,
+        flags: c_uint,
+        priority: c_int,
+    ) -> FireResult<HipStream> {
+        let f = self
+            .async_symbols
+            .hip_stream_create_with_priority
+            .ok_or_else(|| missing_hip_symbol("hipStreamCreateWithPriority"))?;
+        let mut stream: HipStream = ptr::null_mut();
+        // SAFETY: `f` is a resolved `hipStreamCreateWithPriority` entry point and `&mut stream` is valid.
+        let res = unsafe { f(&mut stream, flags, priority) };
+        hip_check(res, "hipStreamCreateWithPriority")?;
+        if stream.is_null() {
+            return Err(FireError::BackendError(
+                "hipStreamCreateWithPriority returned null hipStream_t".into(),
+            ));
+        }
+        Ok(stream)
+    }
+
+    /// Destroys a non-null HIP stream (`hipStreamDestroy`).
+    ///
+    /// # Safety
+    /// `stream` must be null or a valid, live `hipStream_t` owned by the caller that has not
+    /// already been destroyed and has no remaining callers after this call.
+    pub(crate) unsafe fn stream_destroy(&self, stream: HipStream) -> FireResult<()> {
+        let f = self
+            .async_symbols
+            .hip_stream_destroy
+            .ok_or_else(|| missing_hip_symbol("hipStreamDestroy"))?;
+        if stream.is_null() {
+            return Ok(());
+        }
+        // SAFETY: Caller guarantees `stream` is a valid non-null `hipStream_t` handle owned by it.
+        let res = unsafe { f(stream) };
+        hip_check(res, "hipStreamDestroy")
+    }
+
+    /// Blocks until all work submitted to `stream` completes (`hipStreamSynchronize`).
+    ///
+    /// # Safety
+    /// `stream` must be null (HIP default stream) or a valid, live `hipStream_t` on the active device.
+    pub(crate) unsafe fn stream_synchronize(&self, stream: HipStream) -> FireResult<()> {
+        let f = self
+            .async_symbols
+            .hip_stream_synchronize
+            .ok_or_else(|| missing_hip_symbol("hipStreamSynchronize"))?;
+        // SAFETY: Caller guarantees `stream` is valid or null (HIP default stream).
+        let res = unsafe { f(stream) };
+        hip_check(res, "hipStreamSynchronize")
+    }
+
+    /// Queries whether all operations on `stream` have completed (`hipStreamQuery`).
+    ///
+    /// Returns `Ok(true)` on `hipSuccess`, `Ok(false)` on `hipErrorNotReady`, and `Err` otherwise.
+    ///
+    /// # Safety
+    /// `stream` must be null (HIP default stream) or a valid, live `hipStream_t` on the active device.
+    pub(crate) unsafe fn stream_query(&self, stream: HipStream) -> FireResult<bool> {
+        let f = self
+            .async_symbols
+            .hip_stream_query
+            .ok_or_else(|| missing_hip_symbol("hipStreamQuery"))?;
+        // SAFETY: Caller guarantees `stream` is valid or null (HIP default stream).
+        let res = unsafe { f(stream) };
+        if res == HIP_SUCCESS {
+            Ok(true)
+        } else if res == HIP_ERROR_NOT_READY {
+            Ok(false)
+        } else {
+            hip_check(res, "hipStreamQuery").map(|()| false)
+        }
+    }
+
+    /// Makes future work submitted to `stream` wait for `event` (`hipStreamWaitEvent`).
+    ///
+    /// # Safety
+    /// `stream` must be null or a valid, live `hipStream_t`, and `event` must be a valid, live
+    /// non-null `hipEvent_t`.
+    pub(crate) unsafe fn stream_wait_event(
+        &self,
+        stream: HipStream,
+        event: HipEvent,
+        flags: c_uint,
+    ) -> FireResult<()> {
+        let f = self
+            .async_symbols
+            .hip_stream_wait_event
+            .ok_or_else(|| missing_hip_symbol("hipStreamWaitEvent"))?;
+        if event.is_null() {
+            return Err(FireError::InvalidArgument(
+                "hipStreamWaitEvent received null hipEvent_t".into(),
+            ));
+        }
+        // SAFETY: Caller guarantees `event` is a valid non-null `hipEvent_t` and `stream` is valid or null.
+        let res = unsafe { f(stream, event, flags) };
+        hip_check(res, "hipStreamWaitEvent")
+    }
+
+    /// Creates a HIP event with explicit `flags` (`hipEventCreateWithFlags`).
+    pub fn event_create_with_flags(&self, flags: c_uint) -> FireResult<HipEvent> {
+        let f = self
+            .async_symbols
+            .hip_event_create_with_flags
+            .ok_or_else(|| missing_hip_symbol("hipEventCreateWithFlags"))?;
+        let mut event: HipEvent = ptr::null_mut();
+        // SAFETY: `f` is a resolved `hipEventCreateWithFlags` entry point and `&mut event` is valid.
+        let res = unsafe { f(&mut event, flags) };
+        hip_check(res, "hipEventCreateWithFlags")?;
+        if event.is_null() {
+            return Err(FireError::BackendError(
+                "hipEventCreateWithFlags returned null hipEvent_t".into(),
+            ));
+        }
+        Ok(event)
+    }
+
+    /// Destroys a non-null HIP event (`hipEventDestroy`).
+    ///
+    /// # Safety
+    /// `event` must be null or a valid, live `hipEvent_t` owned by the caller that is not used
+    /// after destruction.
+    pub(crate) unsafe fn event_destroy(&self, event: HipEvent) -> FireResult<()> {
+        let f = self
+            .async_symbols
+            .hip_event_destroy
+            .ok_or_else(|| missing_hip_symbol("hipEventDestroy"))?;
+        if event.is_null() {
+            return Ok(());
+        }
+        // SAFETY: Caller guarantees `event` is a valid non-null `hipEvent_t` handle owned by it.
+        let res = unsafe { f(event) };
+        hip_check(res, "hipEventDestroy")
+    }
+
+    /// Records `event` on `stream` (`hipEventRecord`).
+    ///
+    /// # Safety
+    /// `event` must be a valid, live non-null `hipEvent_t` and `stream` must be null or a valid,
+    /// live `hipStream_t` on the same device.
+    pub(crate) unsafe fn event_record(&self, event: HipEvent, stream: HipStream) -> FireResult<()> {
+        let f = self
+            .async_symbols
+            .hip_event_record
+            .ok_or_else(|| missing_hip_symbol("hipEventRecord"))?;
+        if event.is_null() {
+            return Err(FireError::InvalidArgument(
+                "hipEventRecord received null hipEvent_t".into(),
+            ));
+        }
+        // SAFETY: Caller guarantees `event` is valid non-null and `stream` is valid or null.
+        let res = unsafe { f(event, stream) };
+        hip_check(res, "hipEventRecord")
+    }
+
+    /// Blocks until `event` has completed (`hipEventSynchronize`).
+    ///
+    /// # Safety
+    /// `event` must be a valid, live non-null `hipEvent_t`.
+    pub(crate) unsafe fn event_synchronize(&self, event: HipEvent) -> FireResult<()> {
+        let f = self
+            .async_symbols
+            .hip_event_synchronize
+            .ok_or_else(|| missing_hip_symbol("hipEventSynchronize"))?;
+        if event.is_null() {
+            return Err(FireError::InvalidArgument(
+                "hipEventSynchronize received null hipEvent_t".into(),
+            ));
+        }
+        // SAFETY: Caller guarantees `event` is a valid non-null `hipEvent_t`.
+        let res = unsafe { f(event) };
+        hip_check(res, "hipEventSynchronize")
+    }
+
+    /// Queries whether `event` has completed (`hipEventQuery`).
+    ///
+    /// Returns `Ok(true)` on `hipSuccess`, `Ok(false)` on `hipErrorNotReady`, and `Err` otherwise.
+    ///
+    /// # Safety
+    /// `event` must be a valid, live non-null `hipEvent_t`.
+    pub(crate) unsafe fn event_query(&self, event: HipEvent) -> FireResult<bool> {
+        let f = self
+            .async_symbols
+            .hip_event_query
+            .ok_or_else(|| missing_hip_symbol("hipEventQuery"))?;
+        if event.is_null() {
+            return Err(FireError::InvalidArgument(
+                "hipEventQuery received null hipEvent_t".into(),
+            ));
+        }
+        // SAFETY: Caller guarantees `event` is a valid non-null `hipEvent_t`.
+        let res = unsafe { f(event) };
+        if res == HIP_SUCCESS {
+            Ok(true)
+        } else if res == HIP_ERROR_NOT_READY {
+            Ok(false)
+        } else {
+            hip_check(res, "hipEventQuery").map(|()| false)
+        }
+    }
+
+    /// Computes elapsed milliseconds between two recorded timing-enabled HIP events (`hipEventElapsedTime`).
+    ///
+    /// # Safety
+    /// Both `start` and `stop` must be valid, live, timing-enabled `hipEvent_t` handles recorded
+    /// on the active device.
+    pub(crate) unsafe fn event_elapsed_time(
+        &self,
+        start: HipEvent,
+        stop: HipEvent,
+    ) -> FireResult<f32> {
+        let f = self
+            .async_symbols
+            .hip_event_elapsed_time
+            .ok_or_else(|| missing_hip_symbol("hipEventElapsedTime"))?;
+        if start.is_null() || stop.is_null() {
+            return Err(FireError::InvalidArgument(
+                "hipEventElapsedTime received null hipEvent_t".into(),
+            ));
+        }
+        let mut ms: f32 = 0.0;
+        // SAFETY: Caller guarantees `start` and `stop` are valid non-null `hipEvent_t` handles
+        // and `&mut ms` is valid.
+        let res = unsafe { f(&mut ms, start, stop) };
+        hip_check(res, "hipEventElapsedTime")?;
+        Ok(ms)
+    }
+
+    /// Allocates `size` bytes of page-locked (pinned) host memory (`hipHostMalloc`).
+    pub fn host_malloc(&self, size: usize, flags: c_uint) -> FireResult<*mut c_void> {
+        let f = self
+            .async_symbols
+            .hip_host_malloc
+            .ok_or_else(|| missing_hip_symbol("hipHostMalloc"))?;
+        if size == 0 {
+            return Ok(ptr::null_mut());
+        }
+        let mut raw_ptr: *mut c_void = ptr::null_mut();
+        // SAFETY: `f` is a resolved `hipHostMalloc` entry point and `&mut raw_ptr` is valid.
+        let res = unsafe { f(&mut raw_ptr, size, flags) };
+        hip_check(res, "hipHostMalloc")?;
+        if raw_ptr.is_null() {
+            return Err(FireError::BackendError(
+                "hipHostMalloc returned null host pointer".into(),
+            ));
+        }
+        Ok(raw_ptr)
+    }
+
+    /// Frees page-locked (pinned) host memory previously allocated by `hipHostMalloc` (`hipHostFree`).
+    ///
+    /// # Safety
+    /// `ptr` must be null or a valid host pointer allocated by `hipHostMalloc` on this runtime
+    /// that has not yet been freed and will not be dereferenced again.
+    pub(crate) unsafe fn host_free(&self, ptr: *mut c_void) -> FireResult<()> {
+        let f = self
+            .async_symbols
+            .hip_host_free
+            .ok_or_else(|| missing_hip_symbol("hipHostFree"))?;
+        if ptr.is_null() {
+            return Ok(());
+        }
+        // SAFETY: Caller guarantees `ptr` was allocated by `hipHostMalloc` and is freed once here.
+        let res = unsafe { f(ptr) };
+        hip_check(res, "hipHostFree")
+    }
+
+    /// Enqueues an asynchronous host-to-device byte copy on `stream` (`hipMemcpyHtoDAsync`).
+    ///
+    /// # Safety
+    /// `dst_device` must be a valid HIP device allocation with at least `src_host.len()` writable
+    /// bytes, `stream` must be null or a valid `hipStream_t`, and both `src_host` and `dst_device`
+    /// must remain valid and unaliased until `stream` completes.
+    #[allow(dead_code)]
+    pub(crate) unsafe fn memcpy_htod_async(
+        &self,
+        dst_device: HipDevicePtr,
+        src_host: &[u8],
+        stream: HipStream,
+    ) -> FireResult<()> {
+        let f = self
+            .async_symbols
+            .hip_memcpy_htod_async
+            .ok_or_else(|| missing_hip_symbol("hipMemcpyHtoDAsync"))?;
+        if src_host.is_empty() {
+            return Ok(());
+        }
+        if dst_device.is_null() {
+            return Err(FireError::InvalidArgument(
+                "hipMemcpyHtoDAsync received null destination device pointer".into(),
+            ));
+        }
+        // SAFETY: Caller guarantees `dst_device`, `src_host`, and `stream` lifetimes and bounds.
+        let res = unsafe { f(dst_device, src_host.as_ptr().cast(), src_host.len(), stream) };
+        hip_check(res, "hipMemcpyHtoDAsync")
+    }
+
+    /// Enqueues an asynchronous device-to-host byte copy on `stream` (`hipMemcpyDtoHAsync`).
+    ///
+    /// # Safety
+    /// `src_device` must be a valid HIP device allocation with at least `dst_host.len()` readable
+    /// bytes, `stream` must be null or a valid `hipStream_t`, and both `dst_host` and `src_device`
+    /// must remain valid and exclusively reserved until `stream` completes.
+    #[allow(dead_code)]
+    pub(crate) unsafe fn memcpy_dtoh_async(
+        &self,
+        dst_host: &mut [u8],
+        src_device: HipDevicePtr,
+        stream: HipStream,
+    ) -> FireResult<()> {
+        let f = self
+            .async_symbols
+            .hip_memcpy_dtoh_async
+            .ok_or_else(|| missing_hip_symbol("hipMemcpyDtoHAsync"))?;
+        if dst_host.is_empty() {
+            return Ok(());
+        }
+        if src_device.is_null() {
+            return Err(FireError::InvalidArgument(
+                "hipMemcpyDtoHAsync received null source device pointer".into(),
+            ));
+        }
+        // SAFETY: Caller guarantees `src_device`, `dst_host`, and `stream` lifetimes and bounds.
+        let res = unsafe {
+            f(
+                dst_host.as_mut_ptr().cast(),
+                src_device,
+                dst_host.len(),
+                stream,
+            )
+        };
+        hip_check(res, "hipMemcpyDtoHAsync")
+    }
+
+    /// Begins HIP graph capture on `stream` (`hipStreamBeginCapture`).
+    ///
+    /// # Safety
+    /// `stream` must be a valid, live non-default `hipStream_t` on the active device.
+    pub(crate) unsafe fn stream_begin_capture(
+        &self,
+        stream: HipStream,
+        mode: HipStreamCaptureMode,
+    ) -> FireResult<()> {
+        let f = self
+            .async_symbols
+            .hip_stream_begin_capture
+            .ok_or_else(|| missing_hip_symbol("hipStreamBeginCapture"))?;
+        // SAFETY: Caller guarantees `stream` is a valid `hipStream_t` and `mode` is valid.
+        let res = unsafe { f(stream, mode) };
+        hip_check(res, "hipStreamBeginCapture")
+    }
+
+    /// Ends HIP graph capture on `stream` and returns the captured `hipGraph_t` (`hipStreamEndCapture`).
+    ///
+    /// # Safety
+    /// `stream` must be a valid, live `hipStream_t` currently in graph capture mode.
+    pub(crate) unsafe fn stream_end_capture(&self, stream: HipStream) -> FireResult<HipGraphRaw> {
+        let f = self
+            .async_symbols
+            .hip_stream_end_capture
+            .ok_or_else(|| missing_hip_symbol("hipStreamEndCapture"))?;
+        let mut graph: HipGraphRaw = ptr::null_mut();
+        // SAFETY: Caller guarantees `stream` is a valid capturing `hipStream_t` and `&mut graph` is valid.
+        let res = unsafe { f(stream, &mut graph) };
+        hip_check(res, "hipStreamEndCapture")?;
+        if graph.is_null() {
+            return Err(FireError::BackendError(
+                "hipStreamEndCapture returned null hipGraph_t".into(),
+            ));
+        }
+        Ok(graph)
+    }
+
+    /// Instantiates a captured `hipGraph_t` into an executable `hipGraphExec_t` (`hipGraphInstantiate`).
+    ///
+    /// # Safety
+    /// `graph` must be a valid, live non-null `hipGraph_t` created by `hipStreamEndCapture`.
+    pub(crate) unsafe fn graph_instantiate(
+        &self,
+        graph: HipGraphRaw,
+    ) -> FireResult<HipGraphExecRaw> {
+        let f = self
+            .async_symbols
+            .hip_graph_instantiate
+            .ok_or_else(|| missing_hip_symbol("hipGraphInstantiate"))?;
+        if graph.is_null() {
+            return Err(FireError::InvalidArgument(
+                "hipGraphInstantiate received null hipGraph_t".into(),
+            ));
+        }
+        let mut graph_exec: HipGraphExecRaw = ptr::null_mut();
+        // SAFETY: Caller guarantees `graph` is a valid non-null `hipGraph_t`; null error-node
+        // and log pointers are explicitly permitted by the AMD HIP `hipGraphInstantiate` C API.
+        let res = unsafe { f(&mut graph_exec, graph, ptr::null_mut(), ptr::null_mut(), 0) };
+        hip_check(res, "hipGraphInstantiate")?;
+        if graph_exec.is_null() {
+            return Err(FireError::BackendError(
+                "hipGraphInstantiate returned null hipGraphExec_t".into(),
+            ));
+        }
+        Ok(graph_exec)
+    }
+
+    /// Launches an instantiated `hipGraphExec_t` on `stream` (`hipGraphLaunch`).
+    ///
+    /// # Safety
+    /// `graph_exec` must be a valid, live non-null `hipGraphExec_t` and `stream` must be null or a
+    /// valid, live `hipStream_t` on the active device.
+    pub(crate) unsafe fn graph_launch(
+        &self,
+        graph_exec: HipGraphExecRaw,
+        stream: HipStream,
+    ) -> FireResult<()> {
+        let f = self
+            .async_symbols
+            .hip_graph_launch
+            .ok_or_else(|| missing_hip_symbol("hipGraphLaunch"))?;
+        if graph_exec.is_null() {
+            return Err(FireError::InvalidArgument(
+                "hipGraphLaunch received null hipGraphExec_t".into(),
+            ));
+        }
+        // SAFETY: Caller guarantees `graph_exec` is valid non-null and `stream` is valid or null.
+        let res = unsafe { f(graph_exec, stream) };
+        hip_check(res, "hipGraphLaunch")
+    }
+
+    /// Destroys a non-null `hipGraph_t` (`hipGraphDestroy`).
+    ///
+    /// # Safety
+    /// `graph` must be null or a valid, live `hipGraph_t` owned by the caller and unused thereafter.
+    pub(crate) unsafe fn graph_destroy(&self, graph: HipGraphRaw) -> FireResult<()> {
+        let f = self
+            .async_symbols
+            .hip_graph_destroy
+            .ok_or_else(|| missing_hip_symbol("hipGraphDestroy"))?;
+        if graph.is_null() {
+            return Ok(());
+        }
+        // SAFETY: Caller guarantees `graph` is a valid non-null `hipGraph_t` owned by it.
+        let res = unsafe { f(graph) };
+        hip_check(res, "hipGraphDestroy")
+    }
+
+    /// Destroys a non-null `hipGraphExec_t` (`hipGraphExecDestroy`).
+    ///
+    /// # Safety
+    /// `graph_exec` must be null or a valid, live `hipGraphExec_t` owned by the caller and unused
+    /// thereafter.
+    pub(crate) unsafe fn graph_exec_destroy(&self, graph_exec: HipGraphExecRaw) -> FireResult<()> {
+        let f = self
+            .async_symbols
+            .hip_graph_exec_destroy
+            .ok_or_else(|| missing_hip_symbol("hipGraphExecDestroy"))?;
+        if graph_exec.is_null() {
+            return Ok(());
+        }
+        // SAFETY: Caller guarantees `graph_exec` is a valid non-null `hipGraphExec_t` owned by it.
+        let res = unsafe { f(graph_exec) };
+        hip_check(res, "hipGraphExecDestroy")
+    }
+}
+
+#[inline]
+fn missing_hip_symbol(sym: &str) -> FireError {
+    FireError::BackendUnavailable(format!("AMD HIP symbol '{sym}' is not available"))
 }
 
 impl LoadedHipblas {
@@ -660,5 +1394,116 @@ mod tests {
             MOCK_HIPBLAS_DESTROY_CALLS.load(Ordering::Relaxed),
             before_destroy + 1
         );
+    }
+
+    #[test]
+    fn missing_async_symbols_return_backend_unavailable() {
+        use crate::rocm::pool::mock_vram::mock_runtime_symbols;
+
+        let drv = LoadedHipDriver::from_symbols(mock_runtime_symbols());
+        assert!(matches!(
+            drv.stream_create_with_flags(HIP_STREAM_NON_BLOCKING),
+            Err(FireError::BackendUnavailable(_))
+        ));
+        assert!(matches!(
+            drv.stream_create_with_priority(HIP_STREAM_NON_BLOCKING, -1),
+            Err(FireError::BackendUnavailable(_))
+        ));
+        // SAFETY: All optional async symbols below are `None`, so no raw handle is dereferenced.
+        unsafe {
+            assert!(matches!(
+                drv.stream_query(ptr::null_mut()),
+                Err(FireError::BackendUnavailable(_))
+            ));
+            assert!(matches!(
+                drv.stream_wait_event(ptr::null_mut(), 0x10usize as HipEvent, 0),
+                Err(FireError::BackendUnavailable(_))
+            ));
+            assert!(matches!(
+                drv.event_create_with_flags(HIP_EVENT_DEFAULT),
+                Err(FireError::BackendUnavailable(_))
+            ));
+            assert!(matches!(
+                drv.event_destroy(0x10usize as HipEvent),
+                Err(FireError::BackendUnavailable(_))
+            ));
+            assert!(matches!(
+                drv.event_record(0x10usize as HipEvent, ptr::null_mut()),
+                Err(FireError::BackendUnavailable(_))
+            ));
+            assert!(matches!(
+                drv.event_synchronize(0x10usize as HipEvent),
+                Err(FireError::BackendUnavailable(_))
+            ));
+            assert!(matches!(
+                drv.event_query(0x10usize as HipEvent),
+                Err(FireError::BackendUnavailable(_))
+            ));
+            assert!(matches!(
+                drv.event_elapsed_time(0x10usize as HipEvent, 0x20usize as HipEvent),
+                Err(FireError::BackendUnavailable(_))
+            ));
+            assert!(matches!(
+                drv.host_malloc(64, HIP_HOST_MALLOC_DEFAULT),
+                Err(FireError::BackendUnavailable(_))
+            ));
+            assert!(matches!(
+                drv.host_free(0x10usize as *mut c_void),
+                Err(FireError::BackendUnavailable(_))
+            ));
+            assert!(matches!(
+                drv.stream_begin_capture(ptr::null_mut(), HIP_STREAM_CAPTURE_MODE_GLOBAL),
+                Err(FireError::BackendUnavailable(_))
+            ));
+            assert!(matches!(
+                drv.stream_end_capture(ptr::null_mut()),
+                Err(FireError::BackendUnavailable(_))
+            ));
+            assert!(matches!(
+                drv.graph_instantiate(0x10usize as HipGraphRaw),
+                Err(FireError::BackendUnavailable(_))
+            ));
+            assert!(matches!(
+                drv.graph_launch(0x10usize as HipGraphExecRaw, ptr::null_mut()),
+                Err(FireError::BackendUnavailable(_))
+            ));
+            assert!(matches!(
+                drv.graph_destroy(0x10usize as HipGraphRaw),
+                Err(FireError::BackendUnavailable(_))
+            ));
+            assert!(matches!(
+                drv.graph_exec_destroy(0x10usize as HipGraphExecRaw),
+                Err(FireError::BackendUnavailable(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn async_query_maps_not_ready_and_success() {
+        use crate::rocm::pool::mock_vram::mock_runtime_symbols;
+
+        unsafe extern "C" fn mock_stream_not_ready(_stream: HipStream) -> HipError {
+            HIP_ERROR_NOT_READY
+        }
+        unsafe extern "C" fn mock_event_ready(_event: HipEvent) -> HipError {
+            HIP_SUCCESS
+        }
+
+        let drv = LoadedHipDriver::from_symbols(mock_runtime_symbols()).with_async_symbols(
+            HipAsyncSymbols {
+                hip_stream_query: Some(mock_stream_not_ready),
+                hip_event_query: Some(mock_event_ready),
+                ..HipAsyncSymbols::default()
+            },
+        );
+        // SAFETY: Mock query callbacks ignore pointer values and never dereference them.
+        unsafe {
+            assert!(!drv.stream_query(ptr::null_mut()).expect("not ready"));
+            assert!(drv.event_query(0x42usize as HipEvent).expect("event ready"));
+            assert!(matches!(
+                drv.event_query(ptr::null_mut()),
+                Err(FireError::InvalidArgument(_))
+            ));
+        }
     }
 }

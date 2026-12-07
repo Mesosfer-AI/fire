@@ -102,12 +102,30 @@ fn read_i64_any(bytes: &[u8], dtype: DType, elem_idx: usize, op: &str) -> FireRe
             bytes[s + 6],
             bytes[s + 7],
         ])),
+        DType::U64 => Ok(u64::from_le_bytes([
+            bytes[s],
+            bytes[s + 1],
+            bytes[s + 2],
+            bytes[s + 3],
+            bytes[s + 4],
+            bytes[s + 5],
+            bytes[s + 6],
+            bytes[s + 7],
+        ]) as i64),
         DType::I32 => Ok(i64::from(i32::from_le_bytes([
             bytes[s],
             bytes[s + 1],
             bytes[s + 2],
             bytes[s + 3],
         ]))),
+        DType::U32 => Ok(i64::from(u32::from_le_bytes([
+            bytes[s],
+            bytes[s + 1],
+            bytes[s + 2],
+            bytes[s + 3],
+        ]))),
+        DType::I16 => Ok(i64::from(i16::from_le_bytes([bytes[s], bytes[s + 1]]))),
+        DType::U16 => Ok(i64::from(u16::from_le_bytes([bytes[s], bytes[s + 1]]))),
         DType::I8 => Ok(i64::from(bytes[s] as i8)),
         DType::U8 => Ok(i64::from(bytes[s])),
         DType::Bool => Ok(i64::from(bytes[s] != 0)),
@@ -128,7 +146,11 @@ fn write_i64_any(
     let (s, e) = checked_elem_range(elem_idx, dtype.byte_size(), bytes.len(), op)?;
     match dtype {
         DType::I64 => bytes[s..e].copy_from_slice(&val.to_le_bytes()),
+        DType::U64 => bytes[s..e].copy_from_slice(&(val as u64).to_le_bytes()),
         DType::I32 => bytes[s..e].copy_from_slice(&(val as i32).to_le_bytes()),
+        DType::U32 => bytes[s..e].copy_from_slice(&(val as u32).to_le_bytes()),
+        DType::I16 => bytes[s..e].copy_from_slice(&(val as i16).to_le_bytes()),
+        DType::U16 => bytes[s..e].copy_from_slice(&(val as u16).to_le_bytes()),
         DType::I8 => bytes[s] = (val as i8) as u8,
         DType::U8 => bytes[s] = val as u8,
         DType::Bool => bytes[s] = u8::from(val != 0),
@@ -191,7 +213,11 @@ fn encode_scalar_f64(val: f64, dtype: DType) -> ([u8; 16], usize) {
         DType::F8E4M3Fn => buf[0] = DType::f32_to_f8e4m3fn_bits(val as f32),
         DType::F8E5M2 => buf[0] = DType::f32_to_f8e5m2_bits(val as f32),
         DType::I64 => buf[..8].copy_from_slice(&(val as i64).to_le_bytes()),
+        DType::U64 => buf[..8].copy_from_slice(&(val as u64).to_le_bytes()),
         DType::I32 => buf[..4].copy_from_slice(&(val as i32).to_le_bytes()),
+        DType::U32 => buf[..4].copy_from_slice(&(val as u32).to_le_bytes()),
+        DType::I16 => buf[..2].copy_from_slice(&(val as i16).to_le_bytes()),
+        DType::U16 => buf[..2].copy_from_slice(&(val as u16).to_le_bytes()),
         DType::I8 => buf[0] = (val as i8) as u8,
         DType::U8 => buf[0] = val as u8,
         DType::Bool => buf[0] = u8::from(val != 0.0),
@@ -1373,7 +1399,11 @@ pub fn run_index_add(
             dst_bytes[0] = u8::from(acc);
         } else {
             let mut acc = read_i64_any(dst_bytes, x.dtype, 0, "index_add")?;
-            let alpha_i = alpha as i64;
+            let alpha_i = if x.dtype == DType::U64 {
+                (alpha as u64) as i64
+            } else {
+                alpha as i64
+            };
             for k in 0..indices.len() {
                 let sv = read_i64_any(
                     src_bytes,
@@ -1434,7 +1464,11 @@ pub fn run_index_add(
             }
         }
     } else {
-        let alpha_i = alpha as i64;
+        let alpha_i = if x.dtype == DType::U64 {
+            (alpha as u64) as i64
+        } else {
+            alpha as i64
+        };
         let mut acc = Vec::with_capacity(x_numel);
         for flat in 0..x_numel {
             acc.push(read_i64_any(dst_bytes, x.dtype, flat, "index_add")?);

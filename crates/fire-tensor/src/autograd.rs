@@ -385,6 +385,8 @@ impl_strip_grad_owner_tuple!(A: 0, B: 1, C: 2, D: 3, E: 4);
 impl_strip_grad_owner_tuple!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5);
 impl_strip_grad_owner_tuple!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6);
 impl_strip_grad_owner_tuple!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7);
+impl_strip_grad_owner_tuple!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7, I: 8);
+impl_strip_grad_owner_tuple!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7, I: 8, J: 9);
 
 /// Thread-safe releasable container for saved forward activations (and optional graph edge
 /// handles) owned by a [`GradNode`], freed immediately after backward when `retain_graph == false`.
@@ -426,8 +428,11 @@ impl<T> SavedSlot<T> {
     /// Drops the saved payload immediately to reclaim intermediate activation storage.
     #[inline]
     pub(crate) fn release(&self) {
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = None;
+        let taken = {
+            let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        drop(taken);
     }
 }
 
@@ -473,6 +478,9 @@ pub trait GradNode: Send + Sync {
 pub fn reduce_grad_to_shape(grad: &Tensor, target_shape: &Shape) -> FireResult<Tensor> {
     if grad.shape() == target_shape {
         return Ok(grad.clone());
+    }
+    if grad.dtype().is_complex() {
+        return grad.sum_to_size(target_shape.dims());
     }
     let target_dims = target_shape.dims();
     if grad.rank() < target_dims.len() {
@@ -907,7 +915,8 @@ fn init_multi_output_accs(
     Ok(accs)
 }
 
-/// Accumulates a gradient into a leaf tensor's `.grad` slot while a live user handle exists.
+/// Accumulates a gradient into a leaf tensor's `.grad` slot while a live user handle exists,
+/// then invokes any registered post-accumulate grad hooks.
 fn accumulate_leaf_grad(leaf: &Tensor, grad: Tensor) -> FireResult<()> {
     if !leaf.is_grad_owner_alive() {
         return Ok(());
@@ -916,7 +925,23 @@ fn accumulate_leaf_grad(leaf: &Tensor, grad: Tensor) -> FireResult<()> {
         Some(prev) => prev.add(&grad)?,
         None => grad,
     };
-    leaf.set_grad(Some(next));
+    if leaf.set_grad_if_owner_alive(next) {
+        crate::hooks::run_post_accumulate_grad_hooks(leaf)?;
+    }
+    Ok(())
+}
+
+/// Accumulates a gradient into a non-leaf tensor's retained `.grad` slot while a live user
+/// handle exists.
+fn accumulate_retained_grad(tensor: &Tensor, grad: Tensor) -> FireResult<()> {
+    if !tensor.is_grad_owner_alive() {
+        return Ok(());
+    }
+    let next = match tensor.grad() {
+        Some(prev) => prev.add(&grad)?,
+        None => grad,
+    };
+    let _ = tensor.set_grad_if_owner_alive(next);
     Ok(())
 }
 
@@ -1422,6 +1447,11 @@ impl Tensor {
                 };
 
                 if let Some(grad_fn) = tensor.grad_fn() {
+                    if tensor.retains_grad() {
+                        if let Some(ref g) = maybe_grad {
+                            accumulate_retained_grad(&tensor, g.clone())?;
+                        }
+                    }
                     let (inputs, input_grads, consumed_targets) =
                         if let Some((gid, out_idx, _)) = grad_fn.multi_output_info() {
                             let ready = {
@@ -1947,6 +1977,378 @@ mod higher_order_tests {
             matches!(err_unused, FireError::InvalidArgument(ref msg) if msg.contains("second time")),
             "expected InvalidArgument containing 'second time', got {err_unused:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn retain_grad_non_leaf_accumulation_grad_isolation_and_cycle_safety() -> FireResult<()> {
+        // 1. Non-grad tensor fails with InvalidArgument; leaf tensor is a no-op with retains_grad=false.
+        let plain = Tensor::from_f32(&[1.0, 2.0], &[2], Device::Cpu)?;
+        let err = plain
+            .retain_grad()
+            .expect_err("retain_grad on requires_grad=false must fail");
+        assert!(matches!(err, FireError::InvalidArgument(_)));
+        assert!(!plain.retains_grad());
+
+        let x = Tensor::from_f32(&[2.0, -3.0], &[2], Device::Cpu)?.with_requires_grad(true);
+        x.retain_grad()?;
+        assert!(!x.retains_grad());
+
+        // 2. Non-leaf retain_grad populates .grad on backward(), accumulates on repeated backward(retain_graph=true),
+        //    and is NOT written by autograd::grad.
+        let mid = x.mul(&x)?; // mid = [4, 9]
+        assert!(!mid.retains_grad());
+        mid.retain_grad()?;
+        assert!(mid.retains_grad());
+        let y = mid.mul(&mid)?.sum_dims(&[], false)?; // y = sum(mid^2) => dy/dmid = 2*mid = [8, 18]
+
+        let g_only = grad(&[&y], &[&x], None, true, false)?;
+        assert!(g_only[0].is_some());
+        assert!(
+            mid.grad().is_none(),
+            "autograd::grad must not write retained .grad"
+        );
+
+        y.backward_ext(true)?;
+        let gm1 = mid.grad().expect("retained grad after first backward");
+        assert_close("retain.gm1", &gm1.to_f32_vec()?, &[8.0, 18.0], 1e-5);
+
+        y.backward()?;
+        let gm2 = mid.grad().expect("retained grad after second backward");
+        assert_close("retain.gm2", &gm2.to_f32_vec()?, &[16.0, 36.0], 1e-5);
+
+        // 3. Cycle safety: create_graph=true retained .grad on non-leaf must not leak TensorInner on drop.
+        let mid_weak;
+        let x2_weak;
+        {
+            let x2 = Tensor::from_f32(&[2.0, -3.0], &[2], Device::Cpu)?.with_requires_grad(true);
+            x2_weak = x2.debug_weak_handle();
+            let m2 = x2.mul(&x2)?;
+            mid_weak = m2.debug_weak_handle();
+            m2.retain_grad()?;
+            let y2 = m2.mul(&m2)?.sum_dims(&[], false)?;
+            y2.backward_with_options(None, true, true)?;
+            let gm = m2.grad().expect("retained create_graph grad");
+            assert!(gm.requires_grad());
+            assert_close("retain_cg.gm", &gm.to_f32_vec()?, &[8.0, 18.0], 1e-5);
+            // Differentiate through retained non-leaf grad back to x2: d(sum(2*x^2))/dx = 4*x = [8, -12].
+            x2.zero_grad();
+            gm.sum_dims(&[], false)?.backward()?;
+            let gx2 = x2
+                .grad()
+                .expect("2nd order grad via retained non-leaf grad");
+            assert_close("retain_cg.gx2", &gx2.to_f32_vec()?, &[8.0, -12.0], 1e-5);
+            drop(gm);
+            // Intentionally drop x2, m2, y2 without calling m2.zero_grad().
+        }
+        assert_eq!(
+            mid_weak.strong_count(),
+            0,
+            "non-leaf TensorInner leaked via retained create_graph .grad cycle"
+        );
+        assert_eq!(
+            x2_weak.strong_count(),
+            0,
+            "leaf TensorInner leaked via retained create_graph .grad cycle"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn retain_grad_on_create_graph_higher_order_grad_and_complex_reduce_grad() -> FireResult<()> {
+        // 1. g1.retain_grad() works on higher-order gradients produced under create_graph=true
+        //    and still drops cleanly with zero Arc cycles.
+        let x_weak;
+        let g1_weak;
+        {
+            let x = Tensor::from_f32(&[2.0, -3.0], &[2], Device::Cpu)?.with_requires_grad(true);
+            x_weak = x.debug_weak_handle();
+            let y = x.mul(&x)?.mul(&x)?.sum_dims(&[], false)?;
+            y.backward_with_options(None, true, true)?;
+
+            let g1 = x.grad().expect("g1");
+            g1_weak = g1.debug_weak_handle();
+            g1.retain_grad()?;
+            assert!(g1.retains_grad());
+
+            let w = Tensor::from_f32(&[5.0, -2.0], &[2], Device::Cpu)?;
+            g1.mul(&w)?
+                .sum_dims(&[], false)?
+                .backward_with_options(None, true, true)?;
+            let gg1 = g1.grad().expect("retained grad on g1");
+            assert_close("g1.retained_grad", &gg1.to_f32_vec()?, &[5.0, -2.0], 1e-5);
+            drop(gg1);
+            drop(g1);
+        }
+        assert_eq!(
+            g1_weak.strong_count(),
+            0,
+            "g1 TensorInner leaked after retain_grad + create_graph"
+        );
+        assert_eq!(
+            x_weak.strong_count(),
+            0,
+            "leaf TensorInner leaked after g1.retain_grad + create_graph"
+        );
+
+        // 2. Self-reference hook returning `target.clone()` (with LeafGradOwner) does not leak via self-cycle.
+        let self_weak;
+        {
+            let xs = Tensor::from_f32(&[2.0], &[1], Device::Cpu)?.with_requires_grad(true);
+            self_weak = xs.debug_weak_handle();
+            let xs_for_hook = xs.clone();
+            let h = xs.register_hook(move |_g| Ok(Some(xs_for_hook.clone())))?;
+            xs.mul(&xs)?.sum_dims(&[], false)?.backward()?;
+            h.remove();
+            assert!(xs.grad().is_some());
+        }
+        assert_eq!(
+            self_weak.strong_count(),
+            0,
+            "self-referential grad hook leaked TensorInner"
+        );
+
+        // 3. reduce_grad_to_shape preserves both real and imaginary parts for complex gradients.
+        let re = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3], Device::Cpu)?;
+        let im = Tensor::from_f32(&[10.0, 20.0, 30.0, 40.0, 50.0, 60.0], &[2, 3], Device::Cpu)?;
+        let c = crate::ops::complex_fft::complex(&re, &im)?;
+        let reduced = reduce_grad_to_shape(&c, &Shape::new(&[1, 3]))?;
+        assert_eq!(reduced.dims(), &[1, 3]);
+        assert_eq!(reduced.dtype(), DType::Complex64);
+        assert_close(
+            "complex_reduce.re",
+            &reduced.real()?.to_f32_vec()?,
+            &[5.0, 7.0, 9.0],
+            1e-5,
+        );
+        assert_close(
+            "complex_reduce.im",
+            &reduced.imag()?.to_f32_vec()?,
+            &[50.0, 70.0, 90.0],
+            1e-5,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mutual_grad_hook_cycle_self_set_grad_dead_owner_and_inplace_view_hooks() -> FireResult<()> {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        // 1. 2-tensor mutual gradient hook cycle (`a` hook returns `b`, `b` hook returns `a`)
+        //    must break cleanly via strict monotonic ID DAG order on `.grad` LeafGradOwner edges.
+        let a_weak;
+        let b_weak;
+        {
+            let a = Tensor::from_f32(&[2.0], &[1], Device::Cpu)?.with_requires_grad(true);
+            let b = Tensor::from_f32(&[3.0], &[1], Device::Cpu)?.with_requires_grad(true);
+            a_weak = a.debug_weak_handle();
+            b_weak = b.debug_weak_handle();
+            let a_for_b = a.clone();
+            let b_for_a = b.clone();
+            let ha = a.register_hook(move |_g| Ok(Some(b_for_a.clone())))?;
+            let hb = b.register_hook(move |_g| Ok(Some(a_for_b.clone())))?;
+            a.add(&b)?.sum_dims(&[], false)?.backward()?;
+            ha.remove();
+            hb.remove();
+            assert!(a.grad().is_some());
+            assert!(b.grad().is_some());
+        }
+        assert_eq!(
+            a_weak.strong_count(),
+            0,
+            "2-tensor mutual grad hook cycle leaked tensor `a`"
+        );
+        assert_eq!(
+            b_weak.strong_count(),
+            0,
+            "2-tensor mutual grad hook cycle leaked tensor `b`"
+        );
+
+        // 2. Direct `x.set_grad(Some(x.clone()))` must not leak via self-cycle.
+        let self_set_weak;
+        {
+            let x = Tensor::from_f32(&[2.0], &[1], Device::Cpu)?.with_requires_grad(true);
+            self_set_weak = x.debug_weak_handle();
+            x.set_grad(Some(x.clone()));
+            assert!(x.grad().is_some());
+        }
+        assert_eq!(
+            self_set_weak.strong_count(),
+            0,
+            "x.set_grad(Some(x.clone())) leaked TensorInner"
+        );
+
+        // 3. `set_grad_if_owner_alive` on a tensor whose `LeafGradOwner` has dropped returns
+        //    `false`, does not store or leak the gradient, and skips post-accumulate hooks.
+        let dead_leaf_weak;
+        let grad_weak;
+        let post_hook_ran = Arc::new(AtomicBool::new(false));
+        let post_hook_flag = Arc::clone(&post_hook_ran);
+        {
+            let (_hook_handle, stripped_leaf) = {
+                let leaf = Tensor::from_f32(&[2.0], &[1], Device::Cpu)?.with_requires_grad(true);
+                dead_leaf_weak = leaf.debug_weak_handle();
+                let h = leaf.register_post_accumulate_grad_hook(Arc::new(move |_t| {
+                    post_hook_flag.store(true, Ordering::SeqCst);
+                    Ok(())
+                }))?;
+                (h, leaf.strip_grad_owner())
+            };
+            assert!(!stripped_leaf.is_grad_owner_alive());
+            let g = Tensor::from_f32(&[5.0], &[1], Device::Cpu)?.with_requires_grad(true);
+            grad_weak = g.debug_weak_handle();
+            assert!(
+                !stripped_leaf.set_grad_if_owner_alive(g),
+                "set_grad_if_owner_alive must return false once LeafGradOwner dropped"
+            );
+            assert!(
+                stripped_leaf.grad().is_none(),
+                "set_grad_if_owner_alive must not populate .grad after LeafGradOwner dropped"
+            );
+            assert_eq!(
+                grad_weak.strong_count(),
+                0,
+                "rejected gradient tensor must be dropped immediately without leaking"
+            );
+
+            let g2 = Tensor::from_f32(&[7.0], &[1], Device::Cpu)?;
+            accumulate_leaf_grad(&stripped_leaf, g2)?;
+            assert!(stripped_leaf.grad().is_none());
+            assert!(
+                !post_hook_ran.load(Ordering::SeqCst),
+                "post-accumulate hook must not run when set_grad_if_owner_alive returns false"
+            );
+        }
+        assert_eq!(
+            dead_leaf_weak.strong_count(),
+            0,
+            "stripped leaf leaked after rejected set_grad_if_owner_alive"
+        );
+
+        // 4. `apply_inplace_view_metadata` preserves hooks on live clones sharing the old id
+        //    by allocating a fresh id when `Arc::strong_count > 1`, and transfers them when unique.
+        let shared_hits = Arc::new(AtomicUsize::new(0));
+        let shared_hits_clone = Arc::clone(&shared_hits);
+        let orig = Tensor::from_f32(&[2.0, 3.0], &[1, 2], Device::Cpu)?.with_requires_grad(true);
+        let _h_shared = orig.register_hook(move |_g| {
+            shared_hits_clone.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        })?;
+        let orig_id = orig.id();
+        {
+            let mut sibling = orig.clone();
+            no_grad(|| sibling.squeeze_(Some(0)))?;
+            assert_ne!(
+                sibling.id(),
+                orig_id,
+                "inplace view mutator with live clones must allocate a fresh tensor id"
+            );
+        }
+        orig.mul(&orig)?.sum_dims(&[], false)?.backward()?;
+        assert_eq!(
+            shared_hits.load(Ordering::SeqCst),
+            1,
+            "live clone must keep its hooks after sibling inplace view mutation drops"
+        );
+
+        let solo_hits = Arc::new(AtomicUsize::new(0));
+        let solo_hits_clone = Arc::clone(&solo_hits);
+        let mut solo =
+            Tensor::from_f32(&[2.0, 3.0], &[1, 2], Device::Cpu)?.with_requires_grad(true);
+        let _h_solo = solo.register_hook(move |_g| {
+            solo_hits_clone.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        })?;
+        let solo_id = solo.id();
+        no_grad(|| solo.squeeze_(Some(0)))?;
+        assert_eq!(solo.id(), solo_id);
+        solo.mul(&solo)?.sum_dims(&[], false)?.backward()?;
+        assert_eq!(solo_hits.load(Ordering::SeqCst), 1);
+
+        // 5. set_grad cycle safety on non-grad, mixed non-grad/grad, and dead-owner stripped handles.
+        let non_grad_weak;
+        {
+            let ng = Tensor::from_f32(&[2.0], &[1], Device::Cpu)?;
+            non_grad_weak = ng.debug_weak_handle();
+            ng.set_grad(Some(ng.clone()));
+        }
+        assert_eq!(
+            non_grad_weak.strong_count(),
+            0,
+            "requires_grad=false set_grad self-cycle must not leak"
+        );
+
+        let (mix_a_weak, mix_b_weak);
+        {
+            let a = Tensor::from_f32(&[2.0], &[1], Device::Cpu)?;
+            let b = Tensor::from_f32(&[3.0], &[1], Device::Cpu)?.with_requires_grad(true);
+            mix_a_weak = a.debug_weak_handle();
+            mix_b_weak = b.debug_weak_handle();
+            a.set_grad(Some(b.clone()));
+            b.set_grad(Some(a.clone()));
+        }
+        assert_eq!(mix_a_weak.strong_count(), 0);
+        assert_eq!(mix_b_weak.strong_count(), 0);
+
+        let dead_stripped_weak;
+        {
+            let stripped = {
+                let x = Tensor::from_f32(&[2.0], &[1], Device::Cpu)?.with_requires_grad(true);
+                dead_stripped_weak = x.debug_weak_handle();
+                x.set_grad(Some(x.clone()));
+                x.grad().expect("grad")
+            };
+            stripped.set_grad(Some(stripped.clone()));
+            assert!(stripped.grad().is_none());
+        }
+        assert_eq!(
+            dead_stripped_weak.strong_count(),
+            0,
+            "dead-owner stripped handle set_grad must not leak"
+        );
+
+        // 6. Stripped handle mutated via apply_inplace_view_metadata maintains
+        //    `grad_owner_alive == leaf_grad_owner.is_some()` and stays cycle-free.
+        let stripped_view_weak;
+        {
+            let s = {
+                let seed =
+                    Tensor::from_f32(&[2.0, 3.0], &[1, 2], Device::Cpu)?.with_requires_grad(true);
+                let mut stripped = grad_ext(
+                    std::slice::from_ref(&seed),
+                    std::slice::from_ref(&seed),
+                    Some(std::slice::from_ref(&seed)),
+                    false,
+                    true,
+                    false,
+                )?[0]
+                    .clone()
+                    .expect("stripped");
+                no_grad(|| stripped.squeeze_(Some(0)))?;
+                stripped
+            };
+            stripped_view_weak = s.debug_weak_handle();
+            let y = s.mul(&s)?.sum_dims(&[], false)?;
+            y.backward_with_options(None, true, true)?;
+        }
+        assert_eq!(
+            stripped_view_weak.strong_count(),
+            0,
+            "stripped handle after inplace view mutation must remain cycle-free"
+        );
+
+        // 7. Shared clone retains_grad preserved when sibling mutates view under grad mode.
+        let base_leaf =
+            Tensor::from_f32(&[2.0, 3.0], &[1, 2], Device::Cpu)?.with_requires_grad(true);
+        let shared_mid = base_leaf.mul(&base_leaf)?;
+        shared_mid.retain_grad()?;
+        let mut sibling_mid = shared_mid.clone();
+        sibling_mid.squeeze_(Some(0))?;
+        assert!(
+            shared_mid.retains_grad(),
+            "original clone must keep retains_grad when sibling mutates view"
+        );
+
         Ok(())
     }
 }

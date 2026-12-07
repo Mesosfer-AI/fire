@@ -13,7 +13,8 @@ use crate::dispatch_cuda_rocm::{
     upload_to_discrete_gpu,
 };
 use crate::dispatch_cuda_rocm_wave12;
-use crate::igpu::dropin_kernels::{is_igpu_dropin_float, is_igpu_dropin_scalar};
+use crate::igpu::dropin_kernels::is_igpu_dropin_float;
+use crate::igpu::dropin_ops::is_igpu_dropin_scalar_ext;
 use crate::{
     cpu_pool, ensure_same_device, host_copy_buffer, meta, rebind_view, record_cpu_op,
     record_fallback_op, record_igpu_op, record_meta_op, require_igpu, StorageBuffer, TensorView,
@@ -136,7 +137,7 @@ pub fn run_dropin_pred(op: DropinPredOp, x: TensorView<'_>) -> FireResult<Storag
         }
         Device::Igpu => {
             let ctx = require_igpu()?;
-            if is_igpu_dropin_scalar(x.dtype) {
+            if is_igpu_dropin_scalar_ext(x.dtype) {
                 let (out, cu, hit) = ctx.run_dropin_pred(op, x)?;
                 record_igpu_op(cu, hit);
                 return Ok(StorageBuffer::Igpu(out));
@@ -192,7 +193,7 @@ pub fn run_logical_xor(
         }
         Device::Igpu => {
             let ctx = require_igpu()?;
-            if is_igpu_dropin_scalar(a.dtype) && is_igpu_dropin_scalar(b.dtype) {
+            if is_igpu_dropin_scalar_ext(a.dtype) && is_igpu_dropin_scalar_ext(b.dtype) {
                 let (out, cu, hit) = ctx.run_logical_xor(a, b, out_shape)?;
                 record_igpu_op(cu, hit);
                 return Ok(StorageBuffer::Igpu(out));
@@ -253,7 +254,7 @@ pub fn run_isclose(
         }
         Device::Igpu => {
             let ctx = require_igpu()?;
-            if is_igpu_dropin_scalar(a.dtype) && is_igpu_dropin_scalar(b.dtype) {
+            if is_igpu_dropin_scalar_ext(a.dtype) && is_igpu_dropin_scalar_ext(b.dtype) {
                 let (out, cu, hit) = ctx.run_isclose(a, b, out_shape, rtol, atol, equal_nan)?;
                 record_igpu_op(cu, hit);
                 return Ok(StorageBuffer::Igpu(out));
@@ -316,7 +317,7 @@ pub fn run_median_dim(
         }
         Device::Igpu => {
             let ctx = require_igpu()?;
-            if is_igpu_dropin_scalar(x.dtype) {
+            if is_igpu_dropin_scalar_ext(x.dtype) {
                 let (shape, vals, idxs, cu, hit) =
                     ctx.run_median_dim(x, dim, keepdim, ignore_nan)?;
                 record_igpu_op(cu, hit);
@@ -370,7 +371,7 @@ pub fn run_kthvalue_dim(
         }
         Device::Igpu => {
             let ctx = require_igpu()?;
-            if is_igpu_dropin_scalar(x.dtype) {
+            if is_igpu_dropin_scalar_ext(x.dtype) {
                 let (shape, vals, idxs, cu, hit) = ctx.run_kthvalue_dim(x, k, dim, keepdim)?;
                 record_igpu_op(cu, hit);
                 return Ok((shape, StorageBuffer::Igpu(vals), StorageBuffer::Igpu(idxs)));
@@ -423,7 +424,7 @@ pub fn run_mode_dim(
         }
         Device::Igpu => {
             let ctx = require_igpu()?;
-            if is_igpu_dropin_scalar(x.dtype) {
+            if is_igpu_dropin_scalar_ext(x.dtype) {
                 let (shape, vals, idxs, cu, hit) = ctx.run_mode_dim(x, dim, keepdim)?;
                 record_igpu_op(cu, hit);
                 return Ok((shape, StorageBuffer::Igpu(vals), StorageBuffer::Igpu(idxs)));
@@ -549,7 +550,7 @@ pub fn run_nan_reduce_dim(
             let native = if is_mean {
                 is_igpu_dropin_float(x.dtype)
             } else {
-                is_igpu_dropin_scalar(x.dtype)
+                is_igpu_dropin_scalar_ext(x.dtype)
             };
             if native {
                 let (shape, out, cu, hit) = ctx.run_nan_reduce_dim(x, dim, keepdim, is_mean)?;
@@ -616,7 +617,7 @@ pub fn run_scatter_reduce(
         }
         Device::Igpu => {
             let ctx = require_igpu()?;
-            if is_igpu_dropin_scalar(input.dtype) {
+            if is_igpu_dropin_scalar_ext(input.dtype) {
                 let (out, cu, hit) =
                     ctx.run_scatter_reduce(input, dim, index, src, mode, include_self)?;
                 record_igpu_op(cu, hit);
@@ -808,7 +809,7 @@ pub fn run_segment_reduce(
             let native = if mode == SegmentReduceMode::Mean {
                 is_igpu_dropin_float(data.dtype)
             } else {
-                is_igpu_dropin_scalar(data.dtype)
+                is_igpu_dropin_scalar_ext(data.dtype)
             };
             if native {
                 let (shape, out, cu, hit) =
@@ -1036,7 +1037,7 @@ pub fn run_dropin_chebyshev(
         }
         Device::Igpu => {
             let ctx = require_igpu()?;
-            if is_igpu_dropin_float(x.dtype) && is_igpu_dropin_scalar(n.dtype) {
+            if is_igpu_dropin_float(x.dtype) && is_igpu_dropin_scalar_ext(n.dtype) {
                 let (out, cu, hit) = ctx.run_dropin_chebyshev(kind, x, n, out_shape)?;
                 record_igpu_op(cu, hit);
                 return Ok(StorageBuffer::Igpu(out));

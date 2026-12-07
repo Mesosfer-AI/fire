@@ -1,7 +1,7 @@
 //! Shared ref-counted tensor storage with storage-level version tracking (matching PyTorch `StorageImpl`).
 
 use std::fmt;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use fire_backend::StorageBuffer;
@@ -44,6 +44,7 @@ struct StorageInner {
     id: u64,
     version: AtomicUsize,
     device: AtomicU64,
+    pinned: AtomicBool,
     byte_len: usize,
     read_only: bool,
     buf: RwLock<StorageBuffer>,
@@ -72,6 +73,7 @@ impl Storage {
 
     fn from_buffer_with_readonly(buf: StorageBuffer, read_only: bool) -> Self {
         let device = buf.device();
+        let pinned = buf.is_pinned();
         let byte_len = buf.byte_len();
         let id = NEXT_STORAGE_ID.fetch_add(1, Ordering::Relaxed);
         Self {
@@ -79,11 +81,18 @@ impl Storage {
                 id,
                 version: AtomicUsize::new(0),
                 device: AtomicU64::new(encode_device(device)),
+                pinned: AtomicBool::new(pinned),
                 byte_len,
                 read_only,
                 buf: RwLock::new(buf),
             }),
         }
+    }
+
+    /// Returns `true` if this storage resides in page-locked (pinned) CPU host memory.
+    #[inline]
+    pub fn is_pinned(&self) -> bool {
+        self.inner.pinned.load(Ordering::Acquire)
     }
 
     /// Returns `true` if this storage backs a read-only external buffer.
@@ -183,6 +192,7 @@ impl Storage {
             self.inner
                 .device
                 .store(encode_device(Device::Meta), Ordering::Release);
+            self.inner.pinned.store(false, Ordering::Release);
             self.bump_version();
             old
         };
@@ -202,6 +212,7 @@ impl Storage {
             )));
         }
         let new_device = new_buf.device();
+        let new_pinned = new_buf.is_pinned();
         let old_buf = {
             let mut guard = self
                 .inner
@@ -212,6 +223,7 @@ impl Storage {
             self.inner
                 .device
                 .store(encode_device(new_device), Ordering::Release);
+            self.inner.pinned.store(new_pinned, Ordering::Release);
             self.bump_version();
             old
         };
@@ -226,6 +238,7 @@ impl fmt::Debug for Storage {
             .field("id", &self.inner.id)
             .field("version", &self.version())
             .field("device", &self.device())
+            .field("pinned", &self.is_pinned())
             .field("byte_len", &self.inner.byte_len)
             .field("read_only", &self.inner.read_only)
             .finish()

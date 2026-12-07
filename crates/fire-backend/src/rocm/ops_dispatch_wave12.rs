@@ -46,6 +46,50 @@ fn is_mock_rocm(ctx: &RocmContext) -> bool {
 }
 
 #[inline]
+fn is_wave13_ext_int(dtype: DType) -> bool {
+    matches!(dtype, DType::I16 | DType::U16 | DType::U32 | DType::U64)
+}
+
+fn xor_u64_msb(ctx: &RocmContext, src: &RocmBuffer, n: usize) -> FireResult<RocmBuffer> {
+    if n == 0 {
+        return ctx.alloc_zeroed(0);
+    }
+    let mask_bytes: Vec<u8> = std::iter::repeat_n(0x8000_0000_0000_0000u64.to_le_bytes(), n)
+        .flatten()
+        .collect();
+    let mask = ctx.alloc_from_bytes(&mask_bytes)?;
+    let mut out = ctx.alloc_zeroed(checked_bytes(n, 8, "xor_u64_msb")?)?;
+    ctx.launch_bitwise_int(
+        src,
+        Some(&mask),
+        &mut out,
+        n,
+        crate::rocm::ops_dispatch::RocmBitwiseOp::Xor,
+        DType::I64,
+    )?;
+    Ok(out)
+}
+
+fn narrow_i64_buf(
+    ctx: &RocmContext,
+    buf: RocmBuffer,
+    numel: usize,
+    dst_dtype: DType,
+) -> FireResult<RocmBuffer> {
+    let shape = Shape::new(&[numel]);
+    let strides = Strides::contiguous(&shape);
+    let storage = StorageBuffer::Rocm(buf);
+    let view = TensorView {
+        buf: &storage,
+        shape: &shape,
+        strides: &strides,
+        offset: 0,
+        dtype: DType::I64,
+    };
+    ctx.run_cast_dtype(view, dst_dtype)
+}
+
+#[inline]
 fn wave12_scalar_dtype_code(dtype: DType) -> FireResult<i32> {
     match dtype {
         DType::F32 => Ok(0),
@@ -701,6 +745,9 @@ impl RocmContext {
     ) -> FireResult<RocmBuffer> {
         const OP: &str = "RocmContext::run_wave12_amax_amin_fwd";
         let _ = keepdim;
+        if is_wave13_ext_int(x.dtype) {
+            return self.run_int_reduce17(x, dim, if is_max { 2 } else { 3 }, x.dtype);
+        }
         let mut dtype_code = wave12_scalar_dtype_code(x.dtype)?;
         let (x_buf, x_off_sz) = ensure_contiguous_rocm(self, &x, OP, "x")?;
         let (outer, axis, inner) = validate_dim_and_layout(x.shape, dim, OP)?;
@@ -869,6 +916,9 @@ impl RocmContext {
         is_mean: bool,
     ) -> FireResult<RocmBuffer> {
         const OP: &str = "RocmContext::run_wave12_nan_reduce";
+        if !is_mean && is_wave13_ext_int(x.dtype) {
+            return self.run_int_reduce17(x, dim, 0, x.dtype);
+        }
         let mut dtype_code = if is_mean {
             rocm_float_dtype_code(x.dtype)?
         } else {
@@ -943,6 +993,9 @@ impl RocmContext {
     ) -> FireResult<RocmBuffer> {
         const OP: &str = "RocmContext::run_wave12_prod_fwd";
         let _ = keepdim;
+        if is_wave13_ext_int(x.dtype) {
+            return self.run_int_reduce17(x, dim, 1, x.dtype);
+        }
         let mut dtype_code = wave12_scalar_dtype_code(x.dtype)?;
         let (x_buf, x_off_sz) = ensure_contiguous_rocm(self, &x, OP, "x")?;
         let (outer, axis, inner) = validate_dim_and_layout(x.shape, dim, OP)?;
@@ -1227,6 +1280,34 @@ impl RocmContext {
                 "{OP}: unsupported predicate op_code {op_code} (expected 0..=7)"
             )));
         }
+        if is_wave13_ext_int(x.dtype) {
+            let _ = require_rocm_view(self, &x, OP, "x", false)?;
+            let n = x.shape.checked_numel()?;
+            match op_code {
+                5 => return self.run_contiguous_copy(x),
+                0 | 1 | 3 | 4 => return self.alloc_zeroed(n),
+                2 => return self.alloc_from_bytes(&vec![1u8; n]),
+                7 if x.dtype != DType::I16 => return self.alloc_zeroed(n),
+                _ => {
+                    let target = if x.dtype == DType::U64 {
+                        DType::F32
+                    } else {
+                        DType::I64
+                    };
+                    let casted = self.run_cast_dtype(x, target)?;
+                    let storage = StorageBuffer::Rocm(casted);
+                    let strides = Strides::contiguous(x.shape);
+                    let view = TensorView {
+                        buf: &storage,
+                        shape: x.shape,
+                        strides: &strides,
+                        offset: 0,
+                        dtype: target,
+                    };
+                    return self.run_wave12_predicates(view, op_code, nan, posinf, neginf);
+                }
+            }
+        }
         let mut dtype_code = wave12_scalar_dtype_code(x.dtype)?;
         let (x_buf, x_off_sz) = ensure_contiguous_rocm(self, &x, OP, "x")?;
         let n = x.shape.checked_numel()?;
@@ -1303,8 +1384,79 @@ impl RocmContext {
         mode: u32,
         include_self: bool,
     ) -> FireResult<RocmBuffer> {
+        self.run_wave12_scatter_reduce_fwd_impl(dst, dim, index, src, mode, include_self, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_wave12_scatter_reduce_fwd_impl(
+        &self,
+        dst: TensorView<'_>,
+        dim: usize,
+        index: TensorView<'_>,
+        src: TensorView<'_>,
+        mode: u32,
+        include_self: bool,
+        unsigned_u64_div: bool,
+    ) -> FireResult<RocmBuffer> {
         const OP: &str = "RocmContext::run_wave12_scatter_reduce_fwd";
         validate_scatter_views(&dst, dim, &index, &src, mode, OP)?;
+        if is_wave13_ext_int(dst.dtype) {
+            let dst_numel = dst.shape.checked_numel()?;
+            let src_numel = src.shape.checked_numel()?;
+            let dst_strides = Strides::contiguous(dst.shape);
+            let src_strides = Strides::contiguous(src.shape);
+            let (dst_i64, src_i64, flip_msb) = if dst.dtype == DType::U64 {
+                let dc = self.run_contiguous_copy(dst)?;
+                let sc = self.run_contiguous_copy(src)?;
+                if mode == 3 || mode == 4 {
+                    (
+                        xor_u64_msb(self, &dc, dst_numel)?,
+                        xor_u64_msb(self, &sc, src_numel)?,
+                        true,
+                    )
+                } else {
+                    (dc, sc, false)
+                }
+            } else {
+                (
+                    self.run_cast_dtype(dst, DType::I64)?,
+                    self.run_cast_dtype(src, DType::I64)?,
+                    false,
+                )
+            };
+            let dst_st = StorageBuffer::Rocm(dst_i64);
+            let src_st = StorageBuffer::Rocm(src_i64);
+            let out_i64 = self.run_wave12_scatter_reduce_fwd_impl(
+                TensorView {
+                    buf: &dst_st,
+                    shape: dst.shape,
+                    strides: &dst_strides,
+                    offset: 0,
+                    dtype: DType::I64,
+                },
+                dim,
+                index,
+                TensorView {
+                    buf: &src_st,
+                    shape: src.shape,
+                    strides: &src_strides,
+                    offset: 0,
+                    dtype: DType::I64,
+                },
+                mode,
+                include_self,
+                dst.dtype == DType::U64 && mode == 2,
+            )?;
+            return if dst.dtype == DType::U64 {
+                if flip_msb {
+                    xor_u64_msb(self, &out_i64, dst_numel)
+                } else {
+                    Ok(out_i64)
+                }
+            } else {
+                narrow_i64_buf(self, out_i64, dst_numel, dst.dtype)
+            };
+        }
         let mut dtype_code = wave12_scalar_dtype_code(dst.dtype)?;
         let mut idx_i64 = index_is_i64(index.dtype, OP, "index")?;
         let (dst_buf, dst_off_sz) = ensure_contiguous_rocm(self, &dst, OP, "dst")?;
@@ -1381,9 +1533,10 @@ impl RocmContext {
         let mut dim_u32 = checked_u32(dim, OP, "dim")?;
         let mut mode_u32 = mode;
         let mut inc_u32 = u32::from(include_self);
+        let mut unsigned_div = i32::from(unsigned_u64_div);
         let grid_x = checked_grid_1d(slices_dst, OP)?;
 
-        let mut args: [*mut c_void; 19] = [
+        let mut args: [*mut c_void; 20] = [
             (&mut dst_ptr as *mut HipDevicePtr).cast(),
             (&mut idx_ptr as *mut HipDevicePtr).cast(),
             (&mut src_ptr as *mut HipDevicePtr).cast(),
@@ -1403,6 +1556,7 @@ impl RocmContext {
             (&mut inc_u32 as *mut u32).cast(),
             (&mut idx_i64 as *mut i32).cast(),
             (&mut dtype_code as *mut i32).cast(),
+            (&mut unsigned_div as *mut i32).cast(),
         ];
 
         // SAFETY: `args` matches `fire_hip_wave12_scatter_reduce_fwd` in
@@ -1434,6 +1588,7 @@ impl RocmContext {
                 src_off_sz,
                 mode,
                 include_self,
+                unsigned_u64_div,
             )?;
         } else {
             check_device_err_flag(&oob_flag, OP)?;
@@ -1648,6 +1803,17 @@ impl RocmContext {
         mode: u32,
         initial: Option<f64>,
     ) -> FireResult<RocmBuffer> {
+        self.run_wave12_segment_reduce_fwd_impl(data, lengths, mode, initial, None)
+    }
+
+    fn run_wave12_segment_reduce_fwd_impl(
+        &self,
+        data: TensorView<'_>,
+        lengths: TensorView<'_>,
+        mode: u32,
+        initial: Option<f64>,
+        init_i64_override: Option<i64>,
+    ) -> FireResult<RocmBuffer> {
         const OP: &str = "RocmContext::run_wave12_segment_reduce_fwd";
         if mode > 4 {
             return Err(FireError::InvalidArgument(format!(
@@ -1665,6 +1831,68 @@ impl RocmContext {
                 "{OP}: lengths must be 1-D, got {}",
                 lengths.shape
             )));
+        }
+        if mode != 1 && is_wave13_ext_int(data.dtype) {
+            let (_outer, _axis_len, inner) = validate_dim_and_layout(data.shape, 0, OP)?;
+            let out_numel = lengths.shape.dims()[0].checked_mul(inner).ok_or_else(|| {
+                FireError::InvalidArgument(format!("{OP}: output numel overflow"))
+            })?;
+            let data_numel = data.shape.checked_numel()?;
+            let data_strides = Strides::contiguous(data.shape);
+            let (data_i64, adj_init, adj_init_i64, flip_msb) = if data.dtype == DType::U64 {
+                let dc = self.run_contiguous_copy(data)?;
+                if mode == 2 || mode == 3 {
+                    let mapped_i64 =
+                        initial.map(|v| ((v as u64) ^ 0x8000_0000_0000_0000u64) as i64);
+                    (xor_u64_msb(self, &dc, data_numel)?, None, mapped_i64, true)
+                } else {
+                    let mapped_i64 = initial.map(|v| (v as u64) as i64);
+                    (dc, None, mapped_i64, false)
+                }
+            } else {
+                let default_i64 = if initial.is_none() && (mode == 2 || mode == 3) {
+                    match (data.dtype, mode) {
+                        (DType::I16, 2) => Some(i64::from(i16::MIN)),
+                        (DType::I16, 3) => Some(i64::from(i16::MAX)),
+                        (DType::U16, 2) => Some(0i64),
+                        (DType::U16, 3) => Some(i64::from(u16::MAX)),
+                        (DType::U32, 2) => Some(0i64),
+                        (DType::U32, 3) => Some(i64::from(u32::MAX)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                (
+                    self.run_cast_dtype(data, DType::I64)?,
+                    initial,
+                    default_i64,
+                    false,
+                )
+            };
+            let data_st = StorageBuffer::Rocm(data_i64);
+            let out_i64 = self.run_wave12_segment_reduce_fwd_impl(
+                TensorView {
+                    buf: &data_st,
+                    shape: data.shape,
+                    strides: &data_strides,
+                    offset: 0,
+                    dtype: DType::I64,
+                },
+                lengths,
+                mode,
+                adj_init,
+                adj_init_i64,
+            )?;
+            return if data.dtype == DType::U64 {
+                if flip_msb {
+                    xor_u64_msb(self, &out_i64, out_numel)
+                } else {
+                    Ok(out_i64)
+                }
+            } else {
+                narrow_i64_buf(self, out_i64, out_numel, data.dtype)
+            };
         }
         let mut dtype_code = if mode == 1 {
             rocm_float_dtype_code(data.dtype)?
@@ -1704,9 +1932,9 @@ impl RocmContext {
         let mut segs_u64 = checked_u64(num_segs, OP, "num_segs")?;
         let mut inner_u64 = checked_u64(inner, OP, "inner")?;
         let mut mode_u32 = mode;
-        let mut has_init = u32::from(initial.is_some());
+        let mut has_init = u32::from(initial.is_some() || init_i64_override.is_some());
         let mut init_f32 = initial.unwrap_or(0.0) as f32;
-        let mut init_i64 = initial.unwrap_or(0.0) as i64;
+        let mut init_i64 = init_i64_override.unwrap_or_else(|| initial.unwrap_or(0.0) as i64);
         let grid_x = checked_grid_1d(total, OP)?;
 
         let mut args: [*mut c_void; 15] = [
@@ -1753,6 +1981,7 @@ impl RocmContext {
                 inner,
                 mode,
                 initial,
+                init_i64_override,
                 lengths.dtype,
                 data.dtype,
             )?;
@@ -1918,6 +2147,39 @@ impl RocmContext {
             return Err(FireError::InvalidArgument(format!(
                 "{OP}: invalid order_stats mode {mode} (expected 0=median, 1=quantile, 2=kthvalue, 3=mode, 4=nanmedian, 5=nanquantile)"
             )));
+        }
+        if !matches!(mode, 1 | 5) && is_wave13_ext_int(x.dtype) {
+            let (outer, _axis_len, inner) = validate_dim_and_layout(x.shape, dim, OP)?;
+            let slices = outer.checked_mul(inner).ok_or_else(|| {
+                FireError::InvalidArgument(format!("{OP}: slices overflow usize"))
+            })?;
+            let x_numel = x.shape.checked_numel()?;
+            let x_strides = Strides::contiguous(x.shape);
+            let x_i64 = if x.dtype == DType::U64 {
+                let xc = self.run_contiguous_copy(x)?;
+                xor_u64_msb(self, &xc, x_numel)?
+            } else {
+                self.run_cast_dtype(x, DType::I64)?
+            };
+            let x_st = StorageBuffer::Rocm(x_i64);
+            let (vals_i64, idxs) = self.run_wave12_order_stats(
+                TensorView {
+                    buf: &x_st,
+                    shape: x.shape,
+                    strides: &x_strides,
+                    offset: 0,
+                    dtype: DType::I64,
+                },
+                dim,
+                mode,
+                param,
+            )?;
+            let vals = if x.dtype == DType::U64 {
+                xor_u64_msb(self, &vals_i64, slices)?
+            } else {
+                narrow_i64_buf(self, vals_i64, slices, x.dtype)?
+            };
+            return Ok((vals, idxs));
         }
         let mut dtype_code = if mode == 1 || mode == 5 {
             rocm_float_dtype_code(x.dtype)?
@@ -2911,6 +3173,24 @@ mod mock_sim {
             ]))),
             DType::I8 => Ok(i64::from(bytes[s] as i8)),
             DType::U8 => Ok(i64::from(bytes[s])),
+            DType::I16 => Ok(i64::from(i16::from_le_bytes([bytes[s], bytes[s + 1]]))),
+            DType::U16 => Ok(i64::from(u16::from_le_bytes([bytes[s], bytes[s + 1]]))),
+            DType::U32 => Ok(i64::from(u32::from_le_bytes([
+                bytes[s],
+                bytes[s + 1],
+                bytes[s + 2],
+                bytes[s + 3],
+            ]))),
+            DType::U64 => Ok(u64::from_le_bytes([
+                bytes[s],
+                bytes[s + 1],
+                bytes[s + 2],
+                bytes[s + 3],
+                bytes[s + 4],
+                bytes[s + 5],
+                bytes[s + 6],
+                bytes[s + 7],
+            ]) as i64),
             DType::Bool => Ok(i64::from(bytes[s] != 0)),
             other => Err(FireError::DTypeMismatch(format!(
                 "mock read_i64_at unsupported dtype {other}"
@@ -2935,6 +3215,10 @@ mod mock_sim {
             DType::I32 => bytes[s..e].copy_from_slice(&(val as i32).to_le_bytes()),
             DType::I8 => bytes[s] = (val as i8) as u8,
             DType::U8 => bytes[s] = val as u8,
+            DType::I16 => bytes[s..e].copy_from_slice(&(val as i16).to_le_bytes()),
+            DType::U16 => bytes[s..e].copy_from_slice(&(val as u16).to_le_bytes()),
+            DType::U32 => bytes[s..e].copy_from_slice(&(val as u32).to_le_bytes()),
+            DType::U64 => bytes[s..e].copy_from_slice(&(val as u64).to_le_bytes()),
             DType::Bool => bytes[s] = u8::from(val != 0),
             other => {
                 return Err(FireError::DTypeMismatch(format!(
@@ -3412,6 +3696,7 @@ mod mock_sim {
         src_off: usize,
         mode: u32,
         include_self: bool,
+        unsigned_u64_div: bool,
     ) -> FireResult<()> {
         let db = dst_buf.read_to_host_bytes()?;
         let kb = idx_buf.read_to_host_bytes()?;
@@ -3532,7 +3817,12 @@ mod mock_sim {
             for p in 0..dst_numel {
                 let mut v = acc[p];
                 if mode == 2 && counts[p] > 0 {
-                    v /= (counts[p] + inc) as i64;
+                    let denom = (counts[p] + inc) as u64;
+                    if unsigned_u64_div {
+                        v = ((v as u64) / denom) as i64;
+                    } else {
+                        v /= denom as i64;
+                    }
                 }
                 write_i64_at(&mut ob, dst.dtype, p, v)?;
             }
@@ -3781,6 +4071,7 @@ mod mock_sim {
         inner: usize,
         mode: u32,
         initial: Option<f64>,
+        init_i64_override: Option<i64>,
         len_dtype: DType,
         dtype: DType,
     ) -> FireResult<()> {
@@ -3893,7 +4184,7 @@ mod mock_sim {
                     };
                     write_float_at(&mut ob, dtype, gid, res)?;
                 } else {
-                    let init_i = initial.map(|v| v as i64);
+                    let init_i = init_i64_override.or_else(|| initial.map(|v| v as i64));
                     let dmin = match dtype {
                         DType::I64 => i64::MIN,
                         DType::I32 => i64::from(i32::MIN),
@@ -5966,5 +6257,193 @@ mod tests {
             )
             .expect("conv_transpose2d c_in=0");
         assert_eq!(read_f32s(&ct_zero_in), vec![7.5]);
+    }
+
+    #[test]
+    fn r13_03_scatter_and_segment_reduce_u64_and_ext_int_regression() {
+        let ctx = new_mock_rocm_context(927).expect("mock ctx");
+
+        let u64_bytes =
+            |vals: &[u64]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let read_u64s = |buf: &RocmBuffer| -> Vec<u64> {
+            buf.read_to_host_bytes()
+                .expect("d2h u64")
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| u64::from_le_bytes(*c))
+                .collect()
+        };
+        let i16_bytes =
+            |vals: &[i16]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let read_i16s = |buf: &RocmBuffer| -> Vec<i16> {
+            buf.read_to_host_bytes()
+                .expect("d2h i16")
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| i16::from_le_bytes(*c))
+                .collect()
+        };
+        let u16_bytes =
+            |vals: &[u16]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let read_u16s = |buf: &RocmBuffer| -> Vec<u16> {
+            buf.read_to_host_bytes()
+                .expect("d2h u16")
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect()
+        };
+        let u32_bytes =
+            |vals: &[u32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let read_u32s = |buf: &RocmBuffer| -> Vec<u32> {
+            buf.read_to_host_bytes()
+                .expect("d2h u32")
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
+                .collect()
+        };
+
+        // 1. CRITICAL-1: U64 scatter_reduce_fwd mean (mode=2), amax (mode=3), amin (mode=4)
+        let s2 = Shape::new(&[2]);
+        let st2 = Strides::contiguous(&s2);
+        let hi = (1u64 << 63) + 10;
+        let dst_u64 =
+            StorageBuffer::Rocm(ctx.alloc_from_bytes(&u64_bytes(&[hi, 20])).expect("dst"));
+        let src_u64 =
+            StorageBuffer::Rocm(ctx.alloc_from_bytes(&u64_bytes(&[10, hi])).expect("src"));
+        let idx_i32 = StorageBuffer::Rocm(ctx.alloc_from_bytes(&i32_bytes(&[0, 1])).expect("idx"));
+
+        // mean (mode=2, include_self=true): slot 0 = (hi + 10) / 2 = (1<<62) + 10, slot 1 = (20 + hi) / 2 = (1<<62) + 15
+        let mean_out = ctx
+            .run_wave12_scatter_reduce_fwd(
+                view(&dst_u64, &s2, &st2, DType::U64),
+                0,
+                view(&idx_i32, &s2, &st2, DType::I32),
+                view(&src_u64, &s2, &st2, DType::U64),
+                2,
+                true,
+            )
+            .expect("u64 scatter mean");
+        assert_eq!(
+            read_u64s(&mean_out),
+            vec![(1u64 << 62) + 10, (1u64 << 62) + 15]
+        );
+
+        // amax (mode=3) & amin (mode=4) must compare unsignedly (hi > 20 > 10)
+        let amax_out = ctx
+            .run_wave12_scatter_reduce_fwd(
+                view(&dst_u64, &s2, &st2, DType::U64),
+                0,
+                view(&idx_i32, &s2, &st2, DType::I32),
+                view(&src_u64, &s2, &st2, DType::U64),
+                3,
+                true,
+            )
+            .expect("u64 scatter amax");
+        assert_eq!(read_u64s(&amax_out), vec![hi, hi]);
+
+        let amin_out = ctx
+            .run_wave12_scatter_reduce_fwd(
+                view(&dst_u64, &s2, &st2, DType::U64),
+                0,
+                view(&idx_i32, &s2, &st2, DType::I32),
+                view(&src_u64, &s2, &st2, DType::U64),
+                4,
+                true,
+            )
+            .expect("u64 scatter amin");
+        assert_eq!(read_u64s(&amin_out), vec![10, 20]);
+
+        // 2. MAJOR-2: segment_reduce_fwd empty-segment identities for I16, U16, U32 & U64 high initial
+        let lens_buf =
+            StorageBuffer::Rocm(ctx.alloc_from_bytes(&i32_bytes(&[0, 2])).expect("lens"));
+
+        let d_i16 =
+            StorageBuffer::Rocm(ctx.alloc_from_bytes(&i16_bytes(&[-500, 42])).expect("i16"));
+        let max_i16 = ctx
+            .run_wave12_segment_reduce_fwd(
+                view(&d_i16, &s2, &st2, DType::I16),
+                view(&lens_buf, &s2, &st2, DType::I32),
+                2,
+                None,
+            )
+            .expect("i16 seg max");
+        assert_eq!(read_i16s(&max_i16), vec![i16::MIN, 42]);
+        let min_i16 = ctx
+            .run_wave12_segment_reduce_fwd(
+                view(&d_i16, &s2, &st2, DType::I16),
+                view(&lens_buf, &s2, &st2, DType::I32),
+                3,
+                None,
+            )
+            .expect("i16 seg min");
+        assert_eq!(read_i16s(&min_i16), vec![i16::MAX, -500]);
+
+        let d_u16 = StorageBuffer::Rocm(
+            ctx.alloc_from_bytes(&u16_bytes(&[100, 50000]))
+                .expect("u16"),
+        );
+        let max_u16 = ctx
+            .run_wave12_segment_reduce_fwd(
+                view(&d_u16, &s2, &st2, DType::U16),
+                view(&lens_buf, &s2, &st2, DType::I32),
+                2,
+                None,
+            )
+            .expect("u16 seg max");
+        assert_eq!(read_u16s(&max_u16), vec![0, 50000]);
+        let min_u16 = ctx
+            .run_wave12_segment_reduce_fwd(
+                view(&d_u16, &s2, &st2, DType::U16),
+                view(&lens_buf, &s2, &st2, DType::I32),
+                3,
+                None,
+            )
+            .expect("u16 seg min");
+        assert_eq!(read_u16s(&min_u16), vec![u16::MAX, 100]);
+
+        let d_u32 = StorageBuffer::Rocm(
+            ctx.alloc_from_bytes(&u32_bytes(&[7, 3_000_000_000]))
+                .expect("u32"),
+        );
+        let max_u32 = ctx
+            .run_wave12_segment_reduce_fwd(
+                view(&d_u32, &s2, &st2, DType::U32),
+                view(&lens_buf, &s2, &st2, DType::I32),
+                2,
+                None,
+            )
+            .expect("u32 seg max");
+        assert_eq!(read_u32s(&max_u32), vec![0, 3_000_000_000]);
+        let min_u32 = ctx
+            .run_wave12_segment_reduce_fwd(
+                view(&d_u32, &s2, &st2, DType::U32),
+                view(&lens_buf, &s2, &st2, DType::I32),
+                3,
+                None,
+            )
+            .expect("u32 seg min");
+        assert_eq!(read_u32s(&min_u32), vec![u32::MAX, 7]);
+
+        // U64 segment max with high initial (> 2^63) avoids f64 round-trip corruption
+        let init_val = (1u64 << 63) + (1u64 << 54);
+        let d_u64 = StorageBuffer::Rocm(
+            ctx.alloc_from_bytes(&u64_bytes(&[100, init_val + 4096]))
+                .expect("u64"),
+        );
+        let max_u64 = ctx
+            .run_wave12_segment_reduce_fwd(
+                view(&d_u64, &s2, &st2, DType::U64),
+                view(&lens_buf, &s2, &st2, DType::I32),
+                2,
+                Some(init_val as f64),
+            )
+            .expect("u64 seg max high init");
+        assert_eq!(read_u64s(&max_u64), vec![init_val, init_val + 4096]);
     }
 }

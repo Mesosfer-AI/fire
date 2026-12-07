@@ -3548,20 +3548,10 @@ pub fn run_conv3d_backward(
                 has_bias.then(|| meta::empty_output(&Shape::new(&[c_out]), x.dtype)),
             ))
         }
-        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
-            run_discrete_gpu_host_fallback_pair_opt(dev, || {
-                let hgo = host_copy_buffer(grad_out)?;
-                let hx = host_copy_buffer(x)?;
-                let hw = host_copy_buffer(w)?;
-                cpu_conv3d_backward(
-                    cpu_pool(),
-                    rebind_view(grad_out, &hgo),
-                    rebind_view(x, &hx),
-                    rebind_view(w, &hw),
-                    has_bias,
-                    params,
-                )
-            })
+        Device::Cuda(_) | Device::Rocm(_) => {
+            crate::dispatch_cuda_rocm_wave13::run_conv3d_backward_gpu(
+                grad_out, x, w, has_bias, params,
+            )
         }
     }
 }
@@ -3850,20 +3840,10 @@ pub fn run_conv_transpose2d_backward(
                 has_bias.then(|| meta::empty_output(&Shape::new(&[c_out]), x.dtype)),
             ))
         }
-        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
-            run_discrete_gpu_host_fallback_pair_opt(dev, || {
-                let hgo = host_copy_buffer(grad_out)?;
-                let hx = host_copy_buffer(x)?;
-                let hw = host_copy_buffer(w)?;
-                cpu_conv_transpose2d_backward(
-                    cpu_pool(),
-                    rebind_view(grad_out, &hgo),
-                    rebind_view(x, &hx),
-                    rebind_view(w, &hw),
-                    has_bias,
-                    params,
-                )
-            })
+        Device::Cuda(_) | Device::Rocm(_) => {
+            crate::dispatch_cuda_rocm_wave13::run_conv_transpose2d_backward_gpu(
+                grad_out, x, w, has_bias, params,
+            )
         }
     }
 }
@@ -4085,10 +4065,11 @@ pub fn run_adaptive_avg_pool2d_backward(
             record_meta_op();
             Ok(meta::empty_output(in_shape, grad_out.dtype))
         }
-        dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback(dev, || {
-            let hgo = host_copy_buffer(grad_out)?;
-            cpu_adaptive_avg_pool2d_backward(cpu_pool(), rebind_view(grad_out, &hgo), in_shape)
-        }),
+        Device::Cuda(_) | Device::Rocm(_) => {
+            crate::dispatch_cuda_rocm_wave13::run_adaptive_avg_pool2d_backward_gpu(
+                grad_out, in_shape,
+            )
+        }
     }
 }
 
@@ -4180,16 +4161,11 @@ pub fn run_adaptive_max_pool2d_backward(
             record_meta_op();
             Ok(meta::empty_output(in_shape, grad_out.dtype))
         }
-        dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback(dev, || {
-            let hgo = host_copy_buffer(grad_out)?;
-            let hi = host_copy_buffer(indices)?;
-            cpu_adaptive_max_pool2d_backward(
-                cpu_pool(),
-                rebind_view(grad_out, &hgo),
-                rebind_view(indices, &hi),
-                in_shape,
+        Device::Cuda(_) | Device::Rocm(_) => {
+            crate::dispatch_cuda_rocm_wave13::run_adaptive_max_pool2d_backward_gpu(
+                grad_out, indices, in_shape,
             )
-        }),
+        }
     }
 }
 
@@ -4342,18 +4318,14 @@ pub fn run_unfold_im2col(
             record_meta_op();
             Ok((out_shape.clone(), meta::empty_output(&out_shape, x.dtype)))
         }
-        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
-            run_discrete_gpu_host_fallback_shaped(dev, || {
-                let hx = host_copy_buffer(x)?;
-                cpu_unfold_im2col(
-                    cpu_pool(),
-                    rebind_view(x, &hx),
-                    kernel_size,
-                    dilation,
-                    padding,
-                    stride,
-                )
-            })
+        Device::Cuda(_) | Device::Rocm(_) => {
+            crate::dispatch_cuda_rocm_wave13::run_unfold_im2col_gpu(
+                x,
+                kernel_size,
+                dilation,
+                padding,
+                stride,
+            )
         }
     }
 }
@@ -4411,20 +4383,14 @@ pub fn run_fold_col2im(
             record_meta_op();
             Ok((out_shape.clone(), meta::empty_output(&out_shape, x.dtype)))
         }
-        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
-            run_discrete_gpu_host_fallback_shaped(dev, || {
-                let hx = host_copy_buffer(x)?;
-                cpu_fold_col2im(
-                    cpu_pool(),
-                    rebind_view(x, &hx),
-                    output_size,
-                    kernel_size,
-                    dilation,
-                    padding,
-                    stride,
-                )
-            })
-        }
+        Device::Cuda(_) | Device::Rocm(_) => crate::dispatch_cuda_rocm_wave13::run_fold_col2im_gpu(
+            x,
+            output_size,
+            kernel_size,
+            dilation,
+            padding,
+            stride,
+        ),
     }
 }
 

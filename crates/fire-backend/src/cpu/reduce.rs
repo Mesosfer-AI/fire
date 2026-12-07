@@ -227,6 +227,9 @@ pub(crate) fn run_reduce(
     dim: usize,
     keepdim: bool,
 ) -> FireResult<(Shape, PooledCpuBuffer)> {
+    if x.dtype == DType::I16 {
+        return run_reduce_i16(pool, op, x, dim, keepdim);
+    }
     ensure_float_dtype(x.dtype, "reduce")?;
     let out_shape = reduce_output_shape(x.shape, dim, keepdim)?;
     let src_buf = require_cpu_buf(&x)?;
@@ -267,6 +270,123 @@ pub(crate) fn run_reduce(
         }
     }
 
+    Ok((out_shape, out))
+}
+
+#[inline]
+fn read_i16_at(bytes: &[u8], elem_idx: usize) -> FireResult<i16> {
+    let start = elem_idx.checked_mul(2).ok_or_else(|| {
+        FireError::OutOfBounds(format!(
+            "Reduction I16 index {elem_idx} overflows byte offset"
+        ))
+    })?;
+    let end = start.checked_add(2).ok_or_else(|| {
+        FireError::OutOfBounds(format!("Reduction I16 index {elem_idx} overflows byte end"))
+    })?;
+    if end > bytes.len() {
+        return Err(FireError::OutOfBounds(format!(
+            "Reduction I16 index {elem_idx} out of bounds for buffer of {} bytes",
+            bytes.len()
+        )));
+    }
+    Ok(i16::from_le_bytes([bytes[start], bytes[start + 1]]))
+}
+
+#[inline]
+fn write_i16_at(bytes: &mut [u8], elem_idx: usize, val: i16) -> FireResult<()> {
+    let start = elem_idx.checked_mul(2).ok_or_else(|| {
+        FireError::OutOfBounds(format!(
+            "Reduction I16 output index {elem_idx} overflows byte offset"
+        ))
+    })?;
+    let end = start.checked_add(2).ok_or_else(|| {
+        FireError::OutOfBounds(format!(
+            "Reduction I16 output index {elem_idx} overflows byte end"
+        ))
+    })?;
+    if end > bytes.len() {
+        return Err(FireError::OutOfBounds(format!(
+            "Reduction I16 output index {elem_idx} out of bounds for buffer of {} bytes",
+            bytes.len()
+        )));
+    }
+    bytes[start..end].copy_from_slice(&val.to_le_bytes());
+    Ok(())
+}
+
+fn run_reduce_i16(
+    pool: &Arc<CpuSlabPool>,
+    op: ReduceOp,
+    x: TensorView<'_>,
+    dim: usize,
+    keepdim: bool,
+) -> FireResult<(Shape, PooledCpuBuffer)> {
+    if !matches!(op, ReduceOp::Sum | ReduceOp::Max) {
+        return Err(FireError::DTypeMismatch(format!(
+            "reduce {op:?} requires a floating-point dtype, got {}",
+            x.dtype
+        )));
+    }
+    let out_shape = reduce_output_shape(x.shape, dim, keepdim)?;
+    let src_buf = require_cpu_buf(&x)?;
+
+    let dims = x.shape.dims();
+    let outer: usize = dims[..dim].iter().product();
+    let reduce_len = dims[dim];
+    let inner: usize = dims[dim + 1..].iter().product();
+    let dim_stride = x.strides.as_slice()[dim];
+
+    if reduce_len == 0 && matches!(op, ReduceOp::Max) {
+        return Err(FireError::InvalidArgument(
+            "Cannot compute max over an empty dimension".into(),
+        ));
+    }
+
+    let out_numel = out_shape.numel();
+    let out_bytes = out_numel
+        .checked_mul(DType::I16.byte_size())
+        .ok_or_else(|| FireError::OutOfBounds("reduce I16 output byte size overflow".into()))?;
+    let mut out = pool.alloc_zeroed(out_bytes)?;
+    if out_numel == 0 {
+        return Ok((out_shape, out));
+    }
+
+    let src_bytes = src_buf.as_slice();
+    let dst_bytes = out.as_mut_slice();
+    for o in 0..outer {
+        for i in 0..inner {
+            let base = slice_base_offset(x.shape, x.strides, x.offset, dim, o, i);
+            let val = match op {
+                ReduceOp::Sum => {
+                    let mut acc = 0i64;
+                    for k in 0..reduce_len {
+                        acc = acc.wrapping_add(i64::from(read_i16_at(
+                            src_bytes,
+                            base + k * dim_stride,
+                        )?));
+                    }
+                    acc as i16
+                }
+                ReduceOp::Max => {
+                    let mut best = read_i16_at(src_bytes, base)?;
+                    for k in 1..reduce_len {
+                        let v = read_i16_at(src_bytes, base + k * dim_stride)?;
+                        if v > best {
+                            best = v;
+                        }
+                    }
+                    best
+                }
+                ReduceOp::Mean | ReduceOp::Var => {
+                    return Err(FireError::DTypeMismatch(format!(
+                        "reduce {op:?} requires a floating-point dtype, got {}",
+                        x.dtype
+                    )));
+                }
+            };
+            write_i16_at(dst_bytes, o * inner + i, val)?;
+        }
+    }
     Ok((out_shape, out))
 }
 
@@ -354,7 +474,9 @@ pub(crate) fn run_argmax(
     dim: usize,
     keepdim: bool,
 ) -> FireResult<(Shape, PooledCpuBuffer)> {
-    ensure_float_dtype(x.dtype, "argmax")?;
+    if x.dtype != DType::I16 {
+        ensure_float_dtype(x.dtype, "argmax")?;
+    }
     let out_shape = reduce_output_shape(x.shape, dim, keepdim)?;
     let src_buf = require_cpu_buf(&x)?;
 
@@ -377,8 +499,28 @@ pub(crate) fn run_argmax(
     }
 
     let src_bytes = src_buf.as_slice();
-    let src_f32 = try_as_f32_slice(src_buf, x.dtype);
     let dst = out.as_i32_mut_slice();
+
+    if x.dtype == DType::I16 {
+        for o in 0..outer {
+            for i in 0..inner {
+                let base = slice_base_offset(x.shape, x.strides, x.offset, dim, o, i);
+                let mut best_idx = 0usize;
+                let mut best_val = read_i16_at(src_bytes, base)?;
+                for k in 1..reduce_len {
+                    let v = read_i16_at(src_bytes, base + k * dim_stride)?;
+                    if v > best_val {
+                        best_val = v;
+                        best_idx = k;
+                    }
+                }
+                dst[o * inner + i] = best_idx as i32;
+            }
+        }
+        return Ok((out_shape, out));
+    }
+
+    let src_f32 = try_as_f32_slice(src_buf, x.dtype);
 
     for o in 0..outer {
         for i in 0..inner {
@@ -480,6 +622,67 @@ pub(crate) fn run_reduce_dims(
     dims: &[usize],
     keepdim: bool,
 ) -> FireResult<(Shape, PooledCpuBuffer)> {
+    if x.dtype == DType::I16 {
+        if !matches!(op, ReduceOp::Sum | ReduceOp::Max) {
+            return Err(FireError::DTypeMismatch(format!(
+                "reduce_dims {op:?} requires a floating-point dtype, got {}",
+                x.dtype
+            )));
+        }
+        let plan = MultiAxisPlan::build(x.shape, x.strides, dims, keepdim)?;
+        if plan.reduce_count == 0 && matches!(op, ReduceOp::Max) {
+            return Err(FireError::InvalidArgument(
+                "Cannot compute max over an empty dimension".into(),
+            ));
+        }
+        let src_buf = require_cpu_buf(&x)?;
+        let out_numel = plan.out_shape.numel();
+        let out_bytes = out_numel
+            .checked_mul(DType::I16.byte_size())
+            .ok_or_else(|| {
+                FireError::OutOfBounds("reduce_dims I16 output byte size overflow".into())
+            })?;
+        let mut out = pool.alloc_zeroed(out_bytes)?;
+        if out_numel == 0 {
+            return Ok((plan.out_shape, out));
+        }
+        let src_bytes = src_buf.as_slice();
+        let dst_bytes = out.as_mut_slice();
+        for out_idx in 0..out_numel {
+            let base = plan.kept_base(x.offset, out_idx);
+            let val = match op {
+                ReduceOp::Sum => {
+                    let mut sum = 0i64;
+                    plan.for_each_reduced(base, |pos| {
+                        sum = sum.wrapping_add(i64::from(read_i16_at(src_bytes, pos)?));
+                        Ok(())
+                    })?;
+                    sum as i16
+                }
+                ReduceOp::Max => {
+                    let mut has_val = false;
+                    let mut best = i16::MIN;
+                    plan.for_each_reduced(base, |pos| {
+                        let v = read_i16_at(src_bytes, pos)?;
+                        if !has_val || v > best {
+                            best = v;
+                            has_val = true;
+                        }
+                        Ok(())
+                    })?;
+                    best
+                }
+                ReduceOp::Mean | ReduceOp::Var => {
+                    return Err(FireError::DTypeMismatch(format!(
+                        "reduce_dims {op:?} requires a floating-point dtype, got {}",
+                        x.dtype
+                    )));
+                }
+            };
+            write_i16_at(dst_bytes, out_idx, val)?;
+        }
+        return Ok((plan.out_shape, out));
+    }
     ensure_float_dtype(x.dtype, "reduce_dims")?;
     let plan = MultiAxisPlan::build(x.shape, x.strides, dims, keepdim)?;
     if plan.reduce_count == 0 && matches!(op, ReduceOp::Max) {
@@ -624,7 +827,9 @@ pub(crate) fn run_min_dim(
     dim: usize,
     keepdim: bool,
 ) -> FireResult<(Shape, PooledCpuBuffer, PooledCpuBuffer)> {
-    ensure_float_dtype(x.dtype, "min_dim")?;
+    if x.dtype != DType::I16 {
+        ensure_float_dtype(x.dtype, "min_dim")?;
+    }
     let out_shape = reduce_output_shape(x.shape, dim, keepdim)?;
     let src_buf = require_cpu_buf(&x)?;
 
@@ -648,6 +853,29 @@ pub(crate) fn run_min_dim(
     }
 
     let src_bytes = src_buf.as_slice();
+    if x.dtype == DType::I16 {
+        let val_bytes = vals.as_mut_slice();
+        let idx_dst = idxs.as_i32_mut_slice();
+        for o in 0..outer {
+            for i in 0..inner {
+                let base = slice_base_offset(x.shape, x.strides, x.offset, dim, o, i);
+                let mut best_idx = 0usize;
+                let mut best_val = read_i16_at(src_bytes, base)?;
+                for k in 1..reduce_len {
+                    let v = read_i16_at(src_bytes, base + k * dim_stride)?;
+                    if v < best_val {
+                        best_val = v;
+                        best_idx = k;
+                    }
+                }
+                let out_idx = o * inner + i;
+                write_i16_at(val_bytes, out_idx, best_val)?;
+                idx_dst[out_idx] = best_idx as i32;
+            }
+        }
+        return Ok((out_shape, vals, idxs));
+    }
+
     let src_f32 = try_as_f32_slice(src_buf, x.dtype);
 
     for o in 0..outer {
@@ -690,7 +918,9 @@ pub(crate) fn run_max_dim(
     dim: usize,
     keepdim: bool,
 ) -> FireResult<(Shape, PooledCpuBuffer, PooledCpuBuffer)> {
-    ensure_float_dtype(x.dtype, "max_dim")?;
+    if x.dtype != DType::I16 {
+        ensure_float_dtype(x.dtype, "max_dim")?;
+    }
     let out_shape = reduce_output_shape(x.shape, dim, keepdim)?;
     let src_buf = require_cpu_buf(&x)?;
 
@@ -714,6 +944,29 @@ pub(crate) fn run_max_dim(
     }
 
     let src_bytes = src_buf.as_slice();
+    if x.dtype == DType::I16 {
+        let val_bytes = vals.as_mut_slice();
+        let idx_dst = idxs.as_i32_mut_slice();
+        for o in 0..outer {
+            for i in 0..inner {
+                let base = slice_base_offset(x.shape, x.strides, x.offset, dim, o, i);
+                let mut best_idx = 0usize;
+                let mut best_val = read_i16_at(src_bytes, base)?;
+                for k in 1..reduce_len {
+                    let v = read_i16_at(src_bytes, base + k * dim_stride)?;
+                    if v > best_val {
+                        best_val = v;
+                        best_idx = k;
+                    }
+                }
+                let out_idx = o * inner + i;
+                write_i16_at(val_bytes, out_idx, best_val)?;
+                idx_dst[out_idx] = best_idx as i32;
+            }
+        }
+        return Ok((out_shape, vals, idxs));
+    }
+
     let src_f32 = try_as_f32_slice(src_buf, x.dtype);
 
     for o in 0..outer {
@@ -756,7 +1009,9 @@ pub(crate) fn run_argmin(
     dim: usize,
     keepdim: bool,
 ) -> FireResult<(Shape, PooledCpuBuffer)> {
-    ensure_float_dtype(x.dtype, "argmin")?;
+    if x.dtype != DType::I16 {
+        ensure_float_dtype(x.dtype, "argmin")?;
+    }
     let out_shape = reduce_output_shape(x.shape, dim, keepdim)?;
     let src_buf = require_cpu_buf(&x)?;
 
@@ -779,8 +1034,28 @@ pub(crate) fn run_argmin(
     }
 
     let src_bytes = src_buf.as_slice();
-    let src_f32 = try_as_f32_slice(src_buf, x.dtype);
     let dst = out.as_i32_mut_slice();
+
+    if x.dtype == DType::I16 {
+        for o in 0..outer {
+            for i in 0..inner {
+                let base = slice_base_offset(x.shape, x.strides, x.offset, dim, o, i);
+                let mut best_idx = 0usize;
+                let mut best_val = read_i16_at(src_bytes, base)?;
+                for k in 1..reduce_len {
+                    let v = read_i16_at(src_bytes, base + k * dim_stride)?;
+                    if v < best_val {
+                        best_val = v;
+                        best_idx = k;
+                    }
+                }
+                dst[o * inner + i] = best_idx as i32;
+            }
+        }
+        return Ok((out_shape, out));
+    }
+
+    let src_f32 = try_as_f32_slice(src_buf, x.dtype);
 
     for o in 0..outer {
         for i in 0..inner {

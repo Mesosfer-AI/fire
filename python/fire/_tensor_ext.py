@@ -401,9 +401,17 @@ def install_wave8_tensor_interop() -> None:
         device: str = "cpu",
         requires_grad: bool = False,
     ) -> Tensor:
-        if not isinstance(data, Tensor) and not (type(data).__module__.startswith("torch") and hasattr(data, "detach")):
-            dt_key = dtype.strip().lower() if dtype is not None else None
-            target_dt = _ffi.CODE_TO_DTYPE[_ffi.parse_dtype(dt_key)] if dt_key is not None else None
+        if (
+            not isinstance(data, Tensor)
+            and not (type(data).__module__.startswith("torch") and hasattr(data, "detach"))
+            and not type(data).__module__.startswith("numpy")
+        ):
+            if dtype is not None:
+                from . import types_surface
+
+                target_dt = str(types_surface.normalize_dtype(dtype))
+            else:
+                target_dt = None
             shape, flat = _flatten_complex(data)
             has_complex = any(isinstance(v, complex) for v in flat)
             if has_complex or target_dt in _ffi.COMPLEX_DTYPES:

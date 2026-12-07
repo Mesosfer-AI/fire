@@ -2,13 +2,17 @@
 //! NVRTC PTX compilation + 2-tier disk cache, `CudaSlabPool` VRAM allocator, and `CudaContext`
 //! execution runtime with zero compile-time CUDA SDK dependencies.
 
+pub mod async_rt;
+pub mod cusolver;
 pub mod driver;
 pub mod kernels;
 pub mod kernels_wave10;
 pub mod kernels_wave12;
+pub mod kernels_wave13;
 pub mod nvrtc;
 pub mod ops_dispatch;
 pub mod ops_dispatch_wave12;
+pub mod ops_dispatch_wave13;
 pub mod pool;
 
 pub use driver::{
@@ -18,6 +22,7 @@ pub use kernels_wave10::{
     cuda_int_dtype_code, cuda_kernel_names, extended_kernel_catalog, full_kernel_catalog,
     CudaBitwiseOp, CudaMaskedReduceOp, CudaReduceOp, CudaSpecialBinaryOp, CudaSpecialUnaryOp,
 };
+pub use kernels_wave13::wave13_cuda_kernel_catalog;
 pub use nvrtc::{NvrtcCompiler, NvrtcSymbols, PtxCache, PtxCacheHit};
 pub use ops_dispatch::{cuda_context_for_ordinal, existing_cuda_context, existing_cuda_contexts};
 pub use pool::{CudaBuffer, CudaSlabPool};
@@ -39,6 +44,20 @@ use crate::cuda::driver::{
     CUDA_SUCCESS, CU_CTX_SCHED_AUTO, CU_STREAM_DEFAULT,
 };
 use crate::cuda::pool::CudaRuntimeHandle;
+
+/// Returns the complete catalog of all 68 standalone NVRTC CUDA C++ `(entry_symbol, source)`
+/// kernels across core (`7`), extended (`31`), Wave 12 (`18`), and Wave 13 (`12`).
+pub fn cuda_full_kernel_catalog() -> Vec<(&'static str, &'static str)> {
+    let mut catalog = kernels_wave10::full_kernel_catalog();
+    catalog.extend(kernels_wave13::wave13_cuda_kernel_catalog());
+    catalog
+}
+
+/// Returns the total number of unique standalone NVRTC kernels in [`cuda_full_kernel_catalog`] (`68`).
+#[inline]
+pub fn cuda_kernel_catalog_count() -> usize {
+    cuda_full_kernel_catalog().len()
+}
 
 /// Fixed stack buffer size for `cuDeviceGetName` (matches NVIDIA `cudaDeviceProp.name[256]`).
 const CUDA_DEVICE_NAME_BUF_LEN: usize = 256;
@@ -580,6 +599,70 @@ impl CudaContext {
         self.pool.alloc_from_bytes(data)
     }
 
+    /// Asynchronously uploads host bytes into CUDA VRAM through page-locked/pinned host memory
+    /// on the active thread-local [`async_rt::CudaStream`] (`async_rt::current_cuda_stream`).
+    pub fn upload_pinned_async(&self, src: &[u8]) -> FireResult<CudaBuffer> {
+        if src.is_empty() {
+            return self.pool.alloc_uninit(0);
+        }
+        let pinned = match async_rt::try_alloc_cuda_pinned_host(src) {
+            Some(buf) => buf,
+            None => crate::cpu_pool().alloc_pinned_from_bytes(src)?,
+        };
+        let mut dst = self.pool.alloc_uninit(src.len())?;
+        let cur = async_rt::current_cuda_stream(self.ordinal);
+        let raw_stream = cur.raw_handle();
+        // SAFETY: `raw_stream` is either null (selecting `self`'s context stream) or kept live by
+        // `cur` for `self.ordinal`, `dst` is uniquely owned here, and we synchronize the target
+        // stream immediately below before `pinned` drops or `dst` is returned.
+        unsafe {
+            dst.write_from_host_async(pinned.as_slice(), raw_stream)?;
+        }
+        // Synchronize the target stream BEFORE `pinned` drops so the DMA source remains live.
+        if !cur.is_default() && !raw_stream.is_null() {
+            cur.synchronize()?;
+        } else {
+            self.synchronize()?;
+        }
+        Ok(dst)
+    }
+
+    /// Asynchronously downloads CUDA VRAM bytes into a pinned [`fire_alloc::PooledCpuBuffer`]
+    /// on the active thread-local [`async_rt::CudaStream`] (`async_rt::current_cuda_stream`).
+    pub fn download_pinned_async(
+        &self,
+        buf: &CudaBuffer,
+    ) -> FireResult<fire_alloc::PooledCpuBuffer> {
+        if !buf.belongs_to_pool(&self.pool) {
+            return Err(FireError::DeviceMismatch(format!(
+                "download_pinned_async requires buffer to belong to cuda:{}'s pool",
+                self.ordinal
+            )));
+        }
+        if buf.is_empty() {
+            return crate::cpu_pool().alloc_pinned_zeroed(0);
+        }
+        let mut pinned = match async_rt::try_alloc_cuda_pinned_host_zeroed(buf.len()) {
+            Some(b) => b,
+            None => crate::cpu_pool().alloc_pinned_zeroed(buf.len())?,
+        };
+        let cur = async_rt::current_cuda_stream(self.ordinal);
+        let raw_stream = cur.raw_handle();
+        // SAFETY: `raw_stream` is either null (selecting `self`'s context stream) or kept live by
+        // `cur` for `self.ordinal`, `pinned` is uniquely owned here, and we synchronize the target
+        // stream immediately below before returning `pinned` to the caller.
+        unsafe {
+            buf.read_to_host_async(pinned.as_mut_slice(), raw_stream)?;
+        }
+        // Synchronize the target stream BEFORE returning so all DMA writes are visible on host.
+        if !cur.is_default() && !raw_stream.is_null() {
+            cur.synchronize()?;
+        } else {
+            self.synchronize()?;
+        }
+        Ok(pinned)
+    }
+
     /// Returns VRAM slab-pool statistics for this CUDA device.
     pub fn memory_stats(&self) -> MemoryStatsSnapshot {
         self.pool.stats()
@@ -747,13 +830,23 @@ impl CudaContext {
             (func, tier)
         };
 
+        let cur = async_rt::current_cuda_stream(self.ordinal);
+        let cur_raw = cur.raw_handle();
+        let launch_stream = if !cur.is_default() && !cur_raw.is_null() {
+            cur_raw
+        } else {
+            *stream_guard
+        };
+        let is_capturing = cur.is_capturing();
+
         let params_ptr = if args.is_empty() {
             ptr::null_mut()
         } else {
             args.as_mut_ptr()
         };
         // SAFETY: Caller upholds `args` ABI contract; context is bound, `mods` keeps the owning
-        // `CUmodule` alive, and `stream_guard` serializes stream execution.
+        // `CUmodule` alive, `cur` retains any non-default `CUstream` handle across the launch, and
+        // `stream_guard` serializes context stream execution.
         let launch_res = unsafe {
             (self.handle.driver.symbols.cu_launch_kernel)(
                 func,
@@ -764,17 +857,21 @@ impl CudaContext {
                 block[1] as c_uint,
                 block[2] as c_uint,
                 shared_mem_bytes as c_uint,
-                *stream_guard,
+                launch_stream,
                 params_ptr,
                 ptr::null_mut(),
             )
         };
         cu_check(launch_res, "cuLaunchKernel")?;
 
-        // Synchronize stream BEFORE releasing `mods` and `stream_guard`.
-        // SAFETY: `*stream_guard` is a valid `CUstream` on the bound context.
-        let sync_res = unsafe { (self.handle.driver.symbols.cu_stream_synchronize)(*stream_guard) };
-        cu_check(sync_res, "cuStreamSynchronize")?;
+        // Synchronize stream BEFORE releasing `mods` and `stream_guard`, except while `cur` is
+        // actively capturing a CUDA Graph (where `cuStreamSynchronize` is illegal).
+        if !is_capturing {
+            // SAFETY: `launch_stream` is a valid live `CUstream` on the bound context.
+            let sync_res =
+                unsafe { (self.handle.driver.symbols.cu_stream_synchronize)(launch_stream) };
+            cu_check(sync_res, "cuStreamSynchronize")?;
+        }
         Ok(tier)
     }
 
@@ -891,15 +988,25 @@ impl CudaContext {
         let state = cublas_mutex.lock().unwrap_or_else(|e| e.into_inner());
         self.handle.bind_context()?;
 
-        if let Some(set_stream) = state.lib.symbols.cublas_set_stream {
-            // SAFETY: Valid cuBLAS handle and live stream owned by `self.handle`.
-            let st_stream = unsafe { set_stream(state.handle, *stream_guard) };
-            cublas_check(st_stream, "cublasSetStream_v2")?;
+        let cur = async_rt::current_cuda_stream(self.ordinal);
+        let cur_raw = cur.raw_handle();
+        let launch_stream = if !cur.is_default() && !cur_raw.is_null() {
+            cur_raw
         } else {
-            // Without `cublasSetStream_v2`, cuBLAS runs on stream 0; drain our stream first.
-            // SAFETY: `*stream_guard` is valid on the bound context.
+            *stream_guard
+        };
+        let is_capturing = cur.is_capturing();
+
+        if let Some(set_stream) = state.lib.symbols.cublas_set_stream {
+            // SAFETY: Valid cuBLAS handle and live stream (`cur` retains any non-default `CUstream`
+            // across this call, otherwise `*stream_guard` is owned by `self.handle`).
+            let st_stream = unsafe { set_stream(state.handle, launch_stream) };
+            cublas_check(st_stream, "cublasSetStream_v2")?;
+        } else if !is_capturing {
+            // Without `cublasSetStream_v2`, cuBLAS runs on stream 0; drain target stream first.
+            // SAFETY: `launch_stream` is valid on the bound context.
             let pre_sync =
-                unsafe { (self.handle.driver.symbols.cu_stream_synchronize)(*stream_guard) };
+                unsafe { (self.handle.driver.symbols.cu_stream_synchronize)(launch_stream) };
             cu_check(pre_sync, "cuStreamSynchronize")?;
         }
 
@@ -926,10 +1033,12 @@ impl CudaContext {
         };
         cublas_check(status, "cublasSgemm_v2")?;
 
-        if state.lib.symbols.cublas_set_stream.is_some() {
+        if is_capturing {
+            Ok(())
+        } else if state.lib.symbols.cublas_set_stream.is_some() {
             // SAFETY: Synchronize the bound stream before releasing locks.
             let post_sync =
-                unsafe { (self.handle.driver.symbols.cu_stream_synchronize)(*stream_guard) };
+                unsafe { (self.handle.driver.symbols.cu_stream_synchronize)(launch_stream) };
             cu_check(post_sync, "cuStreamSynchronize")
         } else {
             // SAFETY: cuBLAS executed on stream 0; synchronize context before releasing locks.
@@ -1920,6 +2029,214 @@ mod tests {
             "healed disk PTX must be overwritten atomically with fresh PTX"
         );
 
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn wave13_catalog_reaches_68_and_pinned_async_transfers_roundtrip() {
+        assert_eq!(cuda_kernel_catalog_count(), 68);
+        assert_eq!(cuda_full_kernel_catalog().len(), 68);
+
+        let ctx = ops_dispatch::new_mock_cuda_context(0).expect("mock cuda ctx");
+        let payload: Vec<u8> = (0u8..64u8).collect();
+        let dev_buf = ctx
+            .upload_pinned_async(&payload)
+            .expect("upload_pinned_async");
+        assert_eq!(dev_buf.len(), payload.len());
+        let host_buf = ctx
+            .download_pinned_async(&dev_buf)
+            .expect("download_pinned_async");
+        assert!(host_buf.is_pinned(), "downloaded buffer must be pinned");
+        assert_eq!(host_buf.as_slice(), payload.as_slice());
+
+        let empty_dev = ctx.upload_pinned_async(&[]).expect("empty upload");
+        assert!(empty_dev.is_empty());
+        let empty_host = ctx
+            .download_pinned_async(&empty_dev)
+            .expect("empty download");
+        assert!(empty_host.is_empty());
+        assert!(empty_host.is_pinned());
+    }
+
+    #[test]
+    fn kernel_and_cublas_honor_current_tls_stream_and_skip_sync_during_graph_capture() {
+        use crate::cuda::pool::mock_vram::{mock_async_symbols, MOCK_ASYNC_TEST_LOCK};
+
+        static LAST_LAUNCH_STREAM: AtomicUsize = AtomicUsize::new(0);
+        static LAST_CUBLAS_STREAM: AtomicUsize = AtomicUsize::new(0);
+        static TRACKED_STREAM_SYNCS: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "system" fn record_launch(
+            f: CuFunction,
+            gx: c_uint,
+            gy: c_uint,
+            gz: c_uint,
+            bx: c_uint,
+            by: c_uint,
+            bz: c_uint,
+            sm: c_uint,
+            st: CuStream,
+            p: *mut *mut c_void,
+            e: *mut *mut c_void,
+        ) -> CuResult {
+            LAST_LAUNCH_STREAM.store(st as usize, Ordering::Relaxed);
+            // SAFETY: Forwarding to baseline mock symbol.
+            unsafe {
+                (mock_runtime_symbols().cu_launch_kernel)(f, gx, gy, gz, bx, by, bz, sm, st, p, e)
+            }
+        }
+
+        unsafe extern "system" fn record_sync(st: CuStream) -> CuResult {
+            TRACKED_STREAM_SYNCS.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: Forwarding to baseline mock symbol.
+            unsafe { (mock_runtime_symbols().cu_stream_synchronize)(st) }
+        }
+
+        unsafe extern "system" fn mock_cublas_create_ok(
+            h: *mut CublasHandle,
+        ) -> crate::cuda::driver::CublasStatus {
+            // SAFETY: Caller passes valid output pointer.
+            unsafe { *h = 0x8888usize as CublasHandle };
+            crate::cuda::driver::CUBLAS_STATUS_SUCCESS
+        }
+
+        unsafe extern "system" fn mock_cublas_destroy_ok(
+            _h: CublasHandle,
+        ) -> crate::cuda::driver::CublasStatus {
+            crate::cuda::driver::CUBLAS_STATUS_SUCCESS
+        }
+
+        unsafe extern "system" fn record_cublas_stream(
+            h: CublasHandle,
+            st: CuStream,
+        ) -> crate::cuda::driver::CublasStatus {
+            if h.is_null() || st.is_null() {
+                return 1;
+            }
+            LAST_CUBLAS_STREAM.store(st as usize, Ordering::Relaxed);
+            crate::cuda::driver::CUBLAS_STATUS_SUCCESS
+        }
+
+        unsafe extern "system" fn mock_cublas_sgemm_ok(
+            h: CublasHandle,
+            _ta: crate::cuda::driver::CublasOperation,
+            _tb: crate::cuda::driver::CublasOperation,
+            m: c_int,
+            n: c_int,
+            k: c_int,
+            alpha: *const f32,
+            _a: *const f32,
+            _lda: c_int,
+            _b: *const f32,
+            _ldb: c_int,
+            beta: *const f32,
+            _c: *mut f32,
+            _ldc: c_int,
+        ) -> crate::cuda::driver::CublasStatus {
+            if h.is_null() || alpha.is_null() || beta.is_null() || m <= 0 || n <= 0 || k <= 0 {
+                return 7;
+            }
+            crate::cuda::driver::CUBLAS_STATUS_SUCCESS
+        }
+
+        let _test_guard = MOCK_ASYNC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let mut syms = mock_runtime_symbols();
+        syms.cu_launch_kernel = record_launch;
+        syms.cu_stream_synchronize = record_sync;
+        let drv = Arc::new(LoadedCudaDriver::from_symbols_with_async(
+            syms,
+            mock_async_symbols(),
+        ));
+        let cublas = LoadedCublas::from_symbols(CublasSymbols {
+            cublas_create: mock_cublas_create_ok,
+            cublas_destroy: mock_cublas_destroy_ok,
+            cublas_set_stream: Some(record_cublas_stream),
+            cublas_sgemm: mock_cublas_sgemm_ok,
+        });
+        let cache_dir =
+            std::env::temp_dir().join(format!("fire_cuda_tls_stream_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+
+        let ctx = CudaContext::from_parts(
+            0,
+            Arc::clone(&drv),
+            Some(make_mock_nvrtc()),
+            Some(cublas),
+            Some(cache_dir.clone()),
+        )
+        .expect("ctx");
+
+        let a = ctx.alloc_zeroed(4 * 4).expect("a");
+        let b = ctx.alloc_zeroed(4 * 4).expect("b");
+        let mut c = ctx.alloc_zeroed(4 * 4).expect("c");
+
+        let prev_tls = async_rt::set_current_cuda_stream(async_rt::CudaStream::default_for(0));
+        let graph = async_rt::CudaGraph::new_with_driver(0, Arc::clone(&drv));
+        graph.capture_begin(None).expect("capture_begin(None)");
+        let cap_stream = async_rt::current_cuda_stream(0);
+        assert!(cap_stream.is_capturing());
+        let cap_raw = cap_stream.raw_handle() as usize;
+        assert_ne!(cap_raw, 0);
+
+        let syncs_before_capture_ops = TRACKED_STREAM_SYNCS.load(Ordering::Relaxed);
+        // SAFETY: Mock driver with empty kernel args.
+        unsafe {
+            ctx.launch_cached_kernel(
+                "cap_kern",
+                r#"extern "C" __global__ void cap_kern() {}"#,
+                &[],
+                [1, 1, 1],
+                [1, 1, 1],
+                0,
+                &mut [],
+            )
+            .expect("launch while capturing");
+        }
+        ctx.cublas_sgemm_row_major(&a, &b, &mut c, 2, 2, 2, 1.0, 0.0)
+            .expect("sgemm while capturing");
+
+        assert_eq!(LAST_LAUNCH_STREAM.load(Ordering::Relaxed), cap_raw);
+        assert_eq!(LAST_CUBLAS_STREAM.load(Ordering::Relaxed), cap_raw);
+        assert_eq!(
+            TRACKED_STREAM_SYNCS.load(Ordering::Relaxed),
+            syncs_before_capture_ops,
+            "cuStreamSynchronize must be skipped while capturing a CUDA Graph"
+        );
+
+        graph.capture_end().expect("capture_end");
+        assert!(async_rt::current_cuda_stream(0).is_default());
+
+        // Non-capturing custom TLS stream launches onto `custom_raw` AND synchronizes.
+        let custom = async_rt::CudaStream::new_with_driver(0, 0, Arc::clone(&drv)).expect("custom");
+        let custom_raw = custom.raw_handle() as usize;
+        let _ = async_rt::set_current_cuda_stream(custom);
+        let syncs_before_normal = TRACKED_STREAM_SYNCS.load(Ordering::Relaxed);
+        // SAFETY: Mock driver with empty kernel args.
+        unsafe {
+            ctx.launch_cached_kernel(
+                "cap_kern",
+                r#"extern "C" __global__ void cap_kern() {}"#,
+                &[],
+                [1, 1, 1],
+                [1, 1, 1],
+                0,
+                &mut [],
+            )
+            .expect("launch on custom stream");
+        }
+        ctx.cublas_sgemm_row_major(&a, &b, &mut c, 2, 2, 2, 1.0, 0.0)
+            .expect("sgemm on custom stream");
+        assert_eq!(LAST_LAUNCH_STREAM.load(Ordering::Relaxed), custom_raw);
+        assert_eq!(LAST_CUBLAS_STREAM.load(Ordering::Relaxed), custom_raw);
+        assert_eq!(
+            TRACKED_STREAM_SYNCS.load(Ordering::Relaxed),
+            syncs_before_normal + 2
+        );
+
+        let _ = async_rt::set_current_cuda_stream(prev_tls);
         let _ = std::fs::remove_dir_all(&cache_dir);
     }
 }

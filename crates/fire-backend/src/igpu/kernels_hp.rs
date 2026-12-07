@@ -217,8 +217,8 @@ __kernel void binary_hp_bcast_float(
 "#
 );
 
-/// Broadcast integer `fmod` (`op_code=0`) and `remainder` (`op_code=1`) across `I32`/`I64`/`I8`/`U8`
-/// with atomic zero-divisor detection.
+/// Broadcast integer `fmod` (`op_code=0`) and `remainder` (`op_code=1`) across all 8 integer dtypes
+/// (`I32=0, I64=1, I8=2, U8=3, I16=4, U16=5, U32=6, U64=7`) with atomic zero-divisor detection.
 const BINARY_HP_INT_BCAST_SRC: &str = r#"
 static inline long load_int_val(const __global uchar* buf, ulong idx, int int_code) {
     if (int_code == 0) {
@@ -227,8 +227,16 @@ static inline long load_int_val(const __global uchar* buf, ulong idx, int int_co
         return ((const __global long*)buf)[idx];
     } else if (int_code == 2) {
         return (long)(((const __global char*)buf)[idx]);
-    } else {
+    } else if (int_code == 3) {
         return (long)(buf[idx]);
+    } else if (int_code == 4) {
+        return (long)(((const __global short*)buf)[idx]);
+    } else if (int_code == 5) {
+        return (long)(((const __global ushort*)buf)[idx]);
+    } else if (int_code == 6) {
+        return (long)(ulong)(((const __global uint*)buf)[idx]);
+    } else {
+        return (long)(((const __global ulong*)buf)[idx]);
     }
 }
 
@@ -239,8 +247,16 @@ static inline void store_int_val(__global uchar* buf, ulong idx, int int_code, l
         ((__global long*)buf)[idx] = val;
     } else if (int_code == 2) {
         ((__global char*)buf)[idx] = (char)val;
-    } else {
+    } else if (int_code == 3) {
         buf[idx] = (uchar)val;
+    } else if (int_code == 4) {
+        ((__global short*)buf)[idx] = (short)val;
+    } else if (int_code == 5) {
+        ((__global ushort*)buf)[idx] = (ushort)val;
+    } else if (int_code == 6) {
+        ((__global uint*)buf)[idx] = (uint)val;
+    } else {
+        ((__global ulong*)buf)[idx] = (ulong)val;
     }
 }
 
@@ -281,6 +297,11 @@ __kernel void binary_hp_int_bcast(
     long bv = load_int_val(b, ib, int_code);
     if (bv == 0L) {
         atomic_xchg(div0_flag, 1u);
+        return;
+    }
+    if (int_code == 7) {
+        ulong ur = ((ulong)av) % ((ulong)bv);
+        store_int_val(out, gid, int_code, (long)ur);
         return;
     }
     long r = (av == (-9223372036854775807L - 1L) && bv == -1L) ? 0L : (av % bv);
@@ -494,7 +515,8 @@ __kernel void scan_float(
 "#
 );
 
-/// Prefix scan kernel along any axis for integer/Bool dtypes (`I32=0, I64=1, I8=2, U8=3, Bool=4`).
+/// Prefix scan kernel along any axis for integer/Bool dtypes
+/// (`I32=0, I64=1, I8=2, U8=3, Bool=4, I16=5, U16=6, U32=7, U64=8`).
 const SCAN_INT_SRC: &str = r#"
 static inline long load_scan_int(const __global uchar* buf, ulong idx, int int_code) {
     if (int_code == 0) {
@@ -505,6 +527,14 @@ static inline long load_scan_int(const __global uchar* buf, ulong idx, int int_c
         return (long)(((const __global char*)buf)[idx]);
     } else if (int_code == 3) {
         return (long)(buf[idx]);
+    } else if (int_code == 5) {
+        return (long)(((const __global short*)buf)[idx]);
+    } else if (int_code == 6) {
+        return (long)(((const __global ushort*)buf)[idx]);
+    } else if (int_code == 7) {
+        return (long)(ulong)(((const __global uint*)buf)[idx]);
+    } else if (int_code == 8) {
+        return (long)(((const __global ulong*)buf)[idx]);
     } else {
         return (buf[idx] != (uchar)0) ? 1L : 0L;
     }
@@ -519,6 +549,14 @@ static inline void store_scan_int(__global uchar* buf, ulong idx, int int_code, 
         ((__global char*)buf)[idx] = (char)val;
     } else if (int_code == 3) {
         buf[idx] = (uchar)val;
+    } else if (int_code == 5) {
+        ((__global short*)buf)[idx] = (short)val;
+    } else if (int_code == 6) {
+        ((__global ushort*)buf)[idx] = (ushort)val;
+    } else if (int_code == 7) {
+        ((__global uint*)buf)[idx] = (uint)val;
+    } else if (int_code == 8) {
+        ((__global ulong*)buf)[idx] = (ulong)val;
     } else {
         buf[idx] = (val != 0L) ? (uchar)1 : (uchar)0;
     }
@@ -1153,10 +1191,13 @@ __kernel void scatter_scalar_bytes(
         ((__global ulong*)dst)[dst_pos] = raw_bits;
     } else if (elem_bytes == 1u) {
         dst[dst_pos] = (uchar)(raw_bits & 0xFFUL);
+    } else if (elem_bytes == 16u) {
+        ((__global ulong*)dst)[dst_pos * 2UL] = raw_bits;
+        ((__global ulong*)dst)[dst_pos * 2UL + 1UL] = 0UL;
     } else {
         ulong d_b = dst_pos * (ulong)elem_bytes;
         for (uint b = 0u; b < elem_bytes; ++b) {
-            dst[d_b + (ulong)b] = (uchar)((raw_bits >> (8u * b)) & 0xFFUL);
+            dst[d_b + (ulong)b] = (b < 8u) ? (uchar)((raw_bits >> (8u * b)) & 0xFFUL) : (uchar)0u;
         }
     }
 }
@@ -1206,17 +1247,20 @@ __kernel void scatter_scalar_bytes_nd(
         ((__global ulong*)dst)[dst_pos] = raw_bits;
     } else if (elem_bytes == 1u) {
         dst[dst_pos] = (uchar)(raw_bits & 0xFFUL);
+    } else if (elem_bytes == 16u) {
+        ((__global ulong*)dst)[dst_pos * 2UL] = raw_bits;
+        ((__global ulong*)dst)[dst_pos * 2UL + 1UL] = 0UL;
     } else {
         ulong d_b = dst_pos * (ulong)elem_bytes;
         for (uint b = 0u; b < elem_bytes; ++b) {
-            dst[d_b + (ulong)b] = (uchar)((raw_bits >> (8u * b)) & 0xFFUL);
+            dst[d_b + (ulong)b] = (b < 8u) ? (uchar)((raw_bits >> (8u * b)) & 0xFFUL) : (uchar)0u;
         }
     }
 }
 "#
 );
 
-/// Widens `I8` (`1`), `U8` (`2`), or `Bool` (`3`) contiguous input into a `u32` scratch accumulator.
+/// Widens `I8` (`1`), `U8` (`2`), `Bool` (`3`), `I16` (`4`), or `U16` (`5`) contiguous input into a `u32` scratch accumulator.
 const WIDEN_SMALL_INT_TO_U32_SRC: &str = r#"
 __kernel void widen_small_int_to_u32(
     const __global uchar* src,
@@ -1232,13 +1276,17 @@ __kernel void widen_small_int_to_u32(
         dst[gid] = (uint)(int)(((const __global char*)src)[s]);
     } else if (small_code == 2) {
         dst[gid] = (uint)(src[s]);
+    } else if (small_code == 4) {
+        dst[gid] = (uint)(int)(((const __global short*)src)[s]);
+    } else if (small_code == 5) {
+        dst[gid] = (uint)(((const __global ushort*)src)[s]);
     } else {
         dst[gid] = (src[s] != (uchar)0) ? 1u : 0u;
     }
 }
 "#;
 
-/// Narrows a `u32` scratch accumulator back to `I8`/`U8` (`small_code = 1|2`) or `Bool` (`3`).
+/// Narrows a `u32` scratch accumulator back to `I8`/`U8` (`small_code = 1|2`), `Bool` (`3`), or `I16`/`U16` (`4|5`).
 const NARROW_U32_TO_SMALL_INT_SRC: &str = r#"
 __kernel void narrow_u32_to_small_int(
     const __global uint* src,
@@ -1251,6 +1299,8 @@ __kernel void narrow_u32_to_small_int(
     uint v = src[gid];
     if (small_code == 3) {
         dst[gid] = (v != 0u) ? (uchar)1 : (uchar)0;
+    } else if (small_code == 4 || small_code == 5) {
+        ((__global ushort*)dst)[gid] = (ushort)(v & 0xFFFFu);
     } else {
         dst[gid] = (uchar)(v & 0xFFu);
     }
@@ -1311,6 +1361,12 @@ __kernel void scatter_add_u32(
     } else if (small_code == 2) {
         uint sv = (uint)(src[src_pos]);
         atomic_add(acc_u32 + dst_pos, sv);
+    } else if (small_code == 4) {
+        uint sv = (uint)(int)(((const __global short*)src)[src_pos]);
+        atomic_add(acc_u32 + dst_pos, sv);
+    } else if (small_code == 5) {
+        uint sv = (uint)(((const __global ushort*)src)[src_pos]);
+        atomic_add(acc_u32 + dst_pos, sv);
     } else {
         if (src[src_pos] != (uchar)0) {
             atomic_or(acc_u32 + dst_pos, 1u);
@@ -1365,6 +1421,12 @@ __kernel void scatter_add_u32_nd(
         atomic_add(acc_u32 + dst_pos, sv);
     } else if (small_code == 2) {
         uint sv = (uint)(src[src_pos]);
+        atomic_add(acc_u32 + dst_pos, sv);
+    } else if (small_code == 4) {
+        uint sv = (uint)(int)(((const __global short*)src)[src_pos]);
+        atomic_add(acc_u32 + dst_pos, sv);
+    } else if (small_code == 5) {
+        uint sv = (uint)(((const __global ushort*)src)[src_pos]);
         atomic_add(acc_u32 + dst_pos, sv);
     } else {
         if (src[src_pos] != (uchar)0) {
@@ -1781,6 +1843,12 @@ __kernel void index_add_u32(
     } else if (small_code == 2) {
         uint sv = (uint)(src[src_pos]);
         atomic_add(acc_u32 + dst_pos, sv * (uint)alpha_i32);
+    } else if (small_code == 4) {
+        uint sv = (uint)(int)(((const __global short*)src)[src_pos]);
+        atomic_add(acc_u32 + dst_pos, sv * (uint)alpha_i32);
+    } else if (small_code == 5) {
+        uint sv = (uint)(((const __global ushort*)src)[src_pos]);
+        atomic_add(acc_u32 + dst_pos, sv * (uint)alpha_i32);
     } else {
         if (alpha_nz != 0u && src[src_pos] != (uchar)0) {
             atomic_or(acc_u32 + dst_pos, 1u);
@@ -1982,10 +2050,13 @@ __kernel void index_fill_bytes(
         ((__global ulong*)dst)[dst_pos] = raw_bits;
     } else if (elem_bytes == 1u) {
         dst[dst_pos] = (uchar)(raw_bits & 0xFFUL);
+    } else if (elem_bytes == 16u) {
+        ((__global ulong*)dst)[dst_pos * 2UL] = raw_bits;
+        ((__global ulong*)dst)[dst_pos * 2UL + 1UL] = 0UL;
     } else {
         ulong d_b = dst_pos * (ulong)elem_bytes;
         for (uint b = 0u; b < elem_bytes; ++b) {
-            dst[d_b + (ulong)b] = (uchar)((raw_bits >> (8u * b)) & 0xFFUL);
+            dst[d_b + (ulong)b] = (b < 8u) ? (uchar)((raw_bits >> (8u * b)) & 0xFFUL) : (uchar)0u;
         }
     }
 }
@@ -2177,8 +2248,12 @@ fn int_hp_code(dtype: DType, op: &str) -> FireResult<i32> {
         DType::I64 => Ok(1),
         DType::I8 => Ok(2),
         DType::U8 => Ok(3),
+        DType::I16 => Ok(4),
+        DType::U16 => Ok(5),
+        DType::U32 => Ok(6),
+        DType::U64 => Ok(7),
         other => Err(FireError::DTypeMismatch(format!(
-            "{op} integer OpenCL kernel requires I32, I64, I8, or U8, got {other}"
+            "{op} integer OpenCL kernel requires an integer dtype, got {other}"
         ))),
     }
 }
@@ -2191,6 +2266,10 @@ fn scan_int_code(dtype: DType, op: &str) -> FireResult<i32> {
         DType::I8 => Ok(2),
         DType::U8 => Ok(3),
         DType::Bool => Ok(4),
+        DType::I16 => Ok(5),
+        DType::U16 => Ok(6),
+        DType::U32 => Ok(7),
+        DType::U64 => Ok(8),
         other => Err(FireError::DTypeMismatch(format!(
             "{op} integer OpenCL kernel does not support {other}"
         ))),
@@ -2221,19 +2300,27 @@ fn any_igpu_fp8_dtype_code(dtype: DType, op: &str) -> FireResult<i32> {
         DType::Bool => Ok(7),
         DType::F8E4M3Fn => Ok(8),
         DType::F8E5M2 => Ok(9),
-        DType::F64 | DType::Complex64 | DType::Complex128 => Err(FireError::DTypeMismatch(
-            format!("{op} does not support {dtype} natively in generic iGPU kernel"),
-        )),
+        DType::I16
+        | DType::U16
+        | DType::U32
+        | DType::U64
+        | DType::F64
+        | DType::Complex64
+        | DType::Complex128 => Err(FireError::DTypeMismatch(format!(
+            "{op} does not support {dtype} natively in legacy FP8 iGPU kernel"
+        ))),
     }
 }
 
 #[inline]
 fn small_int_add_code(dtype: DType, op: &str) -> FireResult<i32> {
     match dtype {
-        DType::I32 => Ok(0),
+        DType::I32 | DType::U32 => Ok(0),
         DType::I8 => Ok(1),
         DType::U8 => Ok(2),
         DType::Bool => Ok(3),
+        DType::I16 => Ok(4),
+        DType::U16 => Ok(5),
         other => Err(FireError::DTypeMismatch(format!(
             "{op} small integer OpenCL kernel does not support {other}"
         ))),
@@ -2251,6 +2338,10 @@ fn encode_scalar_bits_hp(dtype: DType, val: f64) -> u64 {
         DType::F64 | DType::Complex128 => val.to_bits(),
         DType::I32 => u64::from((val as i32) as u32),
         DType::I64 => (val as i64) as u64,
+        DType::I16 => u64::from((val as i16) as u16),
+        DType::U16 => u64::from(val as u16),
+        DType::U32 => u64::from(val as u32),
+        DType::U64 => val as u64,
         DType::I8 => u64::from((val as i8) as u8),
         DType::U8 => u64::from(val as u8),
         DType::Bool => u64::from(val != 0.0),
@@ -2546,7 +2637,7 @@ impl IgpuContext {
         Ok((out, cu, hit))
     }
 
-    /// Narrows a `u32` scratch accumulator back to `I8`/`U8`/`Bool`.
+    /// Narrows a `u32` scratch accumulator back to `I8`/`U8`/`Bool` (1B) or `I16`/`U16` (2B).
     fn narrow_u32_to_small_int_buf(
         &self,
         acc_u32: &IgpuBuffer,
@@ -2556,7 +2647,14 @@ impl IgpuContext {
         if numel == 0 {
             return Ok((self.pool.alloc_zeroed(0)?, 0, true));
         }
-        let out = self.pool.alloc_uninit(numel)?;
+        let elem_bytes = if small_code == 4 || small_code == 5 {
+            2
+        } else {
+            1
+        };
+        let out =
+            self.pool
+                .alloc_uninit(checked_out_bytes(numel, elem_bytes, "narrow_small_int")?)?;
         let src_mem = require_raw_mem(acc_u32)?;
         let out_mem = require_raw_mem(&out)?;
         let numel_u32 = to_u32(numel, "narrow_small_int numel")?;
@@ -4490,7 +4588,7 @@ impl IgpuContext {
             };
         }
 
-        if x.dtype == DType::I64 {
+        if matches!(x.dtype, DType::I64 | DType::U64) {
             let (out, cu_mat, hit_mat) = self.materialize_contiguous_required(x)?;
             let out_mem = require_raw_mem(&out)?;
             let (cu_k, hit_k) = if rank <= 8 {
@@ -4938,10 +5036,14 @@ impl IgpuContext {
             };
         }
 
-        if x.dtype == DType::I64 {
+        if matches!(x.dtype, DType::I64 | DType::U64) {
             let (out, cu_mat, hit_mat) = self.materialize_contiguous_required(x)?;
             let out_mem = require_raw_mem(&out)?;
-            let alpha_i = alpha as i64;
+            let alpha_i = if x.dtype == DType::U64 {
+                (alpha as u64) as i64
+            } else {
+                alpha as i64
+            };
             let (cu_k, hit_k) = self.launch_cached_kernel(
                 "index_add_i64",
                 INDEX_ADD_I64_SRC,
@@ -5371,6 +5473,27 @@ impl IgpuContext {
         x: TensorView<'_>,
         dst_dtype: DType,
     ) -> FireResult<(IgpuBuffer, u64, bool)> {
+        if matches!(
+            x.dtype,
+            DType::I16
+                | DType::U16
+                | DType::U32
+                | DType::U64
+                | DType::F64
+                | DType::Complex64
+                | DType::Complex128
+        ) || matches!(
+            dst_dtype,
+            DType::I16
+                | DType::U16
+                | DType::U32
+                | DType::U64
+                | DType::F64
+                | DType::Complex64
+                | DType::Complex128
+        ) {
+            return self.run_cast(x, dst_dtype);
+        }
         let src_code = any_igpu_fp8_dtype_code(x.dtype, "cast_fp8")?;
         let dst_code = any_igpu_fp8_dtype_code(dst_dtype, "cast_fp8")?;
         let numel = x.shape.numel();

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use fire_alloc::{MemoryStatsSnapshot, MemoryTracker};
 use fire_types::{FireError, FireResult};
 
-use crate::cuda::driver::{cu_check, CuContext, CuDevicePtr, CuStream, LoadedCudaDriver};
+use crate::cuda::driver::{cu_check, CUstream, CuContext, CuDevicePtr, CuStream, LoadedCudaDriver};
 
 /// Minimum non-zero VRAM slab bucket size (256 bytes, matching NVIDIA CUDA device alignment).
 pub const CUDA_MIN_SLAB_BYTES: usize = 256;
@@ -350,6 +350,112 @@ impl CudaSlabPool {
         Ok(out)
     }
 
+    /// Asynchronously copies `data` to `ptr` on `stream` (or `*self.handle.stream` when null),
+    /// falling back to synchronous `cuMemcpyHtoD_v2` (synchronizing both the context stream and
+    /// any non-null caller `stream` first) when `cuMemcpyHtoDAsync_v2` is unavailable.
+    ///
+    /// # Safety
+    /// `ptr` must be a live device allocation on `self.handle` with capacity >= `data.len()`,
+    /// `stream` must be null or a valid live `CUstream` on the same context, and `data` + `ptr`
+    /// must remain valid and free of conflicting mutations until `stream` completes.
+    pub(crate) unsafe fn write_htod_async(
+        &self,
+        ptr: CuDevicePtr,
+        data: &[u8],
+        stream: CUstream,
+    ) -> FireResult<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let stream_guard = self.handle.stream.lock().unwrap_or_else(|e| e.into_inner());
+        self.handle.bind_context()?;
+        if self
+            .handle
+            .driver
+            .async_symbols
+            .cu_memcpy_htod_async
+            .is_some()
+        {
+            let target_stream = if !stream.is_null() {
+                stream
+            } else {
+                *stream_guard
+            };
+            // SAFETY: Context is bound, `ptr` has device capacity >= `data.len()`, and caller
+            // upholds `data`/`ptr` lifetime and `target_stream` validity across async DMA.
+            unsafe {
+                self.handle
+                    .driver
+                    .memcpy_htod_async(ptr, data, target_stream)
+            }
+        } else {
+            self.sync_stream_locked(*stream_guard)?;
+            if !stream.is_null() && stream != *stream_guard {
+                self.sync_stream_locked(stream)?;
+            }
+            // SAFETY: `ptr` has device capacity >= `data.len()` and `data.as_ptr()` is valid
+            // for `data.len()` readable bytes for the synchronous `cuMemcpyHtoD_v2` fallback.
+            let res = unsafe {
+                (self.handle.driver.symbols.cu_memcpy_htod)(ptr, data.as_ptr().cast(), data.len())
+            };
+            cu_check(res, "cuMemcpyHtoD_v2")?;
+            self.sync_context_locked()
+        }
+    }
+
+    /// Asynchronously copies `dst.len()` bytes from `ptr` into `dst` on `stream` (or
+    /// `*self.handle.stream` when null), falling back to synchronous `cuMemcpyDtoH_v2`
+    /// (synchronizing both the context stream and any non-null caller `stream` first) when
+    /// `cuMemcpyDtoHAsync_v2` is unavailable.
+    ///
+    /// # Safety
+    /// `ptr` must be a live device allocation on `self.handle` with capacity >= `dst.len()`,
+    /// `stream` must be null or a valid live `CUstream` on the same context, and `dst` + `ptr`
+    /// must remain valid and free of conflicting reads/writes until `stream` completes.
+    pub(crate) unsafe fn read_dtoh_async(
+        &self,
+        ptr: CuDevicePtr,
+        dst: &mut [u8],
+        stream: CUstream,
+    ) -> FireResult<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let stream_guard = self.handle.stream.lock().unwrap_or_else(|e| e.into_inner());
+        self.handle.bind_context()?;
+        if self
+            .handle
+            .driver
+            .async_symbols
+            .cu_memcpy_dtoh_async
+            .is_some()
+        {
+            let target_stream = if !stream.is_null() {
+                stream
+            } else {
+                *stream_guard
+            };
+            // SAFETY: Context is bound, `ptr` has device capacity >= `dst.len()`, and caller
+            // upholds `dst`/`ptr` lifetime and `target_stream` validity across async DMA.
+            unsafe {
+                self.handle
+                    .driver
+                    .memcpy_dtoh_async(dst, ptr, target_stream)
+            }
+        } else {
+            self.sync_stream_locked(*stream_guard)?;
+            if !stream.is_null() && stream != *stream_guard {
+                self.sync_stream_locked(stream)?;
+            }
+            // SAFETY: `dst` has `dst.len()` writable bytes and `ptr` has device capacity >=
+            // `dst.len()` for the synchronous `cuMemcpyDtoH_v2` fallback.
+            let res = unsafe {
+                (self.handle.driver.symbols.cu_memcpy_dtoh)(dst.as_mut_ptr().cast(), ptr, dst.len())
+            };
+            cu_check(res, "cuMemcpyDtoH_v2")
+        }
+    }
+
     fn copy_dtod(&self, dst: CuDevicePtr, src: CuDevicePtr, bytes: usize) -> FireResult<()> {
         if bytes == 0 || dst == src {
             return Ok(());
@@ -490,6 +596,60 @@ impl CudaBuffer {
         self.pool.write_htod(self.ptr, data)
     }
 
+    /// Asynchronously copies `src` host bytes into this device buffer on `stream` via
+    /// `cuMemcpyHtoDAsync_v2` (falling back cleanly to synchronous `cuMemcpyHtoD_v2` when the
+    /// async transfer symbol is absent).
+    ///
+    /// # Safety
+    /// - `stream` must be null (default/context stream) or a valid, live `CUstream` handle
+    ///   belonging to the same CUDA context as `self`.
+    /// - The host memory backing `src` must remain valid, live, and unmodified until `stream`
+    ///   completes or is synchronized.
+    /// - `self` must remain live and free of conflicting concurrent device accesses until `stream`
+    ///   completes or is synchronized.
+    pub unsafe fn write_from_host_async(&mut self, src: &[u8], stream: CUstream) -> FireResult<()> {
+        if src.len() != self.byte_len {
+            return Err(FireError::ShapeMismatch(format!(
+                "CudaBuffer::write_from_host_async length mismatch: buffer {} bytes vs input {} bytes",
+                self.byte_len,
+                src.len()
+            )));
+        }
+        if self.byte_len == 0 || self.ptr == 0 {
+            return Ok(());
+        }
+        // SAFETY: `self.ptr` has capacity >= `self.byte_len == src.len()`, and caller upholds
+        // `stream` validity and host/device lifetime invariants until completion.
+        unsafe { self.pool.write_htod_async(self.ptr, src, stream) }
+    }
+
+    /// Asynchronously copies all logical bytes from this device buffer into `dst` on `stream` via
+    /// `cuMemcpyDtoHAsync_v2` (falling back cleanly to synchronous `cuMemcpyDtoH_v2` when the
+    /// async transfer symbol is absent).
+    ///
+    /// # Safety
+    /// - `stream` must be null (default/context stream) or a valid, live `CUstream` handle
+    ///   belonging to the same CUDA context as `self`.
+    /// - The host memory backing `dst` must remain valid, live, and free of host reads/writes
+    ///   until `stream` completes or is synchronized.
+    /// - `self` must remain live and free of conflicting concurrent device writes until `stream`
+    ///   completes or is synchronized.
+    pub unsafe fn read_to_host_async(&self, dst: &mut [u8], stream: CUstream) -> FireResult<()> {
+        if dst.len() != self.byte_len {
+            return Err(FireError::ShapeMismatch(format!(
+                "CudaBuffer::read_to_host_async length mismatch: buffer {} bytes vs output {} bytes",
+                self.byte_len,
+                dst.len()
+            )));
+        }
+        if self.byte_len == 0 || self.ptr == 0 {
+            return Ok(());
+        }
+        // SAFETY: `self.ptr` has capacity >= `self.byte_len == dst.len()`, and caller upholds
+        // `stream` validity and host/device lifetime invariants until completion.
+        unsafe { self.pool.read_dtoh_async(self.ptr, dst, stream) }
+    }
+
     /// Copies all logical bytes from `src` on the same CUDA context/pool via `cuMemcpyDtoD_v2`.
     pub fn copy_from_device(&mut self, src: &CudaBuffer) -> FireResult<()> {
         if !Arc::ptr_eq(&self.pool, &src.pool) {
@@ -538,8 +698,9 @@ pub(crate) mod mock_vram {
     use std::sync::{Mutex, OnceLock};
 
     use crate::cuda::driver::{
-        CuContext, CuDevice, CuDevicePtr, CuFunction, CuModule, CuResult, CuStream,
-        CudaRuntimeSymbols, LoadedCudaDriver, TotalMemFn, CUDA_SUCCESS,
+        CUevent, CUgraph, CUgraphExec, CuContext, CuDevice, CuDevicePtr, CuFunction, CuModule,
+        CuResult, CuStream, CuStreamCaptureMode, CudaAsyncSymbols, CudaRuntimeSymbols,
+        LoadedCudaDriver, TotalMemFn, CUDA_SUCCESS,
     };
 
     const POISON_BYTE: u8 = 0xCC;
@@ -552,9 +713,35 @@ pub(crate) mod mock_vram {
     pub(crate) static MODULE_UNLOAD_CALLS: AtomicUsize = AtomicUsize::new(0);
     pub(crate) static STREAM_DESTROY_CALLS: AtomicUsize = AtomicUsize::new(0);
     pub(crate) static CTX_DESTROY_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static MOCK_ASYNC_TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(crate) static ASYNC_HTOD_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static ASYNC_DTOH_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static STREAM_PRIORITY_CREATE_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static STREAM_QUERY_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static STREAM_WAIT_EVENT_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static EVENT_CREATE_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static EVENT_DESTROY_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static EVENT_RECORD_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static EVENT_SYNC_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static EVENT_QUERY_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static EVENT_ELAPSED_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static PINNED_ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static PINNED_FREE_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static GRAPH_BEGIN_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static GRAPH_END_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static GRAPH_INSTANTIATE_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static GRAPH_INSTANTIATE_V2_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static GRAPH_LAUNCH_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static GRAPH_DESTROY_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static GRAPH_EXEC_DESTROY_CALLS: AtomicUsize = AtomicUsize::new(0);
 
     fn vram_table() -> &'static Mutex<HashMap<CuDevicePtr, Vec<u8>>> {
         static TABLE: OnceLock<Mutex<HashMap<CuDevicePtr, Vec<u8>>>> = OnceLock::new();
+        TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn pinned_table() -> &'static Mutex<HashMap<usize, std::alloc::Layout>> {
+        static TABLE: OnceLock<Mutex<HashMap<usize, std::alloc::Layout>>> = OnceLock::new();
         TABLE.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
@@ -879,8 +1066,283 @@ pub(crate) mod mock_vram {
         }
     }
 
+    unsafe extern "system" fn mock_cu_stream_create_with_priority(
+        ph_stream: *mut CuStream,
+        _flags: c_uint,
+        _priority: c_int,
+    ) -> CuResult {
+        if ph_stream.is_null() {
+            return 1;
+        }
+        STREAM_PRIORITY_CREATE_CALLS.fetch_add(1, Ordering::Relaxed);
+        let id = NEXT_HANDLE.fetch_add(16, Ordering::Relaxed);
+        // SAFETY: Checked non-null.
+        unsafe { *ph_stream = id as CuStream };
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_stream_query(_h_stream: CuStream) -> CuResult {
+        STREAM_QUERY_CALLS.fetch_add(1, Ordering::Relaxed);
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_stream_wait_event(
+        _h_stream: CuStream,
+        h_event: CUevent,
+        _flags: c_uint,
+    ) -> CuResult {
+        if h_event.is_null() {
+            return 1;
+        }
+        STREAM_WAIT_EVENT_CALLS.fetch_add(1, Ordering::Relaxed);
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_event_create(
+        ph_event: *mut CUevent,
+        _flags: c_uint,
+    ) -> CuResult {
+        if ph_event.is_null() {
+            return 1;
+        }
+        EVENT_CREATE_CALLS.fetch_add(1, Ordering::Relaxed);
+        let id = NEXT_HANDLE.fetch_add(16, Ordering::Relaxed);
+        // SAFETY: Checked non-null.
+        unsafe { *ph_event = id as CUevent };
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_event_destroy(h_event: CUevent) -> CuResult {
+        if h_event.is_null() {
+            return 1;
+        }
+        EVENT_DESTROY_CALLS.fetch_add(1, Ordering::Relaxed);
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_event_record(
+        h_event: CUevent,
+        _h_stream: CuStream,
+    ) -> CuResult {
+        if h_event.is_null() {
+            return 1;
+        }
+        EVENT_RECORD_CALLS.fetch_add(1, Ordering::Relaxed);
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_event_synchronize(h_event: CUevent) -> CuResult {
+        if h_event.is_null() {
+            return 1;
+        }
+        EVENT_SYNC_CALLS.fetch_add(1, Ordering::Relaxed);
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_event_query(h_event: CUevent) -> CuResult {
+        if h_event.is_null() {
+            return 1;
+        }
+        EVENT_QUERY_CALLS.fetch_add(1, Ordering::Relaxed);
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_event_elapsed_time(
+        p_ms: *mut f32,
+        h_start: CUevent,
+        h_end: CUevent,
+    ) -> CuResult {
+        if p_ms.is_null() || h_start.is_null() || h_end.is_null() {
+            return 1;
+        }
+        EVENT_ELAPSED_CALLS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: Checked non-null.
+        unsafe { *p_ms = 1.25f32 };
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_mem_alloc_host(
+        pp: *mut *mut c_void,
+        bytesize: usize,
+    ) -> CuResult {
+        if pp.is_null() || bytesize == 0 {
+            return 1;
+        }
+        let Ok(layout) = std::alloc::Layout::from_size_align(bytesize, 64) else {
+            return 2;
+        };
+        // SAFETY: `bytesize > 0` and alignment 64 is a valid power of two.
+        let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+        if raw.is_null() {
+            return 2;
+        }
+        pinned_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(raw as usize, layout);
+        PINNED_ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: Checked non-null.
+        unsafe { *pp = raw.cast::<c_void>() };
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_mem_free_host(p: *mut c_void) -> CuResult {
+        if p.is_null() {
+            return CUDA_SUCCESS;
+        }
+        let layout = pinned_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(p as usize));
+        let Some(layout) = layout else {
+            return 1;
+        };
+        PINNED_FREE_CALLS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: `p` was allocated via `std::alloc::alloc_zeroed(layout)` and removed once here.
+        unsafe { std::alloc::dealloc(p.cast::<u8>(), layout) };
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_memcpy_htod_async(
+        dst_device: CuDevicePtr,
+        src_host: *const c_void,
+        byte_count: usize,
+        _h_stream: CuStream,
+    ) -> CuResult {
+        ASYNC_HTOD_CALLS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: Forwarding validated host/device copy parameters to mock H2D handler.
+        unsafe { mock_cu_memcpy_htod(dst_device, src_host, byte_count) }
+    }
+
+    unsafe extern "system" fn mock_cu_memcpy_dtoh_async(
+        dst_host: *mut c_void,
+        src_device: CuDevicePtr,
+        byte_count: usize,
+        _h_stream: CuStream,
+    ) -> CuResult {
+        ASYNC_DTOH_CALLS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: Forwarding validated host/device copy parameters to mock D2H handler.
+        unsafe { mock_cu_memcpy_dtoh(dst_host, src_device, byte_count) }
+    }
+
+    unsafe extern "system" fn mock_cu_stream_begin_capture(
+        h_stream: CuStream,
+        _mode: CuStreamCaptureMode,
+    ) -> CuResult {
+        if h_stream.is_null() {
+            return 1;
+        }
+        GRAPH_BEGIN_CALLS.fetch_add(1, Ordering::Relaxed);
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_stream_end_capture(
+        h_stream: CuStream,
+        ph_graph: *mut CUgraph,
+    ) -> CuResult {
+        if h_stream.is_null() || ph_graph.is_null() {
+            return 1;
+        }
+        GRAPH_END_CALLS.fetch_add(1, Ordering::Relaxed);
+        let id = NEXT_HANDLE.fetch_add(16, Ordering::Relaxed);
+        // SAFETY: Checked non-null.
+        unsafe { *ph_graph = id as CUgraph };
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_graph_instantiate_with_flags(
+        ph_exec: *mut CUgraphExec,
+        h_graph: CUgraph,
+        _flags: u64,
+    ) -> CuResult {
+        if ph_exec.is_null() || h_graph.is_null() {
+            return 1;
+        }
+        GRAPH_INSTANTIATE_CALLS.fetch_add(1, Ordering::Relaxed);
+        let id = NEXT_HANDLE.fetch_add(16, Ordering::Relaxed);
+        // SAFETY: Checked non-null.
+        unsafe { *ph_exec = id as CUgraphExec };
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_graph_instantiate_v2(
+        ph_exec: *mut CUgraphExec,
+        h_graph: CUgraph,
+        _ph_err: *mut *mut c_void,
+        _log: *mut c_char,
+        _buf_sz: usize,
+    ) -> CuResult {
+        if ph_exec.is_null() || h_graph.is_null() {
+            return 1;
+        }
+        GRAPH_INSTANTIATE_V2_CALLS.fetch_add(1, Ordering::Relaxed);
+        let id = NEXT_HANDLE.fetch_add(16, Ordering::Relaxed);
+        // SAFETY: Checked non-null.
+        unsafe { *ph_exec = id as CUgraphExec };
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_graph_launch(
+        h_exec: CUgraphExec,
+        _h_stream: CuStream,
+    ) -> CuResult {
+        if h_exec.is_null() {
+            return 1;
+        }
+        GRAPH_LAUNCH_CALLS.fetch_add(1, Ordering::Relaxed);
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_graph_destroy(h_graph: CUgraph) -> CuResult {
+        if h_graph.is_null() {
+            return 1;
+        }
+        GRAPH_DESTROY_CALLS.fetch_add(1, Ordering::Relaxed);
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_graph_exec_destroy(h_exec: CUgraphExec) -> CuResult {
+        if h_exec.is_null() {
+            return 1;
+        }
+        GRAPH_EXEC_DESTROY_CALLS.fetch_add(1, Ordering::Relaxed);
+        CUDA_SUCCESS
+    }
+
+    pub(crate) fn mock_async_symbols() -> CudaAsyncSymbols {
+        CudaAsyncSymbols {
+            cu_stream_create_with_priority: Some(mock_cu_stream_create_with_priority),
+            cu_stream_query: Some(mock_cu_stream_query),
+            cu_stream_wait_event: Some(mock_cu_stream_wait_event),
+            cu_event_create: Some(mock_cu_event_create),
+            cu_event_destroy: Some(mock_cu_event_destroy),
+            cu_event_record: Some(mock_cu_event_record),
+            cu_event_synchronize: Some(mock_cu_event_synchronize),
+            cu_event_query: Some(mock_cu_event_query),
+            cu_event_elapsed_time: Some(mock_cu_event_elapsed_time),
+            cu_mem_alloc_host: Some(mock_cu_mem_alloc_host),
+            cu_mem_free_host: Some(mock_cu_mem_free_host),
+            cu_memcpy_htod_async: Some(mock_cu_memcpy_htod_async),
+            cu_memcpy_dtoh_async: Some(mock_cu_memcpy_dtoh_async),
+            cu_stream_begin_capture: Some(mock_cu_stream_begin_capture),
+            cu_stream_end_capture: Some(mock_cu_stream_end_capture),
+            cu_graph_instantiate_with_flags: Some(mock_cu_graph_instantiate_with_flags),
+            cu_graph_instantiate_v2: Some(mock_cu_graph_instantiate_v2),
+            cu_graph_launch: Some(mock_cu_graph_launch),
+            cu_graph_destroy: Some(mock_cu_graph_destroy),
+            cu_graph_exec_destroy: Some(mock_cu_graph_exec_destroy),
+        }
+    }
+
     pub(crate) fn mock_driver() -> std::sync::Arc<LoadedCudaDriver> {
         std::sync::Arc::new(LoadedCudaDriver::from_symbols(mock_runtime_symbols()))
+    }
+
+    pub(crate) fn mock_driver_with_async() -> std::sync::Arc<LoadedCudaDriver> {
+        std::sync::Arc::new(LoadedCudaDriver::from_symbols_with_async(
+            mock_runtime_symbols(),
+            mock_async_symbols(),
+        ))
     }
 }
 
@@ -1042,5 +1504,98 @@ mod tests {
         pool1.empty_cache();
         assert!(!is_live_ptr(src_ptr));
         assert!(!is_live_ptr(dst_ptr));
+    }
+
+    #[test]
+    fn cuda_buffer_async_host_transfers_with_async_and_sync_fallback_drivers() {
+        use super::mock_vram::{
+            mock_driver_with_async, ASYNC_DTOH_CALLS, ASYNC_HTOD_CALLS, MOCK_ASYNC_TEST_LOCK,
+        };
+        use std::sync::atomic::Ordering;
+
+        let _test_guard = MOCK_ASYNC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        // 1) Driver with async H2D/D2H symbols dispatches through cuMemcpy*Async_v2.
+        let async_drv = mock_driver_with_async();
+        let handle = CudaRuntimeHandle::new(
+            0,
+            async_drv,
+            0xCA11usize as CuContext,
+            0x5111usize as CuStream,
+        );
+        let pool = CudaSlabPool::new(handle);
+        let mut buf = pool.alloc_zeroed(128).expect("alloc 128");
+        let payload: Vec<u8> = (0..128).map(|i| (i * 3 + 7) as u8).collect();
+
+        let htod_before = ASYNC_HTOD_CALLS.load(Ordering::Relaxed);
+        let dtoh_before = ASYNC_DTOH_CALLS.load(Ordering::Relaxed);
+
+        let custom_stream = 0x7777usize as CUstream;
+        // SAFETY: Mock async driver completes synchronously in-call; `payload` and `buf` are live.
+        unsafe { buf.write_from_host_async(&payload, custom_stream) }.expect("async h2d");
+        let mut out = vec![0u8; 128];
+        // SAFETY: Mock async driver completes synchronously in-call; `out` and `buf` are live.
+        unsafe { buf.read_to_host_async(&mut out, custom_stream) }.expect("async d2h");
+        assert_eq!(out, payload);
+        assert_eq!(ASYNC_HTOD_CALLS.load(Ordering::Relaxed), htod_before + 1);
+        assert_eq!(ASYNC_DTOH_CALLS.load(Ordering::Relaxed), dtoh_before + 1);
+
+        // Length mismatches are rejected cleanly.
+        // SAFETY: Length mismatch returns `Err(ShapeMismatch)` before touching driver symbols.
+        assert!(matches!(
+            unsafe { buf.write_from_host_async(&[1, 2, 3], custom_stream) },
+            Err(FireError::ShapeMismatch(_))
+        ));
+        let mut short = [0u8; 4];
+        // SAFETY: Length mismatch returns `Err(ShapeMismatch)` before touching driver symbols.
+        assert!(matches!(
+            unsafe { buf.read_to_host_async(&mut short, custom_stream) },
+            Err(FireError::ShapeMismatch(_))
+        ));
+
+        // 2) Driver without async symbols cleanly falls back to synchronous H2D/D2H and
+        //    synchronizes any non-null caller stream before running stream-0 copies.
+        let sync_drv = mock_driver();
+        let sync_handle = CudaRuntimeHandle::new(
+            0,
+            sync_drv,
+            0xCA22usize as CuContext,
+            0x5222usize as CuStream,
+        );
+        let sync_pool = CudaSlabPool::new(sync_handle);
+        let mut sync_buf = sync_pool.alloc_zeroed(64).expect("alloc 64");
+        let data64: Vec<u8> = (0..64).map(|i| (i ^ 0xA5) as u8).collect();
+        // SAFETY: Sync fallback driver completes synchronously; null stream targets context stream.
+        unsafe { sync_buf.write_from_host_async(&data64, std::ptr::null_mut()) }
+            .expect("sync fallback h2d");
+        let mut out64 = vec![0u8; 64];
+        // SAFETY: Sync fallback driver completes synchronously; null stream targets context stream.
+        unsafe { sync_buf.read_to_host_async(&mut out64, std::ptr::null_mut()) }
+            .expect("sync fallback d2h");
+        assert_eq!(out64, data64);
+
+        // Non-null caller stream in synchronous fallback path must also be synchronized.
+        let syncs_before = super::mock_vram::SYNC_CALLS.load(Ordering::Relaxed);
+        // SAFETY: Sync fallback completes synchronously; mock driver accepts non-null `custom_stream`.
+        unsafe { sync_buf.write_from_host_async(&data64, custom_stream) }
+            .expect("sync fallback h2d custom stream");
+        let syncs_after_h2d = super::mock_vram::SYNC_CALLS.load(Ordering::Relaxed);
+        // Expects context stream sync + caller stream sync + post-copy context sync (>= 3).
+        assert!(
+            syncs_after_h2d >= syncs_before + 3,
+            "synchronous H2D fallback must synchronize non-null caller stream"
+        );
+        // SAFETY: Sync fallback completes synchronously; mock driver accepts non-null `custom_stream`.
+        unsafe { sync_buf.read_to_host_async(&mut out64, custom_stream) }
+            .expect("sync fallback d2h custom stream");
+        let syncs_after_d2h = super::mock_vram::SYNC_CALLS.load(Ordering::Relaxed);
+        // Expects context stream sync + caller stream sync (>= 2).
+        assert!(
+            syncs_after_d2h >= syncs_after_h2d + 2,
+            "synchronous D2H fallback must synchronize non-null caller stream"
+        );
+        assert_eq!(out64, data64);
     }
 }

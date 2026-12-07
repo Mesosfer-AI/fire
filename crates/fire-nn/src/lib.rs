@@ -11,6 +11,7 @@ pub mod fp8_linear;
 pub mod init;
 pub mod init_ext;
 pub mod linear;
+pub mod longtail_layers;
 pub mod lora_dora;
 pub mod losses_act_layers;
 pub mod mlp_drop;
@@ -36,6 +37,11 @@ pub use conv_norm::{BatchNorm2d, Conv1d, Conv2d, GroupNorm};
 pub use dropin_layers::*;
 pub use embedding::Embedding;
 pub use linear::Linear;
+pub use longtail_layers::{
+    feature_alpha_dropout, feature_alpha_dropout_with_gen, AdaptiveLogSoftmaxWithLoss,
+    AffineParametrization, AsmOutput, FeatureAlphaDropout, Hardshrink, LinearCrossEntropyLoss,
+    Parametrization, ParametrizedLinear, TailCluster,
+};
 pub use lora_dora::*;
 pub use losses_act_layers::*;
 pub use mlp_drop::{Dropout, MlpActivation, MLP};

@@ -73,7 +73,7 @@ def frombuffer(
 ) -> Tensor:
     """Creates a zero-copy 1-D CPU `Tensor` sharing memory with a Python buffer-protocol object (`torch.frombuffer`)."""
     canon_dt = _canon_dtype(dtype)
-    elem_size = _ffi.DTYPE_BYTE_SIZE[canon_dt]
+    elem_size = types_surface.normalize_dtype(canon_dt).itemsize
     cnt, off = _check_i64(count, "count"), _check_i64(offset, "offset")
     if off < 0:
         raise ValueError(f"frombuffer(): offset must be non-negative, got {off}")
@@ -96,7 +96,7 @@ def frombuffer(
                 raise ValueError(f"frombuffer(): buffer is empty (offset={off}, count={cnt})")
             return factories.empty((0,), dtype=canon_dt, device="cpu", requires_grad=requires_grad)
         try:
-            byte_mv = raw_mv.cast("B")
+            byte_mv = raw_mv.cast("B", shape=[total])
         except TypeError as exc:
             raise ValueError("frombuffer(): buffer must be C-contiguous") from exc
         if off >= total:

@@ -27,6 +27,123 @@ pub enum ProfilerActivity {
     Device,
 }
 
+/// Step-level profiler state transitions matching `torch.profiler.ProfilerAction`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProfilerAction {
+    /// Do not profile this step.
+    None,
+    /// Warm up profiler state without recording trace output.
+    Warmup,
+    /// Record events for this step.
+    Record,
+    /// Record events for this step and flush/save the trace at step end.
+    RecordAndSave,
+}
+
+impl ProfilerAction {
+    /// Returns the PyTorch enum variant name (`"NONE"`, `"WARMUP"`, `"RECORD"`, `"RECORD_AND_SAVE"`).
+    #[inline]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::None => "NONE",
+            Self::Warmup => "WARMUP",
+            Self::Record => "RECORD",
+            Self::RecordAndSave => "RECORD_AND_SAVE",
+        }
+    }
+}
+
+/// Step-to-[`ProfilerAction`] state machine matching `torch.profiler.schedule`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProfilerSchedule {
+    wait: usize,
+    warmup: usize,
+    active: usize,
+    repeat: usize,
+    skip_first: usize,
+    cycle_len: usize,
+}
+
+impl ProfilerSchedule {
+    /// Creates a validated profiler schedule matching
+    /// `torch.profiler.schedule(wait=wait, warmup=warmup, active=active, repeat=repeat, skip_first=skip_first)`.
+    pub fn new(
+        wait: usize,
+        warmup: usize,
+        active: usize,
+        repeat: usize,
+        skip_first: usize,
+    ) -> FireResult<Self> {
+        if active == 0 {
+            return Err(FireError::InvalidArgument(
+                "ProfilerSchedule: active must be >= 1, got 0".into(),
+            ));
+        }
+        let cycle_len = wait
+            .checked_add(warmup)
+            .and_then(|s| s.checked_add(active))
+            .ok_or_else(|| {
+                FireError::InvalidArgument(
+                    "ProfilerSchedule: wait + warmup + active overflows usize".into(),
+                )
+            })?;
+        Ok(Self {
+            wait,
+            warmup,
+            active,
+            repeat,
+            skip_first,
+            cycle_len,
+        })
+    }
+
+    #[inline]
+    pub fn wait(&self) -> usize {
+        self.wait
+    }
+
+    #[inline]
+    pub fn warmup(&self) -> usize {
+        self.warmup
+    }
+
+    #[inline]
+    pub fn active(&self) -> usize {
+        self.active
+    }
+
+    #[inline]
+    pub fn repeat(&self) -> usize {
+        self.repeat
+    }
+
+    #[inline]
+    pub fn skip_first(&self) -> usize {
+        self.skip_first
+    }
+
+    /// Returns the [`ProfilerAction`] for zero-based `step`, matching PyTorch's schedule state machine.
+    pub fn action(&self, step: usize) -> ProfilerAction {
+        if step < self.skip_first {
+            return ProfilerAction::None;
+        }
+        let adj = step - self.skip_first;
+        if self.repeat > 0 && adj / self.cycle_len >= self.repeat {
+            return ProfilerAction::None;
+        }
+        let mod_step = adj % self.cycle_len;
+        if mod_step < self.wait {
+            ProfilerAction::None
+        } else if mod_step < self.wait + self.warmup {
+            ProfilerAction::Warmup
+        } else if mod_step < self.cycle_len - 1 {
+            ProfilerAction::Record
+        } else {
+            ProfilerAction::RecordAndSave
+        }
+    }
+}
+
 /// Configuration options for [`ProfileSession::start`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfilerConfig {
@@ -796,5 +913,113 @@ mod tests {
         let err = ProfileSession::start(ProfilerConfig::default().with_activities(Vec::new()))
             .expect_err("empty activities must fail");
         assert!(matches!(err, FireError::InvalidArgument(_)));
+    }
+
+    #[test]
+    fn profiler_schedule_validation_and_pytorch_parity() {
+        assert!(matches!(
+            ProfilerSchedule::new(1, 1, 0, 0, 0),
+            Err(FireError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            ProfilerSchedule::new(usize::MAX, 0, 1, 0, 0),
+            Err(FireError::InvalidArgument(_))
+        ));
+
+        assert_eq!(ProfilerAction::None.name(), "NONE");
+        assert_eq!(ProfilerAction::Warmup.name(), "WARMUP");
+        assert_eq!(ProfilerAction::Record.name(), "RECORD");
+        assert_eq!(ProfilerAction::RecordAndSave.name(), "RECORD_AND_SAVE");
+
+        // (wait=0, warmup=0, active=1, repeat=0, skip_first=0) -> always RECORD_AND_SAVE.
+        let s0 = ProfilerSchedule::new(0, 0, 1, 0, 0).expect("s0");
+        for step in 0..6 {
+            assert_eq!(s0.action(step), ProfilerAction::RecordAndSave);
+        }
+
+        // (wait=1, warmup=1, active=3, repeat=2, skip_first=0)
+        let s1 = ProfilerSchedule::new(1, 1, 3, 2, 0).expect("s1");
+        let seq1: Vec<&str> = (0..12).map(|step| s1.action(step).name()).collect();
+        assert_eq!(
+            seq1,
+            vec![
+                "NONE",
+                "WARMUP",
+                "RECORD",
+                "RECORD",
+                "RECORD_AND_SAVE",
+                "NONE",
+                "WARMUP",
+                "RECORD",
+                "RECORD",
+                "RECORD_AND_SAVE",
+                "NONE",
+                "NONE",
+            ]
+        );
+
+        // (wait=1, warmup=2, active=2, repeat=1, skip_first=3)
+        let s2 = ProfilerSchedule::new(1, 2, 2, 1, 3).expect("s2");
+        let seq2: Vec<&str> = (0..10).map(|step| s2.action(step).name()).collect();
+        assert_eq!(
+            seq2,
+            vec![
+                "NONE",
+                "NONE",
+                "NONE",
+                "NONE",
+                "WARMUP",
+                "WARMUP",
+                "RECORD",
+                "RECORD_AND_SAVE",
+                "NONE",
+                "NONE",
+            ]
+        );
+
+        // (wait=2, warmup=0, active=1, repeat=3, skip_first=1)
+        let s3 = ProfilerSchedule::new(2, 0, 1, 3, 1).expect("s3");
+        let seq3: Vec<&str> = (0..12).map(|step| s3.action(step).name()).collect();
+        assert_eq!(
+            seq3,
+            vec![
+                "NONE",
+                "NONE",
+                "NONE",
+                "RECORD_AND_SAVE",
+                "NONE",
+                "NONE",
+                "RECORD_AND_SAVE",
+                "NONE",
+                "NONE",
+                "RECORD_AND_SAVE",
+                "NONE",
+                "NONE",
+            ]
+        );
+
+        // (wait=0, warmup=2, active=3, repeat=0, skip_first=2) -> infinite repeat.
+        let s4 = ProfilerSchedule::new(0, 2, 3, 0, 2).expect("s4");
+        let seq4: Vec<&str> = (0..15).map(|step| s4.action(step).name()).collect();
+        assert_eq!(
+            seq4,
+            vec![
+                "NONE",
+                "NONE",
+                "WARMUP",
+                "WARMUP",
+                "RECORD",
+                "RECORD",
+                "RECORD_AND_SAVE",
+                "WARMUP",
+                "WARMUP",
+                "RECORD",
+                "RECORD",
+                "RECORD_AND_SAVE",
+                "WARMUP",
+                "WARMUP",
+                "RECORD",
+            ]
+        );
     }
 }

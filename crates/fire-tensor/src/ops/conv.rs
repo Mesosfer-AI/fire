@@ -3,10 +3,10 @@
 
 use std::sync::Arc;
 
-use fire_backend::{Conv1dParams, Conv2dParams, Pool2dParams};
+use fire_backend::{Conv1dParams, Conv2dParams, Pool2dParams, Pool3dParams};
 use fire_types::{DType, FireError, FireResult, Shape};
 
-use crate::autograd::{is_grad_enabled, GradNode, SavedSlot, SavedTensor};
+use crate::autograd::{is_grad_enabled, no_grad, GradNode, SavedSlot, SavedTensor};
 use crate::ops::amp::autocast_low_precision;
 use crate::ops::{validate_float_dtype, validate_same_device, validate_same_dtype};
 use crate::tensor::Tensor;
@@ -421,6 +421,71 @@ impl Tensor {
         };
         let (out_shape, val_buf, idx_buf) =
             self.with_view(|vx| fire_backend::run_max_pool2d(vx, params))?;
+        let indices = Self::from_storage_buffer(idx_buf, out_shape.clone(), DType::I32);
+        let grad_fn: Option<Arc<dyn GradNode>> = if is_grad_enabled() && self.requires_grad() {
+            Some(Arc::new(MaxPool2dBackward {
+                state: SavedSlot::new((self.clone(), SavedTensor::save(&indices)?)),
+                input_shape: self.shape().clone(),
+            }))
+        } else {
+            None
+        };
+        let values = Self::from_buffer_with_grad(val_buf, out_shape, self.dtype(), grad_fn);
+        Ok((values, indices))
+    }
+
+    /// Extended 2D max pooling supporting 3D `[C, H, W]` or 4D `[N, C, H, W]` inputs, `dilation`,
+    /// and `ceil_mode`, returning `(values, i32_argmax_indices)` matching
+    /// `torch.nn.functional.max_pool2d(..., return_indices=True)`.
+    pub fn max_pool2d_ext(
+        &self,
+        kernel_size: [usize; 2],
+        stride: [usize; 2],
+        padding: [usize; 2],
+        dilation: [usize; 2],
+        ceil_mode: bool,
+    ) -> FireResult<(Self, Self)> {
+        validate_float_dtype("max_pool2d", self)?;
+        if self.rank() == 3 {
+            let x4 = self.unsqueeze(0)?;
+            let (vals4, idxs4) =
+                x4.max_pool2d_ext(kernel_size, stride, padding, dilation, ceil_mode)?;
+            return Ok((vals4.squeeze_dim(0)?, idxs4.squeeze_dim(0)?));
+        }
+        if self.rank() != 4 {
+            return Err(FireError::ShapeMismatch(format!(
+                "max_pool2d expects 3D [C, H, W] or 4D [N, C, H, W] input, got {}",
+                self.shape()
+            )));
+        }
+        if kernel_size[0] == 0
+            || kernel_size[1] == 0
+            || stride[0] == 0
+            || stride[1] == 0
+            || dilation[0] == 0
+            || dilation[1] == 0
+        {
+            return Err(FireError::InvalidArgument(format!(
+                "max_pool2d requires positive kernel_size ({kernel_size:?}), stride ({stride:?}), and dilation ({dilation:?})"
+            )));
+        }
+        if dilation == [1, 1] && !ceil_mode {
+            return self.max_pool2d(kernel_size, stride, padding);
+        }
+
+        let params3d = Pool3dParams {
+            kernel_size: [1, kernel_size[0], kernel_size[1]],
+            stride: [1, stride[0], stride[1]],
+            padding: [0, padding[0], padding[1]],
+            dilation: [1, dilation[0], dilation[1]],
+            ceil_mode,
+            count_include_pad: false,
+        };
+        let x5 = no_grad(|| self.unsqueeze(2))?;
+        let (out_shape_5d, val_buf, idx_buf) =
+            x5.with_view(|vx| fire_backend::run_max_pool3d(vx, params3d))?;
+        let dims5 = out_shape_5d.dims();
+        let out_shape = Shape::try_new(&[dims5[0], dims5[1], dims5[3], dims5[4]])?;
         let indices = Self::from_storage_buffer(idx_buf, out_shape.clone(), DType::I32);
         let grad_fn: Option<Arc<dyn GradNode>> = if is_grad_enabled() && self.requires_grad() {
             Some(Arc::new(MaxPool2dBackward {

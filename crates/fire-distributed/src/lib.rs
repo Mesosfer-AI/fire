@@ -8,6 +8,7 @@ pub mod dtensor_tp;
 pub mod fsdp;
 pub mod group;
 pub mod inproc;
+pub mod moe_subgroups;
 pub mod pipeline_ckpt;
 pub mod sharded_optim;
 pub mod tcp_ring;
@@ -20,6 +21,10 @@ pub use ddp::DistributedDataParallel;
 pub use dtensor_tp::*;
 pub use fsdp::*;
 pub use group::{DistBackend, DistReduceOp, ProcessGroup, WorkHandle};
+pub use moe_subgroups::{
+    all_to_all, all_to_all_async, all_to_all_single, all_to_all_single_async, batch_isend_irecv,
+    gather, gather_async, new_group, scatter, scatter_async, P2POp, P2POpKind,
+};
 pub use pipeline_ckpt::*;
 pub use sharded_optim::DistributedMuonAdamW;
 

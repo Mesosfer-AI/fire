@@ -2,6 +2,7 @@
 //! CLI and HTTP JSON parity verification server for the Fire Rust migration pipeline.
 
 mod eval;
+mod eval_longtail;
 mod server;
 
 use std::env;

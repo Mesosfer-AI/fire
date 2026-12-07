@@ -31,6 +31,9 @@ class IterableDataset(Dataset):
     def __iter__(self) -> Iterator[Any]:
         raise NotImplementedError
 
+    def __add__(self, other: IterableDataset) -> ChainDataset:  # type: ignore[override]
+        return ChainDataset([self, other])
+
 
 class Sampler:
     """Base index sampler matching `torch.utils.data.Sampler`."""
@@ -45,14 +48,9 @@ class Sampler:
 class SequentialSampler(Sampler):
     """Samples elements sequentially in order `0 .. len(data_source) - 1`."""
 
-    def __init__(self, data_source: Any) -> None:
-        super().__init__(data_source)
-
-    def __iter__(self) -> Iterator[int]:
-        return iter(range(len(self.data_source)))
-
-    def __len__(self) -> int:
-        return len(self.data_source)
+    def __init__(self, data_source: Any) -> None: super().__init__(data_source)
+    def __iter__(self) -> Iterator[int]: return iter(range(len(self.data_source)))
+    def __len__(self) -> int: return len(self.data_source)
 
 
 class RandomSampler(Sampler):
@@ -103,13 +101,11 @@ class SubsetRandomSampler(Sampler):
 
     def __iter__(self) -> Iterator[int]:
         n = len(self.indices)
-        if n == 0:
-            return iter(())
+        if n == 0: return iter(())
         perm = serialization_state.randperm(n, generator=self.generator, device="cpu").tolist()
         return (self.indices[int(i)] for i in perm)
 
-    def __len__(self) -> int:
-        return len(self.indices)
+    def __len__(self) -> int: return len(self.indices)
 
 
 class BatchSampler(Sampler):
@@ -170,18 +166,14 @@ class Subset(Dataset):
     """Subset of a dataset at specified indices matching `torch.utils.data.Subset`."""
 
     def __init__(self, dataset: Any, indices: Sequence[int]) -> None:
-        self.dataset = dataset
-        self.indices = list(indices)
+        self.dataset, self.indices = dataset, list(indices)
 
     def __getitem__(self, idx: Any) -> Any:
-        if isinstance(idx, list):
-            return [self.dataset[self.indices[i]] for i in idx]
-        if isinstance(idx, slice):
-            return [self.dataset[i] for i in self.indices[idx]]
+        if isinstance(idx, list): return [self.dataset[self.indices[i]] for i in idx]
+        if isinstance(idx, slice): return [self.dataset[i] for i in self.indices[idx]]
         return self.dataset[self.indices[idx]]
 
-    def __len__(self) -> int:
-        return len(self.indices)
+    def __len__(self) -> int: return len(self.indices)
 
 
 class ConcatDataset(Dataset):
@@ -276,6 +268,8 @@ def default_collate(batch: Sequence[Any]) -> Any:
     elem_type = type(elem)
     if isinstance(elem, Tensor):
         return ops.stack(items, dim=0)
+    if hasattr(elem, "__array__"):
+        return ops.stack([default_convert(x) for x in items], dim=0)
     if isinstance(elem, (bool, int, float)):
         if any(isinstance(x, float) for x in items):
             return tensor(items, dtype="f64")
@@ -301,6 +295,20 @@ def default_collate(batch: Sequence[Any]) -> Any:
     return items
 
 
+def _pin_memory(obj: Any) -> Any:
+    if isinstance(obj, Tensor): return obj.pin_memory() if str(obj.device) == "cpu" else obj
+    if isinstance(obj, (str, bytes, bytearray)): return obj
+    if isinstance(obj, Mapping):
+        pinned = {k: _pin_memory(v) for k, v in obj.items()}
+        try: return type(obj)(pinned)
+        except TypeError: return pinned
+    if isinstance(obj, tuple):
+        items = (_pin_memory(v) for v in obj)
+        return type(obj)(*items) if hasattr(obj, "_fields") else tuple(items)
+    if isinstance(obj, list): return [_pin_memory(v) for v in obj]
+    return obj
+
+
 class DataLoader(_data.DataLoader):
     """Drop-in PyTorch `DataLoader` supporting `sampler`, `batch_sampler`, `collate_fn`, and `generator`."""
 
@@ -323,12 +331,20 @@ class DataLoader(_data.DataLoader):
             raise ValueError("batch_sampler option is mutually exclusive with batch_size, shuffle, sampler, and drop_last")
         if sampler is not None and shuffle:
             raise ValueError("sampler option is mutually exclusive with shuffle")
+        if isinstance(dataset, IterableDataset):
+            if shuffle:
+                raise ValueError("DataLoader with IterableDataset: expected unspecified shuffle option, but got shuffle=True")
+            if sampler is not None:
+                raise ValueError("DataLoader with IterableDataset: expected unspecified sampler option")
+            if batch_sampler is not None:
+                raise ValueError("DataLoader with IterableDataset: expected unspecified batch_sampler option")
         eff_bs = 1 if batch_size is None else int(batch_size)
         super().__init__(dataset, batch_size=eff_bs, shuffle=shuffle, drop_last=drop_last, seed=seed)
         self._auto_batch = batch_size is not None
         self.sampler = sampler
         self.batch_sampler = batch_sampler
         self.collate_fn = default_collate if collate_fn is None else collate_fn
+        self._custom_collate = collate_fn is not None
         self.num_workers = int(num_workers)
         self.pin_memory = bool(pin_memory)
         self.generator = Generator(generator) if isinstance(generator, int) and not isinstance(generator, bool) else generator
@@ -343,10 +359,28 @@ class DataLoader(_data.DataLoader):
             return n // self.batch_size if self.drop_last else (n + self.batch_size - 1) // self.batch_size
         return len(self.dataset) if not self._auto_batch else super().__len__()
 
+    def _finalize(self, data: Any) -> Any:
+        return _pin_memory(data) if self.pin_memory else data
+
     def __iter__(self) -> Iterator[Any]:
+        conv = self.collate_fn if self._custom_collate else default_convert
+        if isinstance(self.dataset, IterableDataset):
+            if not self._auto_batch:
+                for item in self.dataset:
+                    yield self._finalize(conv(item))
+                return
+            items_batch: list[Any] = []
+            for item in self.dataset:
+                items_batch.append(item)
+                if len(items_batch) == self.batch_size:
+                    yield self._finalize(self.collate_fn(items_batch))
+                    items_batch = []
+            if items_batch and not self.drop_last:
+                yield self._finalize(self.collate_fn(items_batch))
+            return
         if self.batch_sampler is not None:
             for batch_idx in self.batch_sampler:
-                yield self.collate_fn([self.dataset[int(i)] for i in batch_idx])
+                yield self._finalize(self.collate_fn([self.dataset[int(i)] for i in batch_idx]))
             return
         if self.sampler is not None:
             indices: Iterable[int] = self.sampler
@@ -356,39 +390,47 @@ class DataLoader(_data.DataLoader):
             indices = self._epoch_indices()
         if not self._auto_batch:
             for i in indices:
-                yield self.dataset[int(i)]
+                yield self._finalize(conv(self.dataset[int(i)]))
             return
         batch: list[int] = []
         for i in indices:
             batch.append(int(i))
             if len(batch) == self.batch_size:
-                yield self.collate_fn([self.dataset[j] for j in batch])
+                yield self._finalize(self.collate_fn([self.dataset[j] for j in batch]))
                 batch = []
         if batch and not self.drop_last:
-            yield self.collate_fn([self.dataset[j] for j in batch])
+            yield self._finalize(self.collate_fn([self.dataset[j] for j in batch]))
 
+
+from .utils_data_ext import (  # noqa: E402
+    ChainDataset, DistributedSampler, StackDataset, WeightedRandomSampler,
+    WorkerInfo, default_convert, get_worker_info,
+)
 
 __all__ = [
-    "Dataset", "IterableDataset", "TensorDataset", "TokenStreamDataset", "TokenBatchLoader",
+    "Dataset", "IterableDataset", "ChainDataset", "StackDataset", "TensorDataset", "TokenStreamDataset", "TokenBatchLoader",
     "Sampler", "SequentialSampler", "RandomSampler", "SubsetRandomSampler", "BatchSampler",
-    "Subset", "ConcatDataset", "random_split", "default_collate", "DataLoader",
+    "DistributedSampler", "WeightedRandomSampler", "WorkerInfo", "get_worker_info",
+    "Subset", "ConcatDataset", "random_split", "default_collate", "default_convert", "DataLoader",
 ]
 
 
 def register_utils_submodules(dlpack_mod: Any | None = None) -> tuple[ModuleType, ModuleType]:
-    """Builds and registers `fire.utils` and `fire.utils.data` in `sys.modules`."""
-    data_mod = sys.modules.get("fire.utils.data")
-    if data_mod is None:
-        data_mod = ModuleType("fire.utils.data")
-        sys.modules["fire.utils.data"] = data_mod
+    """Builds and registers `fire.utils`, `fire.utils.data`, and `fire.utils.data.distributed` in `sys.modules`."""
+    data_mod = sys.modules.get("fire.utils.data") or ModuleType("fire.utils.data")
+    sys.modules["fire.utils.data"] = data_mod
+    data_mod.__path__ = []  # type: ignore[attr-defined]
     for name in __all__:
         setattr(data_mod, name, globals()[name])
     data_mod.__all__ = list(__all__)  # type: ignore[attr-defined]
+    dist_mod = sys.modules.get("fire.utils.data.distributed") or ModuleType("fire.utils.data.distributed")
+    dist_mod.DistributedSampler = DistributedSampler  # type: ignore[attr-defined]
+    dist_mod.__all__ = ["DistributedSampler"]  # type: ignore[attr-defined]
+    sys.modules["fire.utils.data.distributed"] = dist_mod
+    data_mod.distributed = dist_mod  # type: ignore[attr-defined]
 
-    utils_mod = sys.modules.get("fire.utils")
-    if utils_mod is None:
-        utils_mod = ModuleType("fire.utils")
-        sys.modules["fire.utils"] = utils_mod
+    utils_mod = sys.modules.get("fire.utils") or ModuleType("fire.utils")
+    sys.modules["fire.utils"] = utils_mod
     utils_mod.__path__ = []  # type: ignore[attr-defined]
     utils_mod.data = data_mod  # type: ignore[attr-defined]
     if dlpack_mod is not None:

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use fire_types::{DType, Device, FireError, FireResult, Shape, Strides};
 
 use crate::autograd::{is_grad_enabled, no_grad, GradNode, SavedSlot, SavedTensor};
-use crate::ops::compare::decode_bytes_to_i64;
+use crate::ops::compare::{decode_bytes_to_i128, decode_bytes_to_i64};
 use crate::ops::{validate_float_dtype, validate_same_device};
 use crate::tensor::factories::{encode_scalar, encode_scalar_i64};
 use crate::tensor::{checked_byte_len, Tensor};
@@ -1883,10 +1883,7 @@ impl Tensor {
                 self.shape()
             )));
         }
-        if !matches!(
-            self.dtype(),
-            DType::I32 | DType::I64 | DType::I8 | DType::U8
-        ) {
+        if !self.dtype().is_integer() {
             return Err(FireError::DTypeMismatch(format!(
                 "bincount() requires an integer input tensor, got {}",
                 self.dtype()
@@ -1918,15 +1915,15 @@ impl Tensor {
         }
 
         crate::record_host_fallback(self.device());
-        let vals = decode_bytes_to_i64(&self.to_bytes()?, self.dtype())?;
-        let mut max_val = 0i64;
+        let vals = decode_bytes_to_i128(&self.to_bytes()?, self.dtype())?;
+        let mut max_val = 0i128;
         for &v in &vals {
             if v < 0 {
                 return Err(FireError::InvalidArgument(format!(
                     "bincount(): input must be non-negative, got {v}"
                 )));
             }
-            if v == i64::MAX {
+            if v >= i128::from(i64::MAX) {
                 return Err(FireError::InvalidArgument(
                     "bincount(): maximum input value overflows i64".into(),
                 ));
@@ -1960,7 +1957,7 @@ impl Tensor {
             let ws: Vec<f64> = if w.dtype().is_floating_point() {
                 w.to_f64_vec()?
             } else {
-                decode_bytes_to_i64(&w.to_bytes()?, w.dtype())?
+                decode_bytes_to_i128(&w.to_bytes()?, w.dtype())?
                     .into_iter()
                     .map(|x| x as f64)
                     .collect()

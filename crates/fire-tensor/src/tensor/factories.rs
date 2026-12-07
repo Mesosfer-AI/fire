@@ -47,9 +47,25 @@ pub(crate) fn encode_scalar(val: f64, dtype: DType) -> ([u8; 16], usize) {
             buf[..4].copy_from_slice(&(val as i32).to_le_bytes());
             (buf, 4)
         }
+        DType::I16 => {
+            buf[..2].copy_from_slice(&(val as i16).to_le_bytes());
+            (buf, 2)
+        }
         DType::I8 => {
             buf[0] = (val as i8) as u8;
             (buf, 1)
+        }
+        DType::U64 => {
+            buf[..8].copy_from_slice(&(val as u64).to_le_bytes());
+            (buf, 8)
+        }
+        DType::U32 => {
+            buf[..4].copy_from_slice(&(val as u32).to_le_bytes());
+            (buf, 4)
+        }
+        DType::U16 => {
+            buf[..2].copy_from_slice(&(val as u16).to_le_bytes());
+            (buf, 2)
         }
         DType::U8 => {
             buf[0] = val as u8;
@@ -82,9 +98,25 @@ pub(crate) fn encode_scalar_i64(val: i64, dtype: DType) -> ([u8; 16], usize) {
             buf[..4].copy_from_slice(&(val as i32).to_le_bytes());
             (buf, 4)
         }
+        DType::I16 => {
+            buf[..2].copy_from_slice(&(val as i16).to_le_bytes());
+            (buf, 2)
+        }
         DType::I8 => {
             buf[0] = (val as i8) as u8;
             (buf, 1)
+        }
+        DType::U64 => {
+            buf[..8].copy_from_slice(&(val as u64).to_le_bytes());
+            (buf, 8)
+        }
+        DType::U32 => {
+            buf[..4].copy_from_slice(&(val as u32).to_le_bytes());
+            (buf, 4)
+        }
+        DType::U16 => {
+            buf[..2].copy_from_slice(&(val as u16).to_le_bytes());
+            (buf, 2)
         }
         DType::U8 => {
             buf[0] = val as u8;
@@ -203,6 +235,26 @@ impl Tensor {
         )
     }
 
+    /// Creates a contiguous `I16` tensor from host `i16` values on `device`.
+    pub fn from_i16(data: &[i16], dims: &[usize], device: Device) -> FireResult<Self> {
+        Self::from_typed_slice(data, dims, DType::I16, device, "from_i16", i16::to_le_bytes)
+    }
+
+    /// Creates a contiguous `U16` tensor from host `u16` values on `device`.
+    pub fn from_u16(data: &[u16], dims: &[usize], device: Device) -> FireResult<Self> {
+        Self::from_typed_slice(data, dims, DType::U16, device, "from_u16", u16::to_le_bytes)
+    }
+
+    /// Creates a contiguous `U32` tensor from host `u32` values on `device`.
+    pub fn from_u32(data: &[u32], dims: &[usize], device: Device) -> FireResult<Self> {
+        Self::from_typed_slice(data, dims, DType::U32, device, "from_u32", u32::to_le_bytes)
+    }
+
+    /// Creates a contiguous `U64` tensor from host `u64` values on `device`.
+    pub fn from_u64(data: &[u64], dims: &[usize], device: Device) -> FireResult<Self> {
+        Self::from_typed_slice(data, dims, DType::U64, device, "from_u64", u64::to_le_bytes)
+    }
+
     /// Creates a contiguous `I8` tensor from host `i8` values on `device`.
     pub fn from_i8(data: &[i8], shape: &[usize], device: Device) -> FireResult<Self> {
         Self::from_typed_slice(data, shape, DType::I8, device, "from_i8", |v| [v as u8])
@@ -281,6 +333,7 @@ impl Tensor {
                 is_inference: crate::autograd::is_inference_mode(),
                 dtype,
                 requires_grad: false,
+                retains_grad: AtomicBool::new(false),
                 has_hooks: AtomicBool::new(false),
                 grad_owner_alive: AtomicBool::new(true),
                 grad: Mutex::new(None),
@@ -609,8 +662,12 @@ impl Tensor {
         let (dtype_min, dtype_max) = match dtype {
             DType::I8 => (i64::from(i8::MIN), i64::from(i8::MAX)),
             DType::U8 => (0, i64::from(u8::MAX)),
+            DType::I16 => (i64::from(i16::MIN), i64::from(i16::MAX)),
+            DType::U16 => (0, i64::from(u16::MAX)),
             DType::I32 => (i64::from(i32::MIN), i64::from(i32::MAX)),
+            DType::U32 => (0, i64::from(u32::MAX)),
             DType::I64 => (i64::MIN, i64::MAX),
+            DType::U64 => (0, i64::MAX),
             _ => {
                 return Err(FireError::DTypeMismatch(format!(
                     "randint() requires integer dtype, got {dtype}"

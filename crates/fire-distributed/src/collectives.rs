@@ -9,7 +9,12 @@ use fire_types::{DType, Device, FireError, FireResult};
 
 use crate::group::{DistReduceOp, ProcessGroup, Transport, WorkHandle};
 
-fn read_tensor_bytes(tensor: &Tensor) -> FireResult<Vec<u8>> {
+pub use crate::moe_subgroups::{
+    all_to_all, all_to_all_async, all_to_all_single, all_to_all_single_async, batch_isend_irecv,
+    gather, gather_async, new_group, scatter, scatter_async, P2POp, P2POpKind,
+};
+
+pub(crate) fn read_tensor_bytes(tensor: &Tensor) -> FireResult<Vec<u8>> {
     if tensor.numel() == 0 {
         return Ok(Vec::new());
     }
@@ -23,7 +28,7 @@ fn read_tensor_bytes(tensor: &Tensor) -> FireResult<Vec<u8>> {
     tensor.to_bytes()
 }
 
-fn write_tensor_bytes_inplace(dst: &Tensor, bytes: &[u8]) -> FireResult<()> {
+pub(crate) fn write_tensor_bytes_inplace(dst: &Tensor, bytes: &[u8]) -> FireResult<()> {
     if dst.device() == Device::Meta || dst.numel() == 0 {
         return Ok(());
     }
@@ -45,6 +50,21 @@ where
     }
 }
 
+/// Validates that `op` is supported for tensors of `dtype`.
+pub(crate) fn validate_reduce_dtype_op(dtype: DType, op: DistReduceOp) -> FireResult<()> {
+    if dtype == DType::Bool && op == DistReduceOp::Avg {
+        return Err(FireError::DTypeMismatch(
+            "Avg reduce_op is not supported for Bool tensors".into(),
+        ));
+    }
+    if dtype.is_complex() && matches!(op, DistReduceOp::Min | DistReduceOp::Max) {
+        return Err(FireError::DTypeMismatch(format!(
+            "Min/Max reduce_op is not supported for {dtype} tensors"
+        )));
+    }
+    Ok(())
+}
+
 /// Reduces `tensor` across all ranks in `pg` using `op` and writes the result back to `tensor`
 /// in place, preserving its original [`Device`] and [`DType`].
 pub fn all_reduce(
@@ -53,11 +73,7 @@ pub fn all_reduce(
     op: DistReduceOp,
     async_op: bool,
 ) -> FireResult<WorkHandle> {
-    if tensor.dtype() == DType::Bool && op == DistReduceOp::Avg {
-        return Err(FireError::DTypeMismatch(
-            "all_reduce: Avg reduce_op is not supported for Bool tensors".into(),
-        ));
-    }
+    validate_reduce_dtype_op(tensor.dtype(), op)?;
     if pg.world_size() == 1 {
         return Ok(WorkHandle::completed());
     }
@@ -271,11 +287,7 @@ pub fn reduce_scatter_tensor(
             input.dtype()
         )));
     }
-    if input.dtype() == DType::Bool && op == DistReduceOp::Avg {
-        return Err(FireError::DTypeMismatch(
-            "reduce_scatter_tensor: Avg reduce_op is not supported for Bool tensors".into(),
-        ));
-    }
+    validate_reduce_dtype_op(input.dtype(), op)?;
     if input.rank() == 0 {
         return Err(FireError::ShapeMismatch(
             "reduce_scatter_tensor requires input rank >= 1".into(),
@@ -473,15 +485,11 @@ pub(crate) fn reduce_slices(
             )));
         }
     }
+    validate_reduce_dtype_op(dtype, op)?;
     if byte_len == 0 {
         return Ok(Vec::new());
     }
     if slices.len() == 1 {
-        if dtype == DType::Bool && op == DistReduceOp::Avg {
-            return Err(FireError::DTypeMismatch(
-                "Avg reduce_op is not supported for Bool tensors".into(),
-            ));
-        }
         return Ok(first.to_vec());
     }
 
@@ -602,30 +610,51 @@ pub(crate) fn reduce_slices(
                     first[off + 2],
                     first[off + 3],
                 ]);
-                let res = if op == DistReduceOp::Avg {
-                    let mut sum = i128::from(first_v);
-                    for s in &slices[1..] {
-                        sum += i128::from(i32::from_le_bytes([
+                let res = match op {
+                    DistReduceOp::Avg => {
+                        let mut sum = i128::from(first_v);
+                        for s in &slices[1..] {
+                            sum += i128::from(i32::from_le_bytes([
+                                s[off],
+                                s[off + 1],
+                                s[off + 2],
+                                s[off + 3],
+                            ]));
+                        }
+                        (sum / count_i) as i32
+                    }
+                    DistReduceOp::Sum => slices[1..].iter().fold(first_v, |acc, s| {
+                        acc.wrapping_add(i32::from_le_bytes([
                             s[off],
                             s[off + 1],
                             s[off + 2],
                             s[off + 3],
-                        ]));
-                    }
-                    (sum / count_i) as i32
-                } else {
-                    let mut acc = first_v;
-                    for s in &slices[1..] {
-                        let v = i32::from_le_bytes([s[off], s[off + 1], s[off + 2], s[off + 3]]);
-                        acc = match op {
-                            DistReduceOp::Sum => acc.wrapping_add(v),
-                            DistReduceOp::Min => acc.min(v),
-                            DistReduceOp::Max => acc.max(v),
-                            DistReduceOp::Product => acc.wrapping_mul(v),
-                            DistReduceOp::Avg => unreachable!(),
-                        };
-                    }
-                    acc
+                        ]))
+                    }),
+                    DistReduceOp::Min => slices[1..].iter().fold(first_v, |acc, s| {
+                        acc.min(i32::from_le_bytes([
+                            s[off],
+                            s[off + 1],
+                            s[off + 2],
+                            s[off + 3],
+                        ]))
+                    }),
+                    DistReduceOp::Max => slices[1..].iter().fold(first_v, |acc, s| {
+                        acc.max(i32::from_le_bytes([
+                            s[off],
+                            s[off + 1],
+                            s[off + 2],
+                            s[off + 3],
+                        ]))
+                    }),
+                    DistReduceOp::Product => slices[1..].iter().fold(first_v, |acc, s| {
+                        acc.wrapping_mul(i32::from_le_bytes([
+                            s[off],
+                            s[off + 1],
+                            s[off + 2],
+                            s[off + 3],
+                        ]))
+                    }),
                 };
                 out.extend_from_slice(&res.to_le_bytes());
             }
@@ -644,10 +673,25 @@ pub(crate) fn reduce_slices(
                     first[off + 6],
                     first[off + 7],
                 ]);
-                let res = if op == DistReduceOp::Avg {
-                    let mut sum = i128::from(first_v);
-                    for s in &slices[1..] {
-                        sum += i128::from(i64::from_le_bytes([
+                let res = match op {
+                    DistReduceOp::Avg => {
+                        let mut sum = i128::from(first_v);
+                        for s in &slices[1..] {
+                            sum += i128::from(i64::from_le_bytes([
+                                s[off],
+                                s[off + 1],
+                                s[off + 2],
+                                s[off + 3],
+                                s[off + 4],
+                                s[off + 5],
+                                s[off + 6],
+                                s[off + 7],
+                            ]));
+                        }
+                        (sum / count_i) as i64
+                    }
+                    DistReduceOp::Sum => slices[1..].iter().fold(first_v, |acc, s| {
+                        acc.wrapping_add(i64::from_le_bytes([
                             s[off],
                             s[off + 1],
                             s[off + 2],
@@ -656,13 +700,10 @@ pub(crate) fn reduce_slices(
                             s[off + 5],
                             s[off + 6],
                             s[off + 7],
-                        ]));
-                    }
-                    (sum / count_i) as i64
-                } else {
-                    let mut acc = first_v;
-                    for s in &slices[1..] {
-                        let v = i64::from_le_bytes([
+                        ]))
+                    }),
+                    DistReduceOp::Min => slices[1..].iter().fold(first_v, |acc, s| {
+                        acc.min(i64::from_le_bytes([
                             s[off],
                             s[off + 1],
                             s[off + 2],
@@ -671,16 +712,232 @@ pub(crate) fn reduce_slices(
                             s[off + 5],
                             s[off + 6],
                             s[off + 7],
-                        ]);
-                        acc = match op {
-                            DistReduceOp::Sum => acc.wrapping_add(v),
-                            DistReduceOp::Min => acc.min(v),
-                            DistReduceOp::Max => acc.max(v),
-                            DistReduceOp::Product => acc.wrapping_mul(v),
-                            DistReduceOp::Avg => unreachable!(),
-                        };
+                        ]))
+                    }),
+                    DistReduceOp::Max => slices[1..].iter().fold(first_v, |acc, s| {
+                        acc.max(i64::from_le_bytes([
+                            s[off],
+                            s[off + 1],
+                            s[off + 2],
+                            s[off + 3],
+                            s[off + 4],
+                            s[off + 5],
+                            s[off + 6],
+                            s[off + 7],
+                        ]))
+                    }),
+                    DistReduceOp::Product => slices[1..].iter().fold(first_v, |acc, s| {
+                        acc.wrapping_mul(i64::from_le_bytes([
+                            s[off],
+                            s[off + 1],
+                            s[off + 2],
+                            s[off + 3],
+                            s[off + 4],
+                            s[off + 5],
+                            s[off + 6],
+                            s[off + 7],
+                        ]))
+                    }),
+                };
+                out.extend_from_slice(&res.to_le_bytes());
+            }
+        }
+        DType::I16 => {
+            let count_i = count as i128;
+            for i in 0..numel {
+                let off = i * 2;
+                let first_v = i16::from_le_bytes([first[off], first[off + 1]]);
+                let res = match op {
+                    DistReduceOp::Avg => {
+                        let mut sum = i128::from(first_v);
+                        for s in &slices[1..] {
+                            sum += i128::from(i16::from_le_bytes([s[off], s[off + 1]]));
+                        }
+                        (sum / count_i) as i16
                     }
-                    acc
+                    DistReduceOp::Sum => slices[1..].iter().fold(first_v, |acc, s| {
+                        acc.wrapping_add(i16::from_le_bytes([s[off], s[off + 1]]))
+                    }),
+                    DistReduceOp::Min => slices[1..].iter().fold(first_v, |acc, s| {
+                        acc.min(i16::from_le_bytes([s[off], s[off + 1]]))
+                    }),
+                    DistReduceOp::Max => slices[1..].iter().fold(first_v, |acc, s| {
+                        acc.max(i16::from_le_bytes([s[off], s[off + 1]]))
+                    }),
+                    DistReduceOp::Product => slices[1..].iter().fold(first_v, |acc, s| {
+                        acc.wrapping_mul(i16::from_le_bytes([s[off], s[off + 1]]))
+                    }),
+                };
+                out.extend_from_slice(&res.to_le_bytes());
+            }
+        }
+        DType::U16 => {
+            let count_u = count as u128;
+            for i in 0..numel {
+                let off = i * 2;
+                let first_v = u16::from_le_bytes([first[off], first[off + 1]]);
+                let res = match op {
+                    DistReduceOp::Avg => {
+                        let mut sum = u128::from(first_v);
+                        for s in &slices[1..] {
+                            sum += u128::from(u16::from_le_bytes([s[off], s[off + 1]]));
+                        }
+                        (sum / count_u) as u16
+                    }
+                    DistReduceOp::Sum => slices[1..].iter().fold(first_v, |acc, s| {
+                        acc.wrapping_add(u16::from_le_bytes([s[off], s[off + 1]]))
+                    }),
+                    DistReduceOp::Min => slices[1..].iter().fold(first_v, |acc, s| {
+                        acc.min(u16::from_le_bytes([s[off], s[off + 1]]))
+                    }),
+                    DistReduceOp::Max => slices[1..].iter().fold(first_v, |acc, s| {
+                        acc.max(u16::from_le_bytes([s[off], s[off + 1]]))
+                    }),
+                    DistReduceOp::Product => slices[1..].iter().fold(first_v, |acc, s| {
+                        acc.wrapping_mul(u16::from_le_bytes([s[off], s[off + 1]]))
+                    }),
+                };
+                out.extend_from_slice(&res.to_le_bytes());
+            }
+        }
+        DType::U32 => {
+            let count_u = count as u128;
+            for i in 0..numel {
+                let off = i * 4;
+                let first_v = u32::from_le_bytes([
+                    first[off],
+                    first[off + 1],
+                    first[off + 2],
+                    first[off + 3],
+                ]);
+                let res = match op {
+                    DistReduceOp::Avg => {
+                        let mut sum = u128::from(first_v);
+                        for s in &slices[1..] {
+                            sum += u128::from(u32::from_le_bytes([
+                                s[off],
+                                s[off + 1],
+                                s[off + 2],
+                                s[off + 3],
+                            ]));
+                        }
+                        (sum / count_u) as u32
+                    }
+                    DistReduceOp::Sum => slices[1..].iter().fold(first_v, |acc, s| {
+                        acc.wrapping_add(u32::from_le_bytes([
+                            s[off],
+                            s[off + 1],
+                            s[off + 2],
+                            s[off + 3],
+                        ]))
+                    }),
+                    DistReduceOp::Min => slices[1..].iter().fold(first_v, |acc, s| {
+                        acc.min(u32::from_le_bytes([
+                            s[off],
+                            s[off + 1],
+                            s[off + 2],
+                            s[off + 3],
+                        ]))
+                    }),
+                    DistReduceOp::Max => slices[1..].iter().fold(first_v, |acc, s| {
+                        acc.max(u32::from_le_bytes([
+                            s[off],
+                            s[off + 1],
+                            s[off + 2],
+                            s[off + 3],
+                        ]))
+                    }),
+                    DistReduceOp::Product => slices[1..].iter().fold(first_v, |acc, s| {
+                        acc.wrapping_mul(u32::from_le_bytes([
+                            s[off],
+                            s[off + 1],
+                            s[off + 2],
+                            s[off + 3],
+                        ]))
+                    }),
+                };
+                out.extend_from_slice(&res.to_le_bytes());
+            }
+        }
+        DType::U64 => {
+            let count_u = count as u128;
+            for i in 0..numel {
+                let off = i * 8;
+                let first_v = u64::from_le_bytes([
+                    first[off],
+                    first[off + 1],
+                    first[off + 2],
+                    first[off + 3],
+                    first[off + 4],
+                    first[off + 5],
+                    first[off + 6],
+                    first[off + 7],
+                ]);
+                let res = match op {
+                    DistReduceOp::Avg => {
+                        let mut sum = u128::from(first_v);
+                        for s in &slices[1..] {
+                            sum += u128::from(u64::from_le_bytes([
+                                s[off],
+                                s[off + 1],
+                                s[off + 2],
+                                s[off + 3],
+                                s[off + 4],
+                                s[off + 5],
+                                s[off + 6],
+                                s[off + 7],
+                            ]));
+                        }
+                        (sum / count_u) as u64
+                    }
+                    DistReduceOp::Sum => slices[1..].iter().fold(first_v, |acc, s| {
+                        acc.wrapping_add(u64::from_le_bytes([
+                            s[off],
+                            s[off + 1],
+                            s[off + 2],
+                            s[off + 3],
+                            s[off + 4],
+                            s[off + 5],
+                            s[off + 6],
+                            s[off + 7],
+                        ]))
+                    }),
+                    DistReduceOp::Min => slices[1..].iter().fold(first_v, |acc, s| {
+                        acc.min(u64::from_le_bytes([
+                            s[off],
+                            s[off + 1],
+                            s[off + 2],
+                            s[off + 3],
+                            s[off + 4],
+                            s[off + 5],
+                            s[off + 6],
+                            s[off + 7],
+                        ]))
+                    }),
+                    DistReduceOp::Max => slices[1..].iter().fold(first_v, |acc, s| {
+                        acc.max(u64::from_le_bytes([
+                            s[off],
+                            s[off + 1],
+                            s[off + 2],
+                            s[off + 3],
+                            s[off + 4],
+                            s[off + 5],
+                            s[off + 6],
+                            s[off + 7],
+                        ]))
+                    }),
+                    DistReduceOp::Product => slices[1..].iter().fold(first_v, |acc, s| {
+                        acc.wrapping_mul(u64::from_le_bytes([
+                            s[off],
+                            s[off + 1],
+                            s[off + 2],
+                            s[off + 3],
+                            s[off + 4],
+                            s[off + 5],
+                            s[off + 6],
+                            s[off + 7],
+                        ]))
+                    }),
                 };
                 out.extend_from_slice(&res.to_le_bytes());
             }
@@ -689,25 +946,26 @@ pub(crate) fn reduce_slices(
             let count_i = count as i128;
             for i in 0..numel {
                 let first_v = first[i] as i8;
-                let res = if op == DistReduceOp::Avg {
-                    let mut sum = i128::from(first_v);
-                    for s in &slices[1..] {
-                        sum += i128::from(s[i] as i8);
+                let res = match op {
+                    DistReduceOp::Avg => {
+                        let mut sum = i128::from(first_v);
+                        for s in &slices[1..] {
+                            sum += i128::from(s[i] as i8);
+                        }
+                        (sum / count_i) as i8
                     }
-                    (sum / count_i) as i8
-                } else {
-                    let mut acc = first_v;
-                    for s in &slices[1..] {
-                        let v = s[i] as i8;
-                        acc = match op {
-                            DistReduceOp::Sum => acc.wrapping_add(v),
-                            DistReduceOp::Min => acc.min(v),
-                            DistReduceOp::Max => acc.max(v),
-                            DistReduceOp::Product => acc.wrapping_mul(v),
-                            DistReduceOp::Avg => unreachable!(),
-                        };
-                    }
-                    acc
+                    DistReduceOp::Sum => slices[1..]
+                        .iter()
+                        .fold(first_v, |acc, s| acc.wrapping_add(s[i] as i8)),
+                    DistReduceOp::Min => slices[1..]
+                        .iter()
+                        .fold(first_v, |acc, s| acc.min(s[i] as i8)),
+                    DistReduceOp::Max => slices[1..]
+                        .iter()
+                        .fold(first_v, |acc, s| acc.max(s[i] as i8)),
+                    DistReduceOp::Product => slices[1..]
+                        .iter()
+                        .fold(first_v, |acc, s| acc.wrapping_mul(s[i] as i8)),
                 };
                 out.push(res as u8);
             }
@@ -716,87 +974,80 @@ pub(crate) fn reduce_slices(
             let count_u = count as u128;
             for i in 0..numel {
                 let first_v = first[i];
-                let res = if op == DistReduceOp::Avg {
-                    let mut sum = u128::from(first_v);
-                    for s in &slices[1..] {
-                        sum += u128::from(s[i]);
+                let res = match op {
+                    DistReduceOp::Avg => {
+                        let mut sum = u128::from(first_v);
+                        for s in &slices[1..] {
+                            sum += u128::from(s[i]);
+                        }
+                        (sum / count_u) as u8
                     }
-                    (sum / count_u) as u8
-                } else {
-                    let mut acc = first_v;
-                    for s in &slices[1..] {
-                        let v = s[i];
-                        acc = match op {
-                            DistReduceOp::Sum => acc.wrapping_add(v),
-                            DistReduceOp::Min => acc.min(v),
-                            DistReduceOp::Max => acc.max(v),
-                            DistReduceOp::Product => acc.wrapping_mul(v),
-                            DistReduceOp::Avg => unreachable!(),
-                        };
-                    }
-                    acc
+                    DistReduceOp::Sum => slices[1..]
+                        .iter()
+                        .fold(first_v, |acc, s| acc.wrapping_add(s[i])),
+                    DistReduceOp::Min => slices[1..].iter().fold(first_v, |acc, s| acc.min(s[i])),
+                    DistReduceOp::Max => slices[1..].iter().fold(first_v, |acc, s| acc.max(s[i])),
+                    DistReduceOp::Product => slices[1..]
+                        .iter()
+                        .fold(first_v, |acc, s| acc.wrapping_mul(s[i])),
                 };
                 out.push(res);
             }
         }
         DType::Bool => {
-            if op == DistReduceOp::Avg {
-                return Err(FireError::DTypeMismatch(
-                    "Avg reduce_op is not supported for Bool tensors".into(),
-                ));
-            }
+            let is_or = match op {
+                DistReduceOp::Sum | DistReduceOp::Max => true,
+                DistReduceOp::Product | DistReduceOp::Min => false,
+                DistReduceOp::Avg => {
+                    return Err(FireError::DTypeMismatch(
+                        "Avg reduce_op is not supported for Bool tensors".into(),
+                    ));
+                }
+            };
             for i in 0..numel {
                 let mut acc = first[i] != 0;
                 for s in &slices[1..] {
                     let v = s[i] != 0;
-                    acc = match op {
-                        DistReduceOp::Sum | DistReduceOp::Max => acc || v,
-                        DistReduceOp::Product | DistReduceOp::Min => acc && v,
-                        DistReduceOp::Avg => unreachable!(),
-                    };
+                    acc = if is_or { acc || v } else { acc && v };
                 }
                 out.push(u8::from(acc));
             }
         }
         DType::Complex64 => {
-            if matches!(op, DistReduceOp::Min | DistReduceOp::Max) {
-                return Err(FireError::DTypeMismatch(
-                    "Min/Max reduce_op is not supported for Complex64 tensors".into(),
-                ));
-            }
+            let is_product = match op {
+                DistReduceOp::Sum | DistReduceOp::Avg => false,
+                DistReduceOp::Product => true,
+                DistReduceOp::Min | DistReduceOp::Max => {
+                    return Err(FireError::DTypeMismatch(
+                        "Min/Max reduce_op is not supported for Complex64 tensors".into(),
+                    ));
+                }
+            };
             for i in 0..numel {
                 let s0 = i * 8;
-                let mut re = f32::from_le_bytes([
-                    slices[0][s0],
-                    slices[0][s0 + 1],
-                    slices[0][s0 + 2],
-                    slices[0][s0 + 3],
-                ]);
+                let mut re =
+                    f32::from_le_bytes([first[s0], first[s0 + 1], first[s0 + 2], first[s0 + 3]]);
                 let mut im = f32::from_le_bytes([
-                    slices[0][s0 + 4],
-                    slices[0][s0 + 5],
-                    slices[0][s0 + 6],
-                    slices[0][s0 + 7],
+                    first[s0 + 4],
+                    first[s0 + 5],
+                    first[s0 + 6],
+                    first[s0 + 7],
                 ]);
                 for s in &slices[1..] {
                     let r = f32::from_le_bytes([s[s0], s[s0 + 1], s[s0 + 2], s[s0 + 3]]);
                     let m = f32::from_le_bytes([s[s0 + 4], s[s0 + 5], s[s0 + 6], s[s0 + 7]]);
-                    match op {
-                        DistReduceOp::Sum | DistReduceOp::Avg => {
-                            re += r;
-                            im += m;
-                        }
-                        DistReduceOp::Product => {
-                            let nr = re * r - im * m;
-                            let ni = re * m + im * r;
-                            re = nr;
-                            im = ni;
-                        }
-                        DistReduceOp::Min | DistReduceOp::Max => unreachable!(),
+                    if is_product {
+                        let nr = re * r - im * m;
+                        let ni = re * m + im * r;
+                        re = nr;
+                        im = ni;
+                    } else {
+                        re += r;
+                        im += m;
                     }
                 }
                 if op == DistReduceOp::Avg {
-                    let d = slices.len() as f32;
+                    let d = count as f32;
                     re /= d;
                     im /= d;
                 }
@@ -805,32 +1056,36 @@ pub(crate) fn reduce_slices(
             }
         }
         DType::Complex128 => {
-            if matches!(op, DistReduceOp::Min | DistReduceOp::Max) {
-                return Err(FireError::DTypeMismatch(
-                    "Min/Max reduce_op is not supported for Complex128 tensors".into(),
-                ));
-            }
+            let is_product = match op {
+                DistReduceOp::Sum | DistReduceOp::Avg => false,
+                DistReduceOp::Product => true,
+                DistReduceOp::Min | DistReduceOp::Max => {
+                    return Err(FireError::DTypeMismatch(
+                        "Min/Max reduce_op is not supported for Complex128 tensors".into(),
+                    ));
+                }
+            };
             for i in 0..numel {
                 let s0 = i * 16;
                 let mut re = f64::from_le_bytes([
-                    slices[0][s0],
-                    slices[0][s0 + 1],
-                    slices[0][s0 + 2],
-                    slices[0][s0 + 3],
-                    slices[0][s0 + 4],
-                    slices[0][s0 + 5],
-                    slices[0][s0 + 6],
-                    slices[0][s0 + 7],
+                    first[s0],
+                    first[s0 + 1],
+                    first[s0 + 2],
+                    first[s0 + 3],
+                    first[s0 + 4],
+                    first[s0 + 5],
+                    first[s0 + 6],
+                    first[s0 + 7],
                 ]);
                 let mut im = f64::from_le_bytes([
-                    slices[0][s0 + 8],
-                    slices[0][s0 + 9],
-                    slices[0][s0 + 10],
-                    slices[0][s0 + 11],
-                    slices[0][s0 + 12],
-                    slices[0][s0 + 13],
-                    slices[0][s0 + 14],
-                    slices[0][s0 + 15],
+                    first[s0 + 8],
+                    first[s0 + 9],
+                    first[s0 + 10],
+                    first[s0 + 11],
+                    first[s0 + 12],
+                    first[s0 + 13],
+                    first[s0 + 14],
+                    first[s0 + 15],
                 ]);
                 for s in &slices[1..] {
                     let r = f64::from_le_bytes([
@@ -853,22 +1108,18 @@ pub(crate) fn reduce_slices(
                         s[s0 + 14],
                         s[s0 + 15],
                     ]);
-                    match op {
-                        DistReduceOp::Sum | DistReduceOp::Avg => {
-                            re += r;
-                            im += m;
-                        }
-                        DistReduceOp::Product => {
-                            let nr = re * r - im * m;
-                            let ni = re * m + im * r;
-                            re = nr;
-                            im = ni;
-                        }
-                        DistReduceOp::Min | DistReduceOp::Max => unreachable!(),
+                    if is_product {
+                        let nr = re * r - im * m;
+                        let ni = re * m + im * r;
+                        re = nr;
+                        im = ni;
+                    } else {
+                        re += r;
+                        im += m;
                     }
                 }
                 if op == DistReduceOp::Avg {
-                    let d = slices.len() as f64;
+                    let d = count as f64;
                     re /= d;
                     im /= d;
                 }
@@ -949,30 +1200,58 @@ pub(crate) fn divide_inplace(buf: &mut [u8], divisor: usize, dtype: DType) -> Fi
             }
         }
         DType::I32 => {
-            let d = divisor as i32;
+            let d = divisor as i128;
             for chunk in buf.as_chunks_mut::<4>().0 {
-                let v = i32::from_le_bytes(*chunk) / d;
+                let v = (i128::from(i32::from_le_bytes(*chunk)) / d) as i32;
                 *chunk = v.to_le_bytes();
             }
         }
         DType::I64 => {
-            let d = divisor as i64;
+            let d = divisor as i128;
             for chunk in buf.as_chunks_mut::<8>().0 {
-                let v = i64::from_le_bytes(*chunk) / d;
+                let v = (i128::from(i64::from_le_bytes(*chunk)) / d) as i64;
+                *chunk = v.to_le_bytes();
+            }
+        }
+        DType::I16 => {
+            let d = divisor as i128;
+            for chunk in buf.as_chunks_mut::<2>().0 {
+                let v = (i128::from(i16::from_le_bytes(*chunk)) / d) as i16;
+                *chunk = v.to_le_bytes();
+            }
+        }
+        DType::U16 => {
+            let d = divisor as u128;
+            for chunk in buf.as_chunks_mut::<2>().0 {
+                let v = (u128::from(u16::from_le_bytes(*chunk)) / d) as u16;
+                *chunk = v.to_le_bytes();
+            }
+        }
+        DType::U32 => {
+            let d = divisor as u128;
+            for chunk in buf.as_chunks_mut::<4>().0 {
+                let v = (u128::from(u32::from_le_bytes(*chunk)) / d) as u32;
+                *chunk = v.to_le_bytes();
+            }
+        }
+        DType::U64 => {
+            let d = divisor as u128;
+            for chunk in buf.as_chunks_mut::<8>().0 {
+                let v = (u128::from(u64::from_le_bytes(*chunk)) / d) as u64;
                 *chunk = v.to_le_bytes();
             }
         }
         DType::I8 => {
-            let d = divisor as i16;
+            let d = divisor as i128;
             for b in buf.iter_mut() {
-                let v = (i16::from(*b as i8) / d) as i8;
+                let v = (i128::from(*b as i8) / d) as i8;
                 *b = v as u8;
             }
         }
         DType::U8 => {
-            let d = divisor as u16;
+            let d = divisor as u128;
             for b in buf.iter_mut() {
-                *b = (u16::from(*b) / d) as u8;
+                *b = (u128::from(*b) / d) as u8;
             }
         }
         DType::Bool => {
@@ -996,4 +1275,182 @@ pub(crate) fn divide_inplace(buf: &mut [u8], divisor: usize, dtype: DType) -> Fi
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use fire_tensor::Tensor;
+    use fire_types::{DType, Device, FireError};
+
+    use crate::group::{DistReduceOp, ProcessGroup};
+
+    use super::{
+        all_reduce, divide_inplace, reduce_scatter_tensor, reduce_slices, validate_reduce_dtype_op,
+    };
+
+    #[test]
+    fn validate_reduce_dtype_op_rejects_invalid_pairs_before_fast_paths() {
+        let single = ProcessGroup::init_inproc(1).expect("init_inproc(1)");
+        let pg = &single[0];
+
+        // Bool + Avg rejected even on world_size == 1 and empty buffers.
+        let empty_bool = Tensor::zeros(&[0], DType::Bool, Device::Cpu).expect("empty bool");
+        assert!(matches!(
+            all_reduce(pg, &empty_bool, DistReduceOp::Avg, false),
+            Err(FireError::DTypeMismatch(_))
+        ));
+        assert!(matches!(
+            reduce_scatter_tensor(pg, &empty_bool, &empty_bool, DistReduceOp::Avg, false),
+            Err(FireError::DTypeMismatch(_))
+        ));
+        assert!(matches!(
+            reduce_slices(&[&[]], DType::Bool, DistReduceOp::Avg),
+            Err(FireError::DTypeMismatch(_))
+        ));
+
+        // Complex64 / Complex128 + Min/Max rejected even on world_size == 1 and empty buffers.
+        for dtype in [DType::Complex64, DType::Complex128] {
+            let empty_c = Tensor::zeros(&[0], dtype, Device::Cpu).expect("empty complex");
+            let single_c = Tensor::zeros(&[1], dtype, Device::Cpu).expect("single complex");
+            for op in [DistReduceOp::Min, DistReduceOp::Max] {
+                assert!(matches!(
+                    validate_reduce_dtype_op(dtype, op),
+                    Err(FireError::DTypeMismatch(_))
+                ));
+                assert!(matches!(
+                    all_reduce(pg, &empty_c, op, false),
+                    Err(FireError::DTypeMismatch(_))
+                ));
+                assert!(matches!(
+                    all_reduce(pg, &single_c, op, false),
+                    Err(FireError::DTypeMismatch(_))
+                ));
+                assert!(matches!(
+                    reduce_scatter_tensor(pg, &empty_c, &empty_c, op, false),
+                    Err(FireError::DTypeMismatch(_))
+                ));
+                assert!(matches!(
+                    reduce_slices(&[&[]], dtype, op),
+                    Err(FireError::DTypeMismatch(_))
+                ));
+                let one = vec![0u8; dtype.byte_size()];
+                assert!(matches!(
+                    reduce_slices(&[&one], dtype, op),
+                    Err(FireError::DTypeMismatch(_))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn divide_inplace_widens_integer_divisors_without_truncation() {
+        // divisor = 65_536 previously truncated to 0u16 / 0i16 for U8/I8 and panicked.
+        let mut i8_buf = vec![100i8 as u8, (-100i8) as u8];
+        divide_inplace(&mut i8_buf, 65_536, DType::I8).expect("i8 divide_inplace");
+        assert_eq!(i8_buf, vec![0, 0]);
+
+        let mut u8_buf = vec![200u8, 255u8];
+        divide_inplace(&mut u8_buf, 65_536, DType::U8).expect("u8 divide_inplace");
+        assert_eq!(u8_buf, vec![0, 0]);
+
+        let mut i32_buf = 1000i32.to_le_bytes().to_vec();
+        let big_divisor = (i32::MAX as usize).saturating_add(1);
+        divide_inplace(&mut i32_buf, big_divisor, DType::I32).expect("i32 divide_inplace");
+        assert_eq!(
+            i32::from_le_bytes([i32_buf[0], i32_buf[1], i32_buf[2], i32_buf[3]]),
+            0
+        );
+
+        let mut i64_buf = (-120i64).to_le_bytes().to_vec();
+        divide_inplace(&mut i64_buf, 4, DType::I64).expect("i64 divide_inplace");
+        assert_eq!(
+            i64::from_le_bytes([
+                i64_buf[0], i64_buf[1], i64_buf[2], i64_buf[3], i64_buf[4], i64_buf[5], i64_buf[6],
+                i64_buf[7],
+            ]),
+            -30
+        );
+    }
+
+    #[test]
+    fn reduce_slices_integer_bool_and_complex_ops() {
+        // I8 / U8 / I32 / I64 Avg & Sum
+        let i8_a = [(-100i8) as u8, 120u8];
+        let i8_b = [(-100i8) as u8, 120u8];
+        let i8_avg = reduce_slices(&[&i8_a, &i8_b], DType::I8, DistReduceOp::Avg).expect("i8 avg");
+        assert_eq!(i8_avg, vec![(-100i8) as u8, 120u8]);
+
+        let u8_a = [200u8, 100u8];
+        let u8_b = [200u8, 50u8];
+        let u8_avg = reduce_slices(&[&u8_a, &u8_b], DType::U8, DistReduceOp::Avg).expect("u8 avg");
+        assert_eq!(u8_avg, vec![200u8, 75u8]);
+
+        let i32_a = i32::MAX.to_le_bytes();
+        let i32_b = i32::MAX.to_le_bytes();
+        let i32_avg =
+            reduce_slices(&[&i32_a, &i32_b], DType::I32, DistReduceOp::Avg).expect("i32 avg");
+        assert_eq!(i32_avg, i32::MAX.to_le_bytes().to_vec());
+
+        let i64_a = i64::MAX.to_le_bytes();
+        let i64_b = i64::MAX.to_le_bytes();
+        let i64_avg =
+            reduce_slices(&[&i64_a, &i64_b], DType::I64, DistReduceOp::Avg).expect("i64 avg");
+        assert_eq!(i64_avg, i64::MAX.to_le_bytes().to_vec());
+
+        // Bool OR / AND
+        let b_a = [1u8, 0u8, 1u8];
+        let b_b = [0u8, 0u8, 1u8];
+        assert_eq!(
+            reduce_slices(&[&b_a, &b_b], DType::Bool, DistReduceOp::Sum).expect("bool sum"),
+            vec![1, 0, 1]
+        );
+        assert_eq!(
+            reduce_slices(&[&b_a, &b_b], DType::Bool, DistReduceOp::Product).expect("bool prod"),
+            vec![0, 0, 1]
+        );
+
+        // Complex64 Product: (1 + 2i) * (3 + 4i) = -5 + 10i
+        let mut c64_a = Vec::new();
+        c64_a.extend_from_slice(&1.0f32.to_le_bytes());
+        c64_a.extend_from_slice(&2.0f32.to_le_bytes());
+        let mut c64_b = Vec::new();
+        c64_b.extend_from_slice(&3.0f32.to_le_bytes());
+        c64_b.extend_from_slice(&4.0f32.to_le_bytes());
+        let c64_prod = reduce_slices(&[&c64_a, &c64_b], DType::Complex64, DistReduceOp::Product)
+            .expect("c64 prod");
+        let re = f32::from_le_bytes([c64_prod[0], c64_prod[1], c64_prod[2], c64_prod[3]]);
+        let im = f32::from_le_bytes([c64_prod[4], c64_prod[5], c64_prod[6], c64_prod[7]]);
+        assert_eq!((re, im), (-5.0, 10.0));
+
+        // Complex128 Avg: ((2 + 4i) + (6 + 8i)) / 2 = 4 + 6i
+        let mut c128_a = Vec::new();
+        c128_a.extend_from_slice(&2.0f64.to_le_bytes());
+        c128_a.extend_from_slice(&4.0f64.to_le_bytes());
+        let mut c128_b = Vec::new();
+        c128_b.extend_from_slice(&6.0f64.to_le_bytes());
+        c128_b.extend_from_slice(&8.0f64.to_le_bytes());
+        let c128_avg = reduce_slices(&[&c128_a, &c128_b], DType::Complex128, DistReduceOp::Avg)
+            .expect("c128 avg");
+        let re128 = f64::from_le_bytes([
+            c128_avg[0],
+            c128_avg[1],
+            c128_avg[2],
+            c128_avg[3],
+            c128_avg[4],
+            c128_avg[5],
+            c128_avg[6],
+            c128_avg[7],
+        ]);
+        let im128 = f64::from_le_bytes([
+            c128_avg[8],
+            c128_avg[9],
+            c128_avg[10],
+            c128_avg[11],
+            c128_avg[12],
+            c128_avg[13],
+            c128_avg[14],
+            c128_avg[15],
+        ]);
+        assert_eq!((re128, im128), (4.0, 6.0));
+    }
 }

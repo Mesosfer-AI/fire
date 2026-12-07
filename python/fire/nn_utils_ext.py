@@ -4,14 +4,15 @@ from __future__ import annotations
 
 from ctypes import POINTER, byref, c_double, c_int32, c_int64, c_size_t, c_uint64
 import inspect
+import math
 import sys
 from types import ModuleType
 from typing import Any, Iterable, Mapping, Sequence
 
-from . import _ffi, memory
+from . import _ffi, memory, ops
 from .nn import Linear, Module
 from .nn_lazy_pad import _LazyBase
-from .tensor import Tensor, empty
+from .tensor import Tensor, empty, tensor
 from .types_surface import normalize_device, normalize_dtype
 
 _DIFF_DTYPES: frozenset[str] = frozenset({"f32", "f64", "f16", "bf16", "f8e4m3fn", "f8e5m2", "c64", "c128"})
@@ -294,20 +295,96 @@ def _mk_sub(full_name: str, items: Mapping[str, Any], *, is_pkg: bool = False) -
     sys.modules[full_name] = mod
     return mod
 
+def get_total_norm(
+    tensors: Tensor | Iterable[Tensor],
+    norm_type: float | str = 2.0,
+    error_if_nonfinite: bool = False,
+    foreach: bool | None = None,
+) -> Tensor:
+    """Computes total `L_p` norm across `tensors` as a 0-D `Tensor` (`torch.nn.utils.get_total_norm`)."""
+    _ = foreach
+    ts = [tensors] if isinstance(tensors, Tensor) else list(tensors)
+    if isinstance(norm_type, str):
+        key = norm_type.strip().lower()
+        if key in ("inf", "+inf"): nt = float("inf")
+        elif key == "-inf": nt = float("-inf")
+        else: raise _ffi.FireError(f"get_total_norm: invalid norm_type '{norm_type}'", code="INVALID_ARGUMENT")
+    else:
+        nt = float(norm_type)
+    if not ts:
+        return tensor(0.0, dtype="f32")
+    for t in ts:
+        _check_t(t, "tensors", "get_total_norm")
+    dev = ts[0].device
+    calc_dt = "f64" if any(t.dtype in ("f64", "c128") for t in ts) else "f32"
+    with memory.no_grad():
+        norms: list[Tensor] = []
+        for t in ts:
+            if t.numel() == 0:
+                norms.append(tensor(float("inf") if nt == float("-inf") else 0.0, dtype=calc_dt, device=dev))
+            else:
+                flat = t.detach().abs().reshape(-1) if t.dtype in ("c64", "c128") else t.detach().reshape(-1)
+                n_i = ops.vector_norm(flat.to(dtype=calc_dt), ord=nt)
+                norms.append(n_i.to(device=dev, dtype=calc_dt))
+        if len(norms) == 1:
+            total_norm = norms[0]
+        else:
+            stacked = ops.stack(norms, dim=0)
+            total_norm = stacked.sum() if nt == 0.0 else ops.vector_norm(stacked, ord=nt)
+        if error_if_nonfinite and total_norm.device != "meta":
+            val = float(total_norm.item())
+            if math.isnan(val) or math.isinf(val):
+                raise _ffi.FireError(
+                    f"The total norm of order {nt} for gradients is non-finite, so it cannot be clipped.",
+                    code="INVALID_ARGUMENT",
+                )
+    return total_norm
+
+
+def clip_grads_with_norm_(
+    parameters: Tensor | Iterable[Tensor],
+    max_norm: float,
+    total_norm: Tensor | float,
+    foreach: bool | None = None,
+) -> None:
+    """Scales gradients of `parameters` in place given precomputed `total_norm` (`torch.nn.utils.clip_grads_with_norm_`)."""
+    _ = foreach
+    ps = [parameters] if isinstance(parameters, Tensor) else list(parameters)
+    grads = [p.grad for p in ps if isinstance(p, Tensor) and p.grad is not None]
+    if not grads:
+        return None
+    mn = float(max_norm)
+    with memory.no_grad():
+        tn = total_norm if isinstance(total_norm, Tensor) else tensor(float(total_norm), dtype="f32", device=grads[0].device)
+        clip_coef = tensor(mn, dtype=tn.dtype, device=tn.device) / (tn + 1e-6)
+        clip_clamped = ops.clamp(clip_coef, max=1.0)
+        for g in grads:
+            if g.dtype in ("c64", "c128") and clip_clamped.device != "meta":
+                g.mul_(float(clip_clamped.item()))
+            else:
+                g.mul_(clip_clamped.to(device=g.device, dtype=g.dtype))
+    return None
+
+
 def _build_nn_utils() -> tuple[ModuleType, ModuleType]:
-    from . import nn_norm_pad, nn_rnn_prune, optim, optim_ext
+    from . import nn_norm_pad, nn_parametrize, nn_rnn_prune, optim, optim_ext
     g = globals()
     fusion_names = ("fuse_conv_bn_weights", "fuse_conv_bn_eval", "fuse_linear_bn_weights", "fuse_linear_bn_eval")
-    local_names = ("parameters_to_vector", "vector_to_parameters", *fusion_names, "remove_weight_norm", "remove_spectral_norm", "remove_weight_norm_tensor", "remove_spectral_norm_tensor", "skip_init")
+    local_names = (
+        "parameters_to_vector", "vector_to_parameters", *fusion_names,
+        "remove_weight_norm", "remove_spectral_norm", "remove_weight_norm_tensor", "remove_spectral_norm_tensor",
+        "skip_init", "get_total_norm", "clip_grads_with_norm_",
+    )
     fusion = _mk_sub("fire.nn.utils.fusion", {k: g[k] for k in fusion_names})
     rnn_m = _mk_sub("fire.nn.utils.rnn", {k: getattr(nn_rnn_prune, k) for k in ("PackedSequence", "pad_sequence", "pack_padded_sequence", "pad_packed_sequence", "rnn_forward_packed", "lstm_forward_packed", "gru_forward_packed")})
     prune_m = _mk_sub("fire.nn.utils.prune", {k: getattr(nn_rnn_prune, k) for k in ("PruningState", "l1_unstructured", "ln_structured", "random_unstructured", "remove", "remove_prune")})
+    sys.modules["fire.nn.utils.parametrize"] = nn_parametrize
     items: dict[str, Any] = {
         **{k: g[k] for k in local_names},
         **{k: getattr(nn_rnn_prune, k) for k in ("PackedSequence", "pad_sequence", "pack_padded_sequence", "pad_packed_sequence")},
         "clip_grad_norm_": optim.clip_grad_norm_, "clip_grad_value_": optim_ext.clip_grad_value_,
         "weight_norm": nn_norm_pad.weight_norm, "spectral_norm": nn_norm_pad.spectral_norm,
-        "fusion": fusion, "rnn": rnn_m, "prune": prune_m,
+        "fusion": fusion, "rnn": rnn_m, "prune": prune_m, "parametrize": nn_parametrize,
     }
     return (_mk_sub("fire.nn.utils", items, is_pkg=True), fusion)
 
@@ -316,6 +393,7 @@ __all__ = [
     "Parameter", "Buffer", "parameters_to_vector", "vector_to_parameters",
     "fuse_conv_bn_weights", "fuse_conv_bn_eval", "fuse_linear_bn_weights", "fuse_linear_bn_eval",
     "remove_weight_norm", "remove_spectral_norm", "remove_weight_norm_tensor", "remove_spectral_norm_tensor",
-    "skip_init", "LazyConvTranspose1d", "LazyConvTranspose2d", "LazyConvTranspose3d",
+    "skip_init", "get_total_norm", "clip_grads_with_norm_",
+    "LazyConvTranspose1d", "LazyConvTranspose2d", "LazyConvTranspose3d",
     "LazyInstanceNorm1d", "LazyInstanceNorm2d", "LazyInstanceNorm3d", "nn_utils", "nn_utils_fusion", "_install_nn_surface",
 ]

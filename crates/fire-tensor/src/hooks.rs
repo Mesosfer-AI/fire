@@ -1,4 +1,5 @@
-//! Thread-safe per-tensor backward gradient hooks (`Tensor::register_hook`, `HookHandle`).
+//! Thread-safe per-tensor backward gradient hooks (`Tensor::register_hook`,
+//! `Tensor::register_post_accumulate_grad_hook`, `HookHandle`).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,6 +18,17 @@ pub type TensorId = u64;
 /// Returning `Ok(None)` leaves the gradient unchanged; returning `Ok(Some(new_grad))` replaces
 /// the gradient after validating matching shape, dtype, and device.
 pub type TensorHookFn = Arc<dyn Fn(&Tensor) -> FireResult<Option<Tensor>> + Send + Sync>;
+
+/// Post-accumulate gradient hook callback invoked on a leaf tensor immediately after its `.grad`
+/// has been accumulated during `backward*()` (matching PyTorch
+/// `Tensor.register_post_accumulate_grad_hook`).
+pub type PostAccumulateGradHookFn = Arc<dyn Fn(&Tensor) -> FireResult<()> + Send + Sync>;
+
+#[allow(dead_code)]
+enum DroppedHook {
+    Grad(TensorHookFn),
+    PostAccumulate(PostAccumulateGradHookFn),
+}
 
 /// Removable handle returned by [`Tensor::register_hook`].
 ///
@@ -58,6 +70,7 @@ impl HookHandle {
 struct TensorHookEntry {
     grad_fn_weak: Option<Weak<dyn GradNode>>,
     hooks: Vec<(u64, TensorHookFn)>,
+    post_accumulate_hooks: Vec<(u64, PostAccumulateGradHookFn)>,
 }
 
 /// Thread-safe registry mapping [`TensorId`]s to ordered lists of backward gradient hooks.
@@ -87,11 +100,22 @@ impl TensorHookRegistry {
         Ok(handle)
     }
 
+    /// Registers a post-accumulate grad `hook` on leaf `tensor` and returns its [`HookHandle`].
+    pub fn register_post_accumulate(
+        &mut self,
+        tensor: &Tensor,
+        hook: PostAccumulateGradHookFn,
+    ) -> FireResult<HookHandle> {
+        let (handle, dead) = self.register_post_accumulate_take(tensor, hook)?;
+        drop(dead);
+        Ok(handle)
+    }
+
     fn register_take(
         &mut self,
         tensor: &Tensor,
         hook: TensorHookFn,
-    ) -> FireResult<(HookHandle, Vec<TensorHookFn>)> {
+    ) -> FireResult<(HookHandle, Vec<DroppedHook>)> {
         if !tensor.requires_grad() {
             return Err(FireError::InvalidArgument(
                 "cannot register a hook on a tensor that doesn't require gradient".into(),
@@ -109,8 +133,57 @@ impl TensorHookRegistry {
             .or_insert_with(|| TensorHookEntry {
                 grad_fn_weak,
                 hooks: Vec::new(),
+                post_accumulate_hooks: Vec::new(),
             });
         entry.hooks.push((hook_id, hook));
+        self.hook_to_tensor.insert(hook_id, tensor_id);
+
+        let dead = if self.entries.len() >= self.gc_threshold {
+            let pruned = self.gc_dead_take();
+            self.gc_threshold = self.entries.len().saturating_mul(2).max(4096);
+            pruned
+        } else {
+            Vec::new()
+        };
+
+        Ok((
+            HookHandle {
+                id: hook_id,
+                tensor_id,
+            },
+            dead,
+        ))
+    }
+
+    fn register_post_accumulate_take(
+        &mut self,
+        tensor: &Tensor,
+        hook: PostAccumulateGradHookFn,
+    ) -> FireResult<(HookHandle, Vec<DroppedHook>)> {
+        if !tensor.requires_grad() {
+            return Err(FireError::InvalidArgument(
+                "cannot register a hook on a tensor that doesn't require gradient".into(),
+            ));
+        }
+        if !tensor.is_leaf() {
+            return Err(FireError::InvalidArgument(
+                "post accumulate grad hooks cannot be registered on non-leaf tensors".into(),
+            ));
+        }
+
+        let tensor_id = tensor.id();
+        let hook_id = NEXT_HOOK_ID.fetch_add(1, Ordering::Relaxed);
+        tensor.mark_has_hooks();
+
+        let entry = self
+            .entries
+            .entry(tensor_id)
+            .or_insert_with(|| TensorHookEntry {
+                grad_fn_weak: None,
+                hooks: Vec::new(),
+                post_accumulate_hooks: Vec::new(),
+            });
+        entry.post_accumulate_hooks.push((hook_id, hook));
         self.hook_to_tensor.insert(hook_id, tensor_id);
 
         let dead = if self.entries.len() >= self.gc_threshold {
@@ -141,24 +214,33 @@ impl TensorHookRegistry {
         &mut self,
         tensor_id: TensorId,
         hook_id: u64,
-    ) -> (bool, Vec<TensorHookFn>) {
+    ) -> (bool, Vec<DroppedHook>) {
         let removed_from_index = self.hook_to_tensor.remove(&hook_id).is_some();
         let Some(entry) = self.entries.get_mut(&tensor_id) else {
             return (removed_from_index, Vec::new());
         };
         let mut dropped = Vec::new();
-        let before = entry.hooks.len();
+        let before = entry.hooks.len() + entry.post_accumulate_hooks.len();
         let mut i = 0;
         while i < entry.hooks.len() {
             if entry.hooks[i].0 == hook_id {
                 let (_, f) = entry.hooks.remove(i);
-                dropped.push(f);
+                dropped.push(DroppedHook::Grad(f));
             } else {
                 i += 1;
             }
         }
-        let removed = entry.hooks.len() != before;
-        if entry.hooks.is_empty() {
+        let mut j = 0;
+        while j < entry.post_accumulate_hooks.len() {
+            if entry.post_accumulate_hooks[j].0 == hook_id {
+                let (_, f) = entry.post_accumulate_hooks.remove(j);
+                dropped.push(DroppedHook::PostAccumulate(f));
+            } else {
+                j += 1;
+            }
+        }
+        let removed = (entry.hooks.len() + entry.post_accumulate_hooks.len()) != before;
+        if entry.hooks.is_empty() && entry.post_accumulate_hooks.is_empty() {
             self.entries.remove(&tensor_id);
         }
         (removed || removed_from_index, dropped)
@@ -171,7 +253,7 @@ impl TensorHookRegistry {
         removed
     }
 
-    fn remove_by_id_take(&mut self, hook_id: u64) -> (bool, Vec<TensorHookFn>) {
+    fn remove_by_id_take(&mut self, hook_id: u64) -> (bool, Vec<DroppedHook>) {
         let Some(tensor_id) = self.hook_to_tensor.remove(&hook_id) else {
             return (false, Vec::new());
         };
@@ -181,12 +263,21 @@ impl TensorHookRegistry {
             while i < entry.hooks.len() {
                 if entry.hooks[i].0 == hook_id {
                     let (_, f) = entry.hooks.remove(i);
-                    dropped.push(f);
+                    dropped.push(DroppedHook::Grad(f));
                 } else {
                     i += 1;
                 }
             }
-            if entry.hooks.is_empty() {
+            let mut j = 0;
+            while j < entry.post_accumulate_hooks.len() {
+                if entry.post_accumulate_hooks[j].0 == hook_id {
+                    let (_, f) = entry.post_accumulate_hooks.remove(j);
+                    dropped.push(DroppedHook::PostAccumulate(f));
+                } else {
+                    j += 1;
+                }
+            }
+            if entry.hooks.is_empty() && entry.post_accumulate_hooks.is_empty() {
                 self.entries.remove(&tensor_id);
             }
         }
@@ -199,22 +290,26 @@ impl TensorHookRegistry {
         drop(dropped);
     }
 
-    fn unregister_take(&mut self, tensor_id: TensorId) -> Vec<TensorHookFn> {
+    fn unregister_take(&mut self, tensor_id: TensorId) -> Vec<DroppedHook> {
         let mut dropped = Vec::new();
         if let Some(entry) = self.entries.remove(&tensor_id) {
             for (hook_id, hook_fn) in entry.hooks {
                 self.hook_to_tensor.remove(&hook_id);
-                dropped.push(hook_fn);
+                dropped.push(DroppedHook::Grad(hook_fn));
+            }
+            for (hook_id, hook_fn) in entry.post_accumulate_hooks {
+                self.hook_to_tensor.remove(&hook_id);
+                dropped.push(DroppedHook::PostAccumulate(hook_fn));
             }
         }
         dropped
     }
 
-    /// Returns the number of active hooks registered on `tensor_id`.
+    /// Returns the number of active hooks (regular and post-accumulate) registered on `tensor_id`.
     pub fn count(&self, tensor_id: TensorId) -> usize {
-        self.entries
-            .get(&tensor_id)
-            .map_or(0, |entry| entry.hooks.len())
+        self.entries.get(&tensor_id).map_or(0, |entry| {
+            entry.hooks.len() + entry.post_accumulate_hooks.len()
+        })
     }
 
     /// Prunes entries for non-leaf tensors whose `GradNode` has been dropped.
@@ -223,7 +318,7 @@ impl TensorHookRegistry {
         drop(dropped);
     }
 
-    fn gc_dead_take(&mut self) -> Vec<TensorHookFn> {
+    fn gc_dead_take(&mut self) -> Vec<DroppedHook> {
         let dead_ids: Vec<TensorId> = self
             .entries
             .iter()
@@ -261,6 +356,23 @@ pub fn register_tensor_hook(tensor: &Tensor, hook: TensorHookFn) -> FireResult<H
     let (res, dead) = {
         let mut reg = global_registry().lock().unwrap_or_else(|e| e.into_inner());
         match reg.register_take(tensor, hook) {
+            Ok((handle, dead)) => (Ok(handle), dead),
+            Err(e) => (Err(e), Vec::new()),
+        }
+    };
+    drop(dead);
+    res
+}
+
+/// Registers an `Arc`-wrapped [`PostAccumulateGradHookFn`] on leaf `tensor`, validating
+/// `tensor.requires_grad()` and `tensor.is_leaf()`.
+pub fn register_post_accumulate_grad_hook(
+    tensor: &Tensor,
+    hook: PostAccumulateGradHookFn,
+) -> FireResult<HookHandle> {
+    let (res, dead) = {
+        let mut reg = global_registry().lock().unwrap_or_else(|e| e.into_inner());
+        match reg.register_post_accumulate_take(tensor, hook) {
             Ok((handle, dead)) => (Ok(handle), dead),
             Err(e) => (Err(e), Vec::new()),
         }
@@ -355,6 +467,40 @@ pub(crate) fn run_tensor_hooks(tensor_id: TensorId, mut grad: Tensor) -> FireRes
     }
 
     Ok(grad)
+}
+
+/// Runs all active post-accumulate grad hooks registered on `leaf` in registration order without
+/// holding the registry lock during callback execution (preventing deadlocks on re-entrant
+/// `remove()`, `leaf.grad()` inspection/mutation, or nested autograd calls).
+pub(crate) fn run_post_accumulate_grad_hooks(leaf: &Tensor) -> FireResult<()> {
+    let tensor_id = leaf.id();
+    let hooks: Vec<(u64, PostAccumulateGradHookFn)> = {
+        let Some(lock) = HOOK_REGISTRY.get() else {
+            return Ok(());
+        };
+        let reg = lock.lock().unwrap_or_else(|e| e.into_inner());
+        match reg.entries.get(&tensor_id) {
+            Some(entry) if !entry.post_accumulate_hooks.is_empty() => {
+                entry.post_accumulate_hooks.clone()
+            }
+            _ => return Ok(()),
+        }
+    };
+
+    for (idx, (hook_id, hook)) in hooks.into_iter().enumerate() {
+        if idx > 0 {
+            let still_active = HOOK_REGISTRY.get().is_some_and(|lock| {
+                let reg = lock.lock().unwrap_or_else(|e| e.into_inner());
+                reg.hook_to_tensor.contains_key(&hook_id)
+            });
+            if !still_active {
+                continue;
+            }
+        }
+        hook(leaf)?;
+    }
+
+    Ok(())
 }
 
 impl Tensor {
@@ -588,6 +734,96 @@ mod tests {
         }
         assert_eq!(tensor_hook_count(t1_id), 0);
         assert_eq!(tensor_hook_count(t2_id), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn post_accumulate_grad_hook_validation_order_removal_and_drop() -> FireResult<()> {
+        // 1. Rejects non-grad and non-leaf tensors with InvalidArgument.
+        let no_req = Tensor::from_f32(&[1.0, 2.0], &[2], Device::Cpu)?;
+        let err_no_req = no_req
+            .register_post_accumulate_grad_hook(Arc::new(|_| Ok(())))
+            .expect_err("requires_grad=false must fail");
+        assert!(matches!(err_no_req, FireError::InvalidArgument(_)));
+
+        let leaf = Tensor::from_f32(&[2.0, -3.0], &[2], Device::Cpu)?.with_requires_grad(true);
+        let non_leaf = leaf.mul(&leaf)?;
+        let err_non_leaf = non_leaf
+            .register_post_accumulate_grad_hook(Arc::new(|_| Ok(())))
+            .expect_err("non-leaf must fail");
+        assert!(matches!(err_non_leaf, FireError::InvalidArgument(_)));
+
+        // 2. Runs after .grad is populated in registration order, sees hook-modified grad,
+        //    supports re-entrant removal, and does NOT fire during autograd::grad.
+        type HookLog = Arc<Mutex<Vec<(usize, Vec<f32>)>>>;
+        let log: HookLog = Arc::new(Mutex::new(Vec::new()));
+        let handle_b_slot: Arc<Mutex<Option<HookHandle>>> = Arc::new(Mutex::new(None));
+
+        let _h_grad = leaf.register_hook(|g| {
+            let two = Tensor::full(&[1], 2.0, g.device())?;
+            Ok(Some(g.mul(&two)?))
+        })?;
+
+        let log1 = Arc::clone(&log);
+        let hb_ref = Arc::clone(&handle_b_slot);
+        let h_a = leaf.register_post_accumulate_grad_hook(Arc::new(move |p| {
+            let gv = p.grad().expect("grad must be set").to_f32_vec()?;
+            log1.lock().unwrap().push((1, gv));
+            if let Some(hb) = *hb_ref.lock().unwrap() {
+                hb.remove();
+            }
+            Ok(())
+        }))?;
+        let log2 = Arc::clone(&log);
+        let h_b = leaf.register_post_accumulate_grad_hook(Arc::new(move |p| {
+            let gv = p.grad().expect("grad must be set").to_f32_vec()?;
+            log2.lock().unwrap().push((2, gv));
+            Ok(())
+        }))?;
+        *handle_b_slot.lock().unwrap() = Some(h_b);
+
+        let y = leaf.mul(&leaf)?.sum_dims(&[], false)?;
+        // autograd::grad does NOT invoke post-accumulate hooks.
+        let _ = grad_ext(
+            std::slice::from_ref(&y),
+            std::slice::from_ref(&leaf),
+            None,
+            true,
+            false,
+            false,
+        )?;
+        assert!(log.lock().unwrap().is_empty());
+
+        // backward() runs regular hook (2 * 2*x = 4*x = [8, -12]), sets .grad, then runs h_a (which removes h_b).
+        y.backward()?;
+        let events = log.lock().unwrap().clone();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, 1);
+        assert!((events[0].1[0] - 8.0).abs() < 1e-5);
+        assert!((events[0].1[1] - (-12.0)).abs() < 1e-5);
+
+        h_a.remove();
+        unregister_tensor_hooks(leaf.id());
+        assert_eq!(tensor_hook_count(leaf.id()), 0);
+
+        // 3. Auto-cleanup on leaf drop (including captured hooked tensor without deadlock).
+        let outer_id;
+        let inner_id;
+        {
+            let inner = Tensor::from_f32(&[1.0], &[1], Device::Cpu)?.with_requires_grad(true);
+            inner_id = inner.id();
+            let _hi = inner.register_post_accumulate_grad_hook(Arc::new(|_| Ok(())))?;
+            let outer = Tensor::from_f32(&[2.0], &[1], Device::Cpu)?.with_requires_grad(true);
+            outer_id = outer.id();
+            let _ho = outer.register_post_accumulate_grad_hook(Arc::new(move |_| {
+                let _cap = &inner;
+                Ok(())
+            }))?;
+            assert_eq!(tensor_hook_count(outer_id), 1);
+            assert_eq!(tensor_hook_count(inner_id), 1);
+        }
+        assert_eq!(tensor_hook_count(outer_id), 0);
+        assert_eq!(tensor_hook_count(inner_id), 0);
         Ok(())
     }
 }

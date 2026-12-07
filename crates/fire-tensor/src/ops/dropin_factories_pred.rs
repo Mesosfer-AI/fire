@@ -14,7 +14,7 @@ use fire_backend::{run_dropin_pred, run_isclose, run_logical_xor, DropinPredOp, 
 use fire_types::{DType, Device, FireError, FireResult, Generator, Shape};
 
 use crate::autograd::{is_grad_enabled, no_grad, GradNode, SavedSlot};
-use crate::ops::compare::{decode_bytes_to_f64, decode_bytes_to_i64};
+use crate::ops::compare::{decode_bytes_to_f64, decode_bytes_to_i128, decode_bytes_to_i64};
 use crate::ops::complex_fft::{complex, complex_abs, complex_sub, imag, real};
 use crate::ops::{validate_same_device, validate_same_dtype};
 use crate::tensor::factories::{encode_scalar, encode_scalar_i64};
@@ -79,8 +79,12 @@ fn validate_randperm_dtype(n: usize, dtype: DType) -> FireResult<()> {
         let limit: Option<usize> = match dtype {
             DType::I8 => Some(i8::MAX as usize),
             DType::U8 => Some(u8::MAX as usize),
+            DType::I16 => Some(i16::MAX as usize),
+            DType::U16 => Some(u16::MAX as usize),
             DType::I32 => Some(i32::MAX as usize),
+            DType::U32 => usize::try_from(u32::MAX).ok(),
             DType::I64 => usize::try_from(i64::MAX).ok(),
+            DType::U64 => usize::try_from(u64::MAX).ok(),
             _ => None,
         };
         if let Some(lim) = limit {
@@ -343,6 +347,14 @@ fn int_sgn(x: &Tensor) -> FireResult<Tensor> {
     }
     crate::record_host_fallback(x.device());
     let bytes = x.to_bytes()?;
+    if x.dtype() == DType::U64 {
+        let mut out = Vec::with_capacity(checked_byte_len(x.numel(), DType::U64)?);
+        for &c in bytes.as_chunks::<8>().0 {
+            let s: u64 = u64::from(u64::from_le_bytes(c) != 0);
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        return Tensor::from_bytes(&out, x.dims(), DType::U64, x.device());
+    }
     let vals = decode_bytes_to_i64(&bytes, x.dtype())?;
     let mut out = Vec::with_capacity(checked_byte_len(vals.len(), x.dtype())?);
     for v in vals {
@@ -808,24 +820,24 @@ pub fn signbit(x: &Tensor) -> FireResult<Tensor> {
     run_pred_op(x, DropinPredOp::SignBit, "signbit")
 }
 
-/// Exact mathematical equality between a signed 64-bit integer and an IEEE-754 `f64` without
-/// lossy `i64 as f64` rounding (e.g. `(1i64 << 53) + 1 != ((1i64 << 53) + 1) as f64`).
+/// Exact mathematical equality between a lossless integer in `i64::MIN..=u64::MAX` and an
+/// IEEE-754 `f64` without lossy rounding.
 #[inline]
-fn eq_i64_f64(a: i64, b: f64) -> bool {
+fn eq_i128_f64(a: i128, b: f64) -> bool {
     if !b.is_finite() || b.fract() != 0.0 {
         return false;
     }
     const MIN_I64: f64 = -9_223_372_036_854_775_808.0; // -2^63 (exact in f64)
-    const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0; // +2^63 (exact in f64, strictly > i64::MAX)
-    if !(MIN_I64..TWO_POW_63).contains(&b) {
+    const TWO_POW_64: f64 = 18_446_744_073_709_551_616.0; // +2^64 (exact in f64, strictly > u64::MAX)
+    if !(MIN_I64..TWO_POW_64).contains(&b) {
         return false;
     }
-    a == (b as i64)
+    a == (b as i128)
 }
 
 /// Lossless decoded values for cross-dtype exact equality in [`tensor_equal`].
 enum EqualValues {
-    Int(Vec<i64>),
+    Int(Vec<i128>),
     Float(Vec<f64>),
     Complex(Vec<(f64, f64)>),
 }
@@ -838,7 +850,7 @@ impl EqualValues {
         } else if dt.is_floating_point() {
             Ok(Self::Float(decode_bytes_to_f64(&t.to_bytes()?, dt)?))
         } else {
-            Ok(Self::Int(decode_bytes_to_i64(&t.to_bytes()?, dt)?))
+            Ok(Self::Int(decode_bytes_to_i128(&t.to_bytes()?, dt)?))
         }
     }
 
@@ -855,10 +867,10 @@ impl EqualValues {
                         .all(|(&(ar, ai), &(br, bi))| ar == br && ai == bi)
             }
             (Self::Int(a), Self::Float(b)) => {
-                a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| eq_i64_f64(x, y))
+                a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| eq_i128_f64(x, y))
             }
             (Self::Float(a), Self::Int(b)) => {
-                a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| eq_i64_f64(y, x))
+                a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| eq_i128_f64(y, x))
             }
             (Self::Complex(a), Self::Float(b)) => {
                 a.len() == b.len() && a.iter().zip(b).all(|(&(ar, ai), &y)| ai == 0.0 && ar == y)
@@ -870,13 +882,13 @@ impl EqualValues {
                 a.len() == b.len()
                     && a.iter()
                         .zip(b)
-                        .all(|(&(ar, ai), &y)| ai == 0.0 && eq_i64_f64(y, ar))
+                        .all(|(&(ar, ai), &y)| ai == 0.0 && eq_i128_f64(y, ar))
             }
             (Self::Int(a), Self::Complex(b)) => {
                 a.len() == b.len()
                     && a.iter()
                         .zip(b)
-                        .all(|(&x, &(br, bi))| bi == 0.0 && eq_i64_f64(x, br))
+                        .all(|(&x, &(br, bi))| bi == 0.0 && eq_i128_f64(x, br))
             }
         }
     }
@@ -1021,7 +1033,14 @@ pub fn tensor_equal(a: &Tensor, b: &Tensor) -> FireResult<bool> {
         let ab = a.to_bytes()?;
         let bb = b.to_bytes()?;
         return match a.dtype() {
-            DType::I64 | DType::I32 | DType::I8 | DType::U8 => Ok(ab == bb),
+            DType::I64
+            | DType::I32
+            | DType::I16
+            | DType::I8
+            | DType::U64
+            | DType::U32
+            | DType::U16
+            | DType::U8 => Ok(ab == bb),
             DType::Bool => Ok(ab.iter().zip(&bb).all(|(&x, &y)| (x != 0) == (y != 0))),
             _ => {
                 let av = decode_bytes_to_f64(&ab, a.dtype())?;

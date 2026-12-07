@@ -733,6 +733,117 @@ pub fn sparse_(
     Ok(tensor.clone())
 }
 
+// ============================================================================
+// Non-Underscore Convenience Aliases (`torch.nn.init` Compatibility)
+// ============================================================================
+
+/// Non-underscore alias for [`zeros_`].
+pub fn zeros(tensor: &Tensor) -> FireResult<Tensor> {
+    zeros_(tensor)
+}
+
+/// Non-underscore alias for [`ones_`].
+pub fn ones(tensor: &Tensor) -> FireResult<Tensor> {
+    ones_(tensor)
+}
+
+/// Non-underscore alias for [`constant_`].
+pub fn constant(tensor: &Tensor, val: f64) -> FireResult<Tensor> {
+    constant_(tensor, val)
+}
+
+/// Non-underscore alias for [`uniform_`].
+pub fn uniform(tensor: &Tensor, a: f64, b: f64, gen: Option<&mut Generator>) -> FireResult<Tensor> {
+    uniform_(tensor, a, b, gen)
+}
+
+/// Non-underscore alias for [`normal_`].
+pub fn normal(
+    tensor: &Tensor,
+    mean: f64,
+    std: f64,
+    gen: Option<&mut Generator>,
+) -> FireResult<Tensor> {
+    normal_(tensor, mean, std, gen)
+}
+
+/// Non-underscore alias for [`xavier_uniform_`].
+pub fn xavier_uniform(
+    tensor: &Tensor,
+    gain: f64,
+    gen: Option<&mut Generator>,
+) -> FireResult<Tensor> {
+    xavier_uniform_(tensor, gain, gen)
+}
+
+/// Non-underscore alias for [`xavier_normal_`].
+pub fn xavier_normal(
+    tensor: &Tensor,
+    gain: f64,
+    gen: Option<&mut Generator>,
+) -> FireResult<Tensor> {
+    xavier_normal_(tensor, gain, gen)
+}
+
+/// Non-underscore alias for [`kaiming_uniform_`].
+pub fn kaiming_uniform(
+    tensor: &Tensor,
+    a: f64,
+    mode: &str,
+    nonlinearity: &str,
+    gen: Option<&mut Generator>,
+) -> FireResult<Tensor> {
+    kaiming_uniform_(tensor, a, mode, nonlinearity, gen)
+}
+
+/// Non-underscore alias for [`kaiming_normal_`].
+pub fn kaiming_normal(
+    tensor: &Tensor,
+    a: f64,
+    mode: &str,
+    nonlinearity: &str,
+    gen: Option<&mut Generator>,
+) -> FireResult<Tensor> {
+    kaiming_normal_(tensor, a, mode, nonlinearity, gen)
+}
+
+/// Non-underscore alias for [`trunc_normal_`].
+pub fn trunc_normal(
+    tensor: &Tensor,
+    mean: f64,
+    std: f64,
+    a: f64,
+    b: f64,
+    gen: Option<&mut Generator>,
+) -> FireResult<Tensor> {
+    trunc_normal_(tensor, mean, std, a, b, gen)
+}
+
+/// Non-underscore alias for [`orthogonal_`].
+pub fn orthogonal(tensor: &Tensor, gain: f64, gen: Option<&mut Generator>) -> FireResult<Tensor> {
+    orthogonal_(tensor, gain, gen)
+}
+
+/// Non-underscore alias for [`eye_`].
+pub fn eye(tensor: &Tensor) -> FireResult<Tensor> {
+    eye_(tensor)
+}
+
+/// Non-underscore alias for [`dirac_`].
+pub fn dirac(tensor: &Tensor, groups: usize) -> FireResult<Tensor> {
+    dirac_(tensor, groups)
+}
+
+/// Non-underscore alias for [`sparse_`].
+pub fn sparse(
+    tensor: &Tensor,
+    sparsity: f64,
+    std: f64,
+    gen: Option<&mut Generator>,
+) -> FireResult<Tensor> {
+    sparse_(tensor, sparsity, std, gen)
+}
+
 #[cfg(test)]
 mod tests {
     use std::f64::consts::SQRT_2;

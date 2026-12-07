@@ -23,17 +23,97 @@ pub enum DType {
     F8E5M2 = 10,
     Complex64 = 11,
     Complex128 = 12,
+    I16 = 13,
+    U16 = 14,
+    U32 = 15,
+    U64 = 16,
 }
 
 impl DType {
+    /// All 17 supported scalar dtypes in discriminant order (`0..=16`).
+    pub const ALL: [Self; 17] = [
+        Self::F32,
+        Self::F16,
+        Self::BF16,
+        Self::I32,
+        Self::I8,
+        Self::U8,
+        Self::Bool,
+        Self::I64,
+        Self::F64,
+        Self::F8E4M3Fn,
+        Self::F8E5M2,
+        Self::Complex64,
+        Self::Complex128,
+        Self::I16,
+        Self::U16,
+        Self::U32,
+        Self::U64,
+    ];
+
+    /// Converts this dtype to its stable `#[repr(u8)]` discriminant (`0..=16`).
+    #[inline]
+    pub const fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Reconstructs a `DType` from its stable `#[repr(u8)]` discriminant (`0..=16`).
+    #[inline]
+    pub const fn from_u8(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::F32),
+            1 => Some(Self::F16),
+            2 => Some(Self::BF16),
+            3 => Some(Self::I32),
+            4 => Some(Self::I8),
+            5 => Some(Self::U8),
+            6 => Some(Self::Bool),
+            7 => Some(Self::I64),
+            8 => Some(Self::F64),
+            9 => Some(Self::F8E4M3Fn),
+            10 => Some(Self::F8E5M2),
+            11 => Some(Self::Complex64),
+            12 => Some(Self::Complex128),
+            13 => Some(Self::I16),
+            14 => Some(Self::U16),
+            15 => Some(Self::U32),
+            16 => Some(Self::U64),
+            _ => None,
+        }
+    }
+
+    /// Canonical lowercase short identifier string for this dtype.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::F16 => "f16",
+            Self::BF16 => "bf16",
+            Self::I32 => "i32",
+            Self::I8 => "i8",
+            Self::U8 => "u8",
+            Self::Bool => "bool",
+            Self::I64 => "i64",
+            Self::F64 => "f64",
+            Self::F8E4M3Fn => "f8e4m3fn",
+            Self::F8E5M2 => "f8e5m2",
+            Self::Complex64 => "c64",
+            Self::Complex128 => "c128",
+            Self::I16 => "i16",
+            Self::U16 => "u16",
+            Self::U32 => "u32",
+            Self::U64 => "u64",
+        }
+    }
+
     /// Size of one scalar element in bytes.
     #[inline]
     pub const fn byte_size(self) -> usize {
         match self {
             Self::Complex128 => 16,
-            Self::F64 | Self::I64 | Self::Complex64 => 8,
-            Self::F32 | Self::I32 => 4,
-            Self::F16 | Self::BF16 => 2,
+            Self::F64 | Self::I64 | Self::U64 | Self::Complex64 => 8,
+            Self::F32 | Self::I32 | Self::U32 => 4,
+            Self::F16 | Self::BF16 | Self::I16 | Self::U16 => 2,
             Self::I8 | Self::U8 | Self::Bool | Self::F8E4M3Fn | Self::F8E5M2 => 1,
         }
     }
@@ -85,7 +165,37 @@ impl DType {
     /// Returns true if this dtype is a signed or unsigned integer representation.
     #[inline]
     pub const fn is_integer(self) -> bool {
-        matches!(self, Self::I64 | Self::I32 | Self::I8 | Self::U8)
+        matches!(
+            self,
+            Self::I64
+                | Self::I32
+                | Self::I16
+                | Self::I8
+                | Self::U64
+                | Self::U32
+                | Self::U16
+                | Self::U8
+        )
+    }
+
+    /// Returns true if this dtype can represent negative values (matching PyTorch `dtype.is_signed`).
+    #[inline]
+    pub const fn is_signed(self) -> bool {
+        matches!(
+            self,
+            Self::F32
+                | Self::F64
+                | Self::F16
+                | Self::BF16
+                | Self::F8E4M3Fn
+                | Self::F8E5M2
+                | Self::Complex64
+                | Self::Complex128
+                | Self::I8
+                | Self::I16
+                | Self::I32
+                | Self::I64
+        )
     }
 
     /// Canonical Safetensors / display dtype identifier string.
@@ -100,7 +210,11 @@ impl DType {
             Self::F8E5M2 => "F8_E5M2",
             Self::I64 => "I64",
             Self::I32 => "I32",
+            Self::I16 => "I16",
             Self::I8 => "I8",
+            Self::U64 => "U64",
+            Self::U32 => "U32",
+            Self::U16 => "U16",
             Self::U8 => "U8",
             Self::Bool => "BOOL",
             Self::Complex64 => "C64",
@@ -108,7 +222,7 @@ impl DType {
         }
     }
 
-    /// Parses a dtype string (`"f64"`, `"f32"`, `"bf16"`, `"f8e4m3fn"`, `"f8e5m2"`, `"c64"`, `"c128"`, `"i64"`, `"i32"`, `"bool"`, etc.).
+    /// Parses a dtype string (`"f64"`, `"f32"`, `"bf16"`, `"f8e4m3fn"`, `"f8e5m2"`, `"c64"`, `"c128"`, `"i64"`, `"i32"`, `"i16"`, `"u64"`, `"u32"`, `"u16"`, `"bool"`, etc.).
     pub fn parse(name: &str) -> FireResult<Self> {
         match name.to_ascii_lowercase().as_str() {
             "f64" | "float64" | "double" => Ok(Self::F64),
@@ -121,7 +235,11 @@ impl DType {
             "c128" | "complex128" | "cdouble" => Ok(Self::Complex128),
             "i64" | "int64" | "long" => Ok(Self::I64),
             "i32" | "int32" | "int" => Ok(Self::I32),
+            "i16" | "int16" | "short" => Ok(Self::I16),
             "i8" | "int8" => Ok(Self::I8),
+            "u64" | "uint64" => Ok(Self::U64),
+            "u32" | "uint32" => Ok(Self::U32),
+            "u16" | "uint16" => Ok(Self::U16),
             "u8" | "uint8" => Ok(Self::U8),
             "bool" => Ok(Self::Bool),
             _ => Err(FireError::DTypeMismatch(format!("Unknown dtype '{name}'"))),
@@ -146,8 +264,17 @@ impl DType {
             (Self::F8E4M3Fn, _) | (_, Self::F8E4M3Fn) => Self::F8E4M3Fn,
             (Self::F8E5M2, _) | (_, Self::F8E5M2) => Self::F8E5M2,
             (Self::I64, _) | (_, Self::I64) => Self::I64,
+            (Self::U64, Self::I32 | Self::I16 | Self::I8)
+            | (Self::I32 | Self::I16 | Self::I8, Self::U64) => Self::I64,
+            (Self::U64, _) | (_, Self::U64) => Self::U64,
+            (Self::U32, Self::I32 | Self::I16 | Self::I8)
+            | (Self::I32 | Self::I16 | Self::I8, Self::U32) => Self::I64,
+            (Self::U32, _) | (_, Self::U32) => Self::U32,
             (Self::I32, _) | (_, Self::I32) => Self::I32,
-            (Self::I8, Self::U8) | (Self::U8, Self::I8) => Self::I32,
+            (Self::U16, Self::I16 | Self::I8) | (Self::I16 | Self::I8, Self::U16) => Self::I32,
+            (Self::U16, _) | (_, Self::U16) => Self::U16,
+            (Self::I16, _) | (_, Self::I16) => Self::I16,
+            (Self::I8, Self::U8) | (Self::U8, Self::I8) => Self::I16,
             (Self::I8, _) | (_, Self::I8) => Self::I8,
             (Self::U8, _) | (_, Self::U8) => Self::U8,
             (Self::Bool, Self::Bool) => Self::Bool,
@@ -341,6 +468,14 @@ impl fmt::Display for DType {
     }
 }
 
+impl std::str::FromStr for DType {
+    type Err = FireError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::DType;
@@ -369,8 +504,140 @@ mod tests {
         assert_eq!(DType::promote(DType::F32, DType::F64), DType::F64);
         assert_eq!(DType::promote(DType::I32, DType::I64), DType::I64);
         assert_eq!(DType::promote(DType::I64, DType::F32), DType::F32);
-        assert_eq!(DType::promote(DType::I8, DType::U8), DType::I32);
-        assert_eq!(DType::promote(DType::U8, DType::I8), DType::I32);
+        assert_eq!(DType::promote(DType::I8, DType::U8), DType::I16);
+        assert_eq!(DType::promote(DType::U8, DType::I8), DType::I16);
+    }
+
+    #[test]
+    fn all_17_dtypes_metadata_roundtrip_and_promotion_commutativity() {
+        assert_eq!(DType::ALL.len(), 17);
+        for (idx, &dt) in DType::ALL.iter().enumerate() {
+            assert_eq!(dt.to_u8() as usize, idx);
+            assert_eq!(DType::from_u8(dt.to_u8()), Some(dt));
+            assert_eq!(DType::parse(dt.as_str()).expect("parse as_str"), dt);
+            assert_eq!(
+                DType::parse(dt.safetensors_name()).expect("parse safetensors_name"),
+                dt
+            );
+            assert_eq!(dt.as_str().parse::<DType>().expect("FromStr as_str"), dt);
+            assert_eq!(format!("{dt}"), dt.safetensors_name());
+            assert_eq!(DType::promote(dt, dt), dt);
+        }
+        assert_eq!(DType::from_u8(17), None);
+        assert_eq!(DType::from_u8(u8::MAX), None);
+
+        // New integer variants metadata and parsing aliases.
+        assert_eq!(DType::I16.to_u8(), 13);
+        assert_eq!(DType::I16.as_str(), "i16");
+        assert_eq!(DType::I16.safetensors_name(), "I16");
+        assert_eq!(DType::I16.byte_size(), 2);
+        assert!(DType::I16.is_integer());
+        assert!(!DType::I16.is_floating_point());
+        assert!(!DType::I16.is_complex());
+        assert!(DType::I16.is_signed());
+        for alias in ["i16", "int16", "short", "I16"] {
+            assert_eq!(DType::parse(alias).expect(alias), DType::I16);
+        }
+
+        assert_eq!(DType::U16.to_u8(), 14);
+        assert_eq!(DType::U16.as_str(), "u16");
+        assert_eq!(DType::U16.safetensors_name(), "U16");
+        assert_eq!(DType::U16.byte_size(), 2);
+        assert!(DType::U16.is_integer());
+        assert!(!DType::U16.is_floating_point());
+        assert!(!DType::U16.is_complex());
+        assert!(!DType::U16.is_signed());
+        for alias in ["u16", "uint16", "U16"] {
+            assert_eq!(DType::parse(alias).expect(alias), DType::U16);
+        }
+
+        assert_eq!(DType::U32.to_u8(), 15);
+        assert_eq!(DType::U32.as_str(), "u32");
+        assert_eq!(DType::U32.safetensors_name(), "U32");
+        assert_eq!(DType::U32.byte_size(), 4);
+        assert!(DType::U32.is_integer());
+        assert!(!DType::U32.is_floating_point());
+        assert!(!DType::U32.is_complex());
+        assert!(!DType::U32.is_signed());
+        for alias in ["u32", "uint32", "U32"] {
+            assert_eq!(DType::parse(alias).expect(alias), DType::U32);
+        }
+
+        assert_eq!(DType::U64.to_u8(), 16);
+        assert_eq!(DType::U64.as_str(), "u64");
+        assert_eq!(DType::U64.safetensors_name(), "U64");
+        assert_eq!(DType::U64.byte_size(), 8);
+        assert!(DType::U64.is_integer());
+        assert!(!DType::U64.is_floating_point());
+        assert!(!DType::U64.is_complex());
+        assert!(!DType::U64.is_signed());
+        for alias in ["u64", "uint64", "U64"] {
+            assert_eq!(DType::parse(alias).expect(alias), DType::U64);
+        }
+
+        // Verify `is_signed` matches PyTorch across all 17 dtypes.
+        for &dt in &DType::ALL {
+            let expected_signed = !matches!(
+                dt,
+                DType::U8 | DType::U16 | DType::U32 | DType::U64 | DType::Bool
+            );
+            assert_eq!(
+                dt.is_signed(),
+                expected_signed,
+                "is_signed mismatch for {dt}"
+            );
+        }
+
+        // Verify exact promotion rules for all 17x17 pairs (commutativity + key cases).
+        for &a in &DType::ALL {
+            for &b in &DType::ALL {
+                assert_eq!(
+                    DType::promote(a, b),
+                    DType::promote(b, a),
+                    "promote must be commutative for ({a}, {b})"
+                );
+            }
+        }
+
+        assert_eq!(DType::promote(DType::I8, DType::U8), DType::I16);
+        assert_eq!(DType::promote(DType::I16, DType::U8), DType::I16);
+        assert_eq!(DType::promote(DType::I16, DType::I8), DType::I16);
+        assert_eq!(DType::promote(DType::I16, DType::Bool), DType::I16);
+        assert_eq!(DType::promote(DType::I16, DType::I32), DType::I32);
+        assert_eq!(DType::promote(DType::I16, DType::I64), DType::I64);
+
+        assert_eq!(DType::promote(DType::U16, DType::Bool), DType::U16);
+        assert_eq!(DType::promote(DType::U16, DType::U8), DType::U16);
+        assert_eq!(DType::promote(DType::U16, DType::I8), DType::I32);
+        assert_eq!(DType::promote(DType::U16, DType::I16), DType::I32);
+        assert_eq!(DType::promote(DType::U16, DType::I32), DType::I32);
+        assert_eq!(DType::promote(DType::U16, DType::I64), DType::I64);
+
+        assert_eq!(DType::promote(DType::U32, DType::Bool), DType::U32);
+        assert_eq!(DType::promote(DType::U32, DType::U8), DType::U32);
+        assert_eq!(DType::promote(DType::U32, DType::U16), DType::U32);
+        assert_eq!(DType::promote(DType::U32, DType::I8), DType::I64);
+        assert_eq!(DType::promote(DType::U32, DType::I16), DType::I64);
+        assert_eq!(DType::promote(DType::U32, DType::I32), DType::I64);
+        assert_eq!(DType::promote(DType::U32, DType::I64), DType::I64);
+
+        assert_eq!(DType::promote(DType::U64, DType::Bool), DType::U64);
+        assert_eq!(DType::promote(DType::U64, DType::U8), DType::U64);
+        assert_eq!(DType::promote(DType::U64, DType::U16), DType::U64);
+        assert_eq!(DType::promote(DType::U64, DType::U32), DType::U64);
+        assert_eq!(DType::promote(DType::U64, DType::I8), DType::I64);
+        assert_eq!(DType::promote(DType::U64, DType::I16), DType::I64);
+        assert_eq!(DType::promote(DType::U64, DType::I32), DType::I64);
+        assert_eq!(DType::promote(DType::U64, DType::I64), DType::I64);
+
+        for &u in &[DType::I16, DType::U16, DType::U32, DType::U64] {
+            assert_eq!(DType::promote(u, DType::F32), DType::F32);
+            assert_eq!(DType::promote(u, DType::F64), DType::F64);
+            assert_eq!(DType::promote(u, DType::F16), DType::F16);
+            assert_eq!(DType::promote(u, DType::BF16), DType::BF16);
+            assert_eq!(DType::promote(u, DType::Complex64), DType::Complex64);
+            assert_eq!(DType::promote(u, DType::Complex128), DType::Complex128);
+        }
     }
 
     #[test]

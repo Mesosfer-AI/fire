@@ -12,7 +12,7 @@ use std::thread;
 use fire_types::{FireError, FireResult};
 
 use crate::inproc::InProcTransport;
-use crate::tcp_ring::TcpTransport;
+use crate::tcp_ring::{normalize_host, TcpTransport};
 
 /// Distributed communication backend transport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -159,6 +159,43 @@ pub struct WorkHandle {
     completed: Arc<AtomicBool>,
 }
 
+/// One-shot completer paired with a deferred [`WorkHandle`].
+pub(crate) struct WorkCompleter {
+    handle: Arc<WorkHandle>,
+    completed: bool,
+}
+
+impl WorkCompleter {
+    /// Resolves the associated [`WorkHandle`] with `outcome` and wakes all waiters.
+    pub(crate) fn complete(mut self, outcome: FireResult<()>) {
+        self.finish(outcome);
+    }
+
+    fn finish(&mut self, outcome: FireResult<()>) {
+        if self.completed {
+            return;
+        }
+        self.completed = true;
+        if let Ok(mut guard) = self.handle.state.lock() {
+            *guard = WorkState::Done(outcome);
+            self.handle.completed.store(true, Ordering::Release);
+            self.handle.cv.notify_all();
+        } else {
+            self.handle.completed.store(true, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for WorkCompleter {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.finish(Err(FireError::BackendError(
+                "Distributed async worker terminated before completing WorkHandle".into(),
+            )));
+        }
+    }
+}
+
 impl WorkHandle {
     /// Returns an already-completed handle for synchronous collectives.
     pub fn completed() -> Self {
@@ -167,6 +204,20 @@ impl WorkHandle {
             cv: Condvar::new(),
             completed: Arc::new(AtomicBool::new(true)),
         }
+    }
+
+    /// Creates a deferred [`WorkHandle`] resolved externally by its paired [`WorkCompleter`].
+    pub(crate) fn new_deferred() -> (Arc<Self>, WorkCompleter) {
+        let handle = Arc::new(Self {
+            state: Mutex::new(WorkState::Running),
+            cv: Condvar::new(),
+            completed: Arc::new(AtomicBool::new(false)),
+        });
+        let completer = WorkCompleter {
+            handle: Arc::clone(&handle),
+            completed: false,
+        };
+        (handle, completer)
     }
 
     /// Spawns a background worker executing `work` and returns its [`WorkHandle`].
@@ -251,6 +302,7 @@ impl fmt::Debug for WorkHandle {
     }
 }
 
+#[derive(Clone)]
 pub(crate) enum Transport {
     InProc(Arc<InProcTransport>),
     Tcp(Arc<TcpTransport>),
@@ -263,6 +315,9 @@ pub struct ProcessGroup {
     backend: DistBackend,
     transport: Transport,
     next_seq: AtomicU64,
+    global_ranks: Vec<usize>,
+    group_id: String,
+    subgroup_counters: Mutex<HashMap<Vec<usize>, u64>>,
 }
 
 type InProcRendezvousEntry = (Arc<InProcTransport>, usize);
@@ -283,6 +338,8 @@ impl ProcessGroup {
             ));
         }
         let transport = Arc::new(InProcTransport::new(world_size));
+        let group_id = format!("inproc:{}", transport.group_id());
+        let global_ranks: Vec<usize> = (0..world_size).collect();
         let mut groups = Vec::with_capacity(world_size);
         for rank in 0..world_size {
             groups.push(Arc::new(Self {
@@ -291,6 +348,9 @@ impl ProcessGroup {
                 backend: DistBackend::InProc,
                 transport: Transport::InProc(Arc::clone(&transport)),
                 next_seq: AtomicU64::new(0),
+                global_ranks: global_ranks.clone(),
+                group_id: group_id.clone(),
+                subgroup_counters: Mutex::new(HashMap::new()),
             }));
         }
         Ok(groups)
@@ -324,13 +384,17 @@ impl ProcessGroup {
                 "ProcessGroup::init_tcp requires master_port > 0 when world_size > 1".into(),
             ));
         }
-        let transport = TcpTransport::connect(rank, world_size, master_addr, master_port)?;
+        let host = normalize_host(master_addr);
+        let transport = TcpTransport::connect(rank, world_size, &host, master_port)?;
         Ok(Arc::new(Self {
             rank,
             world_size,
             backend: DistBackend::Tcp,
             transport: Transport::Tcp(Arc::new(transport)),
             next_seq: AtomicU64::new(0),
+            global_ranks: (0..world_size).collect(),
+            group_id: format!("tcp:{master_port}:{world_size}"),
+            subgroup_counters: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -350,6 +414,9 @@ impl ProcessGroup {
                 backend: DistBackend::Tcp,
                 transport: Transport::Tcp(Arc::new(transport)),
                 next_seq: AtomicU64::new(0),
+                global_ranks: vec![0],
+                group_id: "tcp:single:1".to_string(),
+                subgroup_counters: Mutex::new(HashMap::new()),
             })]);
         }
 
@@ -364,6 +431,7 @@ impl ProcessGroup {
             .port();
 
         let mut handles = Vec::with_capacity(world_size);
+        let group_id = format!("tcp:{port}:{world_size}");
         handles.push(thread::spawn(move || -> FireResult<Arc<Self>> {
             let transport = TcpTransport::from_bound_listener(listener, world_size)?;
             Ok(Arc::new(Self {
@@ -372,6 +440,9 @@ impl ProcessGroup {
                 backend: DistBackend::Tcp,
                 transport: Transport::Tcp(Arc::new(transport)),
                 next_seq: AtomicU64::new(0),
+                global_ranks: (0..world_size).collect(),
+                group_id,
+                subgroup_counters: Mutex::new(HashMap::new()),
             }))
         }));
 
@@ -442,12 +513,16 @@ impl ProcessGroup {
                 };
                 if world_size == 1 {
                     let transport = Arc::new(InProcTransport::new(1));
+                    let group_id = format!("inproc:{}", transport.group_id());
                     return Ok(Arc::new(Self {
                         rank: 0,
                         world_size: 1,
                         backend: DistBackend::InProc,
                         transport: Transport::InProc(transport),
                         next_seq: AtomicU64::new(0),
+                        global_ranks: vec![0],
+                        group_id,
+                        subgroup_counters: Mutex::new(HashMap::new()),
                     }));
                 }
                 let key = (master_addr, master_port, world_size);
@@ -465,15 +540,39 @@ impl ProcessGroup {
                     }
                     t
                 };
+                let group_id = format!("inproc:{}", transport.group_id());
                 Ok(Arc::new(Self {
                     rank,
                     world_size,
                     backend: DistBackend::InProc,
                     transport: Transport::InProc(transport),
                     next_seq: AtomicU64::new(0),
+                    global_ranks: (0..world_size).collect(),
+                    group_id,
+                    subgroup_counters: Mutex::new(HashMap::new()),
                 }))
             }
         }
+    }
+
+    pub(crate) fn from_parts(
+        rank: usize,
+        world_size: usize,
+        backend: DistBackend,
+        transport: Transport,
+        global_ranks: Vec<usize>,
+        group_id: String,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            rank,
+            world_size,
+            backend,
+            transport,
+            next_seq: AtomicU64::new(0),
+            global_ranks,
+            group_id,
+            subgroup_counters: Mutex::new(HashMap::new()),
+        })
     }
 
     /// Zero-based rank of this process/thread within the group.
@@ -494,6 +593,26 @@ impl ProcessGroup {
         self.backend
     }
 
+    /// Returns the parent/global ranks belonging to this process group, ordered by local rank.
+    pub fn global_ranks(&self) -> Vec<usize> {
+        self.global_ranks.clone()
+    }
+
+    #[inline]
+    pub(crate) fn group_id(&self) -> &str {
+        &self.group_id
+    }
+
+    pub(crate) fn next_subgroup_seq(&self, sorted_ranks: &[usize]) -> FireResult<u64> {
+        let mut counters = self.subgroup_counters.lock().map_err(|_| {
+            FireError::BackendError("ProcessGroup subgroup counter mutex poisoned".into())
+        })?;
+        let entry = counters.entry(sorted_ranks.to_vec()).or_insert(0);
+        let seq = *entry;
+        *entry = seq.saturating_add(1);
+        Ok(seq)
+    }
+
     #[inline]
     pub(crate) fn transport(&self) -> &Transport {
         &self.transport
@@ -511,6 +630,7 @@ impl fmt::Debug for ProcessGroup {
             .field("rank", &self.rank)
             .field("world_size", &self.world_size)
             .field("backend", &self.backend)
+            .field("global_ranks", &self.global_ranks)
             .finish()
     }
 }
@@ -535,14 +655,18 @@ fn parse_env_u16(var: &str) -> FireResult<u16> {
 
 #[cfg(test)]
 mod tests {
+    use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Barrier};
     use std::thread;
     use std::time::Duration;
 
-    use fire_types::{FireError, FireResult};
+    use fire_tensor::Tensor;
+    use fire_types::{Device, FireError, FireResult};
 
-    use super::WorkHandle;
+    use crate::collectives::all_reduce;
+
+    use super::{DistReduceOp, ProcessGroup, WorkHandle};
 
     #[test]
     fn work_handle_concurrent_wait_success_error_and_panic() {
@@ -647,5 +771,51 @@ mod tests {
             panic_work.wait(),
             Err(FireError::BackendError(ref msg)) if msg.contains("panicked")
         ));
+    }
+
+    #[test]
+    fn tcp_canonical_group_id_wildcard_bind_and_loopback_new_group() {
+        let probe = TcpListener::bind("0.0.0.0:0").expect("bind 0.0.0.0:0 to reserve port");
+        let port = probe.local_addr().expect("probe local_addr").port();
+        drop(probe);
+
+        let h0 = thread::spawn(move || ProcessGroup::init_tcp(0, 2, "0.0.0.0", port));
+        let h1 = thread::spawn(move || ProcessGroup::init_tcp(1, 2, "127.0.0.1", port));
+
+        let pg0 = h0
+            .join()
+            .expect("rank 0 init thread panicked")
+            .expect("rank 0 init_tcp");
+        let pg1 = h1
+            .join()
+            .expect("rank 1 init thread panicked")
+            .expect("rank 1 init_tcp");
+
+        assert_eq!(pg0.group_id(), pg1.group_id());
+        assert_eq!(pg0.group_id(), format!("tcp:{port}:2"));
+
+        let s0 = thread::spawn(move || -> Vec<f32> {
+            let sub = pg0
+                .new_group(&[0, 1])
+                .expect("rank 0 new_group")
+                .expect("rank 0 in subgroup");
+            let t = Tensor::from_f32(&[3.0, 5.0], &[2], Device::Cpu).expect("rank 0 tensor");
+            all_reduce(&sub, &t, DistReduceOp::Sum, false).expect("rank 0 subgroup all_reduce");
+            t.to_f32_vec().expect("rank 0 to_f32_vec")
+        });
+        let s1 = thread::spawn(move || -> Vec<f32> {
+            let sub = pg1
+                .new_group(&[0, 1])
+                .expect("rank 1 new_group")
+                .expect("rank 1 in subgroup");
+            let t = Tensor::from_f32(&[7.0, 11.0], &[2], Device::Cpu).expect("rank 1 tensor");
+            all_reduce(&sub, &t, DistReduceOp::Sum, false).expect("rank 1 subgroup all_reduce");
+            t.to_f32_vec().expect("rank 1 to_f32_vec")
+        });
+
+        let out0 = s0.join().expect("rank 0 subgroup thread panicked");
+        let out1 = s1.join().expect("rank 1 subgroup thread panicked");
+        assert_eq!(out0, vec![10.0, 16.0]);
+        assert_eq!(out1, vec![10.0, 16.0]);
     }
 }

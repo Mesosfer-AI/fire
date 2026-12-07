@@ -26,6 +26,11 @@ pub use ops::amp::{
 };
 pub use ops::gradcheck::{gradcheck, GradcheckConfig};
 pub use ops::gradgradcheck::{gradgradcheck, GradgradcheckConfig};
+pub use ops::grouped_mm::{grouped_mm, scaled_grouped_mm};
+pub use ops::longtail_ops::{
+    assert_close, default_assert_close_tolerances, ger, hardshrink, matrix_sqrth, msort, renorm,
+    AssertCloseResult,
+};
 pub use ops::surface_math_reduce::broadcast_shapes;
 pub use ops::CompareOp;
 pub use storage::Storage;

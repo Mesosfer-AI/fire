@@ -786,10 +786,7 @@ pub fn vander(x: &Tensor, n: Option<usize>, increasing: bool) -> FireResult<Tens
         return Tensor::stack(&col_refs, 1);
     }
 
-    if !matches!(
-        dt,
-        DType::I8 | DType::U8 | DType::I32 | DType::I64 | DType::Bool
-    ) {
+    if !(dt.is_integer() || dt == DType::Bool) {
         return Err(FireError::DTypeMismatch(format!(
             "vander(): unsupported dtype {dt}"
         )));

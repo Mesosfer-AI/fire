@@ -1138,4 +1138,171 @@ mod tests {
         }
         assert_eq!(execution_stats().cpu_fallback_ops, fb_before);
     }
+
+    #[test]
+    fn surface_ext_int_dtypes_zero_fallback_and_u64_unsigned_parity() {
+        let fb_before = execution_stats().cpu_fallback_ops;
+        let s3 = Shape::new(&[3]);
+        let st3 = Strides::contiguous(&s3);
+        let s22 = Shape::new(&[2, 2]);
+        let st22 = Strides::contiguous(&s22);
+
+        type ExtSurfaceCase = (DType, Vec<u8>, Vec<u8>, Vec<u8>, f64);
+        let ext_cases: &[ExtSurfaceCase] = &[
+            (
+                DType::I16,
+                [-12i16, 0, 7]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect(),
+                [2i16, -3, 4].iter().flat_map(|v| v.to_le_bytes()).collect(),
+                [5i16, 6, -1].iter().flat_map(|v| v.to_le_bytes()).collect(),
+                -42.0,
+            ),
+            (
+                DType::U16,
+                [40_000u16, 0, 5]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect(),
+                [3u16, 2, 1].iter().flat_map(|v| v.to_le_bytes()).collect(),
+                [7u16, 8, 9].iter().flat_map(|v| v.to_le_bytes()).collect(),
+                60_000.0,
+            ),
+            (
+                DType::U32,
+                [3_000_000_000u32, 0, 7]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect(),
+                [2u32, 3, 4].iter().flat_map(|v| v.to_le_bytes()).collect(),
+                [5u32, 6, 7].iter().flat_map(|v| v.to_le_bytes()).collect(),
+                3_500_000_000.0,
+            ),
+            (
+                DType::U64,
+                [u64::MAX - 5, 0, 9]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect(),
+                [2u64, 3, 4].iter().flat_map(|v| v.to_le_bytes()).collect(),
+                [5u64, 6, 7].iter().flat_map(|v| v.to_le_bytes()).collect(),
+                1.0e19,
+            ),
+        ];
+
+        for &(dtype, ref a_bytes, ref b_bytes, ref c_bytes, fill_v) in ext_cases {
+            let ca = StorageBuffer::from_bytes(Device::Cpu, a_bytes).expect("cpu a");
+            let cb = StorageBuffer::from_bytes(Device::Cpu, b_bytes).expect("cpu b");
+            let cc = StorageBuffer::from_bytes(Device::Cpu, c_bytes).expect("cpu c");
+            let mut m22_bytes = Vec::with_capacity(4 * dtype.byte_size());
+            m22_bytes.extend_from_slice(&a_bytes[..dtype.byte_size() * 2]);
+            m22_bytes.extend_from_slice(&b_bytes[..dtype.byte_size() * 2]);
+            let cm = StorageBuffer::from_bytes(Device::Cpu, &m22_bytes).expect("cpu m");
+
+            let cpu_amax = run_amax(view(&ca, &s3, &st3, dtype), 0, false)
+                .expect("cpu amax")
+                .copy_to_host_bytes()
+                .expect("bytes");
+            let cpu_amin = run_amin(view(&ca, &s3, &st3, dtype), 0, false)
+                .expect("cpu amin")
+                .copy_to_host_bytes()
+                .expect("bytes");
+            let cpu_prod = run_prod(view(&cb, &s3, &st3, dtype), 0, false)
+                .expect("cpu prod")
+                .copy_to_host_bytes()
+                .expect("bytes");
+            let cpu_cnz = run_count_nonzero(view(&ca, &s3, &st3, dtype), None)
+                .expect("cpu cnz")
+                .copy_to_host_bytes()
+                .expect("bytes");
+            let cpu_addcmul = run_addcmul(
+                view(&ca, &s3, &st3, dtype),
+                view(&cb, &s3, &st3, dtype),
+                view(&cc, &s3, &st3, dtype),
+                2.0,
+            )
+            .expect("cpu addcmul")
+            .copy_to_host_bytes()
+            .expect("bytes");
+            let cpu_cross = run_cross(view(&cb, &s3, &st3, dtype), view(&cc, &s3, &st3, dtype), 0)
+                .expect("cpu cross")
+                .copy_to_host_bytes()
+                .expect("bytes");
+            let cpu_fill = run_fill_diagonal(view(&cm, &s22, &st22, dtype), fill_v, false)
+                .expect("cpu fill_diagonal")
+                .copy_to_host_bytes()
+                .expect("bytes");
+
+            if igpu_is_available() {
+                let ga = StorageBuffer::from_bytes(Device::Igpu, a_bytes).expect("igpu a");
+                let gb = StorageBuffer::from_bytes(Device::Igpu, b_bytes).expect("igpu b");
+                let gc = StorageBuffer::from_bytes(Device::Igpu, c_bytes).expect("igpu c");
+                let gm = StorageBuffer::from_bytes(Device::Igpu, &m22_bytes).expect("igpu m");
+
+                assert_eq!(
+                    run_amax(view(&ga, &s3, &st3, dtype), 0, false)
+                        .expect("igpu amax")
+                        .copy_to_host_bytes()
+                        .expect("bytes"),
+                    cpu_amax,
+                    "amax mismatch for {dtype}"
+                );
+                assert_eq!(
+                    run_amin(view(&ga, &s3, &st3, dtype), 0, false)
+                        .expect("igpu amin")
+                        .copy_to_host_bytes()
+                        .expect("bytes"),
+                    cpu_amin,
+                    "amin mismatch for {dtype}"
+                );
+                assert_eq!(
+                    run_prod(view(&gb, &s3, &st3, dtype), 0, false)
+                        .expect("igpu prod")
+                        .copy_to_host_bytes()
+                        .expect("bytes"),
+                    cpu_prod,
+                    "prod mismatch for {dtype}"
+                );
+                assert_eq!(
+                    run_count_nonzero(view(&ga, &s3, &st3, dtype), None)
+                        .expect("igpu cnz")
+                        .copy_to_host_bytes()
+                        .expect("bytes"),
+                    cpu_cnz,
+                    "count_nonzero mismatch for {dtype}"
+                );
+                assert_eq!(
+                    run_addcmul(
+                        view(&ga, &s3, &st3, dtype),
+                        view(&gb, &s3, &st3, dtype),
+                        view(&gc, &s3, &st3, dtype),
+                        2.0,
+                    )
+                    .expect("igpu addcmul")
+                    .copy_to_host_bytes()
+                    .expect("bytes"),
+                    cpu_addcmul,
+                    "addcmul mismatch for {dtype}"
+                );
+                assert_eq!(
+                    run_cross(view(&gb, &s3, &st3, dtype), view(&gc, &s3, &st3, dtype), 0,)
+                        .expect("igpu cross")
+                        .copy_to_host_bytes()
+                        .expect("bytes"),
+                    cpu_cross,
+                    "cross mismatch for {dtype}"
+                );
+                assert_eq!(
+                    run_fill_diagonal(view(&gm, &s22, &st22, dtype), fill_v, false)
+                        .expect("igpu fill_diagonal")
+                        .copy_to_host_bytes()
+                        .expect("bytes"),
+                    cpu_fill,
+                    "fill_diagonal mismatch for {dtype}"
+                );
+            }
+        }
+        assert_eq!(execution_stats().cpu_fallback_ops, fb_before);
+    }
 }

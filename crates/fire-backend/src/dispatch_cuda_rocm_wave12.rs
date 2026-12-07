@@ -13,7 +13,8 @@ use fire_types::{DType, Device, FireResult};
 use crate::cpu::surface_ops as cpu_surface;
 use crate::cuda::CudaContext;
 use crate::dispatch_cuda_rocm::{
-    is_discrete_gpu_wave12_float, is_discrete_gpu_wave12_scalar, run_discrete_gpu_host_fallback,
+    is_discrete_gpu_wave12_float, is_discrete_gpu_wave12_scalar as is_base_wave12_scalar,
+    run_discrete_gpu_host_fallback,
 };
 use crate::rocm::ops_dispatch::rocm_dispatch_context;
 use crate::rocm::RocmContext;
@@ -21,6 +22,12 @@ use crate::{
     cpu_pool, cuda, host_copy_buffer, rebind_view, record_cuda_op, record_rocm_op,
     unsupported_device_err, StorageBuffer, TensorView,
 };
+
+#[inline]
+fn is_discrete_gpu_wave12_scalar(dtype: DType) -> bool {
+    is_base_wave12_scalar(dtype)
+        || matches!(dtype, DType::I16 | DType::U16 | DType::U32 | DType::U64)
+}
 
 #[inline]
 fn is_index_dtype(dtype: DType) -> bool {
@@ -135,7 +142,7 @@ pub fn run_amax_amin_gpu(
 ) -> FireResult<StorageBuffer> {
     let dev = x.device();
     match dev {
-        Device::Cuda(ord) if is_discrete_gpu_wave12_float(x.dtype) => {
+        Device::Cuda(ord) if is_discrete_gpu_wave12_float(x.dtype) || x.dtype.is_integer() => {
             return run_cuda_wave12(ord, |ctx| {
                 Ok(StorageBuffer::Cuda(
                     ctx.run_wave12_amax_amin_fwd(x, dim, keepdim, is_max)?,
@@ -203,7 +210,7 @@ pub fn run_amax_amin_backward_gpu(
 pub fn run_prod_gpu(x: TensorView<'_>, dim: usize, keepdim: bool) -> FireResult<StorageBuffer> {
     let dev = x.device();
     match dev {
-        Device::Cuda(ord) if is_discrete_gpu_wave12_float(x.dtype) => {
+        Device::Cuda(ord) if is_discrete_gpu_wave12_float(x.dtype) || x.dtype.is_integer() => {
             return run_cuda_wave12(ord, |ctx| {
                 Ok(StorageBuffer::Cuda(
                     ctx.run_wave12_prod_fwd(x, dim, keepdim)?,
@@ -324,7 +331,9 @@ pub fn try_run_nan_reduce_gpu(
     is_mean: bool,
 ) -> Option<FireResult<StorageBuffer>> {
     match x.device() {
-        Device::Cuda(ord) if is_discrete_gpu_wave12_float(x.dtype) => {
+        Device::Cuda(ord)
+            if is_discrete_gpu_wave12_float(x.dtype) || (!is_mean && x.dtype.is_integer()) =>
+        {
             Some(run_cuda_wave12(ord, |ctx| {
                 Ok(StorageBuffer::Cuda(
                     ctx.run_wave12_nan_reduce(x, dim, is_mean)?,
@@ -354,20 +363,24 @@ pub fn try_run_predicates_gpu(
     posinf: f64,
     neginf: f64,
 ) -> Option<FireResult<StorageBuffer>> {
-    if !is_discrete_gpu_wave12_scalar(x.dtype) {
-        return None;
-    }
     match x.device() {
-        Device::Cuda(ord) if op_code <= 6 => Some(run_cuda_wave12(ord, |ctx| {
-            Ok(StorageBuffer::Cuda(
-                ctx.run_wave12_predicates(x, op_code, nan, posinf, neginf)?,
-            ))
-        })),
-        Device::Rocm(ord) if op_code <= 7 => Some(run_rocm_wave12(ord, |ctx| {
-            Ok(StorageBuffer::Rocm(
-                ctx.run_wave12_predicates(x, op_code, nan, posinf, neginf)?,
-            ))
-        })),
+        Device::Cuda(ord)
+            if op_code <= 6
+                && (is_discrete_gpu_wave12_scalar(x.dtype) || x.dtype == DType::F64) =>
+        {
+            Some(run_cuda_wave12(ord, |ctx| {
+                Ok(StorageBuffer::Cuda(
+                    ctx.run_wave12_predicates(x, op_code, nan, posinf, neginf)?,
+                ))
+            }))
+        }
+        Device::Rocm(ord) if op_code <= 7 && is_discrete_gpu_wave12_scalar(x.dtype) => {
+            Some(run_rocm_wave12(ord, |ctx| {
+                Ok(StorageBuffer::Rocm(
+                    ctx.run_wave12_predicates(x, op_code, nan, posinf, neginf)?,
+                ))
+            }))
+        }
         _ => None,
     }
 }
@@ -1131,6 +1144,80 @@ mod tests {
         assert_eq!(
             after.cpu_fallback_ops, before.cpu_fallback_ops,
             "Wave 12 native discrete-GPU routing must incur zero CPU fallbacks"
+        );
+    }
+
+    #[test]
+    fn wave12_ext_int_and_cuda_f64_pred_native_routing_zero_fallback() {
+        let cuda_ord = 882usize;
+        let rocm_ord = 883usize;
+        let cuda_ctx = new_mock_cuda_context(cuda_ord).expect("mock cuda ctx");
+        let rocm_ctx = new_mock_rocm_context(rocm_ord).expect("mock rocm ctx");
+        let _cuda_guard = MockCudaContextGuard::install(cuda_ord, cuda_ctx);
+        let _rocm_guard = MockRocmContextGuard::install(rocm_ord, rocm_ctx);
+
+        let before = execution_stats();
+        let s22 = Shape::new(&[2, 2]);
+        let st22 = Strides::contiguous(&s22);
+        let i16_data: Vec<u8> = [1i16, -2, 3, 4]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let u16_data: Vec<u8> = [1u16, 2, 3, 4]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let u32_data: Vec<u8> = [1u32, 2, 3, 4]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let u64_data: Vec<u8> = [1u64, 2, 3, 4]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+
+        for dev in [Device::Cuda(cuda_ord), Device::Rocm(rocm_ord)] {
+            for (dtype, raw) in [
+                (DType::I16, &i16_data),
+                (DType::U16, &u16_data),
+                (DType::U32, &u32_data),
+                (DType::U64, &u64_data),
+            ] {
+                let x = upload_to_discrete_gpu(dev, raw).expect("upload int");
+                let xv = view(&x, &s22, &st22, dtype);
+                let amax = run_amax(xv, 1, false).expect("amax int");
+                let amin = run_amin(xv, 1, false).expect("amin int");
+                let prod = run_prod(xv, 1, false).expect("prod int");
+                let (_, nsum) = run_nan_reduce_dim(xv, 1, false, false).expect("nansum int");
+                let fin = run_dropin_pred(DropinPredOp::IsFinite, xv).expect("isfinite int");
+                assert_eq!(amax.device(), dev);
+                assert_eq!(amin.device(), dev);
+                assert_eq!(prod.device(), dev);
+                assert_eq!(nsum.device(), dev);
+                assert_eq!(fin.device(), dev);
+            }
+        }
+
+        // CUDA predicates natively support F64 as well.
+        let f64_data: Vec<u8> = [1.0f64, f64::NAN, f64::INFINITY, -2.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let x64 = upload_to_discrete_gpu(Device::Cuda(cuda_ord), &f64_data).expect("upload f64");
+        let x64v = view(&x64, &s22, &st22, DType::F64);
+        let fin64 = run_dropin_pred(DropinPredOp::IsFinite, x64v).expect("cuda f64 isfinite");
+        assert_eq!(fin64.device(), Device::Cuda(cuda_ord));
+        assert_eq!(
+            fin64.copy_to_host_bool().expect("f64 fin"),
+            vec![true, false, false, true]
+        );
+
+        let after = execution_stats();
+        assert!(after.cuda_ops >= before.cuda_ops + 21);
+        assert!(after.rocm_ops >= before.rocm_ops + 20);
+        assert_eq!(
+            after.cpu_fallback_ops, before.cpu_fallback_ops,
+            "Extended integer Wave 12 ops and CUDA F64 predicates must incur zero CPU fallbacks"
         );
     }
 }

@@ -310,6 +310,12 @@ impl Tensor {
     /// cross-device copies, strided views, and self-aliasing), bumping the storage version.
     pub fn copy_(&self, src: &Tensor) -> FireResult<()> {
         self.storage().ensure_writable()?;
+        if self.has_internal_overlap() {
+            return Err(FireError::InvalidArgument(
+                "unsupported operation: more than one element of the written-to tensor refers to a single memory location"
+                    .into(),
+            ));
+        }
         let aligned_src = if src.shape() == self.shape() {
             src.clone()
         } else {
@@ -487,10 +493,17 @@ impl Tensor {
                 "{op}: in-place update to inference tensor outside inference_mode is not allowed"
             )));
         }
-        if is_grad_enabled() && self.requires_grad() {
-            return Err(FireError::InvalidArgument(format!(
-                "{op}: in-place operation is not allowed on a tensor that requires grad while grad is enabled"
-            )));
+        if is_grad_enabled() {
+            if self.requires_grad() {
+                return Err(FireError::InvalidArgument(format!(
+                    "{op}: in-place operation is not allowed on a tensor that requires grad while grad is enabled"
+                )));
+            }
+            if self.is_view() && self.view_base_is_leaf_req_grad() {
+                return Err(FireError::InvalidArgument(format!(
+                    "{op}: a view of a leaf Variable that requires grad is being used in an in-place operation"
+                )));
+            }
         }
         Ok(())
     }

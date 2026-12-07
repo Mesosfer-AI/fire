@@ -62,6 +62,17 @@ pub(crate) fn dropin_scalar_dtype_code(dtype: DType) -> FireResult<i32> {
     }
 }
 
+/// Maps a native iGPU `isclose` scalar dtype to its OpenCL code, extending
+/// `dropin_scalar_dtype_code` with `10=U64` for exact 64-bit unsigned integer comparison.
+#[inline]
+pub(crate) fn isclose_scalar_dtype_code(dtype: DType) -> FireResult<i32> {
+    if dtype == DType::U64 {
+        Ok(10)
+    } else {
+        dropin_scalar_dtype_code(dtype)
+    }
+}
+
 #[inline]
 pub(crate) const fn dropin_pred_code(op: DropinPredOp) -> u32 {
     match op {
@@ -142,7 +153,7 @@ macro_rules! dropin_scalar_header_str {
             dtype_conv_header_str!(),
             r#"
 static inline int dropin_is_float_code(int code) {
-    return (code <= 2 || code >= 8) ? 1 : 0;
+    return (code <= 2 || code == 8 || code == 9) ? 1 : 0;
 }
 
 static inline long dropin_load_i64(const __global uchar* buf, ulong idx, int code) {
@@ -176,6 +187,9 @@ static inline void dropin_store_i64(__global uchar* buf, ulong idx, int code, lo
 static inline float dropin_load_any_f32(const __global uchar* buf, ulong idx, int code) {
     if (dropin_is_float_code(code) != 0) {
         return load_elem(buf, idx, code);
+    }
+    if (code == 10) {
+        return (float)(((const __global ulong*)buf)[idx]);
     }
     return (float)dropin_load_i64(buf, idx, code);
 }
@@ -358,17 +372,61 @@ static inline uchar dropin_eval_isclose(
     uint equal_nan
 ) {
     if (dropin_is_float_code(a_code) == 0 && dropin_is_float_code(b_code) == 0) {
-        long ai = dropin_load_i64(a, ia, a_code);
-        long bi = dropin_load_i64(b, ib, b_code);
-        if (ai == bi) return (uchar)1u;
-        ulong diff = (ai >= bi) ? ((ulong)ai - (ulong)bi) : ((ulong)bi - (ulong)ai);
-        ulong abs_b = (bi >= 0L) ? (ulong)bi : (0UL - (ulong)bi);
+        uint diff_hi = 0u;
+        ulong diff_lo = 0UL;
+        ulong abs_b = 0UL;
+        if (a_code == 10 && b_code == 10) {
+            ulong au = ((const __global ulong*)a)[ia];
+            ulong bu = ((const __global ulong*)b)[ib];
+            if (au == bu) return (uchar)1u;
+            diff_lo = (au >= bu) ? (au - bu) : (bu - au);
+            abs_b = bu;
+        } else if (a_code == 10) {
+            ulong au = ((const __global ulong*)a)[ia];
+            long bi = dropin_load_i64(b, ib, b_code);
+            if (bi >= 0L) {
+                ulong bu = (ulong)bi;
+                if (au == bu) return (uchar)1u;
+                diff_lo = (au >= bu) ? (au - bu) : (bu - au);
+                abs_b = bu;
+            } else {
+                ulong bu_abs = 0UL - (ulong)bi;
+                diff_lo = au + bu_abs;
+                diff_hi = (diff_lo < au) ? 1u : 0u;
+                abs_b = bu_abs;
+            }
+        } else if (b_code == 10) {
+            long ai = dropin_load_i64(a, ia, a_code);
+            ulong bu = ((const __global ulong*)b)[ib];
+            abs_b = bu;
+            if (ai >= 0L) {
+                ulong au = (ulong)ai;
+                if (au == bu) return (uchar)1u;
+                diff_lo = (au >= bu) ? (au - bu) : (bu - au);
+            } else {
+                ulong au_abs = 0UL - (ulong)ai;
+                diff_lo = bu + au_abs;
+                diff_hi = (diff_lo < bu) ? 1u : 0u;
+            }
+        } else {
+            long ai = dropin_load_i64(a, ia, a_code);
+            long bi = dropin_load_i64(b, ib, b_code);
+            if (ai == bi) return (uchar)1u;
+            diff_lo = (ai >= bi) ? ((ulong)ai - (ulong)bi) : ((ulong)bi - (ulong)ai);
+            abs_b = (bi >= 0L) ? (ulong)bi : (0UL - (ulong)bi);
+        }
         if (isinf(rtol)) {
             return (abs_b > 0UL) ? (uchar)1u : (uchar)0u;
         }
         if (rtol == 0.0f || abs_b == 0UL) {
-            if (isinf(atol) || atol >= 18446744073709551616.0f) return (uchar)1u;
-            return (diff <= (ulong)floor(atol)) ? (uchar)1u : (uchar)0u;
+            if (isinf(atol) || atol >= 36893488147419103232.0f) return (uchar)1u;
+            if (diff_hi == 0u) {
+                if (atol >= 18446744073709551616.0f) return (uchar)1u;
+                return (diff_lo <= (ulong)floor(atol)) ? (uchar)1u : (uchar)0u;
+            }
+            if (atol < 18446744073709551616.0f) return (uchar)0u;
+            ulong rem_atol = (ulong)(atol - 18446744073709551616.0f);
+            return (diff_lo <= rem_atol) ? (uchar)1u : (uchar)0u;
         }
         ulong b_lo = abs_b & 0x3FFFFFUL;
         ulong b_mid = (abs_b >> 22) & 0x3FFFFFUL;
@@ -380,25 +438,44 @@ static inline uchar dropin_eval_isclose(
         acc = dropin_dd_add(acc, p_lo);
         acc = dropin_dd_add(acc, atol);
         if (isnan(acc.x)) return (uchar)0u;
-        if (isinf(acc.x) || acc.x >= 18446744073709551616.0f) return (uchar)1u;
-        float f_hi = floor(acc.x);
-        ulong u_hi = (ulong)f_hi;
-        float rem = (acc.x - f_hi) + acc.y;
+        if (isinf(acc.x) || acc.x >= 36893488147419103232.0f) return (uchar)1u;
+        uint bound_hi = 0u;
+        ulong bound_lo = 0UL;
+        float frac_x = 0.0f;
+        if (acc.x >= 18446744073709551616.0f) {
+            bound_hi = 1u;
+            bound_lo = (ulong)(acc.x - 18446744073709551616.0f);
+        } else {
+            float f_hi = floor(acc.x);
+            bound_lo = (ulong)f_hi;
+            frac_x = acc.x - f_hi;
+        }
+        float rem = frac_x + acc.y;
         float f_rem = floor(rem);
-        ulong bound;
         if (f_rem >= 0.0f) {
             if (isinf(f_rem) || f_rem >= 18446744073709551616.0f) return (uchar)1u;
             ulong add_u = (ulong)f_rem;
-            if (add_u > (0xFFFFFFFFFFFFFFFFUL - u_hi)) return (uchar)1u;
-            bound = u_hi + add_u;
+            ulong new_lo = bound_lo + add_u;
+            if (new_lo < bound_lo) {
+                bound_hi += 1u;
+            }
+            bound_lo = new_lo;
         } else {
             float sub_f = -f_rem;
             if (isinf(sub_f) || sub_f >= 18446744073709551616.0f) return (uchar)0u;
             ulong sub_u = (ulong)sub_f;
-            if (sub_u > u_hi) return (uchar)0u;
-            bound = u_hi - sub_u;
+            if (sub_u <= bound_lo) {
+                bound_lo -= sub_u;
+            } else if (bound_hi > 0u) {
+                bound_hi -= 1u;
+                bound_lo = bound_lo - sub_u;
+            } else {
+                return (uchar)0u;
+            }
         }
-        return (diff <= bound) ? (uchar)1u : (uchar)0u;
+        return (diff_hi < bound_hi || (diff_hi == bound_hi && diff_lo <= bound_lo))
+            ? (uchar)1u
+            : (uchar)0u;
     }
     float av = dropin_load_any_f32(a, ia, a_code);
     float bv = dropin_load_any_f32(b, ib, b_code);

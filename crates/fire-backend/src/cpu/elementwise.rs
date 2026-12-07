@@ -273,6 +273,9 @@ pub(crate) fn run_unary(
     op: UnaryOp,
     x: TensorView<'_>,
 ) -> FireResult<PooledCpuBuffer> {
+    if x.dtype == DType::I16 {
+        return run_unary_i16(pool, op, x);
+    }
     ensure_float_dtype(x.dtype, "unary")?;
     let src_buf = require_cpu_buf(&x)?;
     let numel = x.shape.numel();
@@ -340,6 +343,55 @@ pub(crate) fn run_unary(
         };
         let v = read_float_at(src_bytes, x.dtype, idx)?;
         write_float_at(dst_bytes, x.dtype, flat, apply_unary_f32(op, v))?;
+    }
+    Ok(out)
+}
+
+/// Executes integer unary kernels (`Neg` wrapping, `Abs` wrapping, `Sign`) for `DType::I16`.
+fn run_unary_i16(
+    pool: &Arc<CpuSlabPool>,
+    op: UnaryOp,
+    x: TensorView<'_>,
+) -> FireResult<PooledCpuBuffer> {
+    if !matches!(op, UnaryOp::Neg | UnaryOp::Abs | UnaryOp::Sign) {
+        return Err(FireError::DTypeMismatch(format!(
+            "unary {op:?} requires a floating-point dtype, got {}",
+            x.dtype
+        )));
+    }
+    let src_buf = require_cpu_buf(&x)?;
+    let numel = x.shape.numel();
+    let out_bytes = numel
+        .checked_mul(DType::I16.byte_size())
+        .ok_or_else(|| FireError::OutOfBounds("unary I16 output byte size overflow".into()))?;
+    let mut out = pool.alloc_zeroed(out_bytes)?;
+    if numel == 0 {
+        return Ok(out);
+    }
+    let src_bytes = src_buf.as_slice();
+    let dst_bytes = out.as_mut_slice();
+    let is_contig = x.is_contiguous();
+    for flat in 0..numel {
+        let idx = if is_contig {
+            x.offset
+                .checked_add(flat)
+                .ok_or_else(|| FireError::OutOfBounds("Offset overflow in unary I16 op".into()))?
+        } else {
+            x.strides.offset_for_flat(x.shape, x.offset, flat)
+        };
+        let v = read_i16_at(src_bytes, idx, "unary")?;
+        let res = match op {
+            UnaryOp::Neg => v.wrapping_neg(),
+            UnaryOp::Abs => v.wrapping_abs(),
+            UnaryOp::Sign => v.signum(),
+            _ => {
+                return Err(FireError::DTypeMismatch(format!(
+                    "unary {op:?} requires a floating-point dtype, got {}",
+                    x.dtype
+                )));
+            }
+        };
+        write_i16_at(dst_bytes, flat, res, "unary")?;
     }
     Ok(out)
 }
@@ -505,6 +557,9 @@ pub(crate) fn run_binary(
             a.dtype, b.dtype
         )));
     }
+    if a.dtype == DType::I16 {
+        return run_binary_i16(pool, op, a, b, out_shape);
+    }
     ensure_float_dtype(a.dtype, "binary")?;
     let a_buf = require_cpu_buf(&a)?;
     let b_buf = require_cpu_buf(&b)?;
@@ -578,6 +633,56 @@ pub(crate) fn run_binary(
         let av = read_float_at(a_bytes, a.dtype, ia)?;
         let bv = read_float_at(b_bytes, b.dtype, ib)?;
         write_float_at(dst_bytes, a.dtype, flat, apply_binary_f32(op, av, bv))?;
+    }
+    Ok(out)
+}
+
+/// Executes broadcast/strided `DType::I16` integer binary kernels (`Add`/`Sub`/`Mul` wrapping,
+/// truncating `Div` rejecting division by zero, `Maximum`, `Minimum`).
+fn run_binary_i16(
+    pool: &Arc<CpuSlabPool>,
+    op: BinaryOp,
+    a: TensorView<'_>,
+    b: TensorView<'_>,
+    out_shape: &Shape,
+) -> FireResult<PooledCpuBuffer> {
+    let a_buf = require_cpu_buf(&a)?;
+    let b_buf = require_cpu_buf(&b)?;
+    let a_strides = a.strides.expand(a.shape, out_shape)?;
+    let b_strides = b.strides.expand(b.shape, out_shape)?;
+    let numel = out_shape.numel();
+    let out_bytes = numel
+        .checked_mul(DType::I16.byte_size())
+        .ok_or_else(|| FireError::OutOfBounds("binary I16 output byte size overflow".into()))?;
+    let mut out = pool.alloc_zeroed(out_bytes)?;
+    if numel == 0 {
+        return Ok(out);
+    }
+
+    let a_bytes = a_buf.as_slice();
+    let b_bytes = b_buf.as_slice();
+    let dst_bytes = out.as_mut_slice();
+    for flat in 0..numel {
+        let ia = a_strides.offset_for_flat(out_shape, a.offset, flat);
+        let ib = b_strides.offset_for_flat(out_shape, b.offset, flat);
+        let av = read_i16_at(a_bytes, ia, "binary")?;
+        let bv = read_i16_at(b_bytes, ib, "binary")?;
+        let res = match op {
+            BinaryOp::Add => av.wrapping_add(bv),
+            BinaryOp::Sub => av.wrapping_sub(bv),
+            BinaryOp::Mul => av.wrapping_mul(bv),
+            BinaryOp::Div => {
+                if bv == 0 {
+                    return Err(FireError::InvalidArgument(
+                        "binary Div: integer division by zero".into(),
+                    ));
+                }
+                av.wrapping_div(bv)
+            }
+            BinaryOp::Maximum => av.max(bv),
+            BinaryOp::Minimum => av.min(bv),
+        };
+        write_i16_at(dst_bytes, flat, res, "binary")?;
     }
     Ok(out)
 }
@@ -980,20 +1085,102 @@ pub fn run_unary_backward(
 }
 
 #[inline]
-fn read_int_or_bool_at(bytes: &[u8], dtype: DType, elem_idx: usize) -> FireResult<i64> {
-    let stride = dtype.byte_size();
-    let start = elem_idx.checked_mul(stride).ok_or_else(|| {
-        FireError::OutOfBounds(format!("cast index {elem_idx} overflows byte offset"))
+fn checked_elem_range(
+    elem_idx: usize,
+    elem_size: usize,
+    buf_len: usize,
+    op: &str,
+) -> FireResult<(usize, usize)> {
+    let start = elem_idx.checked_mul(elem_size).ok_or_else(|| {
+        FireError::OutOfBounds(format!(
+            "{op}: element index {elem_idx} overflows byte offset"
+        ))
     })?;
-    let end = start.checked_add(stride).ok_or_else(|| {
-        FireError::OutOfBounds(format!("cast index {elem_idx} overflows byte end"))
+    let end = start.checked_add(elem_size).ok_or_else(|| {
+        FireError::OutOfBounds(format!("{op}: element index {elem_idx} overflows byte end"))
     })?;
-    if end > bytes.len() {
+    if end > buf_len {
         return Err(FireError::OutOfBounds(format!(
-            "cast element index {elem_idx} out of bounds for buffer of {} bytes",
-            bytes.len()
+            "{op}: element index {elem_idx} out of bounds for buffer of {buf_len} bytes"
         )));
     }
+    Ok((start, end))
+}
+
+#[inline]
+fn read_i16_at(bytes: &[u8], elem_idx: usize, op: &str) -> FireResult<i16> {
+    let (s, _) = checked_elem_range(elem_idx, 2, bytes.len(), op)?;
+    Ok(i16::from_le_bytes([bytes[s], bytes[s + 1]]))
+}
+
+#[inline]
+fn write_i16_at(bytes: &mut [u8], elem_idx: usize, val: i16, op: &str) -> FireResult<()> {
+    let (s, e) = checked_elem_range(elem_idx, 2, bytes.len(), op)?;
+    bytes[s..e].copy_from_slice(&val.to_le_bytes());
+    Ok(())
+}
+
+#[inline]
+fn read_u64_at(bytes: &[u8], elem_idx: usize, op: &str) -> FireResult<u64> {
+    let (s, _) = checked_elem_range(elem_idx, 8, bytes.len(), op)?;
+    Ok(u64::from_le_bytes([
+        bytes[s],
+        bytes[s + 1],
+        bytes[s + 2],
+        bytes[s + 3],
+        bytes[s + 4],
+        bytes[s + 5],
+        bytes[s + 6],
+        bytes[s + 7],
+    ]))
+}
+
+#[inline]
+fn read_complex_at(
+    bytes: &[u8],
+    dtype: DType,
+    elem_idx: usize,
+    op: &str,
+) -> FireResult<(f64, f64)> {
+    let (s, _) = checked_elem_range(elem_idx, dtype.byte_size(), bytes.len(), op)?;
+    match dtype {
+        DType::Complex64 => {
+            let re = f32::from_le_bytes([bytes[s], bytes[s + 1], bytes[s + 2], bytes[s + 3]]);
+            let im = f32::from_le_bytes([bytes[s + 4], bytes[s + 5], bytes[s + 6], bytes[s + 7]]);
+            Ok((f64::from(re), f64::from(im)))
+        }
+        DType::Complex128 => {
+            let re = f64::from_le_bytes([
+                bytes[s],
+                bytes[s + 1],
+                bytes[s + 2],
+                bytes[s + 3],
+                bytes[s + 4],
+                bytes[s + 5],
+                bytes[s + 6],
+                bytes[s + 7],
+            ]);
+            let im = f64::from_le_bytes([
+                bytes[s + 8],
+                bytes[s + 9],
+                bytes[s + 10],
+                bytes[s + 11],
+                bytes[s + 12],
+                bytes[s + 13],
+                bytes[s + 14],
+                bytes[s + 15],
+            ]);
+            Ok((re, im))
+        }
+        _ => Err(FireError::DTypeMismatch(format!(
+            "{op}: expected complex dtype, got {dtype}"
+        ))),
+    }
+}
+
+#[inline]
+fn read_int_or_bool_at(bytes: &[u8], dtype: DType, elem_idx: usize) -> FireResult<i64> {
+    let (start, _) = checked_elem_range(elem_idx, dtype.byte_size(), bytes.len(), "cast")?;
     Ok(match dtype {
         DType::I64 => i64::from_le_bytes([
             bytes[start],
@@ -1011,6 +1198,14 @@ fn read_int_or_bool_at(bytes: &[u8], dtype: DType, elem_idx: usize) -> FireResul
             bytes[start + 2],
             bytes[start + 3],
         ])),
+        DType::U32 => i64::from(u32::from_le_bytes([
+            bytes[start],
+            bytes[start + 1],
+            bytes[start + 2],
+            bytes[start + 3],
+        ])),
+        DType::I16 => i64::from(i16::from_le_bytes([bytes[start], bytes[start + 1]])),
+        DType::U16 => i64::from(u16::from_le_bytes([bytes[start], bytes[start + 1]])),
         DType::I8 => i64::from(bytes[start] as i8),
         DType::U8 => i64::from(bytes[start]),
         DType::Bool => i64::from(bytes[start] != 0),
@@ -1029,35 +1224,58 @@ fn write_cast_from_f64(bytes: &mut [u8], dtype: DType, idx: usize, v: f64) -> Fi
             write_f64_at(bytes, dtype, idx, v)
         }
         DType::I64 => {
-            let s = idx * 8;
-            bytes[s..s + 8].copy_from_slice(&(v as i64).to_le_bytes());
+            let (s, e) = checked_elem_range(idx, 8, bytes.len(), "cast")?;
+            bytes[s..e].copy_from_slice(&(v as i64).to_le_bytes());
+            Ok(())
+        }
+        DType::U64 => {
+            let (s, e) = checked_elem_range(idx, 8, bytes.len(), "cast")?;
+            bytes[s..e].copy_from_slice(&(v as u64).to_le_bytes());
             Ok(())
         }
         DType::I32 => {
-            let s = idx * 4;
-            bytes[s..s + 4].copy_from_slice(&(v as i32).to_le_bytes());
+            let (s, e) = checked_elem_range(idx, 4, bytes.len(), "cast")?;
+            bytes[s..e].copy_from_slice(&(v as i32).to_le_bytes());
+            Ok(())
+        }
+        DType::U32 => {
+            let (s, e) = checked_elem_range(idx, 4, bytes.len(), "cast")?;
+            bytes[s..e].copy_from_slice(&(v as u32).to_le_bytes());
+            Ok(())
+        }
+        DType::I16 => {
+            let (s, e) = checked_elem_range(idx, 2, bytes.len(), "cast")?;
+            bytes[s..e].copy_from_slice(&(v as i16).to_le_bytes());
+            Ok(())
+        }
+        DType::U16 => {
+            let (s, e) = checked_elem_range(idx, 2, bytes.len(), "cast")?;
+            bytes[s..e].copy_from_slice(&(v as u16).to_le_bytes());
             Ok(())
         }
         DType::I8 => {
-            bytes[idx] = (v as i8) as u8;
+            let (s, _) = checked_elem_range(idx, 1, bytes.len(), "cast")?;
+            bytes[s] = (v as i8) as u8;
             Ok(())
         }
         DType::U8 => {
-            bytes[idx] = v as u8;
+            let (s, _) = checked_elem_range(idx, 1, bytes.len(), "cast")?;
+            bytes[s] = v as u8;
             Ok(())
         }
         DType::Bool => {
-            bytes[idx] = u8::from(v != 0.0);
+            let (s, _) = checked_elem_range(idx, 1, bytes.len(), "cast")?;
+            bytes[s] = u8::from(v != 0.0);
             Ok(())
         }
         DType::Complex64 => {
-            let s = idx * 8;
+            let (s, _) = checked_elem_range(idx, 8, bytes.len(), "cast")?;
             bytes[s..s + 4].copy_from_slice(&(v as f32).to_le_bytes());
             bytes[s + 4..s + 8].copy_from_slice(&0.0f32.to_le_bytes());
             Ok(())
         }
         DType::Complex128 => {
-            let s = idx * 16;
+            let (s, _) = checked_elem_range(idx, 16, bytes.len(), "cast")?;
             bytes[s..s + 8].copy_from_slice(&v.to_le_bytes());
             bytes[s + 8..s + 16].copy_from_slice(&0.0f64.to_le_bytes());
             Ok(())
@@ -1068,39 +1286,63 @@ fn write_cast_from_f64(bytes: &mut [u8], dtype: DType, idx: usize, v: f64) -> Fi
 #[inline]
 fn write_cast_from_i64(bytes: &mut [u8], dtype: DType, idx: usize, v: i64) -> FireResult<()> {
     match dtype {
-        DType::F64 | DType::F32 | DType::F16 | DType::BF16 | DType::F8E4M3Fn | DType::F8E5M2 => {
-            write_f64_at(bytes, dtype, idx, v as f64)
+        DType::F64 => write_f64_at(bytes, DType::F64, idx, v as f64),
+        DType::F32 | DType::F16 | DType::BF16 | DType::F8E4M3Fn | DType::F8E5M2 => {
+            write_float_at(bytes, dtype, idx, v as f32)
         }
         DType::I64 => {
-            let s = idx * 8;
-            bytes[s..s + 8].copy_from_slice(&v.to_le_bytes());
+            let (s, e) = checked_elem_range(idx, 8, bytes.len(), "cast")?;
+            bytes[s..e].copy_from_slice(&v.to_le_bytes());
+            Ok(())
+        }
+        DType::U64 => {
+            let (s, e) = checked_elem_range(idx, 8, bytes.len(), "cast")?;
+            bytes[s..e].copy_from_slice(&(v as u64).to_le_bytes());
             Ok(())
         }
         DType::I32 => {
-            let s = idx * 4;
-            bytes[s..s + 4].copy_from_slice(&(v as i32).to_le_bytes());
+            let (s, e) = checked_elem_range(idx, 4, bytes.len(), "cast")?;
+            bytes[s..e].copy_from_slice(&(v as i32).to_le_bytes());
+            Ok(())
+        }
+        DType::U32 => {
+            let (s, e) = checked_elem_range(idx, 4, bytes.len(), "cast")?;
+            bytes[s..e].copy_from_slice(&(v as u32).to_le_bytes());
+            Ok(())
+        }
+        DType::I16 => {
+            let (s, e) = checked_elem_range(idx, 2, bytes.len(), "cast")?;
+            bytes[s..e].copy_from_slice(&(v as i16).to_le_bytes());
+            Ok(())
+        }
+        DType::U16 => {
+            let (s, e) = checked_elem_range(idx, 2, bytes.len(), "cast")?;
+            bytes[s..e].copy_from_slice(&(v as u16).to_le_bytes());
             Ok(())
         }
         DType::I8 => {
-            bytes[idx] = (v as i8) as u8;
+            let (s, _) = checked_elem_range(idx, 1, bytes.len(), "cast")?;
+            bytes[s] = (v as i8) as u8;
             Ok(())
         }
         DType::U8 => {
-            bytes[idx] = v as u8;
+            let (s, _) = checked_elem_range(idx, 1, bytes.len(), "cast")?;
+            bytes[s] = v as u8;
             Ok(())
         }
         DType::Bool => {
-            bytes[idx] = u8::from(v != 0);
+            let (s, _) = checked_elem_range(idx, 1, bytes.len(), "cast")?;
+            bytes[s] = u8::from(v != 0);
             Ok(())
         }
         DType::Complex64 => {
-            let s = idx * 8;
+            let (s, _) = checked_elem_range(idx, 8, bytes.len(), "cast")?;
             bytes[s..s + 4].copy_from_slice(&(v as f32).to_le_bytes());
             bytes[s + 4..s + 8].copy_from_slice(&0.0f32.to_le_bytes());
             Ok(())
         }
         DType::Complex128 => {
-            let s = idx * 16;
+            let (s, _) = checked_elem_range(idx, 16, bytes.len(), "cast")?;
             bytes[s..s + 8].copy_from_slice(&(v as f64).to_le_bytes());
             bytes[s + 8..s + 16].copy_from_slice(&0.0f64.to_le_bytes());
             Ok(())
@@ -1108,7 +1350,74 @@ fn write_cast_from_i64(bytes: &mut [u8], dtype: DType, idx: usize, v: i64) -> Fi
     }
 }
 
-/// Casts any CPU `TensorView` (contiguous or strided, any `DType`) into a contiguous `dst_dtype` buffer.
+#[inline]
+fn write_cast_from_u64(bytes: &mut [u8], dtype: DType, idx: usize, v: u64) -> FireResult<()> {
+    match dtype {
+        DType::F64 => write_f64_at(bytes, DType::F64, idx, v as f64),
+        DType::F32 | DType::F16 | DType::BF16 | DType::F8E4M3Fn | DType::F8E5M2 => {
+            write_float_at(bytes, dtype, idx, v as f32)
+        }
+        DType::U64 => {
+            let (s, e) = checked_elem_range(idx, 8, bytes.len(), "cast")?;
+            bytes[s..e].copy_from_slice(&v.to_le_bytes());
+            Ok(())
+        }
+        DType::I64 => {
+            let (s, e) = checked_elem_range(idx, 8, bytes.len(), "cast")?;
+            bytes[s..e].copy_from_slice(&(v as i64).to_le_bytes());
+            Ok(())
+        }
+        DType::U32 => {
+            let (s, e) = checked_elem_range(idx, 4, bytes.len(), "cast")?;
+            bytes[s..e].copy_from_slice(&(v as u32).to_le_bytes());
+            Ok(())
+        }
+        DType::I32 => {
+            let (s, e) = checked_elem_range(idx, 4, bytes.len(), "cast")?;
+            bytes[s..e].copy_from_slice(&(v as i32).to_le_bytes());
+            Ok(())
+        }
+        DType::U16 => {
+            let (s, e) = checked_elem_range(idx, 2, bytes.len(), "cast")?;
+            bytes[s..e].copy_from_slice(&(v as u16).to_le_bytes());
+            Ok(())
+        }
+        DType::I16 => {
+            let (s, e) = checked_elem_range(idx, 2, bytes.len(), "cast")?;
+            bytes[s..e].copy_from_slice(&(v as i16).to_le_bytes());
+            Ok(())
+        }
+        DType::U8 => {
+            let (s, _) = checked_elem_range(idx, 1, bytes.len(), "cast")?;
+            bytes[s] = v as u8;
+            Ok(())
+        }
+        DType::I8 => {
+            let (s, _) = checked_elem_range(idx, 1, bytes.len(), "cast")?;
+            bytes[s] = (v as i8) as u8;
+            Ok(())
+        }
+        DType::Bool => {
+            let (s, _) = checked_elem_range(idx, 1, bytes.len(), "cast")?;
+            bytes[s] = u8::from(v != 0);
+            Ok(())
+        }
+        DType::Complex64 => {
+            let (s, _) = checked_elem_range(idx, 8, bytes.len(), "cast")?;
+            bytes[s..s + 4].copy_from_slice(&(v as f32).to_le_bytes());
+            bytes[s + 4..s + 8].copy_from_slice(&0.0f32.to_le_bytes());
+            Ok(())
+        }
+        DType::Complex128 => {
+            let (s, _) = checked_elem_range(idx, 16, bytes.len(), "cast")?;
+            bytes[s..s + 8].copy_from_slice(&(v as f64).to_le_bytes());
+            bytes[s + 8..s + 16].copy_from_slice(&0.0f64.to_le_bytes());
+            Ok(())
+        }
+    }
+}
+
+/// Casts any CPU `TensorView` (contiguous or strided, any of the 17 `DType`s) into a contiguous `dst_dtype` buffer.
 pub(crate) fn run_cast(
     pool: &Arc<CpuSlabPool>,
     x: TensorView<'_>,
@@ -1134,17 +1443,61 @@ pub(crate) fn run_cast(
     if x.dtype.is_floating_point() {
         for flat in 0..numel {
             let pos = if is_contig {
-                x.offset + flat
+                x.offset
+                    .checked_add(flat)
+                    .ok_or_else(|| FireError::OutOfBounds("cast offset overflow".into()))?
             } else {
                 x.strides.offset_for_flat(x.shape, x.offset, flat)
             };
             let v = read_f64_at(src_bytes, x.dtype, pos)?;
             write_cast_from_f64(dst_bytes, dst_dtype, flat, v)?;
         }
+    } else if x.dtype.is_complex() {
+        for flat in 0..numel {
+            let pos = if is_contig {
+                x.offset
+                    .checked_add(flat)
+                    .ok_or_else(|| FireError::OutOfBounds("cast offset overflow".into()))?
+            } else {
+                x.strides.offset_for_flat(x.shape, x.offset, flat)
+            };
+            let (re, im) = read_complex_at(src_bytes, x.dtype, pos, "cast")?;
+            match dst_dtype {
+                DType::Complex64 => {
+                    let (s, _) = checked_elem_range(flat, 8, dst_bytes.len(), "cast")?;
+                    dst_bytes[s..s + 4].copy_from_slice(&(re as f32).to_le_bytes());
+                    dst_bytes[s + 4..s + 8].copy_from_slice(&(im as f32).to_le_bytes());
+                }
+                DType::Complex128 => {
+                    let (s, _) = checked_elem_range(flat, 16, dst_bytes.len(), "cast")?;
+                    dst_bytes[s..s + 8].copy_from_slice(&re.to_le_bytes());
+                    dst_bytes[s + 8..s + 16].copy_from_slice(&im.to_le_bytes());
+                }
+                DType::Bool => {
+                    let (s, _) = checked_elem_range(flat, 1, dst_bytes.len(), "cast")?;
+                    dst_bytes[s] = u8::from(re != 0.0 || im != 0.0);
+                }
+                _ => write_cast_from_f64(dst_bytes, dst_dtype, flat, re)?,
+            }
+        }
+    } else if x.dtype == DType::U64 {
+        for flat in 0..numel {
+            let pos = if is_contig {
+                x.offset
+                    .checked_add(flat)
+                    .ok_or_else(|| FireError::OutOfBounds("cast offset overflow".into()))?
+            } else {
+                x.strides.offset_for_flat(x.shape, x.offset, flat)
+            };
+            let v = read_u64_at(src_bytes, pos, "cast")?;
+            write_cast_from_u64(dst_bytes, dst_dtype, flat, v)?;
+        }
     } else {
         for flat in 0..numel {
             let pos = if is_contig {
-                x.offset + flat
+                x.offset
+                    .checked_add(flat)
+                    .ok_or_else(|| FireError::OutOfBounds("cast offset overflow".into()))?
             } else {
                 x.strides.offset_for_flat(x.shape, x.offset, flat)
             };
@@ -1352,10 +1705,11 @@ pub fn run_fmod(
             a.dtype, b.dtype
         )));
     }
-    if a.dtype == DType::Bool {
-        return Err(FireError::DTypeMismatch(
-            "fmod does not support Bool dtype".into(),
-        ));
+    if a.dtype == DType::Bool || a.dtype.is_complex() {
+        return Err(FireError::DTypeMismatch(format!(
+            "fmod does not support {} dtype",
+            a.dtype
+        )));
     }
     let a_buf = require_cpu_buf(&a)?;
     let b_buf = require_cpu_buf(&b)?;
@@ -1410,6 +1764,19 @@ pub fn run_fmod(
             let bv = read_float_at(b_bytes, b.dtype, ib)?;
             write_float_at(dst_bytes, a.dtype, flat, av % bv)?;
         }
+    } else if a.dtype == DType::U64 {
+        for flat in 0..numel {
+            let ia = a_strides.offset_for_flat(&out_shape, a.offset, flat);
+            let ib = b_strides.offset_for_flat(&out_shape, b.offset, flat);
+            let av = read_u64_at(a_bytes, ia, "fmod")?;
+            let bv = read_u64_at(b_bytes, ib, "fmod")?;
+            if bv == 0 {
+                return Err(FireError::InvalidArgument(
+                    "fmod: integer division or modulo by zero".into(),
+                ));
+            }
+            write_cast_from_u64(dst_bytes, DType::U64, flat, av % bv)?;
+        }
     } else {
         for flat in 0..numel {
             let ia = a_strides.offset_for_flat(&out_shape, a.offset, flat);
@@ -1444,10 +1811,11 @@ pub fn run_remainder(
             a.dtype, b.dtype
         )));
     }
-    if a.dtype == DType::Bool {
-        return Err(FireError::DTypeMismatch(
-            "remainder does not support Bool dtype".into(),
-        ));
+    if a.dtype == DType::Bool || a.dtype.is_complex() {
+        return Err(FireError::DTypeMismatch(format!(
+            "remainder does not support {} dtype",
+            a.dtype
+        )));
     }
     let a_buf = require_cpu_buf(&a)?;
     let b_buf = require_cpu_buf(&b)?;
@@ -1501,6 +1869,19 @@ pub fn run_remainder(
             let av = read_float_at(a_bytes, a.dtype, ia)?;
             let bv = read_float_at(b_bytes, b.dtype, ib)?;
             write_float_at(dst_bytes, a.dtype, flat, remainder_f32(av, bv))?;
+        }
+    } else if a.dtype == DType::U64 {
+        for flat in 0..numel {
+            let ia = a_strides.offset_for_flat(&out_shape, a.offset, flat);
+            let ib = b_strides.offset_for_flat(&out_shape, b.offset, flat);
+            let av = read_u64_at(a_bytes, ia, "remainder")?;
+            let bv = read_u64_at(b_bytes, ib, "remainder")?;
+            if bv == 0 {
+                return Err(FireError::InvalidArgument(
+                    "remainder: integer division or modulo by zero".into(),
+                ));
+            }
+            write_cast_from_u64(dst_bytes, DType::U64, flat, av % bv)?;
         }
     } else {
         for flat in 0..numel {

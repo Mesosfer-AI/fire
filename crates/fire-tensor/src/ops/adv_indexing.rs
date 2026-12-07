@@ -327,7 +327,31 @@ fn decode_int_bytes_to_i64(bytes: &[u8], dt: DType) -> FireResult<Vec<i64>> {
             .iter()
             .map(|&c| i64::from(i32::from_le_bytes(c)))
             .collect()),
+        DType::I16 => Ok(bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| i64::from(i16::from_le_bytes(c)))
+            .collect()),
         DType::I8 => Ok(bytes.iter().map(|&b| i64::from(b as i8)).collect()),
+        DType::U64 => Ok(bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&c| u64::from_le_bytes(c) as i64)
+            .collect()),
+        DType::U32 => Ok(bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| i64::from(u32::from_le_bytes(c)))
+            .collect()),
+        DType::U16 => Ok(bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| i64::from(u16::from_le_bytes(c)))
+            .collect()),
         DType::U8 => Ok(bytes.iter().map(|&b| i64::from(b)).collect()),
         other => Err(FireError::DTypeMismatch(format!(
             "Expected integer dtype, got {other}"
@@ -348,9 +372,29 @@ fn encode_i64_slice_to_bytes(vals: &[i64], dt: DType) -> FireResult<Vec<u8>> {
                 out.extend_from_slice(&(v as i32).to_le_bytes());
             }
         }
+        DType::I16 => {
+            for &v in vals {
+                out.extend_from_slice(&(v as i16).to_le_bytes());
+            }
+        }
         DType::I8 => {
             for &v in vals {
                 out.push((v as i8) as u8);
+            }
+        }
+        DType::U64 => {
+            for &v in vals {
+                out.extend_from_slice(&(v as u64).to_le_bytes());
+            }
+        }
+        DType::U32 => {
+            for &v in vals {
+                out.extend_from_slice(&(v as u32).to_le_bytes());
+            }
+        }
+        DType::U16 => {
+            for &v in vals {
+                out.extend_from_slice(&(v as u16).to_le_bytes());
             }
         }
         DType::U8 => {

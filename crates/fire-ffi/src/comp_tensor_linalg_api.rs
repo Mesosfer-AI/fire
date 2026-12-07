@@ -4,9 +4,8 @@
 use std::fmt::Write as _;
 use std::os::raw::{c_char, c_int};
 
-use fire_backend::cuda::cuda_kernel_names;
-use fire_backend::rocm::kernels::rocm_kernel_names;
-use fire_backend::rocm::rocm_driver_version;
+use fire_backend::cuda::cuda_full_kernel_catalog;
+use fire_backend::rocm::{rocm_driver_version, rocm_full_kernel_catalog};
 use fire_tensor::masked::{
     masked_amax, masked_amin, masked_argmax, masked_argmin, masked_cumprod, masked_cumsum,
     masked_log_softmax, masked_logsumexp, masked_mean, masked_norm, masked_normalize, masked_prod,
@@ -800,7 +799,10 @@ pub extern "C" fn fire_masked_dim_op(
 #[no_mangle]
 pub extern "C" fn fire_cuda_kernel_names_json() -> *mut c_char {
     catch_cstring(|| {
-        let names = cuda_kernel_names();
+        let names: Vec<&'static str> = cuda_full_kernel_catalog()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
         serde_json::to_string(&names).map_err(|e| {
             FireError::BackendError(format!("Failed to serialize CUDA kernel names: {e}"))
         })
@@ -812,7 +814,10 @@ pub extern "C" fn fire_cuda_kernel_names_json() -> *mut c_char {
 #[no_mangle]
 pub extern "C" fn fire_rocm_kernel_names_json() -> *mut c_char {
     catch_cstring(|| {
-        let names = rocm_kernel_names();
+        let names: Vec<&'static str> = rocm_full_kernel_catalog()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
         serde_json::to_string(&names).map_err(|e| {
             FireError::BackendError(format!("Failed to serialize ROCm kernel names: {e}"))
         })
@@ -886,6 +891,7 @@ mod tests {
         let td_int = fire_tensor_tensordot_int(a, b, 1);
         let da = [1isize];
         let db = [0isize];
+        // SAFETY: `da` and `db` are valid readable 1-element `isize` arrays.
         let td_ax = unsafe { fire_tensor_tensordot_axes(a, b, da.as_ptr(), 1, db.as_ptr(), 1) };
         assert_ne!(td_int, 0);
         assert_eq!(
@@ -897,6 +903,7 @@ mod tests {
         let eq = CString::new("ij,jk,kl->il").expect("cstr");
         let c = make_f64(&[1.0, 0.0, 0.0, 1.0], &[2, 2]);
         let hs = [a, b, c];
+        // SAFETY: `eq` is a valid NUL-terminated CString and `hs` is readable for 3 `u64`s.
         let path_json =
             take_cstr(unsafe { fire_tensor_einsum_path_json(eq.as_ptr(), hs.as_ptr(), 3) });
         let parsed: serde_json::Value = serde_json::from_str(&path_json).expect("valid json");
@@ -925,12 +932,14 @@ mod tests {
         let hc = fire_tensor_histc(h_in, 3, 1.0, 3.0);
         assert_eq!(get_tensor(hc).expect("hc").dims(), &[3]);
         let mut out_edges = 0u64;
+        // SAFETY: `&mut out_edges` is an aligned writable `u64` slot.
         let hg = unsafe { fire_tensor_histogram(h_in, 0, 3, 1, 0.0, 4.0, 0, 0, &mut out_edges) };
         assert_ne!(hg, 0);
         assert_ne!(out_edges, 0);
         assert_eq!(get_tensor(out_edges).expect("edges").dims(), &[4]);
         // Null out_edges rejected
         assert_eq!(
+            // SAFETY: Testing runtime rejection of a null `out_edges` pointer.
             unsafe { fire_tensor_histogram(h_in, 0, 3, 0, 0.0, 0.0, 0, 0, ptr::null_mut()) },
             0
         );
@@ -947,16 +956,19 @@ mod tests {
         let g_in = [g1, g2];
         let mut g_out = [0u64; 2];
         assert_eq!(
+            // SAFETY: `g_in` is readable for 2 handles and `g_out` is writable for 2 handles.
             unsafe { fire_tensor_meshgrid(g_in.as_ptr(), 2, 1, g_out.as_mut_ptr()) },
             0
         );
         assert_eq!(get_tensor(g_out[0]).expect("gx").dims(), &[3, 2]);
         assert_eq!(get_tensor(g_out[1]).expect("gy").dims(), &[3, 2]);
 
+        // SAFETY: `g_in` is readable for 2 handles.
         let cp = unsafe { fire_tensor_cartesian_prod(g_in.as_ptr(), 2) };
         assert_eq!(get_tensor(cp).expect("cp").dims(), &[6, 2]);
 
         let bd_in = [a, b];
+        // SAFETY: `bd_in` is readable for 2 handles.
         let bd = unsafe { fire_tensor_block_diag(bd_in.as_ptr(), 2) };
         assert_eq!(get_tensor(bd).expect("bd").dims(), &[4, 4]);
 
@@ -979,6 +991,7 @@ mod tests {
         // cummax/cummin, logcumsumexp, diff, trapezoid
         let x = make_f64(&[1.0, 3.0, 2.0, 4.0], &[4]);
         let mut idx_h = 0u64;
+        // SAFETY: `&mut idx_h` is an aligned writable `u64` slot.
         let cm_h = unsafe { fire_tensor_cummax_cummin(x, 0, 1, &mut idx_h) };
         assert_ne!(cm_h, 0);
         assert_eq!(
@@ -1016,6 +1029,7 @@ mod tests {
         assert_eq!(fire_tensor_comp_float_binary(fa, fb, 9), 0);
 
         let mut exp_h = 0u64;
+        // SAFETY: `&mut exp_h` is an aligned writable `u64` slot.
         let mant_h = unsafe { fire_tensor_frexp(fa, &mut exp_h) };
         assert_ne!(mant_h, 0);
         let re_h = fire_tensor_ldexp(mant_h, exp_h);
@@ -1045,18 +1059,21 @@ mod tests {
         let p2 = make_f64(&[3.0, 4.0], &[2]);
         let cat_in = [p1, p2];
         for kind in 0..=3u32 {
+            // SAFETY: `cat_in` is readable for 2 handles.
             let h = unsafe { fire_tensor_layout_cat(cat_in.as_ptr(), 2, kind) };
             assert_ne!(h, 0, "layout_cat {kind} failed: {}", last_err());
             let _ = remove_tensor(h);
         }
 
         let mut sp_out = [0u64; 3];
+        // SAFETY: `sp_out` is writable for 3 handles.
         let n_sec = unsafe { fire_tensor_split_sections(x, 2, 0, sp_out.as_mut_ptr(), 3) };
         assert_eq!(n_sec, 2);
         let _ = remove_tensor(sp_out[0]);
         let _ = remove_tensor(sp_out[1]);
 
         let split_idx = [1isize, 3];
+        // SAFETY: `split_idx` is readable for 2 `isize`s and `sp_out` is writable for 3 handles.
         let n_idx = unsafe {
             fire_tensor_split_indices(x, split_idx.as_ptr(), 2, 0, sp_out.as_mut_ptr(), 3)
         };
@@ -1077,6 +1094,7 @@ mod tests {
         let b_in = [b1, b2];
         let mut b_out = [0u64; 2];
         assert_eq!(
+            // SAFETY: `b_in` is readable for 2 handles and `b_out` is writable for 2 handles.
             unsafe { fire_tensor_broadcast_tensors(b_in.as_ptr(), 2, b_out.as_mut_ptr()) },
             0
         );
@@ -1086,7 +1104,9 @@ mod tests {
         // linalg eig (with & without vectors) & inv_ex
         let mat = make_f64(&[4.0, 1.0, 2.0, 3.0], &[2, 2]);
         let mut eig_vecs = 0u64;
+        // SAFETY: `&mut eig_vecs` is an aligned writable `u64` slot.
         let eig_w = unsafe { fire_linalg_eig(mat, &mut eig_vecs) };
+        // SAFETY: `ptr::null_mut()` requests eigenvalues only without writing eigenvectors.
         let eig_w_only = unsafe { fire_linalg_eig(mat, ptr::null_mut()) };
         assert_ne!(eig_w, 0);
         assert_ne!(eig_vecs, 0);
@@ -1095,6 +1115,7 @@ mod tests {
         assert_eq!(get_tensor(eig_vecs).expect("v").dims(), &[2, 2]);
 
         let mut inv_info = 0u64;
+        // SAFETY: `&mut inv_info` is an aligned writable `u64` slot.
         let inv_h = unsafe { fire_linalg_inv_ex(mat, &mut inv_info) };
         assert_ne!(inv_h, 0);
         assert_eq!(
@@ -1107,11 +1128,13 @@ mod tests {
         let mm = make_bool(&[true, false, true, true, true, false], &[2, 3]);
         let dims = [1isize];
         for op in 0..=8u32 {
+            // SAFETY: `dims` is readable for 1 `isize`.
             let h = unsafe { fire_masked_reduce(mx, mm, dims.as_ptr(), 1, 0, op, 1, 2.0) };
             assert_ne!(h, 0, "masked_reduce {op} failed: {}", last_err());
             let _ = remove_tensor(h);
         }
         assert_eq!(
+            // SAFETY: `dims` is readable for 1 `isize`.
             unsafe { fire_masked_reduce(mx, mm, dims.as_ptr(), 1, 0, 99, 0, 2.0) },
             0
         );
@@ -1130,17 +1153,19 @@ mod tests {
         // CUDA & ROCm introspection
         let cuda_json = take_cstr(fire_cuda_kernel_names_json());
         let cuda_list: Vec<String> = serde_json::from_str(&cuda_json).expect("cuda json");
-        assert!(
-            cuda_list.len() >= 31,
-            "expected >=31 CUDA kernels, got {}",
+        assert_eq!(
+            cuda_list.len(),
+            68,
+            "expected 68 CUDA kernels matching full catalog, got {}",
             cuda_list.len()
         );
 
         let rocm_json = take_cstr(fire_rocm_kernel_names_json());
         let rocm_list: Vec<String> = serde_json::from_str(&rocm_json).expect("rocm json");
-        assert!(
-            rocm_list.len() >= 31,
-            "expected >=31 ROCm kernels, got {}",
+        assert_eq!(
+            rocm_list.len(),
+            68,
+            "expected 68 ROCm kernels matching full catalog, got {}",
             rocm_list.len()
         );
 

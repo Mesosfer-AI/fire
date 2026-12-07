@@ -5,10 +5,8 @@
 use std::os::raw::{c_char, c_int};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use fire_backend::cuda::{cuda_device_name, full_kernel_catalog as cuda_full_kernel_catalog};
-use fire_backend::rocm::{
-    kernels::full_kernel_catalog as rocm_full_kernel_catalog, rocm_device_name,
-};
+use fire_backend::cuda::{cuda_device_name, cuda_full_kernel_catalog};
+use fire_backend::rocm::{rocm_device_name, rocm_full_kernel_catalog};
 use fire_backend::{
     device_name, empty_cache, igpu_is_available, memory_stats, reset_peak_memory, synchronize,
 };
@@ -38,8 +36,10 @@ fn catch_usize<F>(f: F) -> usize
 where
     F: FnOnce() -> usize,
 {
-    clear_last_error();
-    match catch_unwind(AssertUnwindSafe(f)) {
+    match catch_unwind(AssertUnwindSafe(|| {
+        clear_last_error();
+        f()
+    })) {
         Ok(v) => v,
         Err(_) => {
             set_last_error_raw("BACKEND_ERROR", "Internal panic caught at FFI boundary");
@@ -727,7 +727,7 @@ pub unsafe extern "C" fn fire_cuda_get_device_name(
     })
 }
 
-/// Returns the total number of standalone CUDA NVRTC kernels in `full_kernel_catalog()` (56).
+/// Returns the total number of standalone CUDA NVRTC kernels in `full_kernel_catalog()` (68).
 #[no_mangle]
 pub extern "C" fn fire_cuda_kernel_catalog_count() -> usize {
     catch_usize(|| cuda_full_kernel_catalog().len())
@@ -752,7 +752,7 @@ pub unsafe extern "C" fn fire_rocm_get_device_name(
     })
 }
 
-/// Returns the total number of standalone ROCm HIPRTC kernels in `full_kernel_catalog()` (56).
+/// Returns the total number of standalone ROCm HIPRTC kernels in `full_kernel_catalog()` (68).
 #[no_mangle]
 pub extern "C" fn fire_rocm_kernel_catalog_count() -> usize {
     catch_usize(|| rocm_full_kernel_catalog().len())
@@ -1317,8 +1317,8 @@ mod tests {
 
     #[test]
     fn runtime_device_and_catalog_c_abi() -> FireResult<()> {
-        assert_eq!(fire_cuda_kernel_catalog_count(), 56);
-        assert_eq!(fire_rocm_kernel_catalog_count(), 56);
+        assert_eq!(fire_cuda_kernel_catalog_count(), 68);
+        assert_eq!(fire_rocm_kernel_catalog_count(), 68);
         assert!(fire_igpu_device_count() <= 1);
 
         let mut buf = [0 as c_char; 128];

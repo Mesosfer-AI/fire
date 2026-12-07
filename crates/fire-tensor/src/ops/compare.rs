@@ -52,22 +52,22 @@ fn is_igpu_native_cmp_dtype(dtype: DType) -> bool {
     matches!(dtype, DType::F32 | DType::F16 | DType::BF16 | DType::Bool)
 }
 
-/// Exact comparison between a signed 64-bit integer and an IEEE-754 `f64` scalar.
+/// Exact comparison between a lossless integer in `i64::MIN..=u64::MAX` and an IEEE-754 `f64` scalar.
 #[inline]
-fn cmp_i64_f64(a: i64, b: f64) -> Option<Ordering> {
+fn cmp_i128_f64(a: i128, b: f64) -> Option<Ordering> {
     if b.is_nan() {
         return None;
     }
     const MIN_I64: f64 = -9_223_372_036_854_775_808.0; // -2^63 (exact in f64)
-    const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0; // +2^63 (exact in f64)
+    const TWO_POW_64: f64 = 18_446_744_073_709_551_616.0; // +2^64 (exact in f64)
     if b < MIN_I64 {
         return Some(Ordering::Greater);
     }
-    if b >= TWO_POW_63 {
+    if b >= TWO_POW_64 {
         return Some(Ordering::Less);
     }
     let b_floor = b.floor();
-    Some(match a.cmp(&(b_floor as i64)) {
+    Some(match a.cmp(&(b_floor as i128)) {
         Ordering::Equal if b != b_floor => Ordering::Less,
         ord => ord,
     })
@@ -76,7 +76,7 @@ fn cmp_i64_f64(a: i64, b: f64) -> Option<Ordering> {
 /// Exact comparison between an IEEE-754 `f64` and a signed 64-bit integer without precision loss.
 #[inline]
 fn cmp_f64_i64(a: f64, b: i64) -> Option<Ordering> {
-    cmp_i64_f64(b, a).map(Ordering::reverse)
+    cmp_i128_f64(i128::from(b), a).map(Ordering::reverse)
 }
 
 fn check_byte_multiple(len: usize, dtype: DType) -> FireResult<()> {
@@ -115,7 +115,11 @@ pub(crate) fn decode_bytes_to_f64(b: &[u8], dtype: DType) -> FireResult<Vec<f64>
             .collect(),
         DType::I64 => map_chunks::<8, _>(b, |c| i64::from_le_bytes(c) as f64),
         DType::I32 => map_chunks::<4, _>(b, |c| f64::from(i32::from_le_bytes(c))),
+        DType::I16 => map_chunks::<2, _>(b, |c| f64::from(i16::from_le_bytes(c))),
         DType::I8 => b.iter().map(|&x| f64::from(x as i8)).collect(),
+        DType::U64 => map_chunks::<8, _>(b, |c| u64::from_le_bytes(c) as f64),
+        DType::U32 => map_chunks::<4, _>(b, |c| f64::from(u32::from_le_bytes(c))),
+        DType::U16 => map_chunks::<2, _>(b, |c| f64::from(u16::from_le_bytes(c))),
         DType::U8 => b.iter().map(|&x| f64::from(x)).collect(),
         DType::Bool => b.iter().map(|&x| if x != 0 { 1.0 } else { 0.0 }).collect(),
         DType::Complex64 => map_chunks::<8, _>(b, |c| {
@@ -135,9 +139,51 @@ pub(crate) fn decode_bytes_to_i64(bytes: &[u8], dtype: DType) -> FireResult<Vec<
         DType::I32 => Ok(map_chunks::<4, _>(bytes, |c| {
             i64::from(i32::from_le_bytes(c))
         })),
+        DType::I16 => Ok(map_chunks::<2, _>(bytes, |c| {
+            i64::from(i16::from_le_bytes(c))
+        })),
         DType::I8 => Ok(bytes.iter().map(|&b| i64::from(b as i8)).collect()),
+        DType::U64 => Ok(map_chunks::<8, _>(bytes, |c| u64::from_le_bytes(c) as i64)),
+        DType::U32 => Ok(map_chunks::<4, _>(bytes, |c| {
+            i64::from(u32::from_le_bytes(c))
+        })),
+        DType::U16 => Ok(map_chunks::<2, _>(bytes, |c| {
+            i64::from(u16::from_le_bytes(c))
+        })),
         DType::U8 => Ok(bytes.iter().map(|&b| i64::from(b)).collect()),
         DType::Bool => Ok(bytes.iter().map(|&b| i64::from(b != 0)).collect()),
+        other => Err(FireError::DTypeMismatch(format!(
+            "Expected integer or Bool dtype, got {other}"
+        ))),
+    }
+}
+
+/// Losslessly decodes contiguous row-major element bytes of any integer or `Bool` dtype
+/// (including full-range `U64`) into `Vec<i128>`.
+pub(crate) fn decode_bytes_to_i128(bytes: &[u8], dtype: DType) -> FireResult<Vec<i128>> {
+    check_byte_multiple(bytes.len(), dtype)?;
+    match dtype {
+        DType::I64 => Ok(map_chunks::<8, _>(bytes, |c| {
+            i128::from(i64::from_le_bytes(c))
+        })),
+        DType::I32 => Ok(map_chunks::<4, _>(bytes, |c| {
+            i128::from(i32::from_le_bytes(c))
+        })),
+        DType::I16 => Ok(map_chunks::<2, _>(bytes, |c| {
+            i128::from(i16::from_le_bytes(c))
+        })),
+        DType::I8 => Ok(bytes.iter().map(|&b| i128::from(b as i8)).collect()),
+        DType::U64 => Ok(map_chunks::<8, _>(bytes, |c| {
+            i128::from(u64::from_le_bytes(c))
+        })),
+        DType::U32 => Ok(map_chunks::<4, _>(bytes, |c| {
+            i128::from(u32::from_le_bytes(c))
+        })),
+        DType::U16 => Ok(map_chunks::<2, _>(bytes, |c| {
+            i128::from(u16::from_le_bytes(c))
+        })),
+        DType::U8 => Ok(bytes.iter().map(|&b| i128::from(b)).collect()),
+        DType::Bool => Ok(bytes.iter().map(|&b| i128::from(b != 0)).collect()),
         other => Err(FireError::DTypeMismatch(format!(
             "Expected integer or Bool dtype, got {other}"
         ))),
@@ -155,7 +201,11 @@ pub(crate) fn push_f64(out: &mut Vec<u8>, v: f64, dtype: DType) {
         DType::F8E5M2 => out.push(DType::f32_to_f8e5m2_bits(v as f32)),
         DType::I64 => out.extend_from_slice(&(v as i64).to_le_bytes()),
         DType::I32 => out.extend_from_slice(&(v as i32).to_le_bytes()),
+        DType::I16 => out.extend_from_slice(&(v as i16).to_le_bytes()),
         DType::I8 => out.push((v as i8) as u8),
+        DType::U64 => out.extend_from_slice(&(v as u64).to_le_bytes()),
+        DType::U32 => out.extend_from_slice(&(v as u32).to_le_bytes()),
+        DType::U16 => out.extend_from_slice(&(v as u16).to_le_bytes()),
         DType::U8 => out.push(v as u8),
         DType::Bool => out.push(u8::from(v != 0.0)),
         DType::Complex64 => {
@@ -169,10 +219,40 @@ pub(crate) fn push_f64(out: &mut Vec<u8>, v: f64, dtype: DType) {
     }
 }
 
-/// Decodes logical elements of any tensor (numeric or `Bool`) to truthiness (`v != 0`).
+/// Decodes contiguous row-major element bytes of any dtype into complex `(re, im)` pairs
+/// (with `im == 0.0` for non-complex dtypes).
+fn decode_bytes_to_complex_f64(bytes: &[u8], dtype: DType) -> FireResult<Vec<(f64, f64)>> {
+    check_byte_multiple(bytes.len(), dtype)?;
+    match dtype {
+        DType::Complex64 => Ok(map_chunks::<8, _>(bytes, |c| {
+            (
+                f64::from(f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+                f64::from(f32::from_le_bytes([c[4], c[5], c[6], c[7]])),
+            )
+        })),
+        DType::Complex128 => Ok(map_chunks::<16, _>(bytes, |c| {
+            (
+                f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]),
+                f64::from_le_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]),
+            )
+        })),
+        _ => Ok(decode_bytes_to_f64(bytes, dtype)?
+            .into_iter()
+            .map(|re| (re, 0.0))
+            .collect()),
+    }
+}
+
+/// Decodes logical elements of any tensor (numeric, complex, or `Bool`) to truthiness.
 fn decode_to_bools(t: &Tensor) -> FireResult<Vec<bool>> {
     let bytes = t.to_bytes()?;
-    if t.dtype().is_floating_point() {
+    if t.dtype().is_complex() {
+        let vals = decode_bytes_to_complex_f64(&bytes, t.dtype())?;
+        Ok(vals
+            .into_iter()
+            .map(|(re, im)| re != 0.0 || im != 0.0)
+            .collect())
+    } else if t.dtype().is_floating_point() {
         let vals = decode_bytes_to_f64(&bytes, t.dtype())?;
         Ok(vals.into_iter().map(|v| v != 0.0).collect())
     } else {
@@ -209,6 +289,14 @@ impl Tensor {
     /// Elementwise broadcasted comparison `self <op> other` returning a `DType::Bool` tensor.
     pub fn compare(&self, op: CompareOp, other: &Tensor) -> FireResult<Tensor> {
         validate_same_device("compare", self, other)?;
+        let is_complex = self.dtype().is_complex() || other.dtype().is_complex();
+        if is_complex && !matches!(op, CompareOp::Eq | CompareOp::Ne) {
+            return Err(FireError::DTypeMismatch(format!(
+                "Ordering comparison {op:?} is not supported for complex dtypes ({}, {})",
+                self.dtype(),
+                other.dtype()
+            )));
+        }
         let out_shape = Shape::broadcast(self.shape(), other.shape())?;
         if self.device() == Device::Meta {
             return Tensor::zeros(out_shape.dims(), DType::Bool, Device::Meta);
@@ -216,10 +304,12 @@ impl Tensor {
         if out_shape.numel() == 0 {
             return Tensor::from_bool(&[], out_shape.dims(), self.device());
         }
-        let both_exact_int =
-            !self.dtype().is_floating_point() && !other.dtype().is_floating_point();
+        let both_exact_int = (self.dtype().is_integer() || self.dtype() == DType::Bool)
+            && (other.dtype().is_integer() || other.dtype() == DType::Bool);
+        let has_u64 = self.dtype() == DType::U64 || other.dtype() == DType::U64;
         if self.device() == Device::Igpu
             && out_shape.rank() <= 8
+            && !has_u64
             && (both_exact_int
                 || (is_igpu_native_cmp_dtype(self.dtype())
                     && is_igpu_native_cmp_dtype(other.dtype())))
@@ -235,32 +325,52 @@ impl Tensor {
             } else {
                 crate::autograd::no_grad(|| other.to_dtype(common))?
             };
-            let buf = Tensor::with_two_views(&a, &b, |va, vb| {
+            match Tensor::with_two_views(&a, &b, |va, vb| {
                 fire_backend::run_compare_igpu(va, Some(vb), 0.0, op.op_code(), &out_shape)
-            })?;
-            return Ok(Tensor::from_storage_buffer(buf, out_shape, DType::Bool));
+            }) {
+                Ok(buf) => return Ok(Tensor::from_storage_buffer(buf, out_shape, DType::Bool)),
+                Err(FireError::DTypeMismatch(_))
+                    if matches!(common, DType::I16 | DType::U16 | DType::U32 | DType::U64) => {}
+                Err(e) => return Err(e),
+            }
         }
 
         crate::record_host_fallback(self.device());
         let (a_bytes, b_bytes) = (self.to_bytes()?, other.to_bytes()?);
-        let exact_int = !self.dtype().is_floating_point() && !other.dtype().is_floating_point();
-        let out = if exact_int {
-            let av = decode_bytes_to_i64(&a_bytes, self.dtype())?;
-            let bv = decode_bytes_to_i64(&b_bytes, other.dtype())?;
-            broadcast_binary_bool(&av, self.shape(), &bv, other.shape(), &out_shape, |x, y| {
-                op.eval_ord(Some(x.cmp(&y)))
-            })?
-        } else {
-            let av = decode_bytes_to_f64(&a_bytes, self.dtype())?;
-            let bv = decode_bytes_to_f64(&b_bytes, other.dtype())?;
-            broadcast_binary_bool(&av, self.shape(), &bv, other.shape(), &out_shape, |x, y| {
-                op.eval_ord(x.partial_cmp(&y))
-            })?
-        };
+        let out =
+            if both_exact_int {
+                let av = decode_bytes_to_i128(&a_bytes, self.dtype())?;
+                let bv = decode_bytes_to_i128(&b_bytes, other.dtype())?;
+                broadcast_binary_bool(&av, self.shape(), &bv, other.shape(), &out_shape, |x, y| {
+                    op.eval_ord(Some(x.cmp(&y)))
+                })?
+            } else if is_complex {
+                let av = decode_bytes_to_complex_f64(&a_bytes, self.dtype())?;
+                let bv = decode_bytes_to_complex_f64(&b_bytes, other.dtype())?;
+                broadcast_binary_bool(&av, self.shape(), &bv, other.shape(), &out_shape, |x, y| {
+                    match op {
+                        CompareOp::Eq => x.0 == y.0 && x.1 == y.1,
+                        CompareOp::Ne => x.0 != y.0 || x.1 != y.1,
+                        CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge => false,
+                    }
+                })?
+            } else {
+                let av = decode_bytes_to_f64(&a_bytes, self.dtype())?;
+                let bv = decode_bytes_to_f64(&b_bytes, other.dtype())?;
+                broadcast_binary_bool(&av, self.shape(), &bv, other.shape(), &out_shape, |x, y| {
+                    op.eval_ord(x.partial_cmp(&y))
+                })?
+            };
         Tensor::from_bool(&out, out_shape.dims(), self.device())
     }
 
     fn compare_scalar(&self, op: CompareOp, val: f64) -> FireResult<Tensor> {
+        if self.dtype().is_complex() && !matches!(op, CompareOp::Eq | CompareOp::Ne) {
+            return Err(FireError::DTypeMismatch(format!(
+                "Ordering comparison {op:?} is not supported for complex dtype {}",
+                self.dtype()
+            )));
+        }
         if self.device() == Device::Meta {
             return Tensor::zeros(self.dims(), DType::Bool, Device::Meta);
         }
@@ -283,15 +393,24 @@ impl Tensor {
 
         crate::record_host_fallback(self.device());
         let bytes = self.to_bytes()?;
-        let out: Vec<bool> = if self.dtype().is_floating_point() {
+        let out: Vec<bool> = if self.dtype().is_complex() {
+            decode_bytes_to_complex_f64(&bytes, self.dtype())?
+                .into_iter()
+                .map(|(re, im)| match op {
+                    CompareOp::Eq => re == val && im == 0.0,
+                    CompareOp::Ne => re != val || im != 0.0,
+                    CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge => false,
+                })
+                .collect()
+        } else if self.dtype().is_floating_point() {
             decode_bytes_to_f64(&bytes, self.dtype())?
                 .into_iter()
                 .map(|x| op.eval_ord(x.partial_cmp(&val)))
                 .collect()
         } else {
-            decode_bytes_to_i64(&bytes, self.dtype())?
+            decode_bytes_to_i128(&bytes, self.dtype())?
                 .into_iter()
-                .map(|x| op.eval_ord(cmp_i64_f64(x, val)))
+                .map(|x| op.eval_ord(cmp_i128_f64(x, val)))
                 .collect()
         };
         Tensor::from_bool(&out, self.dims(), self.device())
@@ -299,6 +418,12 @@ impl Tensor {
 
     /// Elementwise exact integer scalar comparison `self <op> val` returning a `DType::Bool` tensor.
     pub fn compare_scalar_i64(&self, op: CompareOp, val: i64) -> FireResult<Tensor> {
+        if self.dtype().is_complex() && !matches!(op, CompareOp::Eq | CompareOp::Ne) {
+            return Err(FireError::DTypeMismatch(format!(
+                "Ordering comparison {op:?} is not supported for complex dtype {}",
+                self.dtype()
+            )));
+        }
         if self.device() == Device::Meta {
             return Tensor::zeros(self.dims(), DType::Bool, Device::Meta);
         }
@@ -322,15 +447,28 @@ impl Tensor {
 
         crate::record_host_fallback(self.device());
         let bytes = self.to_bytes()?;
-        let out: Vec<bool> = if self.dtype().is_floating_point() {
+        let out: Vec<bool> = if self.dtype().is_complex() {
+            decode_bytes_to_complex_f64(&bytes, self.dtype())?
+                .into_iter()
+                .map(|(re, im)| {
+                    let eq = cmp_f64_i64(re, val) == Some(Ordering::Equal) && im == 0.0;
+                    match op {
+                        CompareOp::Eq => eq,
+                        CompareOp::Ne => !eq,
+                        CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge => false,
+                    }
+                })
+                .collect()
+        } else if self.dtype().is_floating_point() {
             decode_bytes_to_f64(&bytes, self.dtype())?
                 .into_iter()
                 .map(|x| op.eval_ord(cmp_f64_i64(x, val)))
                 .collect()
         } else {
-            decode_bytes_to_i64(&bytes, self.dtype())?
+            let v128 = i128::from(val);
+            decode_bytes_to_i128(&bytes, self.dtype())?
                 .into_iter()
-                .map(|x| op.eval_ord(Some(x.cmp(&val))))
+                .map(|x| op.eval_ord(Some(x.cmp(&v128))))
                 .collect()
         };
         Tensor::from_bool(&out, self.dims(), self.device())
@@ -486,8 +624,8 @@ impl Tensor {
         if out_shape.numel() == 0 {
             return Tensor::from_bool(&[], out_shape.dims(), self.device());
         }
-        let both_exact_int =
-            !self.dtype().is_floating_point() && !other.dtype().is_floating_point();
+        let both_exact_int = (self.dtype().is_integer() || self.dtype() == DType::Bool)
+            && (other.dtype().is_integer() || other.dtype() == DType::Bool);
         if self.device() == Device::Igpu
             && out_shape.rank() <= 8
             && (both_exact_int
@@ -625,5 +763,90 @@ impl Tensor {
             }
         }
         Tensor::from_bool(&out, &out_dims, self.device())
+    }
+}
+
+#[cfg(test)]
+mod complex_compare_tests {
+    use fire_types::{DType, Device, FireError, FireResult};
+
+    use super::CompareOp;
+    use crate::ops::complex_fft::complex;
+    use crate::tensor::Tensor;
+
+    #[test]
+    fn complex_ordering_rejected_and_eq_ne_logical_use_both_parts() -> FireResult<()> {
+        let a = complex(
+            &Tensor::from_f32(&[0.0, 1.0, 1.0, 2.0], &[4], Device::Cpu)?,
+            &Tensor::from_f32(&[0.0, 0.0, 1.0, 3.0], &[4], Device::Cpu)?,
+        )?;
+        let b = complex(
+            &Tensor::from_f32(&[0.0, 1.0, 1.0, 2.0], &[4], Device::Cpu)?,
+            &Tensor::from_f32(&[1.0, 0.0, 0.0, 3.0], &[4], Device::Cpu)?,
+        )?;
+
+        for op in [CompareOp::Lt, CompareOp::Le, CompareOp::Gt, CompareOp::Ge] {
+            assert!(matches!(
+                a.compare(op, &b),
+                Err(FireError::DTypeMismatch(_))
+            ));
+            assert!(matches!(
+                a.compare_scalar(op, 1.0),
+                Err(FireError::DTypeMismatch(_))
+            ));
+            assert!(matches!(
+                a.compare_scalar_i64(op, 1),
+                Err(FireError::DTypeMismatch(_))
+            ));
+        }
+
+        assert_eq!(
+            a.eq_tensor(&b)?.to_bool_vec()?,
+            vec![false, true, false, true]
+        );
+        assert_eq!(
+            a.ne_tensor(&b)?.to_bool_vec()?,
+            vec![true, false, true, false]
+        );
+        assert_eq!(
+            a.eq_scalar(1.0)?.to_bool_vec()?,
+            vec![false, true, false, false]
+        );
+        assert_eq!(
+            a.ne_scalar(1.0)?.to_bool_vec()?,
+            vec![true, false, true, true]
+        );
+        assert_eq!(
+            a.compare_scalar_i64(CompareOp::Eq, 1)?.to_bool_vec()?,
+            vec![false, true, false, false]
+        );
+        assert_eq!(
+            a.compare_scalar_i64(CompareOp::Ne, 1)?.to_bool_vec()?,
+            vec![true, false, true, true]
+        );
+
+        // Truthiness: 0 + 1j is true, 0 + 0j is false.
+        let z = complex(
+            &Tensor::from_f64(&[0.0, 0.0, 1.0], &[3], Device::Cpu)?,
+            &Tensor::from_f64(&[0.0, 1.0, 0.0], &[3], Device::Cpu)?,
+        )?;
+        assert_eq!(z.logical_not()?.to_bool_vec()?, vec![true, false, false]);
+        assert_eq!(z.logical_and(&z)?.to_bool_vec()?, vec![false, true, true]);
+        assert_eq!(z.logical_or(&z)?.to_bool_vec()?, vec![false, true, true]);
+        assert!(z.any()?);
+        assert!(!z.all()?);
+
+        // Empty / Meta complex tensors still reject ordering comparisons.
+        let empty_c = Tensor::zeros(&[0], DType::Complex64, Device::Cpu)?;
+        assert!(matches!(
+            empty_c.lt_tensor(&empty_c),
+            Err(FireError::DTypeMismatch(_))
+        ));
+        let meta_c = Tensor::zeros(&[2], DType::Complex128, Device::Meta)?;
+        assert!(matches!(
+            meta_c.ge_scalar(0.0),
+            Err(FireError::DTypeMismatch(_))
+        ));
+        Ok(())
     }
 }

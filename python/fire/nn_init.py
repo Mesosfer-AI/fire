@@ -293,24 +293,31 @@ def sparse_(
     return _run_rng_init(t, "fire_nn_init_sparse_inplace", "sparse_", generator, seed, float(sparsity), float(std))
 
 
+# Non-underscore compatibility aliases matching `torch.nn.init`
+uniform = uniform_
+normal = normal_
+constant = constant_
+eye = eye_
+dirac = dirac_
+xavier_uniform = xavier_uniform_
+xavier_normal = xavier_normal_
+kaiming_uniform = kaiming_uniform_
+kaiming_normal = kaiming_normal_
+orthogonal = orthogonal_
+sparse = sparse_
+zeros = zeros_
+ones = ones_
+trunc_normal = trunc_normal_
+
+
 __all__ = [
-    "calculate_gain",
-    "_calculate_fan_in_and_fan_out",
-    "calculate_fan_in_and_fan_out",
-    "zeros_",
-    "ones_",
-    "constant_",
-    "uniform_",
-    "normal_",
-    "xavier_uniform_",
-    "xavier_normal_",
-    "kaiming_uniform_",
-    "kaiming_normal_",
-    "trunc_normal_",
-    "orthogonal_",
-    "eye_",
-    "dirac_",
-    "sparse_",
+    "calculate_gain", "_calculate_fan_in_and_fan_out", "calculate_fan_in_and_fan_out",
+    "zeros_", "ones_", "constant_", "uniform_", "normal_",
+    "xavier_uniform_", "xavier_normal_", "kaiming_uniform_", "kaiming_normal_",
+    "trunc_normal_", "orthogonal_", "eye_", "dirac_", "sparse_",
+    "zeros", "ones", "constant", "uniform", "normal",
+    "xavier_uniform", "xavier_normal", "kaiming_uniform", "kaiming_normal",
+    "trunc_normal", "orthogonal", "eye", "dirac", "sparse",
 ]
 
 sys.modules["fire.nn.init"] = sys.modules[__name__]

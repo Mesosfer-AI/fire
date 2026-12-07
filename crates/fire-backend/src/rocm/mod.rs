@@ -3,13 +3,17 @@
 //! `RocmSlabPool` VRAM allocator, and `RocmContext` execution runtime with zero compile-time
 //! ROCm/HIP SDK dependencies.
 
+pub mod async_rt;
 pub mod driver;
 pub mod hiprtc;
 pub mod kernels;
 pub mod kernels_wave12;
+pub mod kernels_wave13;
 pub mod ops_dispatch;
 pub mod ops_dispatch_wave12;
+pub mod ops_dispatch_wave13;
 pub mod pool;
+pub mod rocsolver;
 
 pub use driver::{
     hip_library_candidates, FnHipDeviceGetName, FnHipDriverGetVersion, FnHipGetDeviceCount,
@@ -34,6 +38,20 @@ use crate::rocm::driver::{
     hip_check, hipblas_check, HipFunction, HipModule, HipStream, HipblasHandle,
     HIPBLAS_STATUS_SUCCESS,
 };
+
+/// Returns the complete ROCm standalone HIPRTC kernel catalog (`56` base/Wave 12 kernels
+/// + `12` Wave 13 kernels = `68` unique standalone kernels).
+pub fn rocm_full_kernel_catalog() -> Vec<(&'static str, &'static str)> {
+    let mut catalog = kernels::full_kernel_catalog().to_vec();
+    catalog.extend(kernels_wave13::wave13_rocm_kernel_catalog());
+    catalog
+}
+
+/// Returns the total number of unique standalone HIPRTC kernels in [`rocm_full_kernel_catalog`] (`68`).
+#[inline]
+pub fn rocm_kernel_catalog_count() -> usize {
+    rocm_full_kernel_catalog().len()
+}
 
 /// Fixed buffer length of `hipDeviceProp_t::name` (256 bytes at offset 0 across ROCm versions).
 const HIP_DEVICE_NAME_BUF_LEN: usize = 256;
@@ -606,6 +624,90 @@ impl RocmContext {
         self.pool.alloc_from_bytes(data)
     }
 
+    /// Asynchronously uploads host bytes into ROCm VRAM through page-locked/pinned host memory
+    /// on the active thread-local [`async_rt::RocmStream`] (`async_rt::current_rocm_stream`).
+    pub fn upload_pinned_async(&self, src: &[u8]) -> FireResult<RocmBuffer> {
+        if src.is_empty() {
+            return self.pool.alloc_uninit(0);
+        }
+        let pinned = match async_rt::try_alloc_rocm_pinned_host(src) {
+            Some(buf) => buf,
+            None => crate::cpu_pool().alloc_pinned_from_bytes(src)?,
+        };
+        let mut dst = self.pool.alloc_uninit(src.len())?;
+        let cur = async_rt::current_rocm_stream(self.ordinal);
+        if !cur.is_default() && !cur.raw_handle().is_null() {
+            // SAFETY: `cur.raw_handle()` is a live stream on `self.ordinal`; `cur.synchronize()`
+            // runs immediately below so `pinned` and `dst` stay alive until DMA completes.
+            unsafe {
+                dst.write_from_host_async(pinned.as_slice(), cur.raw_handle())?;
+            }
+            cur.synchronize()?;
+        } else {
+            let guard = self.handle.stream.lock().unwrap_or_else(|e| e.into_inner());
+            let raw_stream = *guard;
+            // SAFETY: `raw_stream` is owned by `self.handle` on `self.ordinal`, serialized by
+            // `guard`, and synchronized immediately below before `pinned` drops.
+            unsafe {
+                dst.write_from_host_async(pinned.as_slice(), raw_stream)?;
+            }
+            if !raw_stream.is_null() {
+                // SAFETY: Device was bound by `write_from_host_async` and `guard` serializes
+                // access to `raw_stream`, keeping `pinned` alive until DMA finishes.
+                let res =
+                    unsafe { (self.handle.driver.symbols.hip_stream_synchronize)(raw_stream) };
+                hip_check(res, "hipStreamSynchronize")?;
+            }
+        }
+        Ok(dst)
+    }
+
+    /// Asynchronously downloads ROCm VRAM bytes into a pinned [`fire_alloc::PooledCpuBuffer`]
+    /// on the active thread-local [`async_rt::RocmStream`] (`async_rt::current_rocm_stream`).
+    pub fn download_pinned_async(
+        &self,
+        buf: &RocmBuffer,
+    ) -> FireResult<fire_alloc::PooledCpuBuffer> {
+        if !buf.belongs_to_pool(&self.pool) {
+            return Err(FireError::DeviceMismatch(format!(
+                "download_pinned_async requires buffer to belong to rocm:{}'s pool",
+                self.ordinal
+            )));
+        }
+        if buf.is_empty() {
+            return crate::cpu_pool().alloc_pinned_zeroed(0);
+        }
+        let mut pinned = match async_rt::try_alloc_rocm_pinned_host_zeroed(buf.len()) {
+            Some(b) => b,
+            None => crate::cpu_pool().alloc_pinned_zeroed(buf.len())?,
+        };
+        let cur = async_rt::current_rocm_stream(self.ordinal);
+        if !cur.is_default() && !cur.raw_handle().is_null() {
+            // SAFETY: `cur.raw_handle()` is a live stream on `self.ordinal`; `cur.synchronize()`
+            // completes below before `pinned` is returned or `buf` can be dropped.
+            unsafe {
+                buf.read_to_host_async(pinned.as_mut_slice(), cur.raw_handle())?;
+            }
+            cur.synchronize()?;
+        } else {
+            let guard = self.handle.stream.lock().unwrap_or_else(|e| e.into_inner());
+            let raw_stream = *guard;
+            // SAFETY: `raw_stream` is owned by `self.handle` on `self.ordinal`, serialized by
+            // `guard`, and synchronized immediately below before returning `pinned`.
+            unsafe {
+                buf.read_to_host_async(pinned.as_mut_slice(), raw_stream)?;
+            }
+            if !raw_stream.is_null() {
+                // SAFETY: Device was bound by `read_to_host_async` and `guard` serializes
+                // access to `raw_stream`, ensuring DMA writes complete before returning `pinned`.
+                let res =
+                    unsafe { (self.handle.driver.symbols.hip_stream_synchronize)(raw_stream) };
+                hip_check(res, "hipStreamSynchronize")?;
+            }
+        }
+        Ok(pinned)
+    }
+
     /// Copies all logical bytes directly between two [`RocmBuffer`]s owned by this context.
     pub fn copy_device_to_device(&self, dst: &mut RocmBuffer, src: &RocmBuffer) -> FireResult<()> {
         if !dst.belongs_to_pool(&self.pool) || !src.belongs_to_pool(&self.pool) {
@@ -792,13 +894,23 @@ impl RocmContext {
             (func, tier)
         };
 
+        let cur_stream = async_rt::current_rocm_stream(self.ordinal);
+        let launch_stream = if !cur_stream.is_default() && !cur_stream.raw_handle().is_null() {
+            cur_stream.raw_handle()
+        } else {
+            *stream_guard
+        };
+        let capturing =
+            async_rt::is_rocm_capture_active(self.ordinal, cur_stream.stream_id(), launch_stream);
+
         let params_ptr = if args.is_empty() {
             ptr::null_mut()
         } else {
             args.as_mut_ptr()
         };
         // SAFETY: Caller upholds `args` ABI contract; device is bound, `mods` keeps the owning
-        // `hipModule_t` alive, and `stream_guard` serializes stream execution.
+        // `hipModule_t` alive, and `launch_stream` is either the active thread-local `RocmStream`
+        // or `*stream_guard` serialized by `stream_guard`.
         let launch_res = unsafe {
             (self.handle.driver.symbols.hip_module_launch_kernel)(
                 func,
@@ -809,18 +921,21 @@ impl RocmContext {
                 block[1] as c_uint,
                 block[2] as c_uint,
                 shared_mem_bytes as c_uint,
-                *stream_guard,
+                launch_stream,
                 params_ptr,
                 ptr::null_mut(),
             )
         };
         hip_check(launch_res, "hipModuleLaunchKernel")?;
 
-        // Synchronize stream BEFORE releasing `mods` and `stream_guard`.
-        // SAFETY: `*stream_guard` is a valid `hipStream_t` on the active device.
-        let sync_res =
-            unsafe { (self.handle.driver.symbols.hip_stream_synchronize)(*stream_guard) };
-        hip_check(sync_res, "hipStreamSynchronize")?;
+        // Synchronize stream BEFORE releasing `mods` and `stream_guard`, unless an active
+        // `HipGraph` capture is recording on this stream (AMD HIP forbids stream sync during capture).
+        if !capturing {
+            // SAFETY: `launch_stream` is a valid `hipStream_t` on the active device.
+            let sync_res =
+                unsafe { (self.handle.driver.symbols.hip_stream_synchronize)(launch_stream) };
+            hip_check(sync_res, "hipStreamSynchronize")?;
+        }
         Ok(tier)
     }
 
@@ -1973,6 +2088,167 @@ mod tests {
         }
 
         assert_eq!(MOD_UNLOADS.load(Ordering::Relaxed), 2);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn rocm_catalog_reaches_68_and_pinned_async_roundtrips() {
+        assert_eq!(rocm_kernel_catalog_count(), 68);
+        assert_eq!(rocm_full_kernel_catalog().len(), 68);
+
+        let ctx = ops_dispatch::new_mock_rocm_context(914).expect("mock rocm ctx");
+        let payload: Vec<u8> = (0u8..64u8).collect();
+        let dev_buf = ctx
+            .upload_pinned_async(&payload)
+            .expect("upload_pinned_async");
+        assert_eq!(dev_buf.len(), payload.len());
+        let host_buf = ctx
+            .download_pinned_async(&dev_buf)
+            .expect("download_pinned_async");
+        assert!(host_buf.is_pinned(), "downloaded buffer must be pinned");
+        assert_eq!(host_buf.as_slice(), payload.as_slice());
+
+        // Empty roundtrip must succeed cleanly.
+        let empty_dev = ctx.upload_pinned_async(&[]).expect("empty upload");
+        assert!(empty_dev.is_empty());
+        let empty_host = ctx
+            .download_pinned_async(&empty_dev)
+            .expect("empty download");
+        assert!(empty_host.is_empty());
+        assert!(empty_host.is_pinned());
+    }
+
+    #[test]
+    fn r13_03_launch_honors_tls_stream_and_skips_sync_during_hip_graph_capture() {
+        static LAST_LAUNCH_STREAM: AtomicUsize = AtomicUsize::new(0);
+        static LOCAL_SYNCS: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn track_launch(
+            f: HipFunction,
+            gx: c_uint,
+            gy: c_uint,
+            gz: c_uint,
+            bx: c_uint,
+            by: c_uint,
+            bz: c_uint,
+            sm: c_uint,
+            st: HipStream,
+            p: *mut *mut c_void,
+            e: *mut *mut c_void,
+        ) -> HipError {
+            LAST_LAUNCH_STREAM.store(st as usize, Ordering::Relaxed);
+            // SAFETY: Forwarding to baseline mock symbol.
+            unsafe {
+                (mock_runtime_symbols().hip_module_launch_kernel)(
+                    f, gx, gy, gz, bx, by, bz, sm, st, p, e,
+                )
+            }
+        }
+
+        unsafe extern "C" fn track_sync(st: HipStream) -> HipError {
+            LOCAL_SYNCS.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: Forwarding to baseline mock symbol.
+            unsafe { (mock_runtime_symbols().hip_stream_synchronize)(st) }
+        }
+
+        let mut syms = mock_runtime_symbols();
+        syms.hip_module_launch_kernel = track_launch;
+        syms.hip_stream_synchronize = track_sync;
+        let drv = Arc::new(LoadedHipDriver::from_symbols_with_async(
+            syms,
+            pool::mock_vram::mock_async_symbols(),
+        ));
+
+        let cache_dir =
+            std::env::temp_dir().join(format!("fire_rocm_tls_capture_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+
+        let ctx = RocmContext::from_parts(
+            0,
+            Arc::clone(&drv),
+            Some(make_mock_hiprtc()),
+            None,
+            Some(cache_dir.clone()),
+        )
+        .expect("ctx");
+
+        // 1. Custom TLS stream is honored by launch_cached_kernel and synchronized when not capturing.
+        let custom = async_rt::RocmStream::new_with_driver(0, 0, Arc::clone(&drv)).expect("custom");
+        let prev = async_rt::set_current_rocm_stream(custom.clone());
+        let syncs_before = LOCAL_SYNCS.load(Ordering::Relaxed);
+        // SAFETY: Mock kernel launch with empty params.
+        unsafe {
+            ctx.launch_cached_kernel(
+                "tls_stream_test_kern",
+                r#"extern "C" __global__ void tls_stream_test_kern() {}"#,
+                &[],
+                [1, 1, 1],
+                [1, 1, 1],
+                0,
+                &mut [],
+            )
+            .expect("launch on custom TLS stream");
+        }
+        assert_eq!(
+            LAST_LAUNCH_STREAM.load(Ordering::Relaxed),
+            custom.raw_handle() as usize
+        );
+        assert_eq!(LOCAL_SYNCS.load(Ordering::Relaxed), syncs_before + 1);
+        let _ = async_rt::set_current_rocm_stream(prev);
+
+        // 2. HipGraph::capture_begin(None) installs capture stream in TLS, skips sync during capture,
+        //    and restores previous TLS stream on capture_end.
+        let before_cap_stream = async_rt::current_rocm_stream(0);
+        assert!(before_cap_stream.is_default());
+        let graph = async_rt::HipGraph::new_with_driver(0, Arc::clone(&drv));
+
+        // Cross-device stream must be rejected with DeviceMismatch.
+        let dev1_stream =
+            async_rt::RocmStream::new_with_driver(1, 0, Arc::clone(&drv)).expect("dev1");
+        assert!(matches!(
+            graph.capture_begin(Some(&dev1_stream)),
+            Err(FireError::DeviceMismatch(_))
+        ));
+
+        graph.capture_begin(None).expect("capture_begin(None)");
+        let during_cap_stream = async_rt::current_rocm_stream(0);
+        assert!(
+            !during_cap_stream.is_default() && !during_cap_stream.raw_handle().is_null(),
+            "capture_begin(None) must install non-default capture stream in TLS"
+        );
+
+        let syncs_during = LOCAL_SYNCS.load(Ordering::Relaxed);
+        // SAFETY: Mock kernel launch with empty params during active capture.
+        unsafe {
+            ctx.launch_cached_kernel(
+                "tls_stream_test_kern",
+                r#"extern "C" __global__ void tls_stream_test_kern() {}"#,
+                &[],
+                [1, 1, 1],
+                [1, 1, 1],
+                0,
+                &mut [],
+            )
+            .expect("launch during graph capture");
+        }
+        assert_eq!(
+            LAST_LAUNCH_STREAM.load(Ordering::Relaxed),
+            during_cap_stream.raw_handle() as usize,
+            "kernel launch during capture must target the TLS capture stream"
+        );
+        assert_eq!(
+            LOCAL_SYNCS.load(Ordering::Relaxed),
+            syncs_during,
+            "launch_cached_kernel must skip hipStreamSynchronize during active HipGraph capture"
+        );
+
+        graph.capture_end().expect("capture_end");
+        assert_eq!(
+            async_rt::current_rocm_stream(0),
+            before_cap_stream,
+            "capture_end must restore prior TLS stream"
+        );
+
         let _ = std::fs::remove_dir_all(&cache_dir);
     }
 }

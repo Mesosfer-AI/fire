@@ -320,6 +320,11 @@ __kernel void strided_copy_bytes(
         ((__global ushort*)dst)[gid] = ((const __global ushort*)src)[pos];
     } else if (elem_bytes == 8u) {
         ((__global ulong*)dst)[gid] = ((const __global ulong*)src)[pos];
+    } else if (elem_bytes == 16u) {
+        ulong d2 = (ulong)gid * 2UL;
+        ulong s2 = pos * 2UL;
+        ((__global ulong*)dst)[d2] = ((const __global ulong*)src)[s2];
+        ((__global ulong*)dst)[d2 + 1UL] = ((const __global ulong*)src)[s2 + 1UL];
     } else if (elem_bytes == 1u) {
         dst[gid] = src[pos];
     } else {
@@ -359,6 +364,11 @@ __kernel void strided_copy_bytes_nd(
         ((__global ushort*)dst)[gid] = ((const __global ushort*)src)[pos];
     } else if (elem_bytes == 8u) {
         ((__global ulong*)dst)[gid] = ((const __global ulong*)src)[pos];
+    } else if (elem_bytes == 16u) {
+        ulong d2 = (ulong)gid * 2UL;
+        ulong s2 = pos * 2UL;
+        ((__global ulong*)dst)[d2] = ((const __global ulong*)src)[s2];
+        ((__global ulong*)dst)[d2 + 1UL] = ((const __global ulong*)src)[s2 + 1UL];
     } else if (elem_bytes == 1u) {
         dst[gid] = src[pos];
     } else {
@@ -914,3 +924,306 @@ fn format_cl_f32(v: f32) -> String {
         format!("as_float(0x{:08x}u)", v.to_bits())
     }
 }
+
+/// Maps integer dtypes to compact integer OpenCL kernel codes:
+/// `0=I8, 1=U8, 2=I16, 3=U16, 4=I32, 5=U32, 6=I64, 7=U64`.
+#[inline]
+pub(crate) fn int_dtype_code(dtype: DType) -> FireResult<i32> {
+    match dtype {
+        DType::I8 => Ok(0),
+        DType::U8 => Ok(1),
+        DType::I16 => Ok(2),
+        DType::U16 => Ok(3),
+        DType::I32 => Ok(4),
+        DType::U32 => Ok(5),
+        DType::I64 => Ok(6),
+        DType::U64 => Ok(7),
+        other => Err(FireError::DTypeMismatch(format!(
+            "OpenCL iGPU integer kernel requires integer dtype, got {other}"
+        ))),
+    }
+}
+
+macro_rules! int_load_store_header_str {
+    () => {
+        r#"
+static inline int int_code_is_unsigned(int code) {
+    return (code == 1 || code == 3 || code == 5 || code == 7) ? 1 : 0;
+}
+
+static inline ulong load_int_bits(const __global uchar* buf, ulong idx, int code) {
+    if (code == 0) return (ulong)(long)(((const __global char*)buf)[idx]);
+    if (code == 1) return (ulong)(buf[idx]);
+    if (code == 2) return (ulong)(long)(((const __global short*)buf)[idx]);
+    if (code == 3) return (ulong)(((const __global ushort*)buf)[idx]);
+    if (code == 4) return (ulong)(long)(((const __global int*)buf)[idx]);
+    if (code == 5) return (ulong)(((const __global uint*)buf)[idx]);
+    if (code == 6) return (ulong)(((const __global long*)buf)[idx]);
+    return ((const __global ulong*)buf)[idx];
+}
+
+static inline void store_int_bits(__global uchar* buf, ulong idx, int code, ulong val) {
+    if (code == 0) {
+        ((__global char*)buf)[idx] = (char)val;
+    } else if (code == 1) {
+        buf[idx] = (uchar)val;
+    } else if (code == 2) {
+        ((__global short*)buf)[idx] = (short)val;
+    } else if (code == 3) {
+        ((__global ushort*)buf)[idx] = (ushort)val;
+    } else if (code == 4) {
+        ((__global int*)buf)[idx] = (int)val;
+    } else if (code == 5) {
+        ((__global uint*)buf)[idx] = (uint)val;
+    } else if (code == 6) {
+        ((__global long*)buf)[idx] = (long)val;
+    } else {
+        ((__global ulong*)buf)[idx] = val;
+    }
+}
+"#
+    };
+}
+
+/// Native OpenCL C integer unary kernel (`0=Neg, 1=Abs, 28=Sign`) across all 8 integer dtypes
+/// (`I8`, `U8`, `I16`, `U16`, `I32`, `U32`, `I64`, `U64`) with wrapping two's-complement semantics.
+pub(crate) const UNARY_INT_SRC: &str = concat!(
+    int_load_store_header_str!(),
+    r#"
+__kernel void unary_int(
+    const __global uchar* x,
+    __global uchar* out,
+    const uint x_off,
+    const uint numel,
+    const uint op_code,
+    const int int_code
+) {
+    ulong gid = (ulong)get_global_id(0);
+    if (gid >= (ulong)numel) return;
+    ulong raw = load_int_bits(x, (ulong)x_off + gid, int_code);
+    int is_u = int_code_is_unsigned(int_code);
+    ulong res = raw;
+    if (op_code == 0u) {
+        // Neg (wrapping two's complement)
+        res = 0UL - raw;
+    } else if (op_code == 1u) {
+        // Abs
+        if (is_u != 0) {
+            res = raw;
+        } else {
+            long sv = (long)raw;
+            res = (sv < 0L) ? (0UL - raw) : raw;
+        }
+    } else if (op_code == 28u) {
+        // Sign
+        if (is_u != 0) {
+            res = (raw != 0UL) ? 1UL : 0UL;
+        } else {
+            long sv = (long)raw;
+            res = (sv > 0L) ? 1UL : ((sv < 0L) ? (ulong)(-1L) : 0UL);
+        }
+    }
+    store_int_bits(out, gid, int_code, res);
+}
+"#
+);
+
+/// Fast dense contiguous OpenCL C integer binary kernel (`0=Add, 1=Sub, 2=Mul, 3=Div, 4=Max, 5=Min`)
+/// across all 8 integer dtypes (`I8`, `U8`, `I16`, `U16`, `I32`, `U32`, `I64`, `U64`).
+pub(crate) const BINARY_INT_DENSE_SRC: &str = concat!(
+    int_load_store_header_str!(),
+    r#"
+static inline ulong eval_binary_int(
+    ulong a,
+    ulong b,
+    uint op_code,
+    int int_code,
+    volatile __global uint* div0_flag
+) {
+    int is_u = int_code_is_unsigned(int_code);
+    if (op_code == 0u) {
+        return a + b;
+    } else if (op_code == 1u) {
+        return a - b;
+    } else if (op_code == 2u) {
+        return a * b;
+    } else if (op_code == 3u) {
+        if (b == 0UL) {
+            atomic_xchg(div0_flag, 1u);
+            return 0UL;
+        }
+        if (is_u != 0) {
+            return a / b;
+        }
+        long sa = (long)a;
+        long sb = (long)b;
+        if (sa == (-9223372036854775807L - 1L) && sb == -1L) {
+            return a;
+        }
+        return (ulong)(sa / sb);
+    } else if (op_code == 4u) {
+        if (is_u != 0) {
+            return (a > b) ? a : b;
+        }
+        return ((long)a > (long)b) ? a : b;
+    } else {
+        if (is_u != 0) {
+            return (a < b) ? a : b;
+        }
+        return ((long)a < (long)b) ? a : b;
+    }
+}
+
+__kernel void binary_dense_int(
+    const __global uchar* a,
+    const __global uchar* b,
+    __global uchar* out,
+    const uint a_off,
+    const uint b_off,
+    const uint numel,
+    const uint op_code,
+    const int int_code,
+    volatile __global uint* div0_flag
+) {
+    ulong gid = (ulong)get_global_id(0);
+    if (gid >= (ulong)numel) return;
+    ulong av = load_int_bits(a, (ulong)a_off + gid, int_code);
+    ulong bv = load_int_bits(b, (ulong)b_off + gid, int_code);
+    store_int_bits(out, gid, int_code, eval_binary_int(av, bv, op_code, int_code, div0_flag));
+}
+
+__kernel void binary_broadcast_int(
+    const __global uchar* a,
+    const __global uchar* b,
+    __global uchar* out,
+    const uint numel,
+    const uint rank,
+    const uint a_off,
+    const uint b_off,
+    const uint op_code,
+    const int int_code,
+    const uint d0, const uint d1, const uint d2, const uint d3, const uint d4, const uint d5,
+    const uint as0, const uint as1, const uint as2, const uint as3, const uint as4, const uint as5,
+    const uint bs0, const uint bs1, const uint bs2, const uint bs3, const uint bs4, const uint bs5,
+    volatile __global uint* div0_flag
+) {
+    ulong gid = (ulong)get_global_id(0);
+    if (gid >= (ulong)numel) return;
+    uint dims[6] = {d0, d1, d2, d3, d4, d5};
+    uint a_s[6] = {as0, as1, as2, as3, as4, as5};
+    uint b_s[6] = {bs0, bs1, bs2, bs3, bs4, bs5};
+    ulong rem = gid;
+    ulong ia = (ulong)a_off;
+    ulong ib = (ulong)b_off;
+    for (int i = (int)rank - 1; i >= 0; --i) {
+        ulong dim = (ulong)dims[i];
+        ulong coord = rem % dim;
+        rem /= dim;
+        ia += coord * (ulong)a_s[i];
+        ib += coord * (ulong)b_s[i];
+    }
+    ulong av = load_int_bits(a, ia, int_code);
+    ulong bv = load_int_bits(b, ib, int_code);
+    store_int_bits(out, gid, int_code, eval_binary_int(av, bv, op_code, int_code, div0_flag));
+}
+"#
+);
+
+/// Axis integer reduction kernel (`0=Sum, 1=Prod, 2=Max, 3=Min`) across all 8 integer dtypes
+/// with configurable `out_int_code` (allowing e.g. `I16` -> `I64` sum/prod or same-dtype max/min).
+pub(crate) const REDUCE_INT_SRC: &str = concat!(
+    int_load_store_header_str!(),
+    r#"
+__kernel void reduce_int(
+    const __global uchar* x,
+    __global uchar* out,
+    const uint x_off,
+    const uint outer,
+    const uint reduce_len,
+    const uint inner,
+    const uint op_code,
+    const int in_int_code,
+    const int out_int_code
+) {
+    ulong idx = (ulong)get_global_id(0);
+    ulong total = (ulong)outer * (ulong)inner;
+    if (idx >= total) return;
+    ulong o = idx / (ulong)inner;
+    ulong i = idx % (ulong)inner;
+    ulong base = (ulong)x_off + o * (ulong)reduce_len * (ulong)inner + i;
+    int is_u = int_code_is_unsigned(in_int_code);
+
+    if (op_code == 0u) {
+        ulong acc = 0UL;
+        for (uint k = 0u; k < reduce_len; ++k) {
+            acc += load_int_bits(x, base + (ulong)k * (ulong)inner, in_int_code);
+        }
+        store_int_bits(out, idx, out_int_code, acc);
+    } else if (op_code == 1u) {
+        ulong acc = 1UL;
+        for (uint k = 0u; k < reduce_len; ++k) {
+            acc *= load_int_bits(x, base + (ulong)k * (ulong)inner, in_int_code);
+        }
+        store_int_bits(out, idx, out_int_code, acc);
+    } else if (op_code == 2u) {
+        ulong best = load_int_bits(x, base, in_int_code);
+        for (uint k = 1u; k < reduce_len; ++k) {
+            ulong v = load_int_bits(x, base + (ulong)k * (ulong)inner, in_int_code);
+            if ((is_u != 0) ? (v > best) : ((long)v > (long)best)) {
+                best = v;
+            }
+        }
+        store_int_bits(out, idx, out_int_code, best);
+    } else {
+        ulong best = load_int_bits(x, base, in_int_code);
+        for (uint k = 1u; k < reduce_len; ++k) {
+            ulong v = load_int_bits(x, base + (ulong)k * (ulong)inner, in_int_code);
+            if ((is_u != 0) ? (v < best) : ((long)v < (long)best)) {
+                best = v;
+            }
+        }
+        store_int_bits(out, idx, out_int_code, best);
+    }
+}
+
+__kernel void argextremum_int(
+    const __global uchar* x,
+    __global uchar* vals_out,
+    __global int* idxs_out,
+    const uint x_off,
+    const uint outer,
+    const uint reduce_len,
+    const uint inner,
+    const uint is_min,
+    const uint write_vals,
+    const int int_code
+) {
+    ulong idx = (ulong)get_global_id(0);
+    ulong total = (ulong)outer * (ulong)inner;
+    if (idx >= total) return;
+    ulong o = idx / (ulong)inner;
+    ulong i = idx % (ulong)inner;
+    ulong base = (ulong)x_off + o * (ulong)reduce_len * (ulong)inner + i;
+    int is_u = int_code_is_unsigned(int_code);
+    ulong best = load_int_bits(x, base, int_code);
+    int best_idx = 0;
+    for (uint k = 1u; k < reduce_len; ++k) {
+        ulong v = load_int_bits(x, base + (ulong)k * (ulong)inner, int_code);
+        int better;
+        if (is_min != 0u) {
+            better = (is_u != 0) ? (v < best) : ((long)v < (long)best);
+        } else {
+            better = (is_u != 0) ? (v > best) : ((long)v > (long)best);
+        }
+        if (better != 0) {
+            best = v;
+            best_idx = (int)k;
+        }
+    }
+    if (write_vals != 0u) {
+        store_int_bits(vals_out, idx, int_code, best);
+    }
+    idxs_out[idx] = best_idx;
+}
+"#
+);

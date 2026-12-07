@@ -48,27 +48,16 @@ class Module:
 
     def register_parameter(self, name: str, value: Tensor | None) -> None:
         bufs = self.__dict__.get("_buffers_set")
-        if bufs is not None:
-            bufs.discard(name)
-        params = self.__dict__.get("_param_names")
-        if params is None:
-            params = set()
-            object.__setattr__(self, "_param_names", params)
-        if value is None:
-            params.discard(name)
-        else:
-            params.add(name)
+        if bufs is not None: bufs.discard(name)
+        params = self.__dict__.setdefault("_param_names", set())
+        if value is None: params.discard(name)
+        else: params.add(name)
         object.__setattr__(self, name, value)
 
     def register_buffer(self, name: str, value: Tensor | None) -> None:
         params = self.__dict__.get("_param_names")
-        if params is not None:
-            params.discard(name)
-        bufs = self.__dict__.get("_buffers_set")
-        if bufs is None:
-            bufs = set()
-            object.__setattr__(self, "_buffers_set", bufs)
-        bufs.add(name)
+        if params is not None: params.discard(name)
+        self.__dict__.setdefault("_buffers_set", set()).add(name)
         object.__setattr__(self, name, value)
 
     def _iter_children(self) -> Iterator[tuple[str, Module]]:
@@ -298,10 +287,8 @@ class Int8Linear(Module):
         h = getattr(self, "_handle", 0)
         if h:
             self._handle = 0
-            try:
-                _ffi.get_lib().fire_int8_linear_free(h)
-            except Exception:
-                pass
+            try: _ffi.get_lib().fire_int8_linear_free(h)
+            except Exception: pass
 
     @property
     def weight_bytes(self) -> int:
@@ -348,18 +335,35 @@ class LayerNorm(Module):
 
 
 class Embedding(Module):
-    """Token embedding lookup table backed by compact `I32` indexing."""
+    """Token embedding lookup table backed by compact `I32`/`I64` indexing with optional `max_norm` clamping."""
 
-    def __init__(self, num_embeddings: int, embedding_dim: int, *, seed: int = 0, device: str = "cpu") -> None:
+    @staticmethod
+    def _check_norm(max_norm: float | None, norm_type: float) -> tuple[float | None, float]:
+        mn, nt = (None if max_norm is None else float(max_norm)), float(norm_type)
+        if mn is not None and (math.isnan(mn) or mn < 0.0): raise _ffi.FireError(f"Embedding max_norm must be >= 0 and non-NaN, got {max_norm}", code="INVALID_ARGUMENT")
+        if math.isnan(nt) or nt <= 0.0: raise _ffi.FireError(f"Embedding norm_type must be > 0 and non-NaN, got {norm_type}", code="INVALID_ARGUMENT")
+        return mn, nt
+
+    def __init__(self, num_embeddings: int, embedding_dim: int, padding_idx: int | None = None, max_norm: float | None = None, norm_type: float = 2.0, *, seed: int = 0, device: str = "cpu") -> None:
+        self.max_norm, self.norm_type = self._check_norm(max_norm, norm_type)
+        self.padding_idx = padding_idx
         self.weight = randn([num_embeddings, embedding_dim], seed=seed, device=device, requires_grad=True)
+        if padding_idx is not None:
+            pidx = padding_idx + num_embeddings if padding_idx < 0 else padding_idx
+            if pidx < 0 or pidx >= num_embeddings: raise _ffi.FireError(f"padding_idx {padding_idx} out of range", code="OUT_OF_BOUNDS")
+            with memory.no_grad(): self.weight.index_copy_(0, tensor([pidx], dtype="i64", device=device), zeros([1, embedding_dim], device=device))
 
     @classmethod
-    def from_weight(cls, weight: Tensor) -> Embedding:
+    def from_weight(cls, weight: Tensor, *, max_norm: float | None = None, norm_type: float = 2.0, padding_idx: int | None = None) -> Embedding:
+        mn, nt = cls._check_norm(max_norm, norm_type)
         obj = cls.__new__(cls)
         obj.register_parameter("weight", weight)
+        obj.padding_idx, obj.max_norm, obj.norm_type = padding_idx, mn, nt
         return obj
 
-    def forward(self, indices: Tensor) -> Tensor: return ops.embedding(self.weight, indices)
+    def forward(self, indices: Tensor) -> Tensor:
+        if self.max_norm is not None: _renorm_embedding_rows(self.weight, indices, self.max_norm, self.norm_type)
+        return ops.embedding(self.weight, indices)
 
 
 class Dropout(Module):
@@ -418,15 +422,10 @@ class MLP(Module):
         return self.down_proj(h)
 
 
-from .nn_layers import (  # noqa: E402
-    BatchNorm2d, CausalSelfAttention, Conv1d, Conv2d, GPT, GPTConfig,
-    GroupNorm, KVCache, RotaryEmbedding, TransformerBlock,
-)
+from .nn_layers import BatchNorm2d, CausalSelfAttention, Conv1d, Conv2d, GPT, GPTConfig, GroupNorm, KVCache, RotaryEmbedding, TransformerBlock  # noqa: E402
 from . import nn_init as init  # noqa: E402
-from .nn_utils_ext import (  # noqa: E402
-    Buffer, LazyConvTranspose1d, LazyConvTranspose2d, LazyConvTranspose3d, LazyInstanceNorm1d,
-    LazyInstanceNorm2d, LazyInstanceNorm3d, Parameter, _install_nn_surface, nn_utils as utils,
-)
+from .nn_utils_ext import Buffer, LazyConvTranspose1d, LazyConvTranspose2d, LazyConvTranspose3d, LazyInstanceNorm1d, LazyInstanceNorm2d, LazyInstanceNorm3d, Parameter, _install_nn_surface, nn_utils as utils  # noqa: E402
+from .nn_longtail import ASMoutput, AdaptiveLogSoftmaxWithLoss, AdaptiveMaxPool1d, AdaptiveMaxPool2d, AdaptiveMaxPool3d, BufferDict, FeatureAlphaDropout, Hardshrink, LinearCrossEntropyLoss, MaxPool1d, MaxPool2d, MaxPool3d, _renorm_embedding_rows  # noqa: E402
 _install_nn_surface(Module)
 
 def __getattr__(name: str) -> Any:
@@ -435,13 +434,13 @@ def __getattr__(name: str) -> Any:
         return getattr(fp8, name)
     raise AttributeError(f"module '{__name__}' has no attribute '{name}'")
 
-
 __all__ = [
-    "RemovableHandle", "Module", "Sequential", "ModuleList", "ModuleDict", "Linear", "Int8Linear",
-    "Float8Linear", "Float8LinearConfig", "convert_to_float8_training",
-    "RMSNorm", "LayerNorm", "Embedding", "Dropout", "MLP",
-    "Conv1d", "Conv2d", "BatchNorm2d", "GroupNorm", "RotaryEmbedding", "KVCache",
-    "CausalSelfAttention", "TransformerBlock", "GPTConfig", "GPT",
-    "Parameter", "Buffer", "init", "utils", "LazyConvTranspose1d", "LazyConvTranspose2d",
-    "LazyConvTranspose3d", "LazyInstanceNorm1d", "LazyInstanceNorm2d", "LazyInstanceNorm3d",
+    "RemovableHandle", "Module", "Sequential", "ModuleList", "ModuleDict", "BufferDict",
+    "Linear", "Int8Linear", "Float8Linear", "Float8LinearConfig", "convert_to_float8_training",
+    "RMSNorm", "LayerNorm", "Embedding", "Dropout", "FeatureAlphaDropout", "MLP",
+    "Hardshrink", "LinearCrossEntropyLoss", "ASMoutput", "AdaptiveLogSoftmaxWithLoss",
+    "MaxPool1d", "MaxPool2d", "MaxPool3d", "AdaptiveMaxPool1d", "AdaptiveMaxPool2d", "AdaptiveMaxPool3d",
+    "Conv1d", "Conv2d", "BatchNorm2d", "GroupNorm", "RotaryEmbedding", "KVCache", "CausalSelfAttention",
+    "TransformerBlock", "GPTConfig", "GPT", "Parameter", "Buffer", "init", "utils",
+    "LazyConvTranspose1d", "LazyConvTranspose2d", "LazyConvTranspose3d", "LazyInstanceNorm1d", "LazyInstanceNorm2d", "LazyInstanceNorm3d",
 ]

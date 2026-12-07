@@ -86,5 +86,9 @@ def install_wave11_tensor_methods() -> None:
     for name, fn in methods.items():
         setattr(Tensor, name, fn)
 
+    from . import _tensor_inplace_ext, _tensor_longtail
+    _tensor_longtail.install_wave13_tensor_methods()
+    _tensor_inplace_ext.install_wave13_inplace_methods()
+
 
 __all__ = ["install_wave11_tensor_methods"]

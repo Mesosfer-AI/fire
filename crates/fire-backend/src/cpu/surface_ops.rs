@@ -425,10 +425,10 @@ fn ensure_real_scalar_dtype(dtype: DType, op: &str) -> FireResult<()> {
 }
 
 #[inline]
-fn read_i64_at(bytes: &[u8], dtype: DType, elem_idx: usize, op: &str) -> FireResult<i64> {
+fn read_i128_at(bytes: &[u8], dtype: DType, elem_idx: usize, op: &str) -> FireResult<i128> {
     let (s, _) = checked_elem_range(elem_idx, dtype.byte_size(), bytes.len(), op)?;
     match dtype {
-        DType::I64 => Ok(i64::from_le_bytes([
+        DType::I64 => Ok(i128::from(i64::from_le_bytes([
             bytes[s],
             bytes[s + 1],
             bytes[s + 2],
@@ -437,16 +437,34 @@ fn read_i64_at(bytes: &[u8], dtype: DType, elem_idx: usize, op: &str) -> FireRes
             bytes[s + 5],
             bytes[s + 6],
             bytes[s + 7],
-        ])),
-        DType::I32 => Ok(i64::from(i32::from_le_bytes([
+        ]))),
+        DType::U64 => Ok(i128::from(u64::from_le_bytes([
+            bytes[s],
+            bytes[s + 1],
+            bytes[s + 2],
+            bytes[s + 3],
+            bytes[s + 4],
+            bytes[s + 5],
+            bytes[s + 6],
+            bytes[s + 7],
+        ]))),
+        DType::I32 => Ok(i128::from(i32::from_le_bytes([
             bytes[s],
             bytes[s + 1],
             bytes[s + 2],
             bytes[s + 3],
         ]))),
-        DType::I8 => Ok(i64::from(bytes[s] as i8)),
-        DType::U8 => Ok(i64::from(bytes[s])),
-        DType::Bool => Ok(i64::from(bytes[s] != 0)),
+        DType::U32 => Ok(i128::from(u32::from_le_bytes([
+            bytes[s],
+            bytes[s + 1],
+            bytes[s + 2],
+            bytes[s + 3],
+        ]))),
+        DType::I16 => Ok(i128::from(i16::from_le_bytes([bytes[s], bytes[s + 1]]))),
+        DType::U16 => Ok(i128::from(u16::from_le_bytes([bytes[s], bytes[s + 1]]))),
+        DType::I8 => Ok(i128::from(bytes[s] as i8)),
+        DType::U8 => Ok(i128::from(bytes[s])),
+        DType::Bool => Ok(i128::from(bytes[s] != 0)),
         _ => Err(FireError::DTypeMismatch(format!(
             "{op}: expected integer or Bool dtype, got {dtype}"
         ))),
@@ -454,17 +472,21 @@ fn read_i64_at(bytes: &[u8], dtype: DType, elem_idx: usize, op: &str) -> FireRes
 }
 
 #[inline]
-fn write_i64_at(
+fn write_i128_at(
     bytes: &mut [u8],
     dtype: DType,
     elem_idx: usize,
-    val: i64,
+    val: i128,
     op: &str,
 ) -> FireResult<()> {
     let (s, e) = checked_elem_range(elem_idx, dtype.byte_size(), bytes.len(), op)?;
     match dtype {
-        DType::I64 => bytes[s..e].copy_from_slice(&val.to_le_bytes()),
+        DType::I64 => bytes[s..e].copy_from_slice(&(val as i64).to_le_bytes()),
+        DType::U64 => bytes[s..e].copy_from_slice(&(val as u64).to_le_bytes()),
         DType::I32 => bytes[s..e].copy_from_slice(&(val as i32).to_le_bytes()),
+        DType::U32 => bytes[s..e].copy_from_slice(&(val as u32).to_le_bytes()),
+        DType::I16 => bytes[s..e].copy_from_slice(&(val as i16).to_le_bytes()),
+        DType::U16 => bytes[s..e].copy_from_slice(&(val as u16).to_le_bytes()),
         DType::I8 => bytes[s] = (val as i8) as u8,
         DType::U8 => bytes[s] = val as u8,
         DType::Bool => bytes[s] = u8::from(val != 0),
@@ -547,9 +569,15 @@ fn is_nonzero_at(bytes: &[u8], dtype: DType, elem_idx: usize, op: &str) -> FireR
         DType::F64 | DType::F32 | DType::F16 | DType::BF16 | DType::F8E4M3Fn | DType::F8E5M2 => {
             Ok(read_f64_at(bytes, dtype, elem_idx)? != 0.0)
         }
-        DType::I64 | DType::I32 | DType::I8 | DType::U8 | DType::Bool => {
-            Ok(read_i64_at(bytes, dtype, elem_idx, op)? != 0)
-        }
+        DType::I64
+        | DType::I32
+        | DType::I16
+        | DType::I8
+        | DType::U64
+        | DType::U32
+        | DType::U16
+        | DType::U8
+        | DType::Bool => Ok(read_i128_at(bytes, dtype, elem_idx, op)? != 0),
         DType::Complex64 | DType::Complex128 => {
             let z = read_complex_at(bytes, dtype, elem_idx, op)?;
             Ok(z.re != 0.0 || z.im != 0.0)
@@ -569,10 +597,11 @@ fn write_scalar_f64_as_dtype(
         DType::F64 | DType::F32 | DType::F16 | DType::BF16 | DType::F8E4M3Fn | DType::F8E5M2 => {
             write_f64_at(bytes, dtype, elem_idx, val)
         }
-        DType::I64 | DType::I32 | DType::I8 | DType::U8 => {
-            write_i64_at(bytes, dtype, elem_idx, val as i64, op)
+        DType::U64 => write_i128_at(bytes, DType::U64, elem_idx, i128::from(val as u64), op),
+        DType::I64 | DType::I32 | DType::I16 | DType::I8 | DType::U32 | DType::U16 | DType::U8 => {
+            write_i128_at(bytes, dtype, elem_idx, i128::from(val as i64), op)
         }
-        DType::Bool => write_i64_at(bytes, DType::Bool, elem_idx, i64::from(val != 0.0), op),
+        DType::Bool => write_i128_at(bytes, DType::Bool, elem_idx, i128::from(val != 0.0), op),
         DType::Complex64 | DType::Complex128 => {
             write_complex_at(bytes, dtype, elem_idx, C128::new(val, 0.0), op)
         }
@@ -783,15 +812,15 @@ fn run_amax_amin_impl(
         for o in 0..outer {
             for i in 0..inner {
                 let base = slice_base_offset(x.shape, x.strides, x.offset, dim, o, i, op)?;
-                let mut acc = read_i64_at(src, x.dtype, base, op)?;
+                let mut acc = read_i128_at(src, x.dtype, base, op)?;
                 for k in 1..axis_len {
                     let off = checked_axis_offset(base, k, axis_stride, op)?;
-                    let v = read_i64_at(src, x.dtype, off, op)?;
+                    let v = read_i128_at(src, x.dtype, off, op)?;
                     if (is_max && v > acc) || (!is_max && v < acc) {
                         acc = v;
                     }
                 }
-                write_i64_at(dst, x.dtype, o * inner + i, acc, op)?;
+                write_i128_at(dst, x.dtype, o * inner + i, acc, op)?;
             }
         }
     }
@@ -972,7 +1001,7 @@ pub fn run_prod(
             }
         } else {
             for idx in 0..out_numel {
-                write_i64_at(dst, x.dtype, idx, 1, "prod")?;
+                write_i128_at(dst, x.dtype, idx, 1, "prod")?;
             }
         }
         return Ok(out);
@@ -996,25 +1025,25 @@ pub fn run_prod(
         for o in 0..outer {
             for i in 0..inner {
                 let base = slice_base_offset(x.shape, x.strides, x.offset, dim, o, i, "prod")?;
-                let mut acc = 1i64;
+                let mut acc = 1i128;
                 for k in 0..axis_len {
                     let off = checked_axis_offset(base, k, axis_stride, "prod")?;
-                    acc &= i64::from(read_i64_at(src, DType::Bool, off, "prod")? != 0);
+                    acc &= i128::from(read_i128_at(src, DType::Bool, off, "prod")? != 0);
                 }
-                write_i64_at(dst, DType::Bool, o * inner + i, acc, "prod")?;
+                write_i128_at(dst, DType::Bool, o * inner + i, acc, "prod")?;
             }
         }
     } else {
         for o in 0..outer {
             for i in 0..inner {
                 let base = slice_base_offset(x.shape, x.strides, x.offset, dim, o, i, "prod")?;
-                let mut acc = 1i64;
+                let mut acc = 1i128;
                 for k in 0..axis_len {
                     let off = checked_axis_offset(base, k, axis_stride, "prod")?;
-                    let v = read_i64_at(src, x.dtype, off, "prod")?;
+                    let v = read_i128_at(src, x.dtype, off, "prod")?;
                     acc = acc.wrapping_mul(v);
                 }
-                write_i64_at(dst, x.dtype, o * inner + i, acc, "prod")?;
+                write_i128_at(dst, x.dtype, o * inner + i, acc, "prod")?;
             }
         }
     }
@@ -1101,11 +1130,11 @@ pub fn run_prod_backward(
 }
 
 // ============================================================================
-// 8. `count_nonzero` (All 13 DTypes -> `I64`)
+// 8. `count_nonzero` (All 17 DTypes -> `I64`)
 // ============================================================================
 
 /// Counts nonzero elements across the entire tensor (`dim == None`) or along a specific axis
-/// (`dim == Some(d)`), supporting all 13 `DType` variants and always outputting `DType::I64`.
+/// (`dim == Some(d)`), supporting all 17 `DType` variants and always outputting `DType::I64`.
 ///
 /// Matches PyTorch semantics: `NaN` counts as nonzero, `+/-0.0` counts as zero, and complex
 /// elements count as nonzero iff `re != 0.0 || im != 0.0`.
@@ -1122,14 +1151,14 @@ pub fn run_count_nonzero(
         None => {
             let mut out = pool.alloc_zeroed(DType::I64.byte_size())?;
             let numel = x.shape.checked_numel()?;
-            let mut count = 0i64;
+            let mut count = 0i128;
             for flat in 0..numel {
                 let idx = view_elem_offset(&x, flat, "count_nonzero")?;
                 if is_nonzero_at(src, x.dtype, idx, "count_nonzero")? {
                     count += 1;
                 }
             }
-            write_i64_at(out.as_mut_slice(), DType::I64, 0, count, "count_nonzero")?;
+            write_i128_at(out.as_mut_slice(), DType::I64, 0, count, "count_nonzero")?;
             Ok(out)
         }
         Some(d) => {
@@ -1151,14 +1180,14 @@ pub fn run_count_nonzero(
                 for i in 0..inner {
                     let base =
                         slice_base_offset(x.shape, x.strides, x.offset, d, o, i, "count_nonzero")?;
-                    let mut count = 0i64;
+                    let mut count = 0i128;
                     for k in 0..axis_len {
                         let off = checked_axis_offset(base, k, axis_stride, "count_nonzero")?;
                         if is_nonzero_at(src, x.dtype, off, "count_nonzero")? {
                             count += 1;
                         }
                     }
-                    write_i64_at(dst, DType::I64, o * inner + i, count, "count_nonzero")?;
+                    write_i128_at(dst, DType::I64, o * inner + i, count, "count_nonzero")?;
                 }
             }
             Ok(out)
@@ -1243,28 +1272,32 @@ pub fn run_addcmul(
             write_f64_at(dst, dtype, flat, a + value * (b * c))?;
         }
     } else if dtype.is_integer() {
-        let v = value as i64;
+        let v = if dtype == DType::U64 && value >= 0.0 {
+            i128::from(value as u64)
+        } else {
+            value as i128
+        };
         for flat in 0..numel {
-            let a = read_i64_at(
+            let a = read_i128_at(
                 in_bytes,
                 dtype,
                 view_elem_offset(&input, flat, "addcmul")?,
                 "addcmul",
             )?;
-            let b = read_i64_at(
+            let b = read_i128_at(
                 t1_bytes,
                 dtype,
                 view_elem_offset(&tensor1, flat, "addcmul")?,
                 "addcmul",
             )?;
-            let c = read_i64_at(
+            let c = read_i128_at(
                 t2_bytes,
                 dtype,
                 view_elem_offset(&tensor2, flat, "addcmul")?,
                 "addcmul",
             )?;
             let res = a.wrapping_add(v.wrapping_mul(b.wrapping_mul(c)));
-            write_i64_at(dst, dtype, flat, res, "addcmul")?;
+            write_i128_at(dst, dtype, flat, res, "addcmul")?;
         }
     } else {
         for flat in 0..numel {
@@ -1457,27 +1490,27 @@ pub fn run_cross(
             for i in 0..inner {
                 let base_a = slice_base_offset(a.shape, a.strides, a.offset, dim, o, i, "cross")?;
                 let base_b = slice_base_offset(b.shape, b.strides, b.offset, dim, o, i, "cross")?;
-                let a0 = read_i64_at(a_bytes, dtype, base_a, "cross")?;
-                let a1 = read_i64_at(
+                let a0 = read_i128_at(a_bytes, dtype, base_a, "cross")?;
+                let a1 = read_i128_at(
                     a_bytes,
                     dtype,
                     checked_axis_offset(base_a, 1, sa, "cross")?,
                     "cross",
                 )?;
-                let a2 = read_i64_at(
+                let a2 = read_i128_at(
                     a_bytes,
                     dtype,
                     checked_axis_offset(base_a, 2, sa, "cross")?,
                     "cross",
                 )?;
-                let b0 = read_i64_at(b_bytes, dtype, base_b, "cross")?;
-                let b1 = read_i64_at(
+                let b0 = read_i128_at(b_bytes, dtype, base_b, "cross")?;
+                let b1 = read_i128_at(
                     b_bytes,
                     dtype,
                     checked_axis_offset(base_b, 1, sb, "cross")?,
                     "cross",
                 )?;
-                let b2 = read_i64_at(
+                let b2 = read_i128_at(
                     b_bytes,
                     dtype,
                     checked_axis_offset(base_b, 2, sb, "cross")?,
@@ -1489,9 +1522,9 @@ pub fn run_cross(
                 let c2 = a0.wrapping_mul(b1).wrapping_sub(a1.wrapping_mul(b0));
 
                 let dst_base = (o * 3) * inner + i;
-                write_i64_at(dst, dtype, dst_base, c0, "cross")?;
-                write_i64_at(dst, dtype, dst_base + inner, c1, "cross")?;
-                write_i64_at(dst, dtype, dst_base + 2 * inner, c2, "cross")?;
+                write_i128_at(dst, dtype, dst_base, c0, "cross")?;
+                write_i128_at(dst, dtype, dst_base + inner, c1, "cross")?;
+                write_i128_at(dst, dtype, dst_base + 2 * inner, c2, "cross")?;
             }
         }
     } else {

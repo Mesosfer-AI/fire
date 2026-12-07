@@ -87,10 +87,7 @@ fn slice_base_offset(
 
 #[inline]
 pub(crate) fn is_int_or_bool_dtype(dtype: DType) -> bool {
-    matches!(
-        dtype,
-        DType::I8 | DType::U8 | DType::I32 | DType::I64 | DType::Bool
-    )
+    dtype.is_integer() || dtype == DType::Bool
 }
 
 #[inline]
@@ -126,7 +123,7 @@ pub(crate) fn ensure_int_dtype(dtype: DType, op: &str) -> FireResult<()> {
         Ok(())
     } else {
         Err(FireError::DTypeMismatch(format!(
-            "{op} requires an integer dtype (I8/U8/I32/I64), got {dtype}"
+            "{op} requires an integer dtype (I8/U8/I16/U16/I32/U32/I64/U64), got {dtype}"
         )))
     }
 }
@@ -169,10 +166,10 @@ pub(crate) fn validate_dim_or_scalar(shape: &Shape, dim: usize, op: &str) -> Fir
 }
 
 #[inline]
-fn read_i64_any(bytes: &[u8], dtype: DType, elem_idx: usize, op: &str) -> FireResult<i64> {
+fn read_i128_any(bytes: &[u8], dtype: DType, elem_idx: usize, op: &str) -> FireResult<i128> {
     let (s, _) = checked_elem_range(elem_idx, dtype.byte_size(), bytes.len(), op)?;
     match dtype {
-        DType::I64 => Ok(i64::from_le_bytes([
+        DType::I64 => Ok(i128::from(i64::from_le_bytes([
             bytes[s],
             bytes[s + 1],
             bytes[s + 2],
@@ -181,16 +178,34 @@ fn read_i64_any(bytes: &[u8], dtype: DType, elem_idx: usize, op: &str) -> FireRe
             bytes[s + 5],
             bytes[s + 6],
             bytes[s + 7],
-        ])),
-        DType::I32 => Ok(i64::from(i32::from_le_bytes([
+        ]))),
+        DType::U64 => Ok(i128::from(u64::from_le_bytes([
+            bytes[s],
+            bytes[s + 1],
+            bytes[s + 2],
+            bytes[s + 3],
+            bytes[s + 4],
+            bytes[s + 5],
+            bytes[s + 6],
+            bytes[s + 7],
+        ]))),
+        DType::I32 => Ok(i128::from(i32::from_le_bytes([
             bytes[s],
             bytes[s + 1],
             bytes[s + 2],
             bytes[s + 3],
         ]))),
-        DType::I8 => Ok(i64::from(bytes[s] as i8)),
-        DType::U8 => Ok(i64::from(bytes[s])),
-        DType::Bool => Ok(i64::from(bytes[s] != 0)),
+        DType::U32 => Ok(i128::from(u32::from_le_bytes([
+            bytes[s],
+            bytes[s + 1],
+            bytes[s + 2],
+            bytes[s + 3],
+        ]))),
+        DType::I16 => Ok(i128::from(i16::from_le_bytes([bytes[s], bytes[s + 1]]))),
+        DType::U16 => Ok(i128::from(u16::from_le_bytes([bytes[s], bytes[s + 1]]))),
+        DType::I8 => Ok(i128::from(bytes[s] as i8)),
+        DType::U8 => Ok(i128::from(bytes[s])),
+        DType::Bool => Ok(i128::from(bytes[s] != 0)),
         _ => Err(FireError::DTypeMismatch(format!(
             "{op}: expected integer or Bool dtype, got {dtype}"
         ))),
@@ -198,17 +213,21 @@ fn read_i64_any(bytes: &[u8], dtype: DType, elem_idx: usize, op: &str) -> FireRe
 }
 
 #[inline]
-fn write_i64_any(
+fn write_i128_any(
     bytes: &mut [u8],
     dtype: DType,
     elem_idx: usize,
-    val: i64,
+    val: i128,
     op: &str,
 ) -> FireResult<()> {
     let (s, e) = checked_elem_range(elem_idx, dtype.byte_size(), bytes.len(), op)?;
     match dtype {
-        DType::I64 => bytes[s..e].copy_from_slice(&val.to_le_bytes()),
+        DType::I64 => bytes[s..e].copy_from_slice(&(val as i64).to_le_bytes()),
+        DType::U64 => bytes[s..e].copy_from_slice(&(val as u64).to_le_bytes()),
         DType::I32 => bytes[s..e].copy_from_slice(&(val as i32).to_le_bytes()),
+        DType::U32 => bytes[s..e].copy_from_slice(&(val as u32).to_le_bytes()),
+        DType::I16 => bytes[s..e].copy_from_slice(&(val as i16).to_le_bytes()),
+        DType::U16 => bytes[s..e].copy_from_slice(&(val as u16).to_le_bytes()),
         DType::I8 => bytes[s] = (val as i8) as u8,
         DType::U8 => bytes[s] = val as u8,
         DType::Bool => bytes[s] = u8::from(val != 0),
@@ -226,22 +245,7 @@ fn read_real_as_f64(bytes: &[u8], dtype: DType, elem_idx: usize, op: &str) -> Fi
     if dtype.is_floating_point() {
         read_f64_at(bytes, dtype, elem_idx)
     } else {
-        Ok(read_i64_any(bytes, dtype, elem_idx, op)? as f64)
-    }
-}
-
-#[inline]
-fn write_real_from_f64(
-    bytes: &mut [u8],
-    dtype: DType,
-    elem_idx: usize,
-    val: f64,
-    op: &str,
-) -> FireResult<()> {
-    if dtype.is_floating_point() {
-        write_f64_at(bytes, dtype, elem_idx, val)
-    } else {
-        write_i64_any(bytes, dtype, elem_idx, val as i64, op)
+        Ok(read_i128_any(bytes, dtype, elem_idx, op)? as f64)
     }
 }
 
@@ -276,26 +280,34 @@ pub(crate) fn f64_to_exact_i64(f: f64) -> Option<i64> {
     }
 }
 
-/// Exact mathematical ordering between a signed 64-bit integer `i` and a non-NaN `f64` `f`.
+/// Converts a finite `f64` to an exact `i128` in `[i64::MIN, u64::MAX]` iff it is an exact integer.
 #[inline]
-fn cmp_i64_f64(i: i64, f: f64) -> Ordering {
-    const TWO_63: f64 = 9_223_372_036_854_775_808.0;
+fn f64_to_exact_i128(f: f64) -> Option<i128> {
+    const TWO_64: f64 = 18_446_744_073_709_551_616.0;
     const NEG_TWO_63: f64 = -9_223_372_036_854_775_808.0;
-    if f >= TWO_63 {
+    if !f.is_finite() || !(NEG_TWO_63..TWO_64).contains(&f) {
+        return None;
+    }
+    if f.floor() == f {
+        Some(f as i128)
+    } else {
+        None
+    }
+}
+
+/// Exact mathematical ordering between an integer `i` (in `[i64::MIN, u64::MAX]`) and a non-NaN `f64` `f`.
+#[inline]
+fn cmp_i128_f64(i: i128, f: f64) -> Ordering {
+    const TWO_64: f64 = 18_446_744_073_709_551_616.0;
+    const NEG_TWO_63: f64 = -9_223_372_036_854_775_808.0;
+    if f >= TWO_64 {
         return Ordering::Less;
     }
     if f < NEG_TWO_63 {
         return Ordering::Greater;
     }
-    if f == NEG_TWO_63 {
-        return if i == i64::MIN {
-            Ordering::Equal
-        } else {
-            Ordering::Greater
-        };
-    }
     let fl = f.floor();
-    let fl_i = fl as i64;
+    let fl_i = fl as i128;
     if fl == f {
         i.cmp(&fl_i)
     } else if i <= fl_i {
@@ -825,7 +837,7 @@ fn searchsorted_one_f64(row: &[f64], val: f64, right: bool) -> usize {
 }
 
 #[inline]
-fn searchsorted_one_i64(row: &[i64], val: i64, right: bool) -> usize {
+fn searchsorted_one_i128(row: &[i128], val: i128, right: bool) -> usize {
     let mut lo = 0usize;
     let mut hi = row.len();
     while lo < hi {
@@ -847,7 +859,7 @@ fn searchsorted_one_i64(row: &[i64], val: i64, right: bool) -> usize {
 }
 
 #[inline]
-fn searchsorted_one_i64_vs_f64(row: &[i64], val: f64, right: bool) -> usize {
+fn searchsorted_one_i128_vs_f64(row: &[i128], val: f64, right: bool) -> usize {
     let s = row.len();
     if val.is_nan() {
         return s;
@@ -856,7 +868,7 @@ fn searchsorted_one_i64_vs_f64(row: &[i64], val: f64, right: bool) -> usize {
     let mut hi = s;
     while lo < hi {
         let mid = lo + ((hi - lo) >> 1);
-        let ord = cmp_i64_f64(row[mid], val);
+        let ord = cmp_i128_f64(row[mid], val);
         let go_right = if right {
             ord != Ordering::Greater
         } else {
@@ -872,7 +884,7 @@ fn searchsorted_one_i64_vs_f64(row: &[i64], val: f64, right: bool) -> usize {
 }
 
 #[inline]
-fn searchsorted_one_f64_vs_i64(row: &[f64], val: i64, right: bool) -> usize {
+fn searchsorted_one_f64_vs_i128(row: &[f64], val: i128, right: bool) -> usize {
     let mut lo = 0usize;
     let mut hi = row.len();
     while lo < hi {
@@ -881,7 +893,7 @@ fn searchsorted_one_f64_vs_i64(row: &[f64], val: i64, right: bool) -> usize {
         if b.is_nan() {
             hi = mid;
         } else {
-            let ord = cmp_i64_f64(val, b).reverse();
+            let ord = cmp_i128_f64(val, b).reverse();
             let go_right = if right {
                 ord != Ordering::Greater
             } else {
@@ -930,7 +942,7 @@ pub fn run_searchsorted(
         (true, true) => {
             let mut b_vals = Vec::with_capacity(spec.num_rows * seq_len);
             for idx in 0..(spec.num_rows * seq_len) {
-                b_vals.push(read_i64_any(
+                b_vals.push(read_i128_any(
                     b_bytes,
                     boundaries.dtype,
                     idx,
@@ -941,16 +953,16 @@ pub fn run_searchsorted(
                 let row = &b_vals[row_idx * seq_len..(row_idx + 1) * seq_len];
                 let v_base = row_idx * spec.vals_per_row;
                 for j in 0..spec.vals_per_row {
-                    let v = read_i64_any(v_bytes, values.dtype, v_base + j, "searchsorted")?;
-                    let pos = searchsorted_one_i64(row, v, right) as i64;
-                    write_i64_any(dst, spec.out_dtype, v_base + j, pos, "searchsorted")?;
+                    let v = read_i128_any(v_bytes, values.dtype, v_base + j, "searchsorted")?;
+                    let pos = searchsorted_one_i128(row, v, right) as i128;
+                    write_i128_any(dst, spec.out_dtype, v_base + j, pos, "searchsorted")?;
                 }
             }
         }
         (true, false) => {
             let mut b_vals = Vec::with_capacity(spec.num_rows * seq_len);
             for idx in 0..(spec.num_rows * seq_len) {
-                b_vals.push(read_i64_any(
+                b_vals.push(read_i128_any(
                     b_bytes,
                     boundaries.dtype,
                     idx,
@@ -962,8 +974,8 @@ pub fn run_searchsorted(
                 let v_base = row_idx * spec.vals_per_row;
                 for j in 0..spec.vals_per_row {
                     let v = read_f64_at(v_bytes, values.dtype, v_base + j)?;
-                    let pos = searchsorted_one_i64_vs_f64(row, v, right) as i64;
-                    write_i64_any(dst, spec.out_dtype, v_base + j, pos, "searchsorted")?;
+                    let pos = searchsorted_one_i128_vs_f64(row, v, right) as i128;
+                    write_i128_any(dst, spec.out_dtype, v_base + j, pos, "searchsorted")?;
                 }
             }
         }
@@ -976,9 +988,9 @@ pub fn run_searchsorted(
                 let row = &b_vals[row_idx * seq_len..(row_idx + 1) * seq_len];
                 let v_base = row_idx * spec.vals_per_row;
                 for j in 0..spec.vals_per_row {
-                    let v = read_i64_any(v_bytes, values.dtype, v_base + j, "searchsorted")?;
-                    let pos = searchsorted_one_f64_vs_i64(row, v, right) as i64;
-                    write_i64_any(dst, spec.out_dtype, v_base + j, pos, "searchsorted")?;
+                    let v = read_i128_any(v_bytes, values.dtype, v_base + j, "searchsorted")?;
+                    let pos = searchsorted_one_f64_vs_i128(row, v, right) as i128;
+                    write_i128_any(dst, spec.out_dtype, v_base + j, pos, "searchsorted")?;
                 }
             }
         }
@@ -992,8 +1004,8 @@ pub fn run_searchsorted(
                 let v_base = row_idx * spec.vals_per_row;
                 for j in 0..spec.vals_per_row {
                     let v = read_f64_at(v_bytes, values.dtype, v_base + j)?;
-                    let pos = searchsorted_one_f64(row, v, right) as i64;
-                    write_i64_any(dst, spec.out_dtype, v_base + j, pos, "searchsorted")?;
+                    let pos = searchsorted_one_f64(row, v, right) as i128;
+                    write_i128_any(dst, spec.out_dtype, v_base + j, pos, "searchsorted")?;
                 }
             }
         }
@@ -1165,11 +1177,11 @@ pub fn run_histc(
 
     if input.dtype.is_integer() {
         if min == max {
-            let mut min_i = i64::MAX;
-            let mut max_i = i64::MIN;
+            let mut min_i = i128::MAX;
+            let mut max_i = i128::MIN;
             for flat in 0..numel {
                 let off = view_elem_offset(&input, flat);
-                let v = read_i64_any(src_bytes, input.dtype, off, "histc")?;
+                let v = read_i128_any(src_bytes, input.dtype, off, "histc")?;
                 if v < min_i {
                     min_i = v;
                 }
@@ -1181,34 +1193,34 @@ pub fn run_histc(
                 // Constant range expanded by ±1.0 places every element at the exact midpoint.
                 counts[bins / 2] = numel as u64;
             } else {
-                let span_u = (i128::from(max_i) - i128::from(min_i)) as u128;
+                let span_u = (max_i - min_i) as u128;
                 let bins_u = bins as u128;
                 for flat in 0..numel {
                     let off = view_elem_offset(&input, flat);
-                    let v = read_i64_any(src_bytes, input.dtype, off, "histc")?;
+                    let v = read_i128_any(src_bytes, input.dtype, off, "histc")?;
                     let bin = if v == max_i {
                         bins - 1
                     } else {
-                        let off_u = (i128::from(v) - i128::from(min_i)) as u128;
-                        ((off_u * bins_u) / span_u).min((bins - 1) as u128) as usize
+                        let off_u = (v - min_i) as u128;
+                        (off_u.saturating_mul(bins_u) / span_u).min((bins - 1) as u128) as usize
                     };
                     counts[bin] += 1;
                 }
             }
-        } else if let (Some(lo_i), Some(hi_i)) = (f64_to_exact_i64(min), f64_to_exact_i64(max)) {
-            let span_u = (i128::from(hi_i) - i128::from(lo_i)) as u128;
+        } else if let (Some(lo_i), Some(hi_i)) = (f64_to_exact_i128(min), f64_to_exact_i128(max)) {
+            let span_u = (hi_i - lo_i) as u128;
             let bins_u = bins as u128;
             for flat in 0..numel {
                 let off = view_elem_offset(&input, flat);
-                let v = read_i64_any(src_bytes, input.dtype, off, "histc")?;
+                let v = read_i128_any(src_bytes, input.dtype, off, "histc")?;
                 if v < lo_i || v > hi_i {
                     continue;
                 }
                 let bin = if v == hi_i {
                     bins - 1
                 } else {
-                    let off_u = (i128::from(v) - i128::from(lo_i)) as u128;
-                    ((off_u * bins_u) / span_u).min((bins - 1) as u128) as usize
+                    let off_u = (v - lo_i) as u128;
+                    (off_u.saturating_mul(bins_u) / span_u).min((bins - 1) as u128) as usize
                 };
                 counts[bin] += 1;
             }
@@ -1217,13 +1229,13 @@ pub fn run_histc(
             let bins_f64 = bins as f64;
             for flat in 0..numel {
                 let off = view_elem_offset(&input, flat);
-                let v_i = read_i64_any(src_bytes, input.dtype, off, "histc")?;
-                if cmp_i64_f64(v_i, min) == Ordering::Less
-                    || cmp_i64_f64(v_i, max) == Ordering::Greater
+                let v_i = read_i128_any(src_bytes, input.dtype, off, "histc")?;
+                if cmp_i128_f64(v_i, min) == Ordering::Less
+                    || cmp_i128_f64(v_i, max) == Ordering::Greater
                 {
                     continue;
                 }
-                let bin = if cmp_i64_f64(v_i, max) == Ordering::Equal {
+                let bin = if cmp_i128_f64(v_i, max) == Ordering::Equal {
                     bins - 1
                 } else {
                     let v = v_i as f64;
@@ -1276,8 +1288,14 @@ pub fn run_histc(
     }
 
     let dst = out.as_mut_slice();
-    for (b, &cnt) in counts.iter().enumerate() {
-        write_real_from_f64(dst, input.dtype, b, cnt as f64, "histc")?;
+    if input.dtype.is_floating_point() {
+        for (b, &cnt) in counts.iter().enumerate() {
+            write_f64_at(dst, input.dtype, b, cnt as f64)?;
+        }
+    } else {
+        for (b, &cnt) in counts.iter().enumerate() {
+            write_i128_any(dst, input.dtype, b, i128::from(cnt), "histc")?;
+        }
     }
     Ok(out)
 }
@@ -1442,13 +1460,13 @@ pub fn run_isin(
             let mut set = Vec::with_capacity(m);
             for flat in 0..m {
                 let off = view_elem_offset(&test_elements, flat);
-                set.push(read_i64_any(t_bytes, test_elements.dtype, off, "isin")?);
+                set.push(read_i128_any(t_bytes, test_elements.dtype, off, "isin")?);
             }
             set.sort_unstable();
             set.dedup();
             for (flat, slot) in dst.iter_mut().enumerate().take(n) {
                 let off = view_elem_offset(&elements, flat);
-                let v = read_i64_any(e_bytes, elements.dtype, off, "isin")?;
+                let v = read_i128_any(e_bytes, elements.dtype, off, "isin")?;
                 let found = set.binary_search(&v).is_ok();
                 *slot = u8::from(found ^ invert);
             }
@@ -1458,7 +1476,7 @@ pub fn run_isin(
             for flat in 0..m {
                 let off = view_elem_offset(&test_elements, flat);
                 let v = read_f64_at(t_bytes, test_elements.dtype, off)?;
-                if let Some(iv) = f64_to_exact_i64(v) {
+                if let Some(iv) = f64_to_exact_i128(v) {
                     set.push(iv);
                 }
             }
@@ -1466,7 +1484,7 @@ pub fn run_isin(
             set.dedup();
             for (flat, slot) in dst.iter_mut().enumerate().take(n) {
                 let off = view_elem_offset(&elements, flat);
-                let v = read_i64_any(e_bytes, elements.dtype, off, "isin")?;
+                let v = read_i128_any(e_bytes, elements.dtype, off, "isin")?;
                 let found = set.binary_search(&v).is_ok();
                 *slot = u8::from(found ^ invert);
             }
@@ -1475,14 +1493,14 @@ pub fn run_isin(
             let mut set = Vec::with_capacity(m);
             for flat in 0..m {
                 let off = view_elem_offset(&test_elements, flat);
-                set.push(read_i64_any(t_bytes, test_elements.dtype, off, "isin")?);
+                set.push(read_i128_any(t_bytes, test_elements.dtype, off, "isin")?);
             }
             set.sort_unstable();
             set.dedup();
             for (flat, slot) in dst.iter_mut().enumerate().take(n) {
                 let off = view_elem_offset(&elements, flat);
                 let v = read_f64_at(e_bytes, elements.dtype, off)?;
-                let found = f64_to_exact_i64(v).is_some_and(|iv| set.binary_search(&iv).is_ok());
+                let found = f64_to_exact_i128(v).is_some_and(|iv| set.binary_search(&iv).is_ok());
                 *slot = u8::from(found ^ invert);
             }
         }
@@ -1538,7 +1556,7 @@ pub fn run_cummax_or_cummin(
     if input.shape.rank() == 0 {
         let mat = materialize_contiguous(pool, input)?;
         vals_buf.as_mut_slice().copy_from_slice(mat.as_slice());
-        write_i64_any(idx_buf.as_mut_slice(), DType::I64, 0, 0, op)?;
+        write_i128_any(idx_buf.as_mut_slice(), DType::I64, 0, 0, op)?;
         return Ok((vals_buf, idx_buf));
     }
 
@@ -1558,10 +1576,10 @@ pub fn run_cummax_or_cummin(
             for i in 0..inner {
                 let base = slice_base_offset(input.shape, input.strides, input.offset, dim, o, i);
                 let mut best = read_f64_at(src_bytes, input.dtype, base)?;
-                let mut best_idx: i64 = 0;
+                let mut best_idx: i128 = 0;
                 let out0 = (o * axis_len) * inner + i;
                 write_f64_at(v_dst, input.dtype, out0, best)?;
-                write_i64_any(i_dst, DType::I64, out0, 0, op)?;
+                write_i128_any(i_dst, DType::I64, out0, 0, op)?;
 
                 for k in 1..axis_len {
                     let v = read_f64_at(src_bytes, input.dtype, base + k * dim_stride)?;
@@ -1569,11 +1587,11 @@ pub fn run_cummax_or_cummin(
                         && (v.is_nan() || (is_max && v >= best) || (!is_max && v <= best))
                     {
                         best = v;
-                        best_idx = k as i64;
+                        best_idx = k as i128;
                     }
                     let out_pos = (o * axis_len + k) * inner + i;
                     write_f64_at(v_dst, input.dtype, out_pos, best)?;
-                    write_i64_any(i_dst, DType::I64, out_pos, best_idx, op)?;
+                    write_i128_any(i_dst, DType::I64, out_pos, best_idx, op)?;
                 }
             }
         }
@@ -1581,21 +1599,21 @@ pub fn run_cummax_or_cummin(
         for o in 0..outer {
             for i in 0..inner {
                 let base = slice_base_offset(input.shape, input.strides, input.offset, dim, o, i);
-                let mut best = read_i64_any(src_bytes, input.dtype, base, op)?;
-                let mut best_idx: i64 = 0;
+                let mut best = read_i128_any(src_bytes, input.dtype, base, op)?;
+                let mut best_idx: i128 = 0;
                 let out0 = (o * axis_len) * inner + i;
-                write_i64_any(v_dst, input.dtype, out0, best, op)?;
-                write_i64_any(i_dst, DType::I64, out0, 0, op)?;
+                write_i128_any(v_dst, input.dtype, out0, best, op)?;
+                write_i128_any(i_dst, DType::I64, out0, 0, op)?;
 
                 for k in 1..axis_len {
-                    let v = read_i64_any(src_bytes, input.dtype, base + k * dim_stride, op)?;
+                    let v = read_i128_any(src_bytes, input.dtype, base + k * dim_stride, op)?;
                     if (is_max && v >= best) || (!is_max && v <= best) {
                         best = v;
-                        best_idx = k as i64;
+                        best_idx = k as i128;
                     }
                     let out_pos = (o * axis_len + k) * inner + i;
-                    write_i64_any(v_dst, input.dtype, out_pos, best, op)?;
-                    write_i64_any(i_dst, DType::I64, out_pos, best_idx, op)?;
+                    write_i128_any(v_dst, input.dtype, out_pos, best, op)?;
+                    write_i128_any(i_dst, DType::I64, out_pos, best_idx, op)?;
                 }
             }
         }
@@ -1648,7 +1666,7 @@ pub fn run_cumextremum_backward(
     let idx_bytes = idx_buf.as_slice();
 
     if grad_values.shape.rank() == 0 {
-        let raw_idx = read_i64_any(
+        let raw_idx = read_i128_any(
             idx_bytes,
             indices.dtype,
             indices.offset,
@@ -1685,7 +1703,7 @@ pub fn run_cumextremum_backward(
             let i_base =
                 slice_base_offset(indices.shape, indices.strides, indices.offset, dim, o, i);
             for k in 0..axis_len {
-                let raw_idx = read_i64_any(
+                let raw_idx = read_i128_any(
                     idx_bytes,
                     indices.dtype,
                     i_base + k * i_dim_stride,
@@ -2262,7 +2280,7 @@ pub fn run_frexp(
         let v = read_f64_at(x_bytes, x.dtype, off)?;
         let (m, e) = frexp_f64(v);
         write_f64_at(m_dst, x.dtype, flat, m)?;
-        write_i64_any(e_dst, DType::I32, flat, i64::from(e), "frexp")?;
+        write_i128_any(e_dst, DType::I32, flat, i128::from(e), "frexp")?;
     }
     Ok((mant_buf, exp_buf))
 }
@@ -2291,7 +2309,7 @@ pub fn run_ldexp(
         let x_off = x_strides.offset_for_flat(&out_shape, x.offset, flat);
         let e_off = e_strides.offset_for_flat(&out_shape, exp.offset, flat);
         let xv = read_f64_at(x_bytes, x.dtype, x_off)?;
-        let ev = read_i64_any(e_bytes, exp.dtype, e_off, "ldexp")?;
+        let ev = read_i128_any(e_bytes, exp.dtype, e_off, "ldexp")?.clamp(-4096, 4096) as i64;
         write_f64_at(dst, x.dtype, flat, ldexp_f64(xv, ev))?;
     }
     Ok((out_shape, out))
@@ -2321,55 +2339,35 @@ fn lcm_u64(a: u64, b: u64) -> u64 {
 }
 
 #[inline]
-fn eval_comp_int_binary(op: CompIntBinaryOp, dtype: DType, a: i64, b: i64) -> i64 {
+fn eval_comp_int_binary(op: CompIntBinaryOp, dtype: DType, a: i128, b: i128) -> i128 {
     match op {
         CompIntBinaryOp::Gcd => {
-            let ua = match dtype {
-                DType::I8 => u64::from((a as i8).unsigned_abs()),
-                DType::U8 => u64::from(a as u8),
-                DType::I32 => u64::from((a as i32).unsigned_abs()),
-                _ => a.unsigned_abs(),
-            };
-            let ub = match dtype {
-                DType::I8 => u64::from((b as i8).unsigned_abs()),
-                DType::U8 => u64::from(b as u8),
-                DType::I32 => u64::from((b as i32).unsigned_abs()),
-                _ => b.unsigned_abs(),
-            };
-            gcd_u64(ua, ub) as i64
+            let ua = a.unsigned_abs() as u64;
+            let ub = b.unsigned_abs() as u64;
+            i128::from(gcd_u64(ua, ub))
         }
         CompIntBinaryOp::Lcm => {
-            let ua = match dtype {
-                DType::I8 => u64::from((a as i8).unsigned_abs()),
-                DType::U8 => u64::from(a as u8),
-                DType::I32 => u64::from((a as i32).unsigned_abs()),
-                _ => a.unsigned_abs(),
-            };
-            let ub = match dtype {
-                DType::I8 => u64::from((b as i8).unsigned_abs()),
-                DType::U8 => u64::from(b as u8),
-                DType::I32 => u64::from((b as i32).unsigned_abs()),
-                _ => b.unsigned_abs(),
-            };
-            lcm_u64(ua, ub) as i64
+            let ua = a.unsigned_abs() as u64;
+            let ub = b.unsigned_abs() as u64;
+            i128::from(lcm_u64(ua, ub))
         }
         CompIntBinaryOp::BitwiseAnd => {
             if dtype == DType::Bool {
-                i64::from((a != 0) & (b != 0))
+                i128::from((a != 0) & (b != 0))
             } else {
                 a & b
             }
         }
         CompIntBinaryOp::BitwiseOr => {
             if dtype == DType::Bool {
-                i64::from((a != 0) | (b != 0))
+                i128::from((a != 0) | (b != 0))
             } else {
                 a | b
             }
         }
         CompIntBinaryOp::BitwiseXor => {
             if dtype == DType::Bool {
-                i64::from((a != 0) ^ (b != 0))
+                i128::from((a != 0) ^ (b != 0))
             } else {
                 a ^ b
             }
@@ -2379,28 +2377,56 @@ fn eval_comp_int_binary(op: CompIntBinaryOp, dtype: DType, a: i64, b: i64) -> i6
                 if !(0..8).contains(&b) {
                     0
                 } else {
-                    i64::from((((a as i8) as u8) << (b as u32)) as i8)
+                    i128::from((((a as i8) as u8) << (b as u32)) as i8)
                 }
             }
             DType::U8 => {
                 if !(0..8).contains(&b) {
                     0
                 } else {
-                    i64::from((a as u8) << (b as u32))
+                    i128::from((a as u8) << (b as u32))
+                }
+            }
+            DType::I16 => {
+                if !(0..16).contains(&b) {
+                    0
+                } else {
+                    i128::from((((a as i16) as u16) << (b as u32)) as i16)
+                }
+            }
+            DType::U16 => {
+                if !(0..16).contains(&b) {
+                    0
+                } else {
+                    i128::from((a as u16) << (b as u32))
                 }
             }
             DType::I32 => {
                 if !(0..32).contains(&b) {
                     0
                 } else {
-                    i64::from((((a as i32) as u32) << (b as u32)) as i32)
+                    i128::from((((a as i32) as u32) << (b as u32)) as i32)
+                }
+            }
+            DType::U32 => {
+                if !(0..32).contains(&b) {
+                    0
+                } else {
+                    i128::from((a as u32) << (b as u32))
+                }
+            }
+            DType::U64 => {
+                if !(0..64).contains(&b) {
+                    0
+                } else {
+                    i128::from((a as u64) << (b as u32))
                 }
             }
             _ => {
                 if !(0..64).contains(&b) {
                     0
                 } else {
-                    ((a as u64) << (b as u32)) as i64
+                    i128::from(((a as u64) << (b as u32)) as i64)
                 }
             }
         },
@@ -2414,14 +2440,33 @@ fn eval_comp_int_binary(op: CompIntBinaryOp, dtype: DType, a: i64, b: i64) -> i6
                         0
                     }
                 } else {
-                    i64::from(x >> (b as u32))
+                    i128::from(x >> (b as u32))
                 }
             }
             DType::U8 => {
                 if !(0..8).contains(&b) {
                     0
                 } else {
-                    i64::from((a as u8) >> (b as u32))
+                    i128::from((a as u8) >> (b as u32))
+                }
+            }
+            DType::I16 => {
+                let x = a as i16;
+                if !(0..16).contains(&b) {
+                    if x < 0 {
+                        -1
+                    } else {
+                        0
+                    }
+                } else {
+                    i128::from(x >> (b as u32))
+                }
+            }
+            DType::U16 => {
+                if !(0..16).contains(&b) {
+                    0
+                } else {
+                    i128::from((a as u16) >> (b as u32))
                 }
             }
             DType::I32 => {
@@ -2433,18 +2478,33 @@ fn eval_comp_int_binary(op: CompIntBinaryOp, dtype: DType, a: i64, b: i64) -> i6
                         0
                     }
                 } else {
-                    i64::from(x >> (b as u32))
+                    i128::from(x >> (b as u32))
+                }
+            }
+            DType::U32 => {
+                if !(0..32).contains(&b) {
+                    0
+                } else {
+                    i128::from((a as u32) >> (b as u32))
+                }
+            }
+            DType::U64 => {
+                if !(0..64).contains(&b) {
+                    0
+                } else {
+                    i128::from((a as u64) >> (b as u32))
                 }
             }
             _ => {
+                let x = a as i64;
                 if !(0..64).contains(&b) {
-                    if a < 0 {
+                    if x < 0 {
                         -1
                     } else {
                         0
                     }
                 } else {
-                    a >> (b as u32)
+                    i128::from(x >> (b as u32))
                 }
             }
         },
@@ -2482,15 +2542,15 @@ pub fn run_comp_int_binary(
     for flat in 0..numel {
         let a_off = a_strides.offset_for_flat(&out_shape, a.offset, flat);
         let b_off = b_strides.offset_for_flat(&out_shape, b.offset, flat);
-        let av = read_i64_any(a_bytes, dtype, a_off, "comp_int_binary")?;
-        let bv = read_i64_any(b_bytes, dtype, b_off, "comp_int_binary")?;
+        let av = read_i128_any(a_bytes, dtype, a_off, "comp_int_binary")?;
+        let bv = read_i128_any(b_bytes, dtype, b_off, "comp_int_binary")?;
         let res = eval_comp_int_binary(op, dtype, av, bv);
-        write_i64_any(dst, dtype, flat, res, "comp_int_binary")?;
+        write_i128_any(dst, dtype, flat, res, "comp_int_binary")?;
     }
     Ok((out_shape, out))
 }
 
-/// Computes `bitwise_not` on CPU (`!b` on `Bool`, bitwise complement `!x` on `I8`/`U8`/`I32`/`I64`).
+/// Computes `bitwise_not` on CPU (`!b` on `Bool`, bitwise complement `!x` on all integer dtypes).
 pub fn run_bitwise_not(pool: &Arc<CpuSlabPool>, a: TensorView<'_>) -> FireResult<PooledCpuBuffer> {
     ensure_int_or_bool_dtype(a.dtype, "bitwise_not")?;
     let numel = a.shape.checked_numel()?;
@@ -2505,19 +2565,19 @@ pub fn run_bitwise_not(pool: &Arc<CpuSlabPool>, a: TensorView<'_>) -> FireResult
 
     for flat in 0..numel {
         let off = view_elem_offset(&a, flat);
-        let v = read_i64_any(a_bytes, dtype, off, "bitwise_not")?;
+        let v = read_i128_any(a_bytes, dtype, off, "bitwise_not")?;
         let res = if dtype == DType::Bool {
-            i64::from(v == 0)
+            i128::from(v == 0)
         } else {
             !v
         };
-        write_i64_any(dst, dtype, flat, res, "bitwise_not")?;
+        write_i128_any(dst, dtype, flat, res, "bitwise_not")?;
     }
     Ok(out)
 }
 
 /// Computes broadcasted exact two's-complement wrapping integer subtraction (`a.wrapping_sub(b)`)
-/// on CPU across `I8`, `U8`, `I32`, and `I64` without floating-point casting.
+/// on CPU across all integer dtypes (`I8`, `U8`, `I16`, `U16`, `I32`, `U32`, `I64`, `U64`) without floating-point casting.
 pub fn run_int_sub_wrap(
     pool: &Arc<CpuSlabPool>,
     a: TensorView<'_>,
@@ -2547,15 +2607,19 @@ pub fn run_int_sub_wrap(
     for flat in 0..numel {
         let a_off = a_strides.offset_for_flat(&out_shape, a.offset, flat);
         let b_off = b_strides.offset_for_flat(&out_shape, b.offset, flat);
-        let av = read_i64_any(a_bytes, dtype, a_off, "int_sub_wrap")?;
-        let bv = read_i64_any(b_bytes, dtype, b_off, "int_sub_wrap")?;
+        let av = read_i128_any(a_bytes, dtype, a_off, "int_sub_wrap")?;
+        let bv = read_i128_any(b_bytes, dtype, b_off, "int_sub_wrap")?;
         let res = match dtype {
-            DType::I8 => i64::from((av as i8).wrapping_sub(bv as i8)),
-            DType::U8 => i64::from((av as u8).wrapping_sub(bv as u8)),
-            DType::I32 => i64::from((av as i32).wrapping_sub(bv as i32)),
-            _ => av.wrapping_sub(bv),
+            DType::I8 => i128::from((av as i8).wrapping_sub(bv as i8)),
+            DType::U8 => i128::from((av as u8).wrapping_sub(bv as u8)),
+            DType::I16 => i128::from((av as i16).wrapping_sub(bv as i16)),
+            DType::U16 => i128::from((av as u16).wrapping_sub(bv as u16)),
+            DType::I32 => i128::from((av as i32).wrapping_sub(bv as i32)),
+            DType::U32 => i128::from((av as u32).wrapping_sub(bv as u32)),
+            DType::U64 => i128::from((av as u64).wrapping_sub(bv as u64)),
+            _ => i128::from((av as i64).wrapping_sub(bv as i64)),
         };
-        write_i64_any(dst, dtype, flat, res, "int_sub_wrap")?;
+        write_i128_any(dst, dtype, flat, res, "int_sub_wrap")?;
     }
     Ok((out_shape, out))
 }

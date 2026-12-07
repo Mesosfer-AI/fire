@@ -206,7 +206,11 @@ fn parse_safetensors_dtype(dtype_str: &str) -> FireResult<DType> {
         "F8_E5M2" => Ok(DType::F8E5M2),
         "I64" => Ok(DType::I64),
         "I32" => Ok(DType::I32),
+        "I16" => Ok(DType::I16),
         "I8" => Ok(DType::I8),
+        "U64" => Ok(DType::U64),
+        "U32" => Ok(DType::U32),
+        "U16" => Ok(DType::U16),
         "U8" => Ok(DType::U8),
         "BOOL" => Ok(DType::Bool),
         "C64" => Ok(DType::Complex64),
@@ -336,6 +340,14 @@ mod tests {
         );
         assert_eq!(DType::F8E4M3Fn.safetensors_name(), "F8_E4M3");
         assert_eq!(DType::F8E5M2.safetensors_name(), "F8_E5M2");
+        assert_eq!(parse_safetensors_dtype("I16").expect("I16"), DType::I16);
+        assert_eq!(parse_safetensors_dtype("U16").expect("U16"), DType::U16);
+        assert_eq!(parse_safetensors_dtype("U32").expect("U32"), DType::U32);
+        assert_eq!(parse_safetensors_dtype("U64").expect("U64"), DType::U64);
+        assert_eq!(DType::I16.safetensors_name(), "I16");
+        assert_eq!(DType::U16.safetensors_name(), "U16");
+        assert_eq!(DType::U32.safetensors_name(), "U32");
+        assert_eq!(DType::U64.safetensors_name(), "U64");
         assert!(matches!(
             parse_safetensors_dtype("F8_UNKNOWN"),
             Err(FireError::DTypeMismatch(_))

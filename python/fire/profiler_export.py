@@ -6,12 +6,13 @@ from contextlib import contextmanager
 import ctypes
 from ctypes import c_char_p, c_uint8, c_uint64, c_void_p
 from dataclasses import dataclass
+from enum import Enum
 import json
 import os
 from pathlib import Path
 import threading
 import time
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from . import _ffi, memory
 from .compile import Graph
@@ -33,17 +34,85 @@ def _session_stack() -> list[ProfileSession]:
     return stack
 
 
+class ProfilerAction(Enum):
+    """Profiler step state transitions matching `torch.profiler.ProfilerAction`."""
+
+    NONE = 0
+    WARMUP = 1
+    RECORD = 2
+    RECORD_AND_SAVE = 3
+
+
+def _check_schedule_int(val: Any, name: str, *, min_val: int = 0) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < min_val:
+        cmp_str = f">= {min_val}" if min_val == 0 else f"> {min_val - 1}"
+        raise ValueError(f"Profiler schedule '{name}' must be an int {cmp_str}, got {val!r}")
+    return int(val)
+
+
+def schedule(
+    *,
+    wait: int,
+    warmup: int,
+    active: int,
+    repeat: int = 0,
+    skip_first: int = 0,
+    skip_first_wait: int = 0,
+) -> Callable[[int], ProfilerAction]:
+    """Returns a step-to-`ProfilerAction` schedule matching `torch.profiler.schedule`."""
+    w = _check_schedule_int(wait, "wait", min_val=0)
+    wu = _check_schedule_int(warmup, "warmup", min_val=0)
+    act = _check_schedule_int(active, "active", min_val=1)
+    rep = _check_schedule_int(repeat, "repeat", min_val=0)
+    sf = _check_schedule_int(skip_first, "skip_first", min_val=0)
+    sfw = _check_schedule_int(skip_first_wait, "skip_first_wait", min_val=0)
+    cycle_len = w + wu + act
+
+    def _schedule_fn(step: int) -> ProfilerAction:
+        s = _check_schedule_int(step, "step", min_val=0)
+        if s < sf:
+            return ProfilerAction.NONE
+        adj = s - sf + (w if sfw != 0 else 0)
+        if rep > 0 and adj >= rep * cycle_len:
+            return ProfilerAction.NONE
+        mod_step = adj % cycle_len
+        if mod_step < w:
+            return ProfilerAction.NONE
+        if mod_step < w + wu:
+            return ProfilerAction.WARMUP
+        if mod_step < cycle_len - 1:
+            return ProfilerAction.RECORD
+        return ProfilerAction.RECORD_AND_SAVE
+
+    return _schedule_fn
+
+
 class ProfileSession:
-    """Context manager capturing backend timing, memory deltas, and user scopes."""
+    """Context manager capturing backend timing, memory deltas, user scopes, and optional schedules."""
 
-    __slots__ = ("_handle", "_stopped", "_trace_json")
+    __slots__ = ("_handle", "_stopped", "_trace_json", "_schedule", "_on_trace_ready", "_step_num", "_current_action")
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        schedule: Callable[[int], ProfilerAction] | None = None,
+        on_trace_ready: Callable[[ProfileSession], Any] | None = None,
+    ) -> None:
+        self._schedule, self._on_trace_ready, self._step_num = schedule, on_trace_ready, 0
+        self._current_action: ProfilerAction = schedule(0) if schedule is not None else ProfilerAction.RECORD
+        self._handle, self._stopped, self._trace_json = 0, True, None
+        if self._is_recording():
+            self._start_native()
+
+    def _is_recording(self) -> bool:
+        return self._current_action in (ProfilerAction.RECORD, ProfilerAction.RECORD_AND_SAVE)
+
+    def _start_native(self) -> None:
+        self._free_native()
         self._handle = _ffi.check_handle(_ffi.get_lib().fire_profiler_start())
-        self._stopped = False
-        self._trace_json: str | None = None
+        self._stopped, self._trace_json = False, None
 
-    def __del__(self) -> None:
+    def _free_native(self) -> None:
         h = getattr(self, "_handle", 0)
         if h:
             self._handle = 0
@@ -51,6 +120,12 @@ class ProfileSession:
                 _ffi.get_lib().fire_profiler_free(h)
             except Exception:
                 pass
+
+    def __del__(self) -> None: self._free_native()
+    @property
+    def step_num(self) -> int: return self._step_num
+    @property
+    def current_action(self) -> ProfilerAction: return self._current_action
 
     def __enter__(self) -> ProfileSession:
         _session_stack().append(self)
@@ -62,9 +137,34 @@ class ProfileSession:
             stack.pop()
         elif self in stack:
             stack.remove(self)
-        self.stop()
+        if self._handle != 0 and not self._stopped:
+            self.stop()
+            if self._schedule is None and self._on_trace_ready is not None:
+                self._on_trace_ready(self)
+
+    def step(self) -> ProfilerAction:
+        """Signals completion of the current profiled step, advancing any configured schedule."""
+        prev = self._current_action
+        if prev == ProfilerAction.RECORD_AND_SAVE:
+            if self._handle != 0 and not self._stopped:
+                self.stop()
+            if self._on_trace_ready is not None:
+                self._on_trace_ready(self)
+        self._step_num += 1
+        if self._schedule is None:
+            return self._current_action
+        nxt = self._schedule(self._step_num)
+        self._current_action = nxt
+        if nxt in (ProfilerAction.RECORD, ProfilerAction.RECORD_AND_SAVE):
+            if prev != ProfilerAction.RECORD or self._handle == 0 or self._stopped:
+                self._start_native()
+        elif self._handle != 0 and not self._stopped:
+            self.stop()
+        return nxt
 
     def record_scope(self, name: str, duration_us: int, memory_bytes: int = 0) -> None:
+        if self._handle == 0 or self._stopped or not self._is_recording():
+            return
         _ffi.check_status(
             _ffi.get_lib().fire_profiler_record_scope(
                 self._handle, name.encode("utf-8"), max(0, int(duration_us)), max(0, int(memory_bytes))
@@ -72,32 +172,36 @@ class ProfileSession:
         )
 
     def stop(self) -> str:
+        if self._handle == 0:
+            self._stopped = True
+            self._trace_json = self._trace_json or '{"traceEvents": []}'
+            return self._trace_json
         if not self._stopped:
-            ptr = _ffi.get_lib().fire_profiler_stop_and_json(self._handle)
-            self._trace_json = _ffi.take_owned_string(ptr)
+            self._trace_json = _ffi.take_owned_string(_ffi.get_lib().fire_profiler_stop_and_json(self._handle))
             self._stopped = True
         assert self._trace_json is not None
         return self._trace_json
 
     def chrome_trace_json(self) -> str:
-        return self.stop() if not self._stopped else (self._trace_json or "")
+        return self.stop() if not self._stopped else (self._trace_json or '{"traceEvents": []}')
 
     def export_chrome_trace(self, path: str | Path) -> None:
         Path(path).write_text(self.chrome_trace_json(), encoding="utf-8")
 
     def summary(self) -> dict[str, Any]:
-        return _ffi.take_json_string(_ffi.get_lib().fire_profiler_summary_json(self._handle))
+        return {"rows": [], "table": ""} if self._handle == 0 else _ffi.take_json_string(_ffi.get_lib().fire_profiler_summary_json(self._handle))
 
-    def key_averages(self) -> list[dict[str, Any]]:
-        return list(self.summary().get("rows", []))
-
-    def table(self) -> str:
-        return str(self.summary().get("table", ""))
+    def key_averages(self) -> list[dict[str, Any]]: return list(self.summary().get("rows", []))
+    def table(self) -> str: return str(self.summary().get("table", ""))
 
 
-def profile() -> ProfileSession:
+def profile(
+    *,
+    schedule: Callable[[int], ProfilerAction] | None = None,
+    on_trace_ready: Callable[[ProfileSession], Any] | None = None,
+) -> ProfileSession:
     """Creates and starts a `ProfileSession` context manager (`with fire.profiler.profile() as p:`)."""
-    return ProfileSession()
+    return ProfileSession(schedule=schedule, on_trace_ready=on_trace_ready)
 
 
 @contextmanager
@@ -105,7 +209,7 @@ def record_function(name: str) -> Iterator[None]:
     """Records a named user timing/memory scope into the active `ProfileSession`, if any."""
     stack = _session_stack()
     active = stack[-1] if stack else None
-    if active is None:
+    if active is None or not active._is_recording():
         yield
         return
     t0 = time.perf_counter_ns()
@@ -314,7 +418,7 @@ def inspect_onnx(data_or_path: bytes | bytearray | memoryview | str | Path) -> d
 
 
 __all__ = [
-    "ProfileSession", "profile", "record_function",
+    "ProfilerAction", "schedule", "ProfileSession", "profile", "record_function",
     "Dim", "DimConstraint", "TensorSpec", "ExportedProgram",
     "export_program", "export_onnx", "export_onnx_file", "inspect_onnx",
 ]

@@ -208,6 +208,41 @@ impl CpuSlabPool {
         })
     }
 
+    /// Allocates a page-aligned (`4096`-byte) pinned host buffer zero-initialized to `byte_len`
+    /// bytes.
+    ///
+    /// Pinned buffers bypass the 64-byte TLS/global slab freelist on drop and deallocate directly
+    /// with their exact page-aligned [`std::alloc::Layout`], while accurately updating
+    /// [`MemoryTracker`] active and peak byte counters.
+    pub fn alloc_pinned_zeroed(&self, byte_len: usize) -> FireResult<PooledCpuBuffer> {
+        let buf = AlignedBuf::alloc_page_aligned_zeroed(byte_len)?;
+        self.tracker.record_alloc(byte_len, false);
+        Ok(PooledCpuBuffer {
+            backing: CpuBufferBacking::PinnedOwned {
+                buf,
+                tracker: Arc::clone(&self.tracker),
+            },
+            len: byte_len,
+        })
+    }
+
+    /// Allocates a page-aligned (`4096`-byte) pinned host buffer initialized with a copy of `bytes`.
+    pub fn alloc_pinned_from_bytes(&self, bytes: &[u8]) -> FireResult<PooledCpuBuffer> {
+        let byte_len = bytes.len();
+        let mut buf = AlignedBuf::alloc_page_aligned_zeroed(byte_len)?;
+        if byte_len > 0 {
+            buf.as_mut_slice()[..byte_len].copy_from_slice(bytes);
+        }
+        self.tracker.record_alloc(byte_len, false);
+        Ok(PooledCpuBuffer {
+            backing: CpuBufferBacking::PinnedOwned {
+                buf,
+                tracker: Arc::clone(&self.tracker),
+            },
+            len: byte_len,
+        })
+    }
+
     /// Releases all idle cached slabs in the calling thread's TLS cache (for this pool) and in
     /// the global pool back to the operating system.
     pub fn empty_cache(&self) {
@@ -371,22 +406,30 @@ enum CpuBufferBacking {
         buf: Option<AlignedBuf>,
         pool: Arc<CpuSlabPool>,
     },
+    PinnedOwned {
+        buf: AlignedBuf,
+        tracker: Arc<MemoryTracker>,
+    },
     External(ExternalCpuBuffer),
 }
 
-/// RAII handle to a CPU byte buffer either checked out from a [`CpuSlabPool`] or backed by a
-/// zero-copy [`ExternalCpuBuffer`] (e.g. DLPack / NumPy).
+/// RAII handle to a CPU byte buffer either checked out from a [`CpuSlabPool`], allocated as
+/// page-aligned pinned host memory, or backed by a zero-copy [`ExternalCpuBuffer`] (e.g. DLPack /
+/// NumPy / driver-pinned host memory).
 ///
 /// Dropping a pool-owned handle automatically returns its [`AlignedBuf`] to the thread-local
-/// cache (overflowing to the global pool when full). Dropping an externally owned handle invokes
-/// its custom deleter directly without touching any slab freelist or allocator telemetry.
+/// cache (overflowing to the global pool when full). Dropping a pinned owned handle updates
+/// allocator telemetry and deallocates its page-aligned buffer directly without entering the
+/// 64-byte slab freelist. Dropping an externally owned handle invokes its custom deleter directly
+/// without touching any slab freelist or allocator telemetry.
 pub struct PooledCpuBuffer {
     backing: CpuBufferBacking,
     len: usize,
 }
 
 impl PooledCpuBuffer {
-    /// Wraps an externally owned CPU buffer with zero copy and no slab-pool registration.
+    /// Wraps an externally owned CPU buffer with zero copy and no slab-pool registration,
+    /// preserving its [`ExternalCpuBuffer::is_pinned`] flag.
     #[inline]
     pub fn from_external(ext: ExternalCpuBuffer) -> Self {
         let len = ext.len();
@@ -400,6 +443,16 @@ impl PooledCpuBuffer {
     #[inline]
     pub fn is_external(&self) -> bool {
         matches!(self.backing, CpuBufferBacking::External(_))
+    }
+
+    /// Returns `true` if this buffer resides in pinned (page-aligned or driver-pinned) host memory.
+    #[inline]
+    pub fn is_pinned(&self) -> bool {
+        match &self.backing {
+            CpuBufferBacking::Owned { .. } => false,
+            CpuBufferBacking::PinnedOwned { .. } => true,
+            CpuBufferBacking::External(ext) => ext.is_pinned(),
+        }
     }
 
     /// Returns the logical byte length of this buffer.
@@ -418,7 +471,8 @@ impl PooledCpuBuffer {
     #[inline]
     pub fn as_ptr(&self) -> *const u8 {
         match &self.backing {
-            CpuBufferBacking::Owned { buf: Some(buf), .. } => buf.as_slice().as_ptr(),
+            CpuBufferBacking::Owned { buf: Some(buf), .. }
+            | CpuBufferBacking::PinnedOwned { buf, .. } => buf.as_slice().as_ptr(),
             CpuBufferBacking::Owned { buf: None, .. } => {
                 std::ptr::NonNull::<u8>::dangling().as_ptr()
             }
@@ -430,7 +484,8 @@ impl PooledCpuBuffer {
     #[inline]
     pub fn as_mut_ptr(&mut self) -> *mut u8 {
         match &mut self.backing {
-            CpuBufferBacking::Owned { buf: Some(buf), .. } => buf.as_mut_slice().as_mut_ptr(),
+            CpuBufferBacking::Owned { buf: Some(buf), .. }
+            | CpuBufferBacking::PinnedOwned { buf, .. } => buf.as_mut_slice().as_mut_ptr(),
             CpuBufferBacking::Owned { buf: None, .. } => {
                 std::ptr::NonNull::<u8>::dangling().as_ptr()
             }
@@ -442,7 +497,8 @@ impl PooledCpuBuffer {
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
         match &self.backing {
-            CpuBufferBacking::Owned { buf: Some(buf), .. } => &buf.as_slice()[..self.len],
+            CpuBufferBacking::Owned { buf: Some(buf), .. }
+            | CpuBufferBacking::PinnedOwned { buf, .. } => &buf.as_slice()[..self.len],
             CpuBufferBacking::Owned { buf: None, .. } => &[],
             CpuBufferBacking::External(ext) => &ext.as_slice()[..self.len],
         }
@@ -453,7 +509,8 @@ impl PooledCpuBuffer {
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         let len = self.len;
         match &mut self.backing {
-            CpuBufferBacking::Owned { buf: Some(buf), .. } => &mut buf.as_mut_slice()[..len],
+            CpuBufferBacking::Owned { buf: Some(buf), .. }
+            | CpuBufferBacking::PinnedOwned { buf, .. } => &mut buf.as_mut_slice()[..len],
             CpuBufferBacking::Owned { buf: None, .. } => &mut [],
             CpuBufferBacking::External(ext) => &mut ext.as_mut_slice()[..len],
         }
@@ -597,13 +654,22 @@ impl PooledCpuBuffer {
 
 impl Drop for PooledCpuBuffer {
     fn drop(&mut self) {
-        if let CpuBufferBacking::Owned { buf, pool } = &mut self.backing {
-            if let Some(buf) = buf.take() {
-                pool.recycle_slab(buf, self.len);
+        match &mut self.backing {
+            CpuBufferBacking::Owned { buf, pool } => {
+                if let Some(buf) = buf.take() {
+                    pool.recycle_slab(buf, self.len);
+                }
+            }
+            CpuBufferBacking::PinnedOwned { tracker, .. } => {
+                // Pinned buffers do not enter the 64-byte slab freelist; `AlignedBuf::drop`
+                // frees the page-aligned allocation using its stored `PINNED_ALIGNMENT` layout.
+                tracker.record_free(self.len, 0);
+            }
+            CpuBufferBacking::External(_) => {
+                // `CpuBufferBacking::External(ext)` is dropped automatically when `self.backing`
+                // drops, invoking its external deleter without touching any slab pool or telemetry.
             }
         }
-        // `CpuBufferBacking::External(ext)` is dropped automatically when `self.backing` drops,
-        // invoking its external deleter without touching any slab pool or telemetry.
     }
 }
 
@@ -615,12 +681,21 @@ impl fmt::Debug for PooledCpuBuffer {
                 .field("len", &self.len)
                 .field("capacity", &buf.as_ref().map_or(0, AlignedBuf::capacity))
                 .field("external", &false)
+                .field("pinned", &false)
+                .finish(),
+            CpuBufferBacking::PinnedOwned { buf, .. } => f
+                .debug_struct("PooledCpuBuffer")
+                .field("len", &self.len)
+                .field("capacity", &buf.capacity())
+                .field("external", &false)
+                .field("pinned", &true)
                 .finish(),
             CpuBufferBacking::External(ext) => f
                 .debug_struct("PooledCpuBuffer")
                 .field("len", &self.len)
                 .field("ptr", &ext.as_ptr())
                 .field("external", &true)
+                .field("pinned", &ext.is_pinned())
                 .finish(),
         }
     }
@@ -857,6 +932,7 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
 
         unsafe extern "C" fn test_deleter(ctx: *mut core::ffi::c_void) {
+            // SAFETY: Test passes a valid pointer to a live `AtomicUsize` that outlives `buf`.
             let counter = unsafe { &*(ctx as *const AtomicUsize) };
             counter.fetch_add(1, Ordering::SeqCst);
         }
@@ -915,6 +991,7 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
 
         unsafe extern "C" fn count_deleter(ctx: *mut core::ffi::c_void) {
+            // SAFETY: Test passes a valid pointer to a live `AtomicUsize` that outlives `empty`.
             let counter = unsafe { &*(ctx as *const AtomicUsize) };
             counter.fetch_add(1, Ordering::SeqCst);
         }
@@ -966,5 +1043,90 @@ mod tests {
             unsafe { ExternalCpuBuffer::from_raw(unaligned_ptr, 4, core::ptr::null_mut(), None) };
         let buf = PooledCpuBuffer::from_external(ext);
         let _ = buf.as_f32_slice();
+    }
+
+    #[test]
+    fn pinned_alloc_alignment_accounting_and_external_pinned_interop() {
+        use crate::aligned::PINNED_ALIGNMENT;
+        use std::sync::atomic::AtomicUsize;
+
+        unsafe extern "C" fn pinned_deleter(ctx: *mut core::ffi::c_void) {
+            // SAFETY: Test passes a valid pointer to a live `AtomicUsize` that outlives `buf`.
+            let counter = unsafe { &*(ctx as *const AtomicUsize) };
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let pool = CpuSlabPool::new();
+        assert_eq!(pool.stats().active_bytes, 0);
+
+        {
+            let mut z = pool.alloc_pinned_zeroed(300).expect("alloc_pinned_zeroed");
+            assert!(z.is_pinned());
+            assert!(!z.is_external());
+            assert_eq!(z.len(), 300);
+            assert_eq!(z.as_ptr() as usize % PINNED_ALIGNMENT, 0);
+            assert_eq!(z.as_mut_ptr() as usize % PINNED_ALIGNMENT, 0);
+            assert!(z.as_slice().iter().all(|&b| b == 0));
+            assert_eq!(pool.stats().active_bytes, 300);
+            assert_eq!(pool.stats().peak_active_bytes, 300);
+            assert_eq!(pool.stats().reserved_pooled_bytes, 0);
+
+            let payload = [1u8, 2, 3, 4, 5, 6, 7, 8];
+            let mut copied = pool
+                .alloc_pinned_from_bytes(&payload)
+                .expect("alloc_pinned_from_bytes");
+            assert!(copied.is_pinned());
+            assert!(!copied.is_external());
+            assert_eq!(copied.as_ptr() as usize % PINNED_ALIGNMENT, 0);
+            assert_eq!(copied.as_slice(), &payload);
+            copied.as_mut_slice()[0] = 99;
+            assert_eq!(copied.as_slice()[0], 99);
+            assert_eq!(pool.stats().active_bytes, 308);
+            assert_eq!(pool.stats().peak_active_bytes, 308);
+
+            let empty_z = pool.alloc_pinned_zeroed(0).expect("empty pinned zeroed");
+            let empty_b = pool
+                .alloc_pinned_from_bytes(&[])
+                .expect("empty pinned bytes");
+            assert!(empty_z.is_pinned());
+            assert!(empty_z.is_empty());
+            assert!(empty_b.is_pinned());
+            assert!(empty_b.is_empty());
+        }
+
+        // Dropping pinned owned buffers frees them directly (never enters 64B slab freelist).
+        let after_drop = pool.stats();
+        assert_eq!(after_drop.active_bytes, 0);
+        assert_eq!(after_drop.peak_active_bytes, 308);
+        assert_eq!(after_drop.reserved_pooled_bytes, 0);
+
+        // Regular alloc after pinned drop must not hit a stale pinned slab.
+        let unpinned = pool.alloc_zeroed(300).expect("unpinned alloc");
+        assert!(!unpinned.is_pinned());
+        assert_eq!(pool.stats().pool_hits, 0);
+        drop(unpinned);
+        pool.empty_cache();
+
+        // External pinned buffer preserves `is_pinned() == true` and invokes its deleter once.
+        let mut backing = vec![42u8; 64];
+        let raw_ptr = backing.as_mut_ptr();
+        let drops = AtomicUsize::new(0);
+        let ctx = (&drops as *const AtomicUsize) as *mut core::ffi::c_void;
+        let stats_before_ext = pool.stats();
+        {
+            // SAFETY: `backing` and `drops` strictly outlive `buf` in this test block.
+            let ext = unsafe {
+                ExternalCpuBuffer::new_pinned(raw_ptr, backing.len(), ctx, Some(pinned_deleter))
+            }
+            .expect("new_pinned");
+            let buf = PooledCpuBuffer::from_external(ext);
+            assert!(buf.is_pinned());
+            assert!(buf.is_external());
+            assert_eq!(buf.as_ptr(), raw_ptr as *const u8);
+            assert_eq!(buf.as_slice(), &[42u8; 64]);
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+        }
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(pool.stats(), stats_before_ext);
     }
 }

@@ -6,16 +6,18 @@ import sys
 from types import ModuleType
 
 from . import (
-    _func_dual, _tensor_comp, _tensor_dropin, _tensor_ext, _tensor_inplace, _tensor_surface,
+    _ffi, _ffi_longtail_sys, _ffi_longtail_tensor, _func_dual, _tensor_comp, _tensor_dropin,
+    _tensor_ext, _tensor_inplace, _tensor_inplace_ext, _tensor_longtail, _tensor_surface,
     amp, autograd_ext, autograd_fn, compile, compile_ext, data, device_backends, distributed,
-    distributed_adv, distributions, distributions_ext, distributions_tails,
-    distributions_transforms, dlpack, factories, fft, foreach, fp8, func, functional,
-    functional_spatial, grid_metric_ops, linalg, linalg_dropin, masked, memory, nn, nn_adv_layers,
-    nn_dropin, nn_init, nn_lazy_pad, nn_losses_act, nn_rnn_prune, nn_seq, nn_utils_ext, nn_vision,
-    ops, ops_algebra_surface, ops_comp, ops_ext, ops_math_surface, ops_stats_scatter, optim,
-    optim_dropin, optim_ext, profiler_export, quantization, safetensors, schedulers_dropin,
-    schedulers_ext, serialization_state, signal_windows, sparse, special, types_surface,
-    utils_data,
+    distributed_adv, distributed_moe, distributions, distributions_ext, distributions_tails,
+    distributions_transforms, dlpack, factories, fft, foreach, forward_ad, fp8, func, functional,
+    functional_longtail, functional_spatial, gpu_async, grid_metric_ops, linalg, linalg_dropin,
+    masked, memory, nn, nn_adv_layers, nn_dropin, nn_init, nn_lazy_pad, nn_longtail, nn_losses_act,
+    nn_parametrize, nn_rnn_prune, nn_seq, nn_utils_ext, nn_vision, ops, ops_algebra_surface,
+    ops_comp, ops_ext, ops_longtail, ops_math_surface, ops_stats_scatter, optim, optim_dropin,
+    optim_ext, profiler_export, quantization, safetensors, schedulers_dropin, schedulers_ext,
+    serialization_state, signal_windows, sparse, special, testing, types_surface, utils_data,
+    utils_data_ext,
 )
 from ._ffi import FireError
 from .amp import GradScaler, autocast, is_autocast_enabled
@@ -38,14 +40,20 @@ from .foreach import (
 )
 from .fp8 import (
     FInfo, Float8Linear, Float8LinearConfig, IInfo, _scaled_mm,
-    convert_to_float8_training, finfo, iinfo, scaled_mm,
+    convert_to_float8_training, finfo, scaled_mm,
 )
+from .types_surface import iinfo, promote_types
 from .functional import pad
+from .functional_longtail import (
+    adaptive_max_pool1d, adaptive_max_pool2d, adaptive_max_pool3d,
+    max_pool1d, max_pool2d, max_pool3d, scaled_grouped_mm,
+)
+_scaled_grouped_mm = scaled_grouped_mm
 from .grid_metric_ops import (
-    adaptive_avg_pool1d, adaptive_avg_pool3d, adaptive_max_pool1d, adaptive_max_pool3d,
+    adaptive_avg_pool1d, adaptive_avg_pool3d,
     affine_grid, avg_pool1d, avg_pool3d, batch_norm3d, bilinear, channel_shuffle,
     cosine_similarity, gaussian_nll_loss, grid_sample, hinge_embedding_loss, instance_norm3d,
-    local_response_norm, margin_ranking_loss, max_pool1d, max_pool3d, max_unpool2d,
+    local_response_norm, margin_ranking_loss, max_unpool2d,
     pairwise_distance, poisson_nll_loss, triplet_margin_loss,
 )
 from .linalg import cholesky_solve, geqrf, kron, lobpcg, ormqr, pca_lowrank, svd_lowrank
@@ -63,7 +71,7 @@ from .ops import (
     floor, fmod, fused_linear_cross_entropy, gather, ge, gelu, group_norm, gt, index_add,
     index_copy, index_fill, index_put, index_select, inference_mode, is_inference_mode, isinf,
     isnan, layer_norm, le, lerp, log, log1p, log_softmax, logical_and, logical_not, logical_or,
-    lt, masked_fill, masked_select, matmul, max, max_pool2d, maximum, mean, min, minimum,
+    lt, masked_fill, masked_select, matmul, max, maximum, mean, min, minimum,
     moveaxis, movedim, mul, multinomial, nan_to_num, ne, neg, nonzero, one_hot, outer, pow,
     reciprocal, relu, remainder, repeat, repeat_interleave, rms_norm, rocm_device_count,
     rocm_is_available, roll, round, rsqrt, scaled_dot_product_attention, scatter, scatter_add,
@@ -92,24 +100,47 @@ from .tensor import (
 from .types_surface import Size, device, dtype
 from .utils_data import DataLoader, TensorDataset, TokenBatchLoader
 
-# Install Wave 8-12 Tensor methods, DualTensor dispatch, and packed RNN dispatch.
+# Register Wave 13 longtail FFI bindings lazily whenever `_ffi.get_lib()` initializes the native DLL.
+_orig_ffi_get_lib = _ffi.get_lib
+_w13_ffi_bound_id: int | None = None
+
+
+def _get_lib_with_wave13() -> object:
+    global _w13_ffi_bound_id
+    lib = _orig_ffi_get_lib()
+    if _w13_ffi_bound_id != id(lib):
+        if hasattr(lib, "fire_dtype_is_signed"):
+            _ffi_longtail_tensor.register_longtail_tensor_ffi(lib)
+        if hasattr(lib, "fire_gpu_stream_new"):
+            _ffi_longtail_sys.register_longtail_sys_ffi(lib)
+        _w13_ffi_bound_id = id(lib)
+    return lib
+
+
+_ffi.get_lib = _get_lib_with_wave13  # type: ignore[assignment]
+
+# Install Wave 8-13 Tensor methods, DualTensor dispatch, and packed RNN dispatch.
 _tensor_ext.install_wave8_tensor_interop()
 _tensor_comp.install_wave10_tensor_methods()
 _tensor_dropin.install_wave11_tensor_methods()
 _tensor_surface.attach_surface_methods(Tensor)
 _tensor_inplace.attach_inplace_methods(Tensor)
+_tensor_longtail.install_wave13_tensor_methods()
+_tensor_inplace_ext.install_wave13_inplace_methods()
 _func_dual.install_dual_dispatch(sys.modules[__name__])
 nn_rnn_prune.install_packed_rnn_dispatch()
 tensor = factories.tensor
 F = functional
 
-# Re-export Wave 11 & Wave 12 top-level functions, predicates, stats, scatter, math & algebra symbols.
+# Re-export Wave 11-13 top-level functions, predicates, stats, scatter, math, algebra & longtail symbols.
 _this_mod = sys.modules[__name__]
-for _mod in (serialization_state, ops_stats_scatter, ops_math_surface, ops_algebra_surface):
+for _mod in (serialization_state, ops_stats_scatter, ops_math_surface, ops_algebra_surface, ops_longtail):
     for _name in _mod.__all__:
         setattr(_this_mod, _name, getattr(_mod, _name))
+sum, prod = _tensor_longtail._tensor_sum, _tensor_longtail._tensor_prod
+cumsum, cumprod = _tensor_longtail._tensor_cumsum, _tensor_longtail._tensor_cumprod
 
-# Attach PyTorch-compatible sub-namespaces and Wave 7-12 nn/optim/distributed exports.
+# Attach PyTorch-compatible sub-namespaces and Wave 7-13 nn/optim/distributed exports.
 nn.Float8Linear = Float8Linear  # type: ignore[attr-defined]
 nn.Float8LinearConfig = Float8LinearConfig  # type: ignore[attr-defined]
 nn.convert_to_float8_training = convert_to_float8_training  # type: ignore[attr-defined]
@@ -117,7 +148,7 @@ nn.functional = functional  # type: ignore[attr-defined]
 nn.F = functional  # type: ignore[attr-defined]
 nn.init = nn_init  # type: ignore[attr-defined]
 nn.utils = nn_utils_ext.nn_utils  # type: ignore[attr-defined]
-for _mod in (nn_losses_act, nn_vision, nn_seq, nn_adv_layers, nn_dropin, nn_lazy_pad):
+for _mod in (nn_losses_act, nn_vision, nn_seq, nn_adv_layers, nn_dropin, nn_lazy_pad, nn_longtail):
     for _name in _mod.__all__:
         setattr(nn, _name, getattr(_mod, _name))
         if _name not in nn.__all__:
@@ -136,6 +167,10 @@ if "SyncBatchNorm" not in nn.__all__:
 for _name in (*grid_metric_ops.__all__, "fake_quantize_per_tensor_affine", "fake_quantize_per_channel_affine"):
     _val = getattr(grid_metric_ops, _name, None) or getattr(quantization, _name)
     setattr(functional, _name, _val)
+    if _name not in functional.__all__:
+        functional.__all__.append(_name)
+for _name in functional_longtail.__all__:
+    setattr(functional, _name, getattr(functional_longtail, _name))
     if _name not in functional.__all__:
         functional.__all__.append(_name)
 
@@ -209,6 +244,11 @@ distributed.tensor = _make_submodule(  # type: ignore[attr-defined]
     DTensor=distributed_adv.DTensor,
     distribute_tensor=distributed_adv.distribute_tensor,
 )
+distributed.device_mesh = _make_submodule(  # type: ignore[attr-defined]
+    "fire.distributed.device_mesh",
+    DeviceMesh=distributed_adv.DeviceMesh,
+    init_device_mesh=distributed_moe.init_device_mesh,
+)
 distributed.pipelining = _make_submodule(  # type: ignore[attr-defined]
     "fire.distributed.pipelining",
     PipelineStage=distributed_adv.PipelineStage,
@@ -239,6 +279,8 @@ utils, _utils_data_mod = utils_data.register_utils_submodules(dlpack)
 
 profiler = _make_submodule(
     "fire.profiler",
+    ProfilerAction=profiler_export.ProfilerAction,
+    schedule=profiler_export.schedule,
     ProfileSession=profiler_export.ProfileSession,
     profile=profiler_export.profile,
     record_function=profiler_export.record_function,
@@ -265,16 +307,19 @@ onnx = _make_submodule(
 for _sub_name, _sub_mod in (
     ("fire.nn", nn), ("fire.nn.functional", functional), ("fire.nn.init", nn_init),
     ("fire.nn.utils", nn_utils_ext.nn_utils), ("fire.nn.utils.fusion", nn_utils_ext.nn_utils_fusion),
+    ("fire.nn.utils.parametrize", nn_parametrize),
     ("fire.optim", optim), ("fire.optim.lr_scheduler", optim.lr_scheduler),
     ("fire.linalg", linalg), ("fire.fft", fft), ("fire.special", special),
     ("fire.distributions", distributions), ("fire.sparse", sparse), ("fire.masked", masked),
     ("fire.func", func), ("fire.autograd", autograd), ("fire.autograd.functional", autograd_ext.functional),
+    ("fire.autograd.forward_ad", forward_ad),
     ("fire.amp", amp), ("fire.cuda", cuda), ("fire.rocm", rocm), ("fire.igpu", igpu),
     ("fire.backends", backends), ("fire.backends.cuda", backends.cuda),
     ("fire.backends.cudnn", backends.cudnn), ("fire.backends.mps", backends.mps),
-    ("fire.utils", utils), ("fire.utils.data", _utils_data_mod), ("fire.utils.dlpack", dlpack),
+    ("fire.utils", utils), ("fire.utils.data", _utils_data_mod),
+    ("fire.utils.data.distributed", _utils_data_mod.distributed), ("fire.utils.dlpack", dlpack),
     ("fire.quantization", quantization), ("fire.signal.windows", signal_windows),
-    ("fire.ao.quantization", quantization),
+    ("fire.ao.quantization", quantization), ("fire.testing", testing), ("fire.gpu_async", gpu_async),
 ):
     sys.modules[_sub_name] = _sub_mod
 
@@ -290,27 +335,29 @@ __all__ = [
     "Graph", "GraphBuilder", "CompiledGraph", "CompiledTrainingGraph", "TracedTensor",
     "GradScaler", "autocast", "is_autocast_enabled", "TensorDataset", "DataLoader", "TokenBatchLoader",
     "RemovableHandle", "Function", "FunctionCtx", "grad", "register_hook",
-    "FInfo", "IInfo", "finfo", "iinfo",
-    "scaled_mm", "_scaled_mm", "Float8Linear", "Float8LinearConfig", "convert_to_float8_training",
+    "FInfo", "IInfo", "finfo", "iinfo", "promote_types",
+    "scaled_mm", "_scaled_mm", "scaled_grouped_mm", "_scaled_grouped_mm",
+    "Float8Linear", "Float8LinearConfig", "convert_to_float8_training",
     "tensor", "empty", "empty_like", "zeros", "zeros_like", "ones", "ones_like", "full", "full_like",
     "arange", "linspace", "rand", "randn", "randint", "bernoulli",
     "from_bytes", "from_torch", "from_numpy", "from_dlpack", "to_dlpack",
     "amp", "ao", "autograd", "autograd_ext", "autograd_fn", "backends", "compile", "compile_ext",
-    "cuda", "data", "device_backends", "distributed", "distributed_adv", "distributions",
-    "distributions_ext", "distributions_tails", "distributions_transforms", "dlpack", "export",
-    "F", "fft", "foreach", "fp8", "func", "functional", "functional_spatial", "grid_metric_ops",
+    "cuda", "data", "device_backends", "distributed", "distributed_adv", "distributed_moe",
+    "distributions", "distributions_ext", "distributions_tails", "distributions_transforms",
+    "dlpack", "export", "F", "fft", "foreach", "forward_ad", "fp8", "func", "functional",
+    "functional_longtail", "functional_spatial", "gpu_async", "grid_metric_ops",
     "igpu", "linalg", "linalg_dropin", "masked", "memory", "nn", "nn_adv_layers", "nn_dropin",
-    "nn_init", "nn_lazy_pad", "nn_losses_act", "nn_rnn_prune", "nn_seq", "nn_utils_ext", "nn_vision",
-    "onnx", "ops", "ops_algebra_surface", "ops_comp", "ops_ext", "ops_math_surface",
-    "ops_stats_scatter", "optim", "optim_dropin", "optim_ext", "profiler", "profiler_export",
-    "quantization", "rocm", "safetensors", "schedulers_dropin", "schedulers_ext",
-    "serialization_state", "signal", "signal_windows", "sparse", "special", "types_surface",
-    "utils", "utils_data",
+    "nn_init", "nn_lazy_pad", "nn_longtail", "nn_losses_act", "nn_parametrize", "nn_rnn_prune",
+    "nn_seq", "nn_utils_ext", "nn_vision", "onnx", "ops", "ops_algebra_surface", "ops_comp",
+    "ops_ext", "ops_longtail", "ops_math_surface", "ops_stats_scatter", "optim", "optim_dropin",
+    "optim_ext", "profiler", "profiler_export", "quantization", "rocm", "safetensors",
+    "schedulers_dropin", "schedulers_ext", "serialization_state", "signal", "signal_windows",
+    "sparse", "special", "testing", "types_surface", "utils", "utils_data", "utils_data_ext",
     "fake_quantize_per_tensor_affine", "fake_quantize_per_channel_affine",
     "affine_grid", "grid_sample", "cosine_similarity", "pairwise_distance",
     "triplet_margin_loss", "margin_ranking_loss", "hinge_embedding_loss",
     "poisson_nll_loss", "gaussian_nll_loss",
-    "max_pool1d", "avg_pool1d", "adaptive_avg_pool1d", "adaptive_max_pool1d",
+    "max_pool1d", "avg_pool1d", "adaptive_avg_pool1d", "adaptive_max_pool1d", "adaptive_max_pool2d",
     "max_pool3d", "avg_pool3d", "adaptive_avg_pool3d", "adaptive_max_pool3d", "max_unpool2d",
     "batch_norm3d", "instance_norm3d", "local_response_norm", "channel_shuffle", "bilinear",
     "no_grad", "enable_grad", "is_grad_enabled", "set_grad_enabled", "inference_mode", "is_inference_mode",
@@ -360,7 +407,7 @@ __all__ = [
     "sparse_csc_tensor", "spdiags",
     *types_surface.DTYPE_EXPORTS.keys(),
 ]
-for _mod in (serialization_state, ops_stats_scatter, ops_math_surface, ops_algebra_surface):
+for _mod in (serialization_state, ops_stats_scatter, ops_math_surface, ops_algebra_surface, ops_longtail):
     for _name in _mod.__all__:
         if _name not in __all__:
             __all__.append(_name)

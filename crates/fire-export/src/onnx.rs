@@ -58,11 +58,15 @@ pub fn dtype_to_onnx_elem_type(dtype: DType) -> i32 {
         DType::F32 => 1,
         DType::U8 => 2,
         DType::I8 => 3,
+        DType::U16 => 4,
+        DType::I16 => 5,
         DType::I32 => 6,
         DType::I64 => 7,
         DType::Bool => 9,
         DType::F16 => 10,
         DType::F64 => 11,
+        DType::U32 => 12,
+        DType::U64 => 13,
         DType::Complex64 => 14,
         DType::Complex128 => 15,
         DType::BF16 => 16,
@@ -2746,11 +2750,17 @@ mod tests {
         assert_eq!(dtype_to_onnx_elem_type(DType::F32), 1);
         assert_eq!(dtype_to_onnx_elem_type(DType::U8), 2);
         assert_eq!(dtype_to_onnx_elem_type(DType::I8), 3);
+        assert_eq!(dtype_to_onnx_elem_type(DType::U16), 4);
+        assert_eq!(dtype_to_onnx_elem_type(DType::I16), 5);
         assert_eq!(dtype_to_onnx_elem_type(DType::I32), 6);
         assert_eq!(dtype_to_onnx_elem_type(DType::I64), 7);
         assert_eq!(dtype_to_onnx_elem_type(DType::Bool), 9);
         assert_eq!(dtype_to_onnx_elem_type(DType::F16), 10);
         assert_eq!(dtype_to_onnx_elem_type(DType::F64), 11);
+        assert_eq!(dtype_to_onnx_elem_type(DType::U32), 12);
+        assert_eq!(dtype_to_onnx_elem_type(DType::U64), 13);
+        assert_eq!(dtype_to_onnx_elem_type(DType::Complex64), 14);
+        assert_eq!(dtype_to_onnx_elem_type(DType::Complex128), 15);
         assert_eq!(dtype_to_onnx_elem_type(DType::BF16), 16);
         assert_eq!(dtype_to_onnx_elem_type(DType::F8E4M3Fn), 17);
         assert_eq!(dtype_to_onnx_elem_type(DType::F8E5M2), 19);

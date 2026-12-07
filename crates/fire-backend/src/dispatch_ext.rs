@@ -165,7 +165,10 @@ pub fn run_reduce_dims(
     dims: &[usize],
     keepdim: bool,
 ) -> FireResult<(Shape, StorageBuffer)> {
-    cpu::ensure_float_dtype(x.dtype, "reduce_dims")?;
+    let i16_ok = x.dtype == DType::I16 && matches!(op, ReduceOp::Sum | ReduceOp::Max);
+    if !i16_ok {
+        cpu::ensure_float_dtype(x.dtype, "reduce_dims")?;
+    }
     match x.device() {
         Device::Cpu => {
             let (shape, out) =
@@ -175,7 +178,7 @@ pub fn run_reduce_dims(
         }
         Device::Igpu => {
             let ctx = require_igpu()?;
-            if is_igpu_native_float(x.dtype) {
+            if is_igpu_native_float(x.dtype) || x.dtype == DType::I16 {
                 let (shape, out, cu, hit) = ctx.run_reduce_dims(op, x, dims, keepdim)?;
                 record_igpu_op(cu, hit);
                 return Ok((shape, StorageBuffer::Igpu(out)));
@@ -281,7 +284,9 @@ pub fn run_min_dim(
     dim: usize,
     keepdim: bool,
 ) -> FireResult<(Shape, StorageBuffer, StorageBuffer)> {
-    cpu::ensure_float_dtype(x.dtype, "min_dim")?;
+    if x.dtype != DType::I16 {
+        cpu::ensure_float_dtype(x.dtype, "min_dim")?;
+    }
     match x.device() {
         Device::Cpu => {
             let (shape, vals, idxs) = cpu::reduce::run_min_dim(crate::cpu_pool(), x, dim, keepdim)?;
@@ -290,7 +295,7 @@ pub fn run_min_dim(
         }
         Device::Igpu => {
             let ctx = require_igpu()?;
-            if is_igpu_native_float(x.dtype) {
+            if is_igpu_native_float(x.dtype) || x.dtype == DType::I16 {
                 let (shape, vals, idxs, cu, hit) = ctx.run_min_dim(x, dim, keepdim)?;
                 record_igpu_op(cu, hit);
                 return Ok((shape, StorageBuffer::Igpu(vals), StorageBuffer::Igpu(idxs)));
@@ -334,7 +339,9 @@ pub fn run_max_dim(
     dim: usize,
     keepdim: bool,
 ) -> FireResult<(Shape, StorageBuffer, StorageBuffer)> {
-    cpu::ensure_float_dtype(x.dtype, "max_dim")?;
+    if x.dtype != DType::I16 {
+        cpu::ensure_float_dtype(x.dtype, "max_dim")?;
+    }
     match x.device() {
         Device::Cpu => {
             let (shape, vals, idxs) = cpu::reduce::run_max_dim(crate::cpu_pool(), x, dim, keepdim)?;
@@ -343,7 +350,7 @@ pub fn run_max_dim(
         }
         Device::Igpu => {
             let ctx = require_igpu()?;
-            if is_igpu_native_float(x.dtype) {
+            if is_igpu_native_float(x.dtype) || x.dtype == DType::I16 {
                 let (shape, vals, idxs, cu, hit) = ctx.run_max_dim(x, dim, keepdim)?;
                 record_igpu_op(cu, hit);
                 return Ok((shape, StorageBuffer::Igpu(vals), StorageBuffer::Igpu(idxs)));
@@ -387,7 +394,9 @@ pub fn run_argmin(
     dim: usize,
     keepdim: bool,
 ) -> FireResult<(Shape, StorageBuffer)> {
-    cpu::ensure_float_dtype(x.dtype, "argmin")?;
+    if x.dtype != DType::I16 {
+        cpu::ensure_float_dtype(x.dtype, "argmin")?;
+    }
     match x.device() {
         Device::Cpu => {
             let (shape, out) = cpu::reduce::run_argmin(crate::cpu_pool(), x, dim, keepdim)?;
@@ -396,7 +405,7 @@ pub fn run_argmin(
         }
         Device::Igpu => {
             let ctx = require_igpu()?;
-            if is_igpu_native_float(x.dtype) {
+            if is_igpu_native_float(x.dtype) || x.dtype == DType::I16 {
                 let (shape, out, cu, hit) = ctx.run_argmin(x, dim, keepdim)?;
                 record_igpu_op(cu, hit);
                 return Ok((shape, StorageBuffer::Igpu(out)));
@@ -1983,7 +1992,8 @@ pub fn run_copy_into_strided_igpu(
     }
 }
 
-/// Casts `x` to `dst_dtype` natively on CPU, Meta, and OpenCL iGPU (for all non-`F64` pairs).
+/// Casts `x` to `dst_dtype` natively on CPU, Meta, and OpenCL iGPU across ALL 17x17 dtype pairs
+/// with zero CPU fallback on `Device::Igpu`.
 pub fn run_cast(x: TensorView<'_>, dst_dtype: DType) -> FireResult<StorageBuffer> {
     match x.device() {
         Device::Cpu => {
@@ -1993,25 +2003,17 @@ pub fn run_cast(x: TensorView<'_>, dst_dtype: DType) -> FireResult<StorageBuffer
         }
         Device::Igpu => {
             let ctx = require_igpu()?;
-            if x.dtype != DType::F64 && dst_dtype != DType::F64 {
-                let (out, cu, hit) = ctx.run_cast(x, dst_dtype)?;
-                record_igpu_op(cu, hit);
-                return Ok(StorageBuffer::Igpu(out));
-            }
-            let hx = host_copy_buffer(x)?;
-            let cpu_out =
-                cpu::elementwise::run_cast(crate::cpu_pool(), rebind_view(x, &hx), dst_dtype)?;
-            record_fallback_op();
-            StorageBuffer::from_bytes(Device::Igpu, cpu_out.as_slice())
+            let (out, cu, hit) = ctx.run_cast(x, dst_dtype)?;
+            record_igpu_op(cu, hit);
+            Ok(StorageBuffer::Igpu(out))
         }
         Device::Meta => {
             record_meta_op();
             Ok(meta::empty_output(x.shape, dst_dtype))
         }
-        dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback(dev, || {
-            let hx = host_copy_buffer(x)?;
-            cpu::elementwise::run_cast(crate::cpu_pool(), rebind_view(x, &hx), dst_dtype)
-        }),
+        Device::Cuda(_) | Device::Rocm(_) => {
+            crate::dispatch_cuda_rocm_wave13::run_cast_gpu(x, dst_dtype)
+        }
     }
 }
 
@@ -2325,4 +2327,244 @@ pub fn run_logical_igpu(
     let (out, cu, hit) = ctx.run_logical(a, b, op_code, out_shape)?;
     record_igpu_op(cu, hit);
     Ok(StorageBuffer::Igpu(out))
+}
+
+/// Runs integer unary ops (`Neg`, `Abs`, `Sign`) natively on `Device::Igpu` across all 8 integer dtypes.
+pub fn run_unary_int_igpu(op: UnaryOp, x: TensorView<'_>) -> FireResult<StorageBuffer> {
+    if x.device() != Device::Igpu {
+        return Err(FireError::DeviceMismatch(format!(
+            "run_unary_int_igpu requires Igpu input, got {}",
+            x.device()
+        )));
+    }
+    let ctx = require_igpu()?;
+    let (out, cu, hit) = ctx.run_unary(op, x)?;
+    record_igpu_op(cu, hit);
+    Ok(StorageBuffer::Igpu(out))
+}
+
+/// Runs integer broadcast binary ops (`Add`, `Sub`, `Mul`, `Div`, `Maximum`, `Minimum`) natively on `Device::Igpu`.
+pub fn run_binary_int_igpu(
+    op: crate::BinaryOp,
+    a: TensorView<'_>,
+    b: TensorView<'_>,
+    out_shape: &Shape,
+) -> FireResult<StorageBuffer> {
+    if a.device() != Device::Igpu {
+        return Err(FireError::DeviceMismatch(format!(
+            "run_binary_int_igpu requires Igpu inputs, got {}",
+            a.device()
+        )));
+    }
+    ensure_same_device(a.device(), b.device(), "run_binary_int_igpu")?;
+    let ctx = require_igpu()?;
+    let (out, cu, hit) = ctx.run_binary(op, a, b, out_shape)?;
+    record_igpu_op(cu, hit);
+    Ok(StorageBuffer::Igpu(out))
+}
+
+/// Runs integer axis reduction (`0=Sum, 1=Prod, 2=Max, 3=Min`) natively on `Device::Igpu`.
+pub fn run_int_reduce_igpu(
+    x: TensorView<'_>,
+    dim: usize,
+    keepdim: bool,
+    op_code: u32,
+    out_dtype: DType,
+) -> FireResult<(Shape, StorageBuffer)> {
+    if x.device() != Device::Igpu {
+        return Err(FireError::DeviceMismatch(format!(
+            "run_int_reduce_igpu requires Igpu input, got {}",
+            x.device()
+        )));
+    }
+    let ctx = require_igpu()?;
+    let (shape, out, cu, hit) = ctx.run_int_reduce(x, dim, keepdim, op_code, out_dtype)?;
+    record_igpu_op(cu, hit);
+    Ok((shape, StorageBuffer::Igpu(out)))
+}
+
+/// Runs integer `min(dim)`, `max(dim)`, `argmin(dim)`, `argmax(dim)` natively on `Device::Igpu`.
+pub fn run_int_extremum_igpu(
+    x: TensorView<'_>,
+    dim: usize,
+    keepdim: bool,
+    is_min: bool,
+) -> FireResult<(Shape, StorageBuffer, StorageBuffer)> {
+    if x.device() != Device::Igpu {
+        return Err(FireError::DeviceMismatch(format!(
+            "run_int_extremum_igpu requires Igpu input, got {}",
+            x.device()
+        )));
+    }
+    let ctx = require_igpu()?;
+    let (shape, vals, idxs, cu, hit) = if is_min {
+        ctx.run_min_dim(x, dim, keepdim)?
+    } else {
+        ctx.run_max_dim(x, dim, keepdim)?
+    };
+    record_igpu_op(cu, hit);
+    Ok((shape, StorageBuffer::Igpu(vals), StorageBuffer::Igpu(idxs)))
+}
+
+/// Runs `any` (`is_all = false`) or `all` (`is_all = true`) natively on `Device::Igpu` across all 17 dtypes.
+pub fn run_any_all_igpu(
+    x: TensorView<'_>,
+    dim: Option<usize>,
+    keepdim: bool,
+    is_all: bool,
+) -> FireResult<(Shape, StorageBuffer)> {
+    if x.device() != Device::Igpu {
+        return Err(FireError::DeviceMismatch(format!(
+            "run_any_all_igpu requires Igpu input, got {}",
+            x.device()
+        )));
+    }
+    let ctx = require_igpu()?;
+    let (shape, out, cu, hit) = ctx.run_any_all(x, dim, keepdim, is_all)?;
+    record_igpu_op(cu, hit);
+    Ok((shape, StorageBuffer::Igpu(out)))
+}
+
+/// Runs `gather(x, dim, index)` natively on `Device::Igpu` across all 17 dtypes.
+pub fn run_gather_igpu(
+    x: TensorView<'_>,
+    dim: usize,
+    index: TensorView<'_>,
+) -> FireResult<StorageBuffer> {
+    if x.device() != Device::Igpu {
+        return Err(FireError::DeviceMismatch(format!(
+            "run_gather_igpu requires Igpu inputs, got {}",
+            x.device()
+        )));
+    }
+    ensure_same_device(x.device(), index.device(), "run_gather_igpu")?;
+    let ctx = require_igpu()?;
+    let (out, cu, hit) = ctx.run_gather(x, dim, index)?;
+    record_igpu_op(cu, hit);
+    Ok(StorageBuffer::Igpu(out))
+}
+
+/// Runs `index_select(x, dim, index)` natively on `Device::Igpu` across all 17 dtypes.
+pub fn run_index_select_igpu(
+    x: TensorView<'_>,
+    dim: usize,
+    index: TensorView<'_>,
+) -> FireResult<(Shape, StorageBuffer)> {
+    if x.device() != Device::Igpu {
+        return Err(FireError::DeviceMismatch(format!(
+            "run_index_select_igpu requires Igpu inputs, got {}",
+            x.device()
+        )));
+    }
+    ensure_same_device(x.device(), index.device(), "run_index_select_igpu")?;
+    let ctx = require_igpu()?;
+    let (shape, out, cu, hit) = ctx.run_index_select(x, dim, index)?;
+    record_igpu_op(cu, hit);
+    Ok((shape, StorageBuffer::Igpu(out)))
+}
+
+/// Runs broadcasted `masked_fill(x, mask, value)` natively on `Device::Igpu` across all 17 dtypes.
+pub fn run_masked_fill_igpu(
+    x: TensorView<'_>,
+    mask: TensorView<'_>,
+    value: f64,
+    out_shape: &Shape,
+) -> FireResult<StorageBuffer> {
+    if x.device() != Device::Igpu {
+        return Err(FireError::DeviceMismatch(format!(
+            "run_masked_fill_igpu requires Igpu inputs, got {}",
+            x.device()
+        )));
+    }
+    ensure_same_device(x.device(), mask.device(), "run_masked_fill_igpu")?;
+    let ctx = require_igpu()?;
+    let (out, cu, hit) = ctx.run_masked_fill(x, mask, value, out_shape)?;
+    record_igpu_op(cu, hit);
+    Ok(StorageBuffer::Igpu(out))
+}
+
+/// Runs `tril` (`upper = false`) or `triu` (`upper = true`) natively on `Device::Igpu` across all 17 dtypes.
+pub fn run_tril_triu_igpu(
+    x: TensorView<'_>,
+    diagonal: isize,
+    upper: bool,
+) -> FireResult<StorageBuffer> {
+    if x.device() != Device::Igpu {
+        return Err(FireError::DeviceMismatch(format!(
+            "run_tril_triu_igpu requires Igpu input, got {}",
+            x.device()
+        )));
+    }
+    let ctx = require_igpu()?;
+    let (out, cu, hit) = ctx.run_tril_triu(x, diagonal, upper)?;
+    record_igpu_op(cu, hit);
+    Ok(StorageBuffer::Igpu(out))
+}
+
+/// Runs stable `sort` along `dim` natively on `Device::Igpu` across all 15 non-complex dtypes.
+pub fn run_sort_igpu(
+    x: TensorView<'_>,
+    dim: usize,
+    descending: bool,
+) -> FireResult<(StorageBuffer, StorageBuffer)> {
+    if x.device() != Device::Igpu {
+        return Err(FireError::DeviceMismatch(format!(
+            "run_sort_igpu requires Igpu input, got {}",
+            x.device()
+        )));
+    }
+    let ctx = require_igpu()?;
+    let (vals, idxs, cu, hit) = ctx.run_sort(x, dim, descending)?;
+    record_igpu_op(cu, hit);
+    Ok((StorageBuffer::Igpu(vals), StorageBuffer::Igpu(idxs)))
+}
+
+/// Runs stable `topk` along `dim` natively on `Device::Igpu` across all 15 non-complex dtypes.
+pub fn run_topk_igpu(
+    x: TensorView<'_>,
+    k: usize,
+    dim: usize,
+    largest: bool,
+    sorted: bool,
+) -> FireResult<(Shape, StorageBuffer, StorageBuffer)> {
+    if x.device() != Device::Igpu {
+        return Err(FireError::DeviceMismatch(format!(
+            "run_topk_igpu requires Igpu input, got {}",
+            x.device()
+        )));
+    }
+    let ctx = require_igpu()?;
+    let (shape, vals, idxs, cu, hit) = ctx.run_topk(x, k, dim, largest, sorted)?;
+    record_igpu_op(cu, hit);
+    Ok((shape, StorageBuffer::Igpu(vals), StorageBuffer::Igpu(idxs)))
+}
+
+/// Runs `unique` natively on `Device::Igpu` across all 15 non-complex dtypes.
+pub fn run_unique_igpu(
+    x: TensorView<'_>,
+    sorted: bool,
+    return_inverse: bool,
+    return_counts: bool,
+) -> FireResult<(
+    StorageBuffer,
+    usize,
+    Option<StorageBuffer>,
+    Option<StorageBuffer>,
+)> {
+    if x.device() != Device::Igpu {
+        return Err(FireError::DeviceMismatch(format!(
+            "run_unique_igpu requires Igpu input, got {}",
+            x.device()
+        )));
+    }
+    let ctx = require_igpu()?;
+    let (vals, uniq_len, inv, cnt, cu, hit) =
+        ctx.run_unique(x, sorted, return_inverse, return_counts)?;
+    record_igpu_op(cu, hit);
+    Ok((
+        StorageBuffer::Igpu(vals),
+        uniq_len,
+        inv.map(StorageBuffer::Igpu),
+        cnt.map(StorageBuffer::Igpu),
+    ))
 }

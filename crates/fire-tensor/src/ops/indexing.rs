@@ -616,6 +616,14 @@ impl Tensor {
         let id = if self.dtype().is_floating_point() {
             let keys = decode_bytes_to_f64(&sb, self.dtype())?;
             topk_lanes(&keys, (outer, axis, inner), k, largest, cmp_f64_asc)
+        } else if self.dtype() == DType::U64 {
+            let keys: Vec<u64> = sb
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&c| u64::from_le_bytes(c))
+                .collect();
+            topk_lanes(&keys, (outer, axis, inner), k, largest, u64::cmp)
         } else {
             let keys = decode_bytes_to_i64(&sb, self.dtype())?;
             topk_lanes(&keys, (outer, axis, inner), k, largest, i64::cmp)

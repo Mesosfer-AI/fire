@@ -5,11 +5,13 @@
 pub mod dataloader;
 pub mod dataset;
 pub mod sampler;
+pub mod sampler_ext;
 pub mod token_stream;
 
 pub use dataloader::{DataLoader, DataLoaderConfig, DataLoaderIter};
 pub use dataset::{Dataset, TensorDataset};
 pub use sampler::{BatchSampler, RandomSampler, Sampler, SequentialSampler};
+pub use sampler_ext::{DistributedSampler, WeightedRandomSampler};
 pub use token_stream::{TokenBatchLoader, TokenFileFormat, TokenStreamDataset};
 
 #[cfg(test)]

@@ -61,10 +61,8 @@ class Work:
         h = getattr(self, "_handle", 0)
         if h:
             self._handle = 0
-            try:
-                _ffi.get_lib().fire_dist_work_free(h)
-            except Exception:
-                pass
+            try: _ffi.get_lib().fire_dist_work_free(h)
+            except Exception: pass
 
 
 class ProcessGroup:
@@ -95,10 +93,8 @@ class ProcessGroup:
         h = getattr(self, "_handle", 0)
         if h:
             self._handle = 0
-            try:
-                _ffi.get_lib().fire_dist_group_free(h)
-            except Exception:
-                pass
+            try: _ffi.get_lib().fire_dist_group_free(h)
+            except Exception: pass
 
 
 _GLOBAL_LOCK = threading.Lock()
@@ -158,13 +154,9 @@ def init_tcp_ephemeral_groups(world_size: int) -> list[ProcessGroup]:
 
 
 def init_process_group(
-    backend: str = "gloo",
-    init_method: str | None = None,
-    *,
-    world_size: int | None = None,
-    rank: int | None = None,
-    master_addr: str | None = None,
-    master_port: int | None = None,
+    backend: str = "gloo", init_method: str | None = None, *,
+    world_size: int | None = None, rank: int | None = None,
+    master_addr: str | None = None, master_port: int | None = None,
 ) -> ProcessGroup:
     """Initializes the default distributed process group (`gloo`/`tcp` via `env://` or single-rank `inproc`)."""
     global _GLOBAL_GROUP
@@ -392,14 +384,8 @@ class DistributedMuonAdamW:
         self.world_size = 1 if self.group is None else self.group.world_size
         owned_muon = [p for i, p in enumerate(self.muon_params) if i % self.world_size == self.rank]
         owned_adam = [p for i, p in enumerate(self.adam_params) if i % self.world_size == self.rank]
-        self._muon_opt = (
-            Muon(owned_muon, lr=muon_lr, weight_decay=muon_weight_decay, momentum=momentum, nesterov=nesterov, ns_steps=ns_steps, eps=muon_eps, adjust_lr_fn=adjust_lr_fn)
-            if owned_muon else None
-        )
-        self._adam_opt = (
-            AdamW(owned_adam, lr=adam_lr, betas=betas, eps=adam_eps, weight_decay=adam_weight_decay)
-            if owned_adam else None
-        )
+        self._muon_opt = Muon(owned_muon, lr=muon_lr, weight_decay=muon_weight_decay, momentum=momentum, nesterov=nesterov, ns_steps=ns_steps, eps=muon_eps, adjust_lr_fn=adjust_lr_fn) if owned_muon else None
+        self._adam_opt = AdamW(owned_adam, lr=adam_lr, betas=betas, eps=adam_eps, weight_decay=adam_weight_decay) if owned_adam else None
 
     def zero_grad(self) -> None:
         for p in (*self.muon_params, *self.adam_params):
@@ -432,12 +418,15 @@ class DistributedMuonAdamW:
         return m_bytes + a_bytes
 
 
+from .distributed_moe import P2POp, all_to_all, all_to_all_single, batch_isend_irecv, gather, get_process_group_ranks, init_device_mesh, irecv, isend, new_group, scatter  # noqa: E402
+
 __all__ = [
-    "ReduceOp", "Work", "ProcessGroup",
+    "ReduceOp", "Work", "ProcessGroup", "P2POp",
     "is_available", "is_initialized", "set_default_group", "use_group",
     "init_inproc_groups", "init_tcp_ephemeral_groups", "init_process_group", "destroy_process_group",
-    "get_rank", "get_world_size",
-    "all_reduce", "broadcast", "all_gather", "all_gather_into_tensor",
-    "reduce_scatter_tensor", "send", "recv", "barrier",
+    "new_group", "get_process_group_ranks", "get_rank", "get_world_size", "init_device_mesh",
+    "all_reduce", "broadcast", "all_gather", "all_gather_into_tensor", "reduce_scatter_tensor",
+    "all_to_all", "all_to_all_single", "gather", "scatter",
+    "send", "recv", "isend", "irecv", "batch_isend_irecv", "barrier",
     "DistributedDataParallel", "DistributedMuonAdamW",
 ]

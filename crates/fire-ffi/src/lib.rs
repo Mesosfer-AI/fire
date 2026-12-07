@@ -18,6 +18,8 @@ pub mod handles;
 pub mod high_priority_api;
 pub mod indexing_api;
 pub mod linalg_fft_api;
+pub mod longtail_sys_api;
+pub mod longtail_tensor_api;
 pub mod med_nn_optim_api;
 pub mod nn_optim_api;
 pub mod ops_api;

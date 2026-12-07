@@ -98,10 +98,30 @@ pub fn iinfo(dtype: DType) -> FireResult<IInfo> {
             min: i32::MIN as i128,
             max: i32::MAX as i128,
         }),
+        DType::I16 => Ok(IInfo {
+            bits: 16,
+            min: i16::MIN as i128,
+            max: i16::MAX as i128,
+        }),
         DType::I8 => Ok(IInfo {
             bits: 8,
             min: i8::MIN as i128,
             max: i8::MAX as i128,
+        }),
+        DType::U64 => Ok(IInfo {
+            bits: 64,
+            min: 0,
+            max: u64::MAX as i128,
+        }),
+        DType::U32 => Ok(IInfo {
+            bits: 32,
+            min: 0,
+            max: u32::MAX as i128,
+        }),
+        DType::U16 => Ok(IInfo {
+            bits: 16,
+            min: 0,
+            max: u16::MAX as i128,
         }),
         DType::U8 => Ok(IInfo {
             bits: 8,
@@ -194,11 +214,43 @@ mod tests {
             }
         );
         assert_eq!(
+            iinfo(DType::I16).expect("iinfo(I16)"),
+            IInfo {
+                bits: 16,
+                min: i16::MIN as i128,
+                max: i16::MAX as i128,
+            }
+        );
+        assert_eq!(
             iinfo(DType::I8).expect("iinfo(I8)"),
             IInfo {
                 bits: 8,
                 min: -128,
                 max: 127,
+            }
+        );
+        assert_eq!(
+            iinfo(DType::U64).expect("iinfo(U64)"),
+            IInfo {
+                bits: 64,
+                min: 0,
+                max: u64::MAX as i128,
+            }
+        );
+        assert_eq!(
+            iinfo(DType::U32).expect("iinfo(U32)"),
+            IInfo {
+                bits: 32,
+                min: 0,
+                max: u32::MAX as i128,
+            }
+        );
+        assert_eq!(
+            iinfo(DType::U16).expect("iinfo(U16)"),
+            IInfo {
+                bits: 16,
+                min: 0,
+                max: u16::MAX as i128,
             }
         );
         assert_eq!(
@@ -213,7 +265,17 @@ mod tests {
 
     #[test]
     fn unsupported_dtypes_return_dtype_mismatch() {
-        for dt in [DType::I64, DType::I32, DType::I8, DType::U8, DType::Bool] {
+        for dt in [
+            DType::I64,
+            DType::I32,
+            DType::I16,
+            DType::I8,
+            DType::U64,
+            DType::U32,
+            DType::U16,
+            DType::U8,
+            DType::Bool,
+        ] {
             let err = finfo(dt).expect_err("finfo should reject non-float dtype");
             assert!(
                 matches!(err, FireError::DTypeMismatch(_)),

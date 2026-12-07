@@ -53,12 +53,7 @@ fn validate_window_dtype(op: &str, dtype: DType) -> FireResult<()> {
 
 #[inline]
 fn validate_degree_dtype(op: &str, dtype: DType) -> FireResult<()> {
-    if dtype.is_floating_point()
-        || matches!(
-            dtype,
-            DType::I8 | DType::U8 | DType::I32 | DType::I64 | DType::Bool
-        )
-    {
+    if dtype.is_floating_point() || dtype.is_integer() || dtype == DType::Bool {
         Ok(())
     } else {
         Err(FireError::DTypeMismatch(format!(

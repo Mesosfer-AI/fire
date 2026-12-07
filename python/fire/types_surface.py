@@ -9,11 +9,21 @@ and aliases (`fire.float32`, `fire.device("cuda", 0)`, `fire.Size([2, 3]).numel(
 from __future__ import annotations
 
 import builtins
+from ctypes import byref, c_int32, c_int64, c_uint64
 import math
 import operator
 from typing import Any, Iterable, overload
 
 from . import _ffi
+
+# Synchronize Wave 13 integer dtypes (13..=16) into `_ffi` maps idempotently.
+_ffi.DTYPE_TO_CODE.update({
+    "i16": 13, "int16": 13, "short": 13,
+    "u16": 14, "uint16": 14, "u32": 15, "uint32": 15, "u64": 16, "uint64": 16,
+})
+_ffi.CODE_TO_DTYPE.update({13: "i16", 14: "u16", 15: "u32", 16: "u64"})
+_ffi.DTYPE_BYTE_SIZE.update({"i16": 2, "u16": 2, "u32": 4, "u64": 8})
+_ffi.INT_DTYPES = _ffi.INT_DTYPES | frozenset({"i16", "u16", "u32", "u64"})
 
 # Canonical Fire dtype metadata: canonical_str -> (torch_name, is_floating_point, is_complex, is_signed, itemsize)
 _DTYPE_META: dict[str, tuple[str, bool, bool, bool, int]] = {
@@ -23,7 +33,11 @@ _DTYPE_META: dict[str, tuple[str, bool, bool, bool, int]] = {
     "bf16": ("bfloat16", True, False, True, 2),
     "i64": ("int64", False, False, True, 8),
     "i32": ("int32", False, False, True, 4),
+    "i16": ("int16", False, False, True, 2),
     "i8": ("int8", False, False, True, 1),
+    "u64": ("uint64", False, False, False, 8),
+    "u32": ("uint32", False, False, False, 4),
+    "u16": ("uint16", False, False, False, 2),
     "u8": ("uint8", False, False, False, 1),
     "bool": ("bool", False, False, False, 1),
     "c64": ("complex64", False, True, True, 8),
@@ -66,7 +80,14 @@ class dtype(str):
 
     @property
     def is_signed(self) -> bool:
-        """True for signed numeric dtypes (all floats, complex, and signed ints; False for `uint8`/`bool`)."""
+        """True for signed numeric dtypes (verified via `fire_dtype_is_signed`)."""
+        try:
+            from . import _ffi_longtail_tensor
+            rc = _ffi_longtail_tensor.get_lib().fire_dtype_is_signed(_ffi.parse_dtype(str(self)))
+            if rc >= 0:
+                return bool(rc)
+        except Exception:
+            pass
         return _DTYPE_META[str(self)][3]
 
     @property
@@ -88,7 +109,11 @@ float16: dtype = dtype._make_canonical("f16")
 bfloat16: dtype = dtype._make_canonical("bf16")
 int64: dtype = dtype._make_canonical("i64")
 int32: dtype = dtype._make_canonical("i32")
+int16: dtype = dtype._make_canonical("i16")
 int8: dtype = dtype._make_canonical("i8")
+uint64: dtype = dtype._make_canonical("u64")
+uint32: dtype = dtype._make_canonical("u32")
+uint16: dtype = dtype._make_canonical("u16")
 uint8: dtype = dtype._make_canonical("u8")
 bool_: dtype = dtype._make_canonical("bool")
 complex64: dtype = dtype._make_canonical("c64")
@@ -102,47 +127,26 @@ double: dtype = float64
 half: dtype = float16
 long: dtype = int64
 int_: dtype = int32
+short: dtype = int16
 cfloat: dtype = complex64
 cdouble: dtype = complex128
 
 CANONICAL_DTYPES: dict[str, dtype] = {
-    "f32": float32,
-    "f64": float64,
-    "f16": float16,
-    "bf16": bfloat16,
-    "i64": int64,
-    "i32": int32,
-    "i8": int8,
-    "u8": uint8,
-    "bool": bool_,
-    "c64": complex64,
-    "c128": complex128,
-    "f8e4m3fn": float8_e4m3fn,
-    "f8e5m2": float8_e5m2,
+    "f32": float32, "f64": float64, "f16": float16, "bf16": bfloat16,
+    "i64": int64, "i32": int32, "i16": int16, "i8": int8,
+    "u64": uint64, "u32": uint32, "u16": uint16, "u8": uint8, "bool": bool_,
+    "c64": complex64, "c128": complex128, "f8e4m3fn": float8_e4m3fn, "f8e5m2": float8_e5m2,
 }
 
 # Re-export table for `fire.__init__` (includes builtin-named PyTorch aliases `float`, `int`, `bool`)
 DTYPE_EXPORTS: dict[str, dtype] = {
-    "float32": float32,
-    "float": float32,
-    "float64": float64,
-    "double": float64,
-    "float16": float16,
-    "half": float16,
-    "bfloat16": bfloat16,
-    "int64": int64,
-    "long": int64,
-    "int32": int32,
-    "int": int32,
-    "int8": int8,
-    "uint8": uint8,
-    "bool": bool_,
-    "complex64": complex64,
-    "cfloat": complex64,
-    "complex128": complex128,
-    "cdouble": complex128,
-    "float8_e4m3fn": float8_e4m3fn,
-    "float8_e5m2": float8_e5m2,
+    "float32": float32, "float": float32, "float64": float64, "double": float64,
+    "float16": float16, "half": float16, "bfloat16": bfloat16,
+    "int64": int64, "long": int64, "int32": int32, "int": int32,
+    "int16": int16, "short": int16, "int8": int8,
+    "uint64": uint64, "uint32": uint32, "uint16": uint16, "uint8": uint8, "bool": bool_,
+    "complex64": complex64, "cfloat": complex64, "complex128": complex128, "cdouble": complex128,
+    "float8_e4m3fn": float8_e4m3fn, "float8_e5m2": float8_e5m2,
 }
 
 _DTYPE_ALIASES: dict[str, dtype] = {
@@ -178,9 +182,57 @@ def normalize_dtype(dt: Any) -> dtype:
         if resolved is not None:
             return resolved
         raise _ffi.FireError(f"Unknown dtype '{dt}'", code="DTYPE_MISMATCH")
-    if builtins.type(dt).__module__ == "torch" and builtins.type(dt).__name__ == "dtype":
+    mod = builtins.type(dt).__module__
+    if mod == "torch" and builtins.type(dt).__name__ == "dtype":
         return normalize_dtype(str(dt))
+    if mod.startswith("numpy") and isinstance(getattr(dt, "name", None), str):
+        return normalize_dtype(dt.name)
+    if isinstance(dt, builtins.type) and getattr(dt, "__module__", "").startswith("numpy"):
+        return normalize_dtype(dt.__name__)
     raise _ffi.FireError(f"Unknown dtype '{dt!r}'", code="DTYPE_MISMATCH")
+
+
+_UNSUPPORTED_PROMOTE_UINTS: frozenset[str] = frozenset({"u16", "u32", "u64"})
+_FLOAT_PROMOTE_RANK: dict[str, int] = {"f8e4m3fn": 0, "f8e5m2": 0, "f16": 1, "bf16": 2, "f32": 3, "f64": 4}
+_INT_PROMOTE_RANK: dict[str, int] = {"bool": 0, "u8": 1, "i8": 2, "i16": 3, "i32": 4, "i64": 5}
+
+
+def iinfo(dt: Any) -> Any:
+    """Returns integer numeric limits via `fire_iinfo_u64` (exact full `uint64` range)."""
+    from . import _ffi_longtail_tensor
+    from .fp8 import IInfo
+
+    raw = dt.dtype if (not isinstance(dt, (dtype, str, builtins.type)) and hasattr(dt, "dtype")) else dt
+    canon = normalize_dtype(raw)
+    code = _ffi.parse_dtype(str(canon))
+    bits, mn, mx, signed = c_int32(0), c_int64(0), c_uint64(0), c_int32(0)
+    _ffi.check_status(
+        _ffi_longtail_tensor.get_lib().fire_iinfo_u64(
+            code, byref(bits), byref(mn), byref(mx), byref(signed)
+        )
+    )
+    return IInfo(bits=builtins.int(bits.value), min=builtins.int(mn.value), max=builtins.int(mx.value), dtype=str(canon))
+
+
+def promote_types(type1: Any, type2: Any) -> dtype:
+    """Returns the promoted `dtype` matching PyTorch `torch.promote_types` semantics."""
+    t1, t2 = normalize_dtype(type1), normalize_dtype(type2)
+    s1, s2 = str(t1), str(t2)
+    if s1 == s2:
+        return t1
+    if s1 in _UNSUPPORTED_PROMOTE_UINTS or s2 in _UNSUPPORTED_PROMOTE_UINTS:
+        raise _ffi.FireError("Promotion for uint16, uint32, uint64 types is not supported", code="DTYPE_MISMATCH")
+    if t1.is_complex or t2.is_complex:
+        return complex128 if ("c128" in (s1, s2) or "f64" in (s1, s2)) else complex64
+    if t1.is_floating_point or t2.is_floating_point:
+        if t1.is_floating_point and t2.is_floating_point:
+            if {s1, s2} in ({"f16", "bf16"}, {"f8e4m3fn", "f8e5m2"}):
+                return float32
+            return t1 if _FLOAT_PROMOTE_RANK[s1] >= _FLOAT_PROMOTE_RANK[s2] else t2
+        return t1 if t1.is_floating_point else t2
+    if {s1, s2} == {"i8", "u8"}:
+        return int16
+    return t1 if _INT_PROMOTE_RANK[s1] >= _INT_PROMOTE_RANK[s2] else t2
 
 
 _DEVICE_TYPE_ALIASES: dict[str, str] = {
@@ -357,10 +409,11 @@ class Size(tuple):
 
 __all__ = [
     "dtype", "device", "Size",
-    "normalize_dtype", "normalize_device",
+    "normalize_dtype", "normalize_device", "iinfo", "promote_types",
     "CANONICAL_DTYPES", "DTYPE_EXPORTS",
     "float32", "float_", "float64", "double", "float16", "half", "bfloat16",
-    "int64", "long", "int32", "int_", "int8", "uint8", "bool_",
+    "int64", "long", "int32", "int_", "int16", "short", "int8",
+    "uint64", "uint32", "uint16", "uint8", "bool_",
     "complex64", "cfloat", "complex128", "cdouble",
     "float8_e4m3fn", "float8_e5m2",
 ]

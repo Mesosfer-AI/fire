@@ -35,6 +35,7 @@ use crate::cuda::kernels_wave12::{
     CUDA_WAVE12_SCATTER_REDUCE_FWD_SRC, CUDA_WAVE12_SEGMENT_REDUCE_BWD_SRC,
     CUDA_WAVE12_SEGMENT_REDUCE_FWD_SRC, CUDA_WAVE12_UNARY_PRED_SRC,
 };
+use crate::cuda::kernels_wave13::{cuda_wave13_dtype17_code, CUDA_WAVE13_RENORM_LP_SRC};
 use crate::cuda::pool::CudaBuffer;
 use crate::dispatch_adv_vision::{GridSampleMode, GridSamplePaddingMode};
 use crate::dispatch_dropin::{DropinPredOp, QuantileInterp, ScatterReduceMode, SegmentReduceMode};
@@ -502,9 +503,15 @@ fn read_int_as_f32(bytes: &[u8], dtype: DType, idx: usize) -> FireResult<f32> {
         ))
     })?;
     let val = match dtype {
+        DType::I16 => f32::from(i16::from_le_bytes([sl[0], sl[1]])),
+        DType::U16 => f32::from(u16::from_le_bytes([sl[0], sl[1]])),
         DType::I32 => i32::from_le_bytes([sl[0], sl[1], sl[2], sl[3]]) as f32,
+        DType::U32 => u32::from_le_bytes([sl[0], sl[1], sl[2], sl[3]]) as f32,
         DType::I64 => {
             i64::from_le_bytes([sl[0], sl[1], sl[2], sl[3], sl[4], sl[5], sl[6], sl[7]]) as f32
+        }
+        DType::U64 => {
+            u64::from_le_bytes([sl[0], sl[1], sl[2], sl[3], sl[4], sl[5], sl[6], sl[7]]) as f32
         }
         DType::I8 => f32::from(sl[0] as i8),
         DType::U8 => f32::from(sl[0]),
@@ -698,28 +705,7 @@ impl super::CudaContext {
         if numel == 0 {
             return Ok((CudaBufRef::Owned(self.pool.alloc_zeroed(0)?), 0));
         }
-        validate_strided_cuda_bounds(buf, &view, op, label)?;
-        let src_bytes = buf.read_to_host_bytes()?;
-        let out_bytes = checked_elem_bytes(numel, elem_bytes, op, label)?;
-        let mut dense = vec![0u8; out_bytes];
-        for flat in 0..numel {
-            let elem_off = view.strides.offset_for_flat(view.shape, view.offset, flat);
-            let src_start = elem_off.checked_mul(elem_bytes).ok_or_else(|| {
-                FireError::OutOfBounds(format!("{op}: '{label}' element offset overflow"))
-            })?;
-            let src_end = src_start.checked_add(elem_bytes).ok_or_else(|| {
-                FireError::OutOfBounds(format!("{op}: '{label}' element end overflow"))
-            })?;
-            let src_slice = src_bytes.get(src_start..src_end).ok_or_else(|| {
-                FireError::OutOfBounds(format!(
-                    "{op}: '{label}' element {elem_off} out of bounds for {} bytes",
-                    src_bytes.len()
-                ))
-            })?;
-            let dst_start = flat * elem_bytes;
-            dense[dst_start..dst_start + elem_bytes].copy_from_slice(src_slice);
-        }
-        let owned = self.pool.alloc_from_bytes(&dense)?;
+        let owned = self.run_contiguous_copy(view)?;
         Ok((CudaBufRef::Owned(owned), 0))
     }
 
@@ -901,6 +887,10 @@ impl super::CudaContext {
         is_max: bool,
     ) -> FireResult<CudaBuffer> {
         const OP: &str = "run_wave12_amax_amin_fwd";
+        if x.dtype.is_integer() {
+            let _ = keepdim;
+            return self.run_int_reduce17(x, dim, if is_max { 2 } else { 3 }, x.dtype);
+        }
         let mut dtype_code = cuda_float_dtype_code(x.dtype)?;
         let (outer, axis_len, inner) = axis_layout(x.shape, dim, OP)?;
         if axis_len == 0 {
@@ -1100,6 +1090,9 @@ impl super::CudaContext {
         is_mean: bool,
     ) -> FireResult<CudaBuffer> {
         const OP: &str = "run_wave12_nan_reduce";
+        if !is_mean && x.dtype.is_integer() {
+            return self.run_int_reduce17(x, dim, 0, x.dtype);
+        }
         let mut dtype_code = cuda_float_dtype_code(x.dtype)?;
         let (outer, axis_len, inner) = axis_layout(x.shape, dim, OP)?;
         let total_slices = outer
@@ -1160,6 +1153,10 @@ impl super::CudaContext {
         keepdim: bool,
     ) -> FireResult<CudaBuffer> {
         const OP: &str = "run_wave12_prod_fwd";
+        if x.dtype.is_integer() {
+            let _ = keepdim;
+            return self.run_int_reduce17(x, dim, 1, x.dtype);
+        }
         let mut dtype_code = cuda_float_dtype_code(x.dtype)?;
         let (outer, axis_len, inner) = axis_layout(x.shape, dim, OP)?;
         let total_slices = outer
@@ -1483,6 +1480,63 @@ impl super::CudaContext {
             return Err(FireError::InvalidArgument(format!(
                 "{OP}: invalid op_code {op_code} (expected 0..=6)"
             )));
+        }
+        if matches!(
+            x.dtype,
+            DType::I16 | DType::U16 | DType::U32 | DType::U64 | DType::F64
+        ) {
+            let (x_buf, x_off_sz) = self.ensure_contiguous_cuda(x, OP, "x")?;
+            let total = x.shape.checked_numel()?;
+            let out_elem_bytes = if op_code == 5 {
+                x.dtype.byte_size()
+            } else {
+                DType::Bool.byte_size()
+            };
+            let out_bytes = checked_elem_bytes(total, out_elem_bytes, OP, "out")?;
+            let out = self.pool.alloc_uninit(out_bytes)?;
+            if total == 0 {
+                return Ok(out);
+            }
+            let grid = grid_1d(total, OP)?;
+            let mut x_ptr = x_buf.device_ptr();
+            let mut y_ptr = 0u64;
+            let mut out_ptr = out.device_ptr();
+            let mut x_off = checked_u64(x_off_sz, OP, "x_off")?;
+            let mut y_off = 0u64;
+            let mut n_u64 = checked_u64(total, OP, "n")?;
+            let mut op_u32 = op_code;
+            let mut p0 = nan;
+            let mut p1 = posinf;
+            let mut p2 = neginf;
+            let mut dt17 = cuda_wave13_dtype17_code(x.dtype);
+            let mut args = [
+                arg_ptr(&mut x_ptr),
+                arg_ptr(&mut y_ptr),
+                arg_ptr(&mut out_ptr),
+                arg_ptr(&mut x_off),
+                arg_ptr(&mut y_off),
+                arg_ptr(&mut n_u64),
+                arg_ptr(&mut op_u32),
+                arg_ptr(&mut p0),
+                arg_ptr(&mut p1),
+                arg_ptr(&mut p2),
+                arg_ptr(&mut dt17),
+            ];
+            // SAFETY: Buffers belong to `self.pool` with checked capacities; null `y_ptr` is
+            // guarded in-kernel before dereference; `args` matches `int17_pred_kernel` ABI in
+            // `CUDA_WAVE13_RENORM_LP_SRC` (mock CUDA simulates `int17_pred_kernel` natively).
+            unsafe {
+                self.launch_cached_kernel(
+                    "int17_pred_kernel",
+                    CUDA_WAVE13_RENORM_LP_SRC,
+                    &[],
+                    grid,
+                    [BLOCK_1D, 1, 1],
+                    0,
+                    &mut args,
+                )?;
+            }
+            return Ok(out);
         }
         let mut dtype_code = wave12_pred_dtype_code(x.dtype, OP)?;
         let (x_buf, x_off_sz) = self.ensure_contiguous_cuda(x, OP, "x")?;
@@ -3593,5 +3647,70 @@ mod tests {
             "expected at least 22 kernel launches across all 21 Wave 12 methods, got {}",
             after_launches - before_launches
         );
+    }
+
+    #[test]
+    fn wave13_cuda_wave12_extended_int_dtypes_execute_natively() {
+        let ctx = new_mock_cuda_context(0).expect("mock cuda ctx");
+        let s = Shape::new(&[2, 3]);
+        let st = Strides::contiguous(&s);
+
+        let i16_bytes: Vec<u8> = [-4i16, 2, 7, -1, 5, 3]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let u16_bytes: Vec<u8> = [2u16, 4, 6, 1, 3, 5]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let u32_bytes: Vec<u8> = [2u32, 3, 5, 10, 20, 30]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let u64_bytes: Vec<u8> = [3u64, 5, 7, 2, 4, 6]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+
+        for (dt, raw) in [
+            (DType::I16, i16_bytes),
+            (DType::U16, u16_bytes),
+            (DType::U32, u32_bytes),
+            (DType::U64, u64_bytes),
+        ] {
+            let buf = StorageBuffer::Cuda(ctx.alloc_from_bytes(&raw).expect("alloc"));
+            let v = view(&buf, &s, &st, dt);
+
+            let isfinite = ctx
+                .run_wave12_predicates(v, 2, 0.0, 0.0, 0.0)
+                .expect("isfinite");
+            assert_eq!(isfinite.read_to_host_bytes().expect("d2h"), vec![1u8; 6]);
+
+            let isnan = ctx
+                .run_wave12_predicates(v, 0, 0.0, 0.0, 0.0)
+                .expect("isnan");
+            assert_eq!(isnan.read_to_host_bytes().expect("d2h"), vec![0u8; 6]);
+
+            let ntn = ctx
+                .run_wave12_predicates(v, 5, 0.0, 1.0, -1.0)
+                .expect("nan_to_num");
+            assert_eq!(ntn.read_to_host_bytes().expect("d2h"), raw);
+
+            let amax = ctx
+                .run_wave12_amax_amin_fwd(v, 1, false, true)
+                .expect("amax");
+            assert_eq!(amax.len(), 2 * dt.byte_size());
+
+            let amin = ctx
+                .run_wave12_amax_amin_fwd(v, 1, false, false)
+                .expect("amin");
+            assert_eq!(amin.len(), 2 * dt.byte_size());
+
+            let nansum = ctx.run_wave12_nan_reduce(v, 1, false).expect("nansum");
+            assert_eq!(nansum.len(), 2 * dt.byte_size());
+
+            let prod = ctx.run_wave12_prod_fwd(v, 1, false).expect("prod");
+            assert_eq!(prod.len(), 2 * dt.byte_size());
+        }
     }
 }

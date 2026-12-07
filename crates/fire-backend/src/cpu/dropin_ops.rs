@@ -99,10 +99,7 @@ fn slice_base_offset(
 
 #[inline]
 pub(crate) fn is_int_or_bool_dtype(dtype: DType) -> bool {
-    matches!(
-        dtype,
-        DType::I8 | DType::U8 | DType::I32 | DType::I64 | DType::Bool
-    )
+    dtype.is_integer() || dtype == DType::Bool
 }
 
 #[inline]
@@ -212,10 +209,10 @@ fn axis_layout(shape: &Shape, dim: usize) -> (usize, usize, usize) {
 }
 
 #[inline]
-fn read_i64_any(bytes: &[u8], dtype: DType, elem_idx: usize, op: &str) -> FireResult<i64> {
+fn read_i128_any(bytes: &[u8], dtype: DType, elem_idx: usize, op: &str) -> FireResult<i128> {
     let (s, _) = checked_elem_range(elem_idx, dtype.byte_size(), bytes.len(), op)?;
     match dtype {
-        DType::I64 => Ok(i64::from_le_bytes([
+        DType::I64 => Ok(i128::from(i64::from_le_bytes([
             bytes[s],
             bytes[s + 1],
             bytes[s + 2],
@@ -224,16 +221,34 @@ fn read_i64_any(bytes: &[u8], dtype: DType, elem_idx: usize, op: &str) -> FireRe
             bytes[s + 5],
             bytes[s + 6],
             bytes[s + 7],
-        ])),
-        DType::I32 => Ok(i64::from(i32::from_le_bytes([
+        ]))),
+        DType::U64 => Ok(i128::from(u64::from_le_bytes([
+            bytes[s],
+            bytes[s + 1],
+            bytes[s + 2],
+            bytes[s + 3],
+            bytes[s + 4],
+            bytes[s + 5],
+            bytes[s + 6],
+            bytes[s + 7],
+        ]))),
+        DType::I32 => Ok(i128::from(i32::from_le_bytes([
             bytes[s],
             bytes[s + 1],
             bytes[s + 2],
             bytes[s + 3],
         ]))),
-        DType::I8 => Ok(i64::from(bytes[s] as i8)),
-        DType::U8 => Ok(i64::from(bytes[s])),
-        DType::Bool => Ok(i64::from(bytes[s] != 0)),
+        DType::U32 => Ok(i128::from(u32::from_le_bytes([
+            bytes[s],
+            bytes[s + 1],
+            bytes[s + 2],
+            bytes[s + 3],
+        ]))),
+        DType::I16 => Ok(i128::from(i16::from_le_bytes([bytes[s], bytes[s + 1]]))),
+        DType::U16 => Ok(i128::from(u16::from_le_bytes([bytes[s], bytes[s + 1]]))),
+        DType::I8 => Ok(i128::from(bytes[s] as i8)),
+        DType::U8 => Ok(i128::from(bytes[s])),
+        DType::Bool => Ok(i128::from(bytes[s] != 0)),
         _ => Err(FireError::DTypeMismatch(format!(
             "{op}: expected integer or Bool dtype, got {dtype}"
         ))),
@@ -241,17 +256,21 @@ fn read_i64_any(bytes: &[u8], dtype: DType, elem_idx: usize, op: &str) -> FireRe
 }
 
 #[inline]
-fn write_i64_any(
+fn write_i128_any(
     bytes: &mut [u8],
     dtype: DType,
     elem_idx: usize,
-    val: i64,
+    val: i128,
     op: &str,
 ) -> FireResult<()> {
     let (s, e) = checked_elem_range(elem_idx, dtype.byte_size(), bytes.len(), op)?;
     match dtype {
-        DType::I64 => bytes[s..e].copy_from_slice(&val.to_le_bytes()),
+        DType::I64 => bytes[s..e].copy_from_slice(&(val as i64).to_le_bytes()),
+        DType::U64 => bytes[s..e].copy_from_slice(&(val as u64).to_le_bytes()),
         DType::I32 => bytes[s..e].copy_from_slice(&(val as i32).to_le_bytes()),
+        DType::U32 => bytes[s..e].copy_from_slice(&(val as u32).to_le_bytes()),
+        DType::I16 => bytes[s..e].copy_from_slice(&(val as i16).to_le_bytes()),
+        DType::U16 => bytes[s..e].copy_from_slice(&(val as u16).to_le_bytes()),
         DType::I8 => bytes[s] = (val as i8) as u8,
         DType::U8 => bytes[s] = val as u8,
         DType::Bool => bytes[s] = u8::from(val != 0),
@@ -269,7 +288,7 @@ fn read_real_as_f64(bytes: &[u8], dtype: DType, elem_idx: usize, op: &str) -> Fi
     if dtype.is_floating_point() {
         read_f64_at(bytes, dtype, elem_idx)
     } else {
-        Ok(read_i64_any(bytes, dtype, elem_idx, op)? as f64)
+        Ok(read_i128_any(bytes, dtype, elem_idx, op)? as f64)
     }
 }
 
@@ -402,12 +421,12 @@ pub fn run_dropin_pred(
             // Already zeroed.
         }
         DropinPredOp::SignBit => {
-            if matches!(x.dtype, DType::U8 | DType::Bool) {
+            if !x.dtype.is_signed() {
                 // Unsigned and bool values are never negative.
             } else {
                 for (flat, slot) in dst.iter_mut().enumerate() {
                     let idx = view_elem_offset(&x, flat);
-                    let v = read_i64_any(src_bytes, x.dtype, idx, "signbit")?;
+                    let v = read_i128_any(src_bytes, x.dtype, idx, "signbit")?;
                     *slot = u8::from(v < 0);
                 }
             }
@@ -428,7 +447,7 @@ fn read_truthy(bytes: &[u8], dtype: DType, elem_idx: usize) -> FireResult<bool> 
         let (re, im) = read_complex_parts(bytes, dtype, elem_idx, "logical_xor")?;
         Ok(re != 0.0 || im != 0.0)
     } else {
-        Ok(read_i64_any(bytes, dtype, elem_idx, "logical_xor")? != 0)
+        Ok(read_i128_any(bytes, dtype, elem_idx, "logical_xor")? != 0)
     }
 }
 
@@ -535,20 +554,20 @@ pub fn run_isclose(
             b_strides.offset_for_flat(out_shape, b.offset, flat)
         };
         let close = if both_int {
-            let ai = read_i64_any(a_bytes, a.dtype, ia, "isclose")?;
-            let bi = read_i64_any(b_bytes, b.dtype, ib, "isclose")?;
+            let ai = read_i128_any(a_bytes, a.dtype, ia, "isclose")?;
+            let bi = read_i128_any(b_bytes, b.dtype, ib, "isclose")?;
             if ai == bi {
                 true
             } else if rtol == 0.0 {
-                let diff_u = (i128::from(ai) - i128::from(bi)).unsigned_abs();
-                if atol >= 18_446_744_073_709_551_616.0 {
+                let diff_u = (ai - bi).unsigned_abs();
+                if atol >= 36_893_488_147_419_103_232.0 {
                     true
                 } else {
                     diff_u <= (atol.floor() as u128)
                 }
             } else {
-                let diff = (i128::from(ai) - i128::from(bi)).unsigned_abs() as f64;
-                let rhs = atol + rtol * (i128::from(bi).unsigned_abs() as f64);
+                let diff = (ai - bi).unsigned_abs() as f64;
+                let rhs = atol + rtol * (bi.unsigned_abs() as f64);
                 diff <= rhs
             }
         } else {
@@ -661,24 +680,24 @@ pub fn run_median_dim(
                 if !ignore_nan {
                     if let Some(nan_idx) = first_nan {
                         write_f64_at(v_dst, x.dtype, out_idx, f64::NAN)?;
-                        write_i64_any(i_dst, DType::I64, out_idx, nan_idx as i64, op)?;
+                        write_i128_any(i_dst, DType::I64, out_idx, nan_idx as i128, op)?;
                         continue;
                     }
                 }
                 if pairs.is_empty() {
                     write_f64_at(v_dst, x.dtype, out_idx, f64::NAN)?;
-                    write_i64_any(i_dst, DType::I64, out_idx, 0, op)?;
+                    write_i128_any(i_dst, DType::I64, out_idx, 0, op)?;
                     continue;
                 }
                 pairs.sort_by(|a, b| total_cmp_nan_last(a.0, b.0).then_with(|| a.1.cmp(&b.1)));
                 let mid = (pairs.len() - 1) / 2;
                 let (mv, mi) = pairs[mid];
                 write_f64_at(v_dst, x.dtype, out_idx, mv)?;
-                write_i64_any(i_dst, DType::I64, out_idx, mi as i64, op)?;
+                write_i128_any(i_dst, DType::I64, out_idx, mi as i128, op)?;
             }
         }
     } else {
-        let mut pairs: Vec<(i64, usize)> = Vec::with_capacity(axis_len);
+        let mut pairs: Vec<(i128, usize)> = Vec::with_capacity(axis_len);
         for o in 0..outer {
             for i in 0..inner {
                 let base = if x.shape.rank() == 0 {
@@ -688,15 +707,15 @@ pub fn run_median_dim(
                 };
                 pairs.clear();
                 for k in 0..axis_len {
-                    let v = read_i64_any(src_bytes, x.dtype, base + k * dim_stride, op)?;
+                    let v = read_i128_any(src_bytes, x.dtype, base + k * dim_stride, op)?;
                     pairs.push((v, k));
                 }
                 pairs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
                 let mid = (pairs.len() - 1) / 2;
                 let (mv, mi) = pairs[mid];
                 let out_idx = o * inner + i;
-                write_i64_any(v_dst, x.dtype, out_idx, mv, op)?;
-                write_i64_any(i_dst, DType::I64, out_idx, mi as i64, op)?;
+                write_i128_any(v_dst, x.dtype, out_idx, mv, op)?;
+                write_i128_any(i_dst, DType::I64, out_idx, mi as i128, op)?;
             }
         }
     }
@@ -750,11 +769,11 @@ pub fn run_kthvalue_dim(
                 let (kv, ki) = pairs[target];
                 let out_idx = o * inner + i;
                 write_f64_at(v_dst, x.dtype, out_idx, kv)?;
-                write_i64_any(i_dst, DType::I64, out_idx, ki as i64, "kthvalue")?;
+                write_i128_any(i_dst, DType::I64, out_idx, ki as i128, "kthvalue")?;
             }
         }
     } else {
-        let mut pairs: Vec<(i64, usize)> = Vec::with_capacity(axis_len);
+        let mut pairs: Vec<(i128, usize)> = Vec::with_capacity(axis_len);
         for o in 0..outer {
             for i in 0..inner {
                 let base = if x.shape.rank() == 0 {
@@ -764,14 +783,14 @@ pub fn run_kthvalue_dim(
                 };
                 pairs.clear();
                 for j in 0..axis_len {
-                    let v = read_i64_any(src_bytes, x.dtype, base + j * dim_stride, "kthvalue")?;
+                    let v = read_i128_any(src_bytes, x.dtype, base + j * dim_stride, "kthvalue")?;
                     pairs.push((v, j));
                 }
                 pairs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
                 let (kv, ki) = pairs[target];
                 let out_idx = o * inner + i;
-                write_i64_any(v_dst, x.dtype, out_idx, kv, "kthvalue")?;
-                write_i64_any(i_dst, DType::I64, out_idx, ki as i64, "kthvalue")?;
+                write_i128_any(v_dst, x.dtype, out_idx, kv, "kthvalue")?;
+                write_i128_any(i_dst, DType::I64, out_idx, ki as i128, "kthvalue")?;
             }
         }
     }
@@ -844,11 +863,11 @@ pub fn run_mode_dim(
                 }
                 let out_idx = o * inner + i;
                 write_f64_at(v_dst, x.dtype, out_idx, best_val)?;
-                write_i64_any(i_dst, DType::I64, out_idx, best_idx as i64, "mode")?;
+                write_i128_any(i_dst, DType::I64, out_idx, best_idx as i128, "mode")?;
             }
         }
     } else {
-        let mut pairs: Vec<(i64, usize)> = Vec::with_capacity(axis_len);
+        let mut pairs: Vec<(i128, usize)> = Vec::with_capacity(axis_len);
         for o in 0..outer {
             for i in 0..inner {
                 let base = if x.shape.rank() == 0 {
@@ -858,7 +877,7 @@ pub fn run_mode_dim(
                 };
                 pairs.clear();
                 for j in 0..axis_len {
-                    let v = read_i64_any(src_bytes, x.dtype, base + j * dim_stride, "mode")?;
+                    let v = read_i128_any(src_bytes, x.dtype, base + j * dim_stride, "mode")?;
                     pairs.push((v, j));
                 }
                 pairs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -883,8 +902,8 @@ pub fn run_mode_dim(
                     pos += cnt;
                 }
                 let out_idx = o * inner + i;
-                write_i64_any(v_dst, x.dtype, out_idx, best_val, "mode")?;
-                write_i64_any(i_dst, DType::I64, out_idx, best_idx as i64, "mode")?;
+                write_i128_any(v_dst, x.dtype, out_idx, best_val, "mode")?;
+                write_i128_any(i_dst, DType::I64, out_idx, best_idx as i128, "mode")?;
             }
         }
     }
@@ -1137,12 +1156,12 @@ pub fn run_nan_reduce_dim(
                 } else {
                     slice_base_offset(x.shape, x.strides, x.offset, dim, o, i)
                 };
-                let mut sum = 0i64;
+                let mut sum = 0i128;
                 for j in 0..axis_len {
-                    let v = read_i64_any(src_bytes, x.dtype, base + j * dim_stride, op)?;
+                    let v = read_i128_any(src_bytes, x.dtype, base + j * dim_stride, op)?;
                     sum = sum.wrapping_add(v);
                 }
-                write_i64_any(dst_bytes, x.dtype, o * inner + i, sum, op)?;
+                write_i128_any(dst_bytes, x.dtype, o * inner + i, sum, op)?;
             }
         }
     }
@@ -1239,8 +1258,8 @@ pub(crate) fn validate_scatter_reduce_backward(
 }
 
 #[inline]
-fn check_scatter_index(raw: i64, dim_size: usize, dim: usize, op: &str) -> FireResult<usize> {
-    if raw < 0 || (raw as u64) >= (dim_size as u64) {
+fn check_scatter_index(raw: i128, dim_size: usize, dim: usize, op: &str) -> FireResult<usize> {
+    if raw < 0 || raw >= (dim_size as i128) {
         return Err(FireError::OutOfBounds(format!(
             "{op}: index {raw} is out of bounds for dim {dim} with size {dim_size}"
         )));
@@ -1321,7 +1340,7 @@ pub fn run_scatter_reduce(
 
         for flat in 0..idx_numel {
             let idx_pos = view_elem_offset(&index, flat);
-            let raw = read_i64_any(idx_bytes, index.dtype, idx_pos, "scatter_reduce")?;
+            let raw = read_i128_any(idx_bytes, index.dtype, idx_pos, "scatter_reduce")?;
             let dst_d = check_scatter_index(raw, in_dim_size, dim, "scatter_reduce")?;
 
             let (dst_elem, src_elem) = if rank == 0 {
@@ -1368,7 +1387,7 @@ pub fn run_scatter_reduce(
     } else {
         let mut acc = Vec::with_capacity(in_numel);
         for flat in 0..in_numel {
-            acc.push(read_i64_any(
+            acc.push(read_i128_any(
                 dst_bytes,
                 input.dtype,
                 flat,
@@ -1379,7 +1398,7 @@ pub fn run_scatter_reduce(
 
         for flat in 0..idx_numel {
             let idx_pos = view_elem_offset(&index, flat);
-            let raw = read_i64_any(idx_bytes, index.dtype, idx_pos, "scatter_reduce")?;
+            let raw = read_i128_any(idx_bytes, index.dtype, idx_pos, "scatter_reduce")?;
             let dst_d = check_scatter_index(raw, in_dim_size, dim, "scatter_reduce")?;
 
             let (dst_elem, src_elem) = if rank == 0 {
@@ -1397,7 +1416,7 @@ pub fn run_scatter_reduce(
                 (de, se)
             };
 
-            let sv = read_i64_any(src_bytes, src.dtype, src_elem, "scatter_reduce")?;
+            let sv = read_i128_any(src_bytes, src.dtype, src_elem, "scatter_reduce")?;
             let c = counts[dst_elem];
             if c == 0 && !include_self {
                 acc[dst_elem] = sv;
@@ -1417,13 +1436,13 @@ pub fn run_scatter_reduce(
         if mode == ScatterReduceMode::Mean {
             for (slot, &c) in acc.iter_mut().zip(counts.iter()) {
                 if c > 0 {
-                    let denom = (c + usize::from(include_self)) as i64;
+                    let denom = (c + usize::from(include_self)) as i128;
                     *slot /= denom;
                 }
             }
         }
         for (flat, &v) in acc.iter().enumerate() {
-            write_i64_any(dst_bytes, input.dtype, flat, v, "scatter_reduce")?;
+            write_i128_any(dst_bytes, input.dtype, flat, v, "scatter_reduce")?;
         }
     }
     Ok(out)
@@ -1569,7 +1588,7 @@ pub fn run_scatter_reduce_backward(
 
         // Pass A: validate indices and collect per-slot statistics for this independent slice.
         for k in 0..idx_dim_len {
-            let raw = read_i64_any(
+            let raw = read_i128_any(
                 idx_bytes,
                 index.dtype,
                 idx_base + k * idx_dim_stride,
@@ -1852,19 +1871,59 @@ pub(crate) fn empty_segment_value_i64(
         SegmentReduceMode::Mean => 0,
         SegmentReduceMode::Max => match dtype {
             DType::I8 => i64::from(i8::MIN),
-            DType::U8 => 0,
+            DType::I16 => i64::from(i16::MIN),
+            DType::U8 | DType::U16 | DType::U32 | DType::U64 | DType::Bool => 0,
             DType::I32 => i64::from(i32::MIN),
             DType::I64 => i64::MIN,
-            DType::Bool => 0,
             _ => i64::MIN,
         },
         SegmentReduceMode::Min => match dtype {
             DType::I8 => i64::from(i8::MAX),
+            DType::I16 => i64::from(i16::MAX),
             DType::U8 => i64::from(u8::MAX),
+            DType::U16 => i64::from(u16::MAX),
+            DType::U32 => i64::from(u32::MAX),
+            DType::U64 => u64::MAX as i64,
             DType::I32 => i64::from(i32::MAX),
             DType::I64 => i64::MAX,
             DType::Bool => 1,
             _ => i64::MAX,
+        },
+    }
+}
+
+#[inline]
+fn empty_segment_value_i128(mode: SegmentReduceMode, dtype: DType, initial: Option<f64>) -> i128 {
+    if let Some(v) = initial {
+        return if dtype == DType::U64 && v >= 0.0 {
+            i128::from(v as u64)
+        } else {
+            v as i128
+        };
+    }
+    match mode {
+        SegmentReduceMode::Sum => 0,
+        SegmentReduceMode::Prod => 1,
+        SegmentReduceMode::Mean => 0,
+        SegmentReduceMode::Max => match dtype {
+            DType::I8 => i128::from(i8::MIN),
+            DType::I16 => i128::from(i16::MIN),
+            DType::I32 => i128::from(i32::MIN),
+            DType::I64 => i128::from(i64::MIN),
+            DType::U8 | DType::U16 | DType::U32 | DType::U64 | DType::Bool => 0,
+            _ => i128::from(i64::MIN),
+        },
+        SegmentReduceMode::Min => match dtype {
+            DType::I8 => i128::from(i8::MAX),
+            DType::I16 => i128::from(i16::MAX),
+            DType::I32 => i128::from(i32::MAX),
+            DType::I64 => i128::from(i64::MAX),
+            DType::U8 => i128::from(u8::MAX),
+            DType::U16 => i128::from(u16::MAX),
+            DType::U32 => i128::from(u32::MAX),
+            DType::U64 => i128::from(u64::MAX),
+            DType::Bool => 1,
+            _ => i128::from(i64::MAX),
         },
     }
 }
@@ -1976,8 +2035,14 @@ pub fn run_segment_reduce(
             }
         }
     } else {
-        let empty_val = empty_segment_value_i64(mode, data.dtype, initial);
-        let init_i = initial.map(|v| v as i64);
+        let empty_val = empty_segment_value_i128(mode, data.dtype, initial);
+        let init_i = initial.map(|v| {
+            if data.dtype == DType::U64 && v >= 0.0 {
+                i128::from(v as u64)
+            } else {
+                v as i128
+            }
+        });
         for o in 0..outer {
             for i in 0..inner {
                 let base = slice_base_offset(data.shape, data.strides, data.offset, axis, o, i);
@@ -1991,7 +2056,7 @@ pub fn run_segment_reduce(
                             SegmentReduceMode::Sum => {
                                 let mut acc = init_i.unwrap_or(0);
                                 for k in 0..len {
-                                    let v = read_i64_any(
+                                    let v = read_i128_any(
                                         src_bytes,
                                         data.dtype,
                                         base + (off + k) * dim_stride,
@@ -2004,7 +2069,7 @@ pub fn run_segment_reduce(
                             SegmentReduceMode::Prod => {
                                 let mut acc = init_i.unwrap_or(1);
                                 for k in 0..len {
-                                    let v = read_i64_any(
+                                    let v = read_i128_any(
                                         src_bytes,
                                         data.dtype,
                                         base + (off + k) * dim_stride,
@@ -2016,9 +2081,9 @@ pub fn run_segment_reduce(
                             }
                             SegmentReduceMode::Mean => 0,
                             SegmentReduceMode::Max => {
-                                let mut acc = init_i.unwrap_or(i64::MIN);
+                                let mut acc = init_i.unwrap_or(i128::MIN);
                                 for k in 0..len {
-                                    let v = read_i64_any(
+                                    let v = read_i128_any(
                                         src_bytes,
                                         data.dtype,
                                         base + (off + k) * dim_stride,
@@ -2031,9 +2096,9 @@ pub fn run_segment_reduce(
                                 acc
                             }
                             SegmentReduceMode::Min => {
-                                let mut acc = init_i.unwrap_or(i64::MAX);
+                                let mut acc = init_i.unwrap_or(i128::MAX);
                                 for k in 0..len {
-                                    let v = read_i64_any(
+                                    let v = read_i128_any(
                                         src_bytes,
                                         data.dtype,
                                         base + (off + k) * dim_stride,
@@ -2047,7 +2112,7 @@ pub fn run_segment_reduce(
                             }
                         }
                     };
-                    write_i64_any(
+                    write_i128_any(
                         dst_bytes,
                         data.dtype,
                         (o * num_segs + s) * inner + i,
@@ -2799,12 +2864,13 @@ pub fn run_dropin_chebyshev(
                 eval_dropin_chebyshev_f64(kind, xv, nf as i64)
             }
         } else {
-            let nv = read_i64_any(n_bytes, n.dtype, in_idx, "dropin_chebyshev")?;
+            let nv = read_i128_any(n_bytes, n.dtype, in_idx, "dropin_chebyshev")?;
             if nv < 0 {
                 0.0
             } else {
                 let xv = read_f64_at(x_bytes, x.dtype, ix)?;
-                eval_dropin_chebyshev_f64(kind, xv, nv)
+                let n_clamped = nv.min(i128::from(i64::MAX)) as i64;
+                eval_dropin_chebyshev_f64(kind, xv, n_clamped)
             }
         };
         write_f64_at(dst_bytes, x.dtype, flat, res)?;

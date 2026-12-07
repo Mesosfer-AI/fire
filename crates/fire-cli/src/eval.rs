@@ -182,7 +182,7 @@ fn parse_shape(val: &Value) -> FireResult<Vec<usize>> {
     Ok(dims)
 }
 
-fn make_tensor(spec: &Value, device: Device, require_i32: bool) -> FireResult<Tensor> {
+pub(crate) fn make_tensor(spec: &Value, device: Device, require_i32: bool) -> FireResult<Tensor> {
     let shape = parse_shape(req_field(spec, "shape")?)?;
     let mut numel: usize = 1;
     for &d in &shape {
@@ -864,7 +864,10 @@ fn run_op(op: &str, payload: &Value, device: Device) -> FireResult<(Value, f64)>
         | "surf_nn_autograd_ops"
         | "surf_dist_tails_ops"
         | "surf_compile_ops" => Ok((eval_surface::dispatch_surface_op(op, payload, device)?, 0.0)),
-        other => Err(FireError::UnknownOp(format!("Unknown op: {other}"))),
+        other => match crate::eval_longtail::try_eval_longtail(other, payload, device) {
+            Some(res) => Ok((res?, 0.0)),
+            None => Err(FireError::UnknownOp(format!("Unknown op: {other}"))),
+        },
     }
 }
 

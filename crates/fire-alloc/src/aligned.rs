@@ -1,4 +1,5 @@
-//! 64-byte aligned heap buffer for SIMD and OpenCL-compatible CPU storage.
+//! Aligned heap buffers (64-byte SIMD/cache-line default and 4096-byte page-aligned pinned host
+//! storage) backed by the global Rust allocator.
 
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::fmt;
@@ -9,15 +10,21 @@ use fire_types::{FireError, FireResult};
 /// Default byte alignment for all Fire CPU buffers (matches AVX-512 / cache-line / OpenCL host alignment).
 pub const ALIGNMENT: usize = 64;
 
-/// Zero-sized marker with 64-byte alignment so zero-length buffers hold a 64-byte aligned dangling pointer.
+/// Page alignment (4 KiB) used for pinned host CPU buffers.
+pub const PINNED_ALIGNMENT: usize = 4096;
+
+/// Zero-sized marker with 64-byte alignment fallback for zero-length dangling pointers.
 #[repr(align(64))]
 struct Align64;
 
-/// Owned 64-byte aligned byte buffer backed by the global Rust allocator.
+/// Owned aligned byte buffer backed by the global Rust allocator.
+///
+/// Tracks its exact allocation `align` so [`Drop`] always deallocates with the identical [`Layout`].
 pub struct AlignedBuf {
     ptr: NonNull<u8>,
     len: usize,
     capacity: usize,
+    align: usize,
 }
 
 // SAFETY: AlignedBuf uniquely owns its heap allocation (identical ownership semantics to Vec<u8>).
@@ -30,23 +37,41 @@ impl AlignedBuf {
     ///
     /// Zero-length allocations do not call the system allocator and return a 64-byte aligned dangling pointer.
     pub fn new_zeroed(len: usize) -> FireResult<Self> {
+        Self::alloc_zeroed_aligned(len, ALIGNMENT)
+    }
+
+    /// Allocates a page-aligned (`PINNED_ALIGNMENT == 4096`), zero-initialized buffer of `len` bytes.
+    pub fn alloc_page_aligned_zeroed(len: usize) -> FireResult<Self> {
+        Self::alloc_zeroed_aligned(len, PINNED_ALIGNMENT)
+    }
+
+    /// Allocates an `align`-byte aligned, zero-initialized buffer of `len` bytes.
+    ///
+    /// Validates `(len, align)` via [`Layout::from_size_align`]. Zero-length allocations do not
+    /// call the system allocator and return an `align`-aligned dangling pointer.
+    pub fn alloc_zeroed_aligned(len: usize, align: usize) -> FireResult<Self> {
+        let layout = Layout::from_size_align(len, align).map_err(|e| {
+            FireError::InvalidArgument(format!(
+                "Invalid allocation layout for {len} bytes (align {align}): {e}"
+            ))
+        })?;
+
         if len == 0 {
+            let ptr = NonNull::new(std::ptr::without_provenance_mut(align))
+                .unwrap_or_else(|| NonNull::<Align64>::dangling().cast::<u8>());
             return Ok(Self {
-                ptr: NonNull::<Align64>::dangling().cast::<u8>(),
+                ptr,
                 len: 0,
                 capacity: 0,
+                align,
             });
         }
 
-        let layout = Layout::from_size_align(len, ALIGNMENT).map_err(|e| {
-            FireError::InvalidArgument(format!("Invalid allocation layout for {len} bytes: {e}"))
-        })?;
-
-        // SAFETY: `layout` has non-zero size (`len > 0`) and valid power-of-two alignment (64).
+        // SAFETY: `layout` has non-zero size (`len > 0`) and validated power-of-two alignment `align`.
         let raw = unsafe { alloc_zeroed(layout) };
         let ptr = NonNull::new(raw).ok_or_else(|| {
             FireError::BackendError(format!(
-                "CPU allocation of {len} bytes (align {ALIGNMENT}) failed (out of memory)"
+                "CPU allocation of {len} bytes (align {align}) failed (out of memory)"
             ))
         })?;
 
@@ -54,7 +79,14 @@ impl AlignedBuf {
             ptr,
             len,
             capacity: len,
+            align,
         })
+    }
+
+    /// Returns the alignment in bytes used when allocating this buffer.
+    #[inline]
+    pub fn align(&self) -> usize {
+        self.align
     }
 
     /// Returns the initialized byte length of this buffer.
@@ -81,8 +113,8 @@ impl AlignedBuf {
         if self.len == 0 {
             return &[];
         }
-        // SAFETY: `self.ptr` is non-null, 64-byte aligned, and points to `self.len` initialized bytes
-        // uniquely owned by `self` for the lifetime of `&self`.
+        // SAFETY: `self.ptr` is non-null, aligned to `self.align`, and points to `self.len`
+        // initialized bytes uniquely owned by `self` for the lifetime of `&self`.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 
@@ -92,8 +124,8 @@ impl AlignedBuf {
         if self.len == 0 {
             return &mut [];
         }
-        // SAFETY: `self.ptr` is non-null, 64-byte aligned, and points to `self.len` initialized bytes
-        // exclusively borrowed via `&mut self`.
+        // SAFETY: `self.ptr` is non-null, aligned to `self.align`, and points to `self.len`
+        // initialized bytes exclusively borrowed via `&mut self`.
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }
 }
@@ -103,9 +135,9 @@ impl Drop for AlignedBuf {
         if self.capacity == 0 {
             return;
         }
-        if let Ok(layout) = Layout::from_size_align(self.capacity, ALIGNMENT) {
+        if let Ok(layout) = Layout::from_size_align(self.capacity, self.align) {
             // SAFETY: `self.ptr` was allocated via `std::alloc::alloc_zeroed` with this exact
-            // `(self.capacity, ALIGNMENT)` layout and has not been deallocated previously.
+            // `(self.capacity, self.align)` layout and has not been deallocated previously.
             unsafe {
                 dealloc(self.ptr.as_ptr(), layout);
             }
@@ -118,6 +150,38 @@ impl fmt::Debug for AlignedBuf {
         f.debug_struct("AlignedBuf")
             .field("len", &self.len)
             .field("capacity", &self.capacity)
+            .field("align", &self.align)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_aligned_and_custom_aligned_allocations() {
+        let mut page_buf =
+            AlignedBuf::alloc_page_aligned_zeroed(137).expect("alloc page-aligned 137B");
+        assert_eq!(page_buf.len(), 137);
+        assert_eq!(page_buf.capacity(), 137);
+        assert_eq!(page_buf.align(), PINNED_ALIGNMENT);
+        assert_eq!(page_buf.as_slice().as_ptr() as usize % PINNED_ALIGNMENT, 0);
+        assert!(page_buf.as_slice().iter().all(|&b| b == 0));
+        page_buf.as_mut_slice()[0] = 0x5A;
+        page_buf.as_mut_slice()[136] = 0xA5;
+        assert_eq!(page_buf.as_slice()[0], 0x5A);
+        assert_eq!(page_buf.as_slice()[136], 0xA5);
+
+        let empty_page = AlignedBuf::alloc_page_aligned_zeroed(0).expect("empty page-aligned");
+        assert!(empty_page.is_empty());
+        assert_eq!(empty_page.capacity(), 0);
+        assert_eq!(empty_page.align(), PINNED_ALIGNMENT);
+        assert!(empty_page.as_slice().is_empty());
+
+        let invalid = AlignedBuf::alloc_zeroed_aligned(64, 3);
+        assert!(matches!(invalid, Err(FireError::InvalidArgument(_))));
+        let zero_align = AlignedBuf::alloc_zeroed_aligned(0, 0);
+        assert!(matches!(zero_align, Err(FireError::InvalidArgument(_))));
     }
 }

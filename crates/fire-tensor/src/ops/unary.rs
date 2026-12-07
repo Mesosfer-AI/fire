@@ -535,7 +535,11 @@ fn saved_ref(saved: &Option<SavedTensor>) -> FireResult<&Tensor> {
 
 impl Tensor {
     pub(crate) fn unary_op(&self, op: UnaryOp, name: &str) -> FireResult<Self> {
-        validate_float_dtype(name, self)?;
+        let i16_supported =
+            self.dtype() == DType::I16 && matches!(op, UnaryOp::Neg | UnaryOp::Abs | UnaryOp::Sign);
+        if !i16_supported {
+            validate_float_dtype(name, self)?;
+        }
         let out_buf = self.with_view(|vx| fire_backend::run_unary(op, vx))?;
         let raw_out = Self::from_storage_buffer(out_buf, self.shape().clone(), self.dtype());
 

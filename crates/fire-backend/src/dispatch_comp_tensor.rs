@@ -1,6 +1,6 @@
 //! Wave 10 Group 20 backend dispatchers for complementary tensor, distance, search, histogram,
 //! scan, float-manipulation, and integer/bitwise operations across CPU, OpenCL iGPU
-//! (`cpu_fallback_ops == 0` for `F32`/`F16`/`BF16` and `I8`/`U8`/`I32`/`I64`/`Bool`), and Meta.
+//! (`cpu_fallback_ops == 0` for `F32`/`F16`/`BF16` and `I8`/`U8`/`I16`/`U16`/`I32`/`U32`/`I64`/`U64`/`Bool`), and Meta.
 
 use fire_types::{DType, Device, FireError, FireResult, Shape};
 
@@ -813,7 +813,7 @@ pub fn run_comp_int_binary(
     }
 }
 
-/// Dispatches `bitwise_not` (`!b` on `Bool`, bitwise complement `!x` on `I8`/`U8`/`I32`/`I64`)
+/// Dispatches `bitwise_not` (`!b` on `Bool`, bitwise complement `!x` on all integer dtypes)
 /// natively across CPU, OpenCL iGPU, and Meta.
 pub fn run_bitwise_not(a: TensorView<'_>) -> FireResult<StorageBuffer> {
     cpu_ops::ensure_int_or_bool_dtype(a.dtype, "bitwise_not")?;

@@ -18,10 +18,11 @@ use crate::cuda::kernels_wave10::{
     CUDA_MASKED_REDUCE_SRC, CUDA_NF4_LINEAR_SRC, CUDA_REDUCE_AXIS_SRC, CUDA_SEARCHSORTED_SRC,
     CUDA_SPECIAL_BINARY_SRC, CUDA_SPECIAL_UNARY_SRC,
 };
+use crate::cuda::kernels_wave13::{cuda_wave13_dtype17_code, CUDA_WAVE13_RENORM_LP_SRC};
 use crate::cuda::nvrtc::PtxCacheHit;
 use crate::cuda::pool::CudaBuffer;
 use crate::cuda::CudaContext;
-use crate::{BinaryOp, UnaryOp};
+use crate::{BinaryOp, StorageBuffer, TensorView, UnaryOp};
 
 const BLOCK_1D: u32 = 256;
 const TILE_2D: u32 = 16;
@@ -297,7 +298,8 @@ impl super::CudaContext {
         buf.write_from_host_bytes(bytes)
     }
 
-    /// Launches `fire_cuda_unary` over `n` contiguous floating-point elements.
+    /// Launches `fire_cuda_unary` (float) or `int17_unary_kernel` (integer including
+    /// `I16`/`U16`/`U32`/`U64`) over `n` contiguous elements.
     pub fn launch_unary(
         &self,
         x: &CudaBuffer,
@@ -310,12 +312,53 @@ impl super::CudaContext {
         const OP: &str = "launch_unary";
         self.ensure_pool(x, OP, "x")?;
         self.ensure_pool(out, OP, "out")?;
-        let mut dtype_code = cuda_float_dtype_code(dtype)?;
         let elem_bytes = dtype.byte_size();
         let x_req = checked_range_bytes(x_offset, n, elem_bytes, OP, "x")?;
         let out_req = checked_elem_bytes(n, elem_bytes, OP, "out")?;
         self.ensure_buf_capacity(x, x_req, OP, "x")?;
         self.ensure_buf_capacity(out, out_req, OP, "out")?;
+        if dtype.is_integer() {
+            if !matches!(
+                op,
+                UnaryOp::Neg | UnaryOp::Abs | UnaryOp::Sign | UnaryOp::Relu | UnaryOp::Square
+            ) {
+                return Err(FireError::DTypeMismatch(format!(
+                    "{OP}: integer dtype {dtype} does not support unary op {op:?}"
+                )));
+            }
+            if n == 0 {
+                return Ok(PtxCacheHit::Memory);
+            }
+            let grid = grid_1d(n, BLOCK_1D, OP)?;
+            let mut x_ptr = x.device_ptr();
+            let mut out_ptr = out.device_ptr();
+            let mut x_off = checked_u64(x_offset, OP, "x_offset")?;
+            let mut n_u64 = checked_u64(n, OP, "n")?;
+            let mut op_code = cuda_unary_op_code(op);
+            let mut dt17 = cuda_wave13_dtype17_code(dtype);
+            let mut args = [
+                arg_ptr(&mut x_ptr),
+                arg_ptr(&mut out_ptr),
+                arg_ptr(&mut x_off),
+                arg_ptr(&mut n_u64),
+                arg_ptr(&mut op_code),
+                arg_ptr(&mut dt17),
+            ];
+            // SAFETY: All device pointers belong to `self.pool` with checked capacities and
+            // `args` matches `int17_unary_kernel` in `CUDA_WAVE13_RENORM_LP_SRC`.
+            return unsafe {
+                self.launch_cached_kernel(
+                    "int17_unary_kernel",
+                    CUDA_WAVE13_RENORM_LP_SRC,
+                    &[],
+                    grid,
+                    [BLOCK_1D, 1, 1],
+                    0,
+                    &mut args,
+                )
+            };
+        }
+        let mut dtype_code = cuda_float_dtype_code(dtype)?;
         if n == 0 {
             return Ok(PtxCacheHit::Memory);
         }
@@ -349,7 +392,8 @@ impl super::CudaContext {
         }
     }
 
-    /// Launches `fire_cuda_binary_dense` over `n` contiguous floating-point elements.
+    /// Launches `fire_cuda_binary_dense` (float) or `int17_binary_kernel` (integer including
+    /// `I16`/`U16`/`U32`/`U64`) over `n` contiguous elements.
     #[allow(clippy::too_many_arguments)]
     pub fn launch_binary_dense(
         &self,
@@ -366,7 +410,6 @@ impl super::CudaContext {
         self.ensure_pool(a, OP, "a")?;
         self.ensure_pool(b, OP, "b")?;
         self.ensure_pool(out, OP, "out")?;
-        let mut dtype_code = cuda_float_dtype_code(dtype)?;
         let elem_bytes = dtype.byte_size();
         self.ensure_buf_capacity(
             a,
@@ -386,6 +429,44 @@ impl super::CudaContext {
             OP,
             "out",
         )?;
+        if dtype.is_integer() {
+            if n == 0 {
+                return Ok(PtxCacheHit::Memory);
+            }
+            let grid = grid_1d(n, BLOCK_1D, OP)?;
+            let mut a_ptr = a.device_ptr();
+            let mut b_ptr = b.device_ptr();
+            let mut out_ptr = out.device_ptr();
+            let mut a_off = checked_u64(a_offset, OP, "a_offset")?;
+            let mut b_off = checked_u64(b_offset, OP, "b_offset")?;
+            let mut n_u64 = checked_u64(n, OP, "n")?;
+            let mut op_code = cuda_binary_op_code(op);
+            let mut dt17 = cuda_wave13_dtype17_code(dtype);
+            let mut args = [
+                arg_ptr(&mut a_ptr),
+                arg_ptr(&mut b_ptr),
+                arg_ptr(&mut out_ptr),
+                arg_ptr(&mut a_off),
+                arg_ptr(&mut b_off),
+                arg_ptr(&mut n_u64),
+                arg_ptr(&mut op_code),
+                arg_ptr(&mut dt17),
+            ];
+            // SAFETY: All buffers belong to `self.pool` with checked capacities and `args`
+            // matches `int17_binary_kernel` in `CUDA_WAVE13_RENORM_LP_SRC`.
+            return unsafe {
+                self.launch_cached_kernel(
+                    "int17_binary_kernel",
+                    CUDA_WAVE13_RENORM_LP_SRC,
+                    &[],
+                    grid,
+                    [BLOCK_1D, 1, 1],
+                    0,
+                    &mut args,
+                )
+            };
+        }
+        let mut dtype_code = cuda_float_dtype_code(dtype)?;
         if n == 0 {
             return Ok(PtxCacheHit::Memory);
         }
@@ -1607,6 +1688,65 @@ impl super::CudaContext {
             )));
         }
 
+        if matches!(dtype, DType::I16 | DType::U16 | DType::U32 | DType::U64) {
+            let elem_bytes = dtype.byte_size();
+            self.ensure_buf_capacity(
+                a,
+                checked_range_bytes(a_offset, n, elem_bytes, OP, "a")?,
+                OP,
+                "a",
+            )?;
+            if let Some(rhs) = b {
+                self.ensure_buf_capacity(
+                    rhs,
+                    checked_range_bytes(b_offset, n, elem_bytes, OP, "b")?,
+                    OP,
+                    "b",
+                )?;
+            }
+            self.ensure_buf_capacity(
+                out,
+                checked_elem_bytes(n, elem_bytes, OP, "out")?,
+                OP,
+                "out",
+            )?;
+            if n == 0 {
+                return Ok(PtxCacheHit::Memory);
+            }
+            let grid = grid_1d(n, BLOCK_1D, OP)?;
+            let mut a_ptr = a.device_ptr();
+            let mut b_ptr = b.map_or(0u64, CudaBuffer::device_ptr);
+            let mut out_ptr = out.device_ptr();
+            let mut a_off = checked_u64(a_offset, OP, "a_offset")?;
+            let mut b_off = checked_u64(b_offset, OP, "b_offset")?;
+            let mut n_u64 = checked_u64(n, OP, "n")?;
+            let mut op_code = op.code();
+            let mut dt17 = cuda_wave13_dtype17_code(dtype);
+            let mut args = [
+                arg_ptr(&mut a_ptr),
+                arg_ptr(&mut b_ptr),
+                arg_ptr(&mut out_ptr),
+                arg_ptr(&mut a_off),
+                arg_ptr(&mut b_off),
+                arg_ptr(&mut n_u64),
+                arg_ptr(&mut op_code),
+                arg_ptr(&mut dt17),
+            ];
+            // SAFETY: Buffers belong to `self.pool` with checked capacities; `b_ptr` is guarded
+            // when `op_code == 3` (`Not`); `args` matches `int17_bitwise_kernel`.
+            return unsafe {
+                self.launch_cached_kernel(
+                    "int17_bitwise_kernel",
+                    CUDA_WAVE13_RENORM_LP_SRC,
+                    &[],
+                    grid,
+                    [BLOCK_1D, 1, 1],
+                    0,
+                    &mut args,
+                )
+            };
+        }
+
         let mut int_dtype_code = cuda_int_dtype_code(dtype)?;
         let elem_bytes = dtype.byte_size();
         self.ensure_buf_capacity(
@@ -1852,6 +1992,850 @@ impl super::CudaContext {
                 &mut args,
             )
         }
+    }
+
+    // ------------------------------------------------------------------------
+    // Wave 13 17-DType Native CUDA Primitives (`I16`, `U16`, `U32`, `U64` + All 17 DTypes)
+    // ------------------------------------------------------------------------
+
+    fn validate_strided_bounds_cuda(
+        &self,
+        buf: &CudaBuffer,
+        view: &TensorView<'_>,
+        op: &str,
+        label: &str,
+    ) -> FireResult<()> {
+        let numel = view.shape.checked_numel()?;
+        if numel == 0 {
+            return Ok(());
+        }
+        let dims = view.shape.dims();
+        let strides = view.strides.as_slice();
+        if dims.len() != strides.len() {
+            return Err(FireError::ShapeMismatch(format!(
+                "{op}: '{label}' shape rank {} does not match strides len {}",
+                dims.len(),
+                strides.len()
+            )));
+        }
+        let mut max_elem = view.offset;
+        for (&d, &s) in dims.iter().zip(strides.iter()) {
+            if d > 1 {
+                let span = (d - 1).checked_mul(s).ok_or_else(|| {
+                    FireError::OutOfBounds(format!("{op}: '{label}' stride span overflow"))
+                })?;
+                max_elem = max_elem.checked_add(span).ok_or_else(|| {
+                    FireError::OutOfBounds(format!("{op}: '{label}' max element offset overflow"))
+                })?;
+            }
+        }
+        let req_elems = max_elem.checked_add(1).ok_or_else(|| {
+            FireError::OutOfBounds(format!("{op}: '{label}' required element count overflow"))
+        })?;
+        self.ensure_buf_capacity(
+            buf,
+            checked_elem_bytes(req_elems, view.dtype.byte_size(), op, label)?,
+            op,
+            label,
+        )
+    }
+
+    /// Native 17x17 dtype cast (`DType::ALL x DType::ALL`) on CUDA supporting contiguous and
+    /// arbitrarily strided views with zero CPU fallback.
+    pub fn run_cast_dtype(&self, x: TensorView<'_>, dst_dtype: DType) -> FireResult<CudaBuffer> {
+        const OP: &str = "CudaContext::run_cast_dtype";
+        if x.dtype == dst_dtype {
+            return self.run_contiguous_copy(x);
+        }
+        let src_buf = match x.buf {
+            StorageBuffer::Cuda(b) => b,
+            other => {
+                return Err(FireError::DeviceMismatch(format!(
+                    "{OP}: expected Device::Cuda storage, got {}",
+                    other.device()
+                )));
+            }
+        };
+        self.ensure_pool(src_buf, OP, "x")?;
+        self.validate_strided_bounds_cuda(src_buf, &x, OP, "x")?;
+        let numel = x.shape.checked_numel()?;
+        let out_bytes = checked_elem_bytes(numel, dst_dtype.byte_size(), OP, "out")?;
+        let out = self.pool.alloc_zeroed(out_bytes)?;
+        if numel == 0 {
+            return Ok(out);
+        }
+
+        let is_contig = x.is_contiguous();
+        let rank = x.shape.rank();
+        let meta_buf = if is_contig {
+            None
+        } else {
+            let mut meta_bytes = Vec::with_capacity(rank.saturating_mul(16));
+            for &d in x.shape.dims() {
+                meta_bytes.extend_from_slice(&checked_u64(d, OP, "dim")?.to_le_bytes());
+            }
+            for &s in x.strides.as_slice() {
+                meta_bytes.extend_from_slice(&checked_u64(s, OP, "stride")?.to_le_bytes());
+            }
+            Some(self.pool.alloc_from_bytes(&meta_bytes)?)
+        };
+
+        let mut src_ptr = src_buf.device_ptr();
+        let mut dst_ptr = out.device_ptr();
+        let mut meta_ptr = meta_buf.as_ref().map_or(0u64, CudaBuffer::device_ptr);
+        let mut src_off = checked_u64(x.offset, OP, "x_offset")?;
+        let mut n_u64 = checked_u64(numel, OP, "n")?;
+        let mut rank_u32 = checked_u32(rank, OP, "rank")?;
+        let mut contig_i32 = i32::from(is_contig);
+        let mut src_dt = cuda_wave13_dtype17_code(x.dtype);
+        let mut dst_dt = cuda_wave13_dtype17_code(dst_dtype);
+        let grid = grid_1d(numel, BLOCK_1D, OP)?;
+
+        let mut args = [
+            arg_ptr(&mut src_ptr),
+            arg_ptr(&mut dst_ptr),
+            arg_ptr(&mut meta_ptr),
+            arg_ptr(&mut src_off),
+            arg_ptr(&mut n_u64),
+            arg_ptr(&mut rank_u32),
+            arg_ptr(&mut contig_i32),
+            arg_ptr(&mut src_dt),
+            arg_ptr(&mut dst_dt),
+        ];
+        // SAFETY: All non-null device buffers belong to `self.pool` with validated capacities;
+        // `meta_ptr` is only dereferenced when `is_contig == 0 && rank > 0`; `args` matches
+        // `cast_17dtype_kernel` in `CUDA_WAVE13_RENORM_LP_SRC`.
+        unsafe {
+            self.launch_cached_kernel(
+                "cast_17dtype_kernel",
+                CUDA_WAVE13_RENORM_LP_SRC,
+                &[],
+                grid,
+                [BLOCK_1D, 1, 1],
+                0,
+                &mut args,
+            )?;
+        }
+        Ok(out)
+    }
+
+    /// Native 17-dtype N-D contiguous copy materializing any strided or offset CUDA view on-device
+    /// with zero CPU fallback.
+    pub fn run_contiguous_copy(&self, x: TensorView<'_>) -> FireResult<CudaBuffer> {
+        const OP: &str = "CudaContext::run_contiguous_copy";
+        let src_buf = match x.buf {
+            StorageBuffer::Cuda(b) => b,
+            other => {
+                return Err(FireError::DeviceMismatch(format!(
+                    "{OP}: expected Device::Cuda storage, got {}",
+                    other.device()
+                )));
+            }
+        };
+        self.ensure_pool(src_buf, OP, "x")?;
+        self.validate_strided_bounds_cuda(src_buf, &x, OP, "x")?;
+        let numel = x.shape.checked_numel()?;
+        let elem_bytes = x.dtype.byte_size();
+        let out_bytes = checked_elem_bytes(numel, elem_bytes, OP, "out")?;
+        let mut out = self.pool.alloc_zeroed(out_bytes)?;
+        if numel == 0 {
+            return Ok(out);
+        }
+        if x.is_dense_zero_offset() && src_buf.len() == out_bytes {
+            self.copy_device_to_device(src_buf, &mut out)?;
+            return Ok(out);
+        }
+
+        let rank = x.shape.rank();
+        let meta_buf = if rank > 0 {
+            let mut meta_bytes = Vec::with_capacity(rank.saturating_mul(16));
+            for &d in x.shape.dims() {
+                meta_bytes.extend_from_slice(&checked_u64(d, OP, "dim")?.to_le_bytes());
+            }
+            for &s in x.strides.as_slice() {
+                meta_bytes.extend_from_slice(&checked_u64(s, OP, "stride")?.to_le_bytes());
+            }
+            Some(self.pool.alloc_from_bytes(&meta_bytes)?)
+        } else {
+            None
+        };
+
+        let mut src_ptr = src_buf.device_ptr();
+        let mut dst_ptr = out.device_ptr();
+        let mut meta_ptr = meta_buf.as_ref().map_or(0u64, CudaBuffer::device_ptr);
+        let mut src_off = checked_u64(x.offset, OP, "x_offset")?;
+        let mut n_u64 = checked_u64(numel, OP, "n")?;
+        let mut rank_u32 = checked_u32(rank, OP, "rank")?;
+        let mut eb_u32 = checked_u32(elem_bytes, OP, "elem_bytes")?;
+        let grid = grid_1d(numel, BLOCK_1D, OP)?;
+
+        let mut args = [
+            arg_ptr(&mut src_ptr),
+            arg_ptr(&mut dst_ptr),
+            arg_ptr(&mut meta_ptr),
+            arg_ptr(&mut src_off),
+            arg_ptr(&mut n_u64),
+            arg_ptr(&mut rank_u32),
+            arg_ptr(&mut eb_u32),
+        ];
+        // SAFETY: All non-null device buffers belong to `self.pool` with validated capacities;
+        // `meta_ptr` is only dereferenced when `rank > 0`; `args` matches
+        // `contiguous_copy_17dtype_kernel` in `CUDA_WAVE13_RENORM_LP_SRC`.
+        unsafe {
+            self.launch_cached_kernel(
+                "contiguous_copy_17dtype_kernel",
+                CUDA_WAVE13_RENORM_LP_SRC,
+                &[],
+                grid,
+                [BLOCK_1D, 1, 1],
+                0,
+                &mut args,
+            )?;
+        }
+        Ok(out)
+    }
+
+    /// Native elementwise comparison (`0=Eq, 1=Ne, 2=Lt, 3=Le, 4=Gt, 5=Ge`) producing `DType::Bool`
+    /// across all real scalar dtypes including `I16`, `U16`, `U32`, `U64`.
+    pub fn run_int_compare(
+        &self,
+        a: TensorView<'_>,
+        b: TensorView<'_>,
+        cmp_code: u32,
+    ) -> FireResult<CudaBuffer> {
+        const OP: &str = "CudaContext::run_int_compare";
+        if cmp_code > 5 {
+            return Err(FireError::InvalidArgument(format!(
+                "{OP}: invalid cmp_code {cmp_code} (expected 0..=5)"
+            )));
+        }
+        if a.dtype != b.dtype || a.dtype.is_complex() {
+            return Err(FireError::DTypeMismatch(format!(
+                "{OP}: requires matching real scalar dtypes, got {} and {}",
+                a.dtype, b.dtype
+            )));
+        }
+        if a.shape != b.shape {
+            return Err(FireError::ShapeMismatch(format!(
+                "{OP}: shape mismatch {} vs {}",
+                a.shape, b.shape
+            )));
+        }
+        let a_owned = (!a.is_contiguous())
+            .then(|| self.run_contiguous_copy(a))
+            .transpose()?;
+        let b_owned = (!b.is_contiguous())
+            .then(|| self.run_contiguous_copy(b))
+            .transpose()?;
+        let (a_buf, a_off_sz) = match a_owned.as_ref() {
+            Some(buf) => (buf, 0usize),
+            None => match a.buf {
+                StorageBuffer::Cuda(buf) => {
+                    self.ensure_pool(buf, OP, "a")?;
+                    self.validate_strided_bounds_cuda(buf, &a, OP, "a")?;
+                    (buf, a.offset)
+                }
+                other => {
+                    return Err(FireError::DeviceMismatch(format!(
+                        "{OP}: expected Device::Cuda for 'a', got {}",
+                        other.device()
+                    )));
+                }
+            },
+        };
+        let (b_buf, b_off_sz) = match b_owned.as_ref() {
+            Some(buf) => (buf, 0usize),
+            None => match b.buf {
+                StorageBuffer::Cuda(buf) => {
+                    self.ensure_pool(buf, OP, "b")?;
+                    self.validate_strided_bounds_cuda(buf, &b, OP, "b")?;
+                    (buf, b.offset)
+                }
+                other => {
+                    return Err(FireError::DeviceMismatch(format!(
+                        "{OP}: expected Device::Cuda for 'b', got {}",
+                        other.device()
+                    )));
+                }
+            },
+        };
+        let n = a.shape.checked_numel()?;
+        let out = self.pool.alloc_zeroed(n)?;
+        if n == 0 {
+            return Ok(out);
+        }
+
+        let mut a_ptr = a_buf.device_ptr();
+        let mut b_ptr = b_buf.device_ptr();
+        let mut out_ptr = out.device_ptr();
+        let mut a_off = checked_u64(a_off_sz, OP, "a_offset")?;
+        let mut b_off = checked_u64(b_off_sz, OP, "b_offset")?;
+        let mut n_u64 = checked_u64(n, OP, "n")?;
+        let mut cmp = cmp_code;
+        let mut dt17 = cuda_wave13_dtype17_code(a.dtype);
+        let grid = grid_1d(n, BLOCK_1D, OP)?;
+
+        let mut args = [
+            arg_ptr(&mut a_ptr),
+            arg_ptr(&mut b_ptr),
+            arg_ptr(&mut out_ptr),
+            arg_ptr(&mut a_off),
+            arg_ptr(&mut b_off),
+            arg_ptr(&mut n_u64),
+            arg_ptr(&mut cmp),
+            arg_ptr(&mut dt17),
+        ];
+        // SAFETY: All device buffers belong to `self.pool` with validated bounds; `args` matches
+        // `int17_compare_kernel` in `CUDA_WAVE13_RENORM_LP_SRC`.
+        unsafe {
+            self.launch_cached_kernel(
+                "int17_compare_kernel",
+                CUDA_WAVE13_RENORM_LP_SRC,
+                &[],
+                grid,
+                [BLOCK_1D, 1, 1],
+                0,
+                &mut args,
+            )?;
+        }
+        Ok(out)
+    }
+
+    /// Native integer axis reduction (`0=Sum, 1=Prod, 2=Max, 3=Min`) across all signed/unsigned
+    /// integer dtypes (`I8`, `U8`, `I16`, `U16`, `I32`, `U32`, `I64`, `U64`) with configurable
+    /// integer output dtype.
+    pub fn run_int_reduce17(
+        &self,
+        x: TensorView<'_>,
+        dim: usize,
+        op_code: u32,
+        out_dtype: DType,
+    ) -> FireResult<CudaBuffer> {
+        const OP: &str = "CudaContext::run_int_reduce17";
+        if op_code > 3 {
+            return Err(FireError::InvalidArgument(format!(
+                "{OP}: invalid op_code {op_code} (expected 0=Sum, 1=Prod, 2=Max, 3=Min)"
+            )));
+        }
+        if !x.dtype.is_integer() || !out_dtype.is_integer() {
+            return Err(FireError::DTypeMismatch(format!(
+                "{OP}: requires integer input and output dtypes, got {} -> {out_dtype}",
+                x.dtype
+            )));
+        }
+        let rank = x.shape.rank();
+        let (outer, axis, inner) = if rank == 0 {
+            if dim != 0 {
+                return Err(FireError::InvalidArgument(format!(
+                    "{OP}: dim {dim} out of range for 0-D scalar"
+                )));
+            }
+            (1usize, 1usize, 1usize)
+        } else {
+            if dim >= rank {
+                return Err(FireError::InvalidArgument(format!(
+                    "{OP}: dim {dim} out of range for shape {}",
+                    x.shape
+                )));
+            }
+            let dims = x.shape.dims();
+            let o = dims[..dim].iter().try_fold(1usize, |acc, &d| {
+                acc.checked_mul(d)
+                    .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: outer overflow")))
+            })?;
+            let inn = dims[dim + 1..].iter().try_fold(1usize, |acc, &d| {
+                acc.checked_mul(d)
+                    .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: inner overflow")))
+            })?;
+            (o, dims[dim], inn)
+        };
+        if axis == 0 && (op_code == 2 || op_code == 3) {
+            return Err(FireError::InvalidArgument(format!(
+                "{OP}: cannot compute integer max/min over empty dimension {dim}"
+            )));
+        }
+        let x_owned = (!x.is_contiguous())
+            .then(|| self.run_contiguous_copy(x))
+            .transpose()?;
+        let (x_buf, x_off_sz) = match x_owned.as_ref() {
+            Some(buf) => (buf, 0usize),
+            None => match x.buf {
+                StorageBuffer::Cuda(buf) => {
+                    self.ensure_pool(buf, OP, "x")?;
+                    self.validate_strided_bounds_cuda(buf, &x, OP, "x")?;
+                    (buf, x.offset)
+                }
+                other => {
+                    return Err(FireError::DeviceMismatch(format!(
+                        "{OP}: expected Device::Cuda for 'x', got {}",
+                        other.device()
+                    )));
+                }
+            },
+        };
+        let slices = outer
+            .checked_mul(inner)
+            .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: slices overflow")))?;
+        let out_bytes = checked_elem_bytes(slices, out_dtype.byte_size(), OP, "out")?;
+        let out = self.pool.alloc_zeroed(out_bytes)?;
+        if slices == 0 {
+            return Ok(out);
+        }
+
+        let mut x_ptr = x_buf.device_ptr();
+        let mut out_ptr = out.device_ptr();
+        let mut x_off = checked_u64(x_off_sz, OP, "x_offset")?;
+        let mut outer_u64 = checked_u64(outer, OP, "outer")?;
+        let mut axis_u64 = checked_u64(axis, OP, "axis")?;
+        let mut inner_u64 = checked_u64(inner, OP, "inner")?;
+        let mut op_u32 = op_code;
+        let mut in_dt = cuda_wave13_dtype17_code(x.dtype);
+        let mut out_dt = cuda_wave13_dtype17_code(out_dtype);
+        let grid = grid_1d(slices, BLOCK_1D, OP)?;
+
+        let mut args = [
+            arg_ptr(&mut x_ptr),
+            arg_ptr(&mut out_ptr),
+            arg_ptr(&mut x_off),
+            arg_ptr(&mut outer_u64),
+            arg_ptr(&mut axis_u64),
+            arg_ptr(&mut inner_u64),
+            arg_ptr(&mut op_u32),
+            arg_ptr(&mut in_dt),
+            arg_ptr(&mut out_dt),
+        ];
+        // SAFETY: All device buffers belong to `self.pool` with validated bounds; `args` matches
+        // `int17_reduce_kernel` in `CUDA_WAVE13_RENORM_LP_SRC`.
+        unsafe {
+            self.launch_cached_kernel(
+                "int17_reduce_kernel",
+                CUDA_WAVE13_RENORM_LP_SRC,
+                &[],
+                grid,
+                [BLOCK_1D, 1, 1],
+                0,
+                &mut args,
+            )?;
+        }
+        Ok(out)
+    }
+
+    /// Native 17-dtype `where(cond, a, b)` selection on CUDA with zero CPU fallback.
+    pub fn run_where17(
+        &self,
+        cond: TensorView<'_>,
+        a: TensorView<'_>,
+        b: TensorView<'_>,
+    ) -> FireResult<CudaBuffer> {
+        const OP: &str = "CudaContext::run_where17";
+        if cond.dtype != DType::Bool {
+            return Err(FireError::DTypeMismatch(format!(
+                "{OP}: cond must have dtype Bool, got {}",
+                cond.dtype
+            )));
+        }
+        if a.dtype != b.dtype {
+            return Err(FireError::DTypeMismatch(format!(
+                "{OP}: a ({}) and b ({}) dtype mismatch",
+                a.dtype, b.dtype
+            )));
+        }
+        if cond.shape != a.shape || a.shape != b.shape {
+            return Err(FireError::ShapeMismatch(format!(
+                "{OP}: shape mismatch cond={}, a={}, b={}",
+                cond.shape, a.shape, b.shape
+            )));
+        }
+        let c_owned = (!cond.is_contiguous())
+            .then(|| self.run_contiguous_copy(cond))
+            .transpose()?;
+        let a_owned = (!a.is_contiguous())
+            .then(|| self.run_contiguous_copy(a))
+            .transpose()?;
+        let b_owned = (!b.is_contiguous())
+            .then(|| self.run_contiguous_copy(b))
+            .transpose()?;
+        let (c_buf, c_off_sz) = match c_owned.as_ref() {
+            Some(buf) => (buf, 0usize),
+            None => match cond.buf {
+                StorageBuffer::Cuda(buf) => {
+                    self.ensure_pool(buf, OP, "cond")?;
+                    self.validate_strided_bounds_cuda(buf, &cond, OP, "cond")?;
+                    (buf, cond.offset)
+                }
+                other => {
+                    return Err(FireError::DeviceMismatch(format!(
+                        "{OP}: expected Device::Cuda for 'cond', got {}",
+                        other.device()
+                    )));
+                }
+            },
+        };
+        let (a_buf, a_off_sz) = match a_owned.as_ref() {
+            Some(buf) => (buf, 0usize),
+            None => match a.buf {
+                StorageBuffer::Cuda(buf) => {
+                    self.ensure_pool(buf, OP, "a")?;
+                    self.validate_strided_bounds_cuda(buf, &a, OP, "a")?;
+                    (buf, a.offset)
+                }
+                other => {
+                    return Err(FireError::DeviceMismatch(format!(
+                        "{OP}: expected Device::Cuda for 'a', got {}",
+                        other.device()
+                    )));
+                }
+            },
+        };
+        let (b_buf, b_off_sz) = match b_owned.as_ref() {
+            Some(buf) => (buf, 0usize),
+            None => match b.buf {
+                StorageBuffer::Cuda(buf) => {
+                    self.ensure_pool(buf, OP, "b")?;
+                    self.validate_strided_bounds_cuda(buf, &b, OP, "b")?;
+                    (buf, b.offset)
+                }
+                other => {
+                    return Err(FireError::DeviceMismatch(format!(
+                        "{OP}: expected Device::Cuda for 'b', got {}",
+                        other.device()
+                    )));
+                }
+            },
+        };
+        let n = a.shape.checked_numel()?;
+        let elem_bytes = a.dtype.byte_size();
+        let out_bytes = checked_elem_bytes(n, elem_bytes, OP, "out")?;
+        let out = self.pool.alloc_zeroed(out_bytes)?;
+        if n == 0 {
+            return Ok(out);
+        }
+
+        let mut c_ptr = c_buf.device_ptr();
+        let mut a_ptr = a_buf.device_ptr();
+        let mut b_ptr = b_buf.device_ptr();
+        let mut out_ptr = out.device_ptr();
+        let mut c_off = checked_u64(c_off_sz, OP, "c_offset")?;
+        let mut a_off = checked_u64(a_off_sz, OP, "a_offset")?;
+        let mut b_off = checked_u64(b_off_sz, OP, "b_offset")?;
+        let mut n_u64 = checked_u64(n, OP, "n")?;
+        let mut eb_u32 = checked_u32(elem_bytes, OP, "elem_bytes")?;
+        let grid = grid_1d(n, BLOCK_1D, OP)?;
+
+        let mut args = [
+            arg_ptr(&mut c_ptr),
+            arg_ptr(&mut a_ptr),
+            arg_ptr(&mut b_ptr),
+            arg_ptr(&mut out_ptr),
+            arg_ptr(&mut c_off),
+            arg_ptr(&mut a_off),
+            arg_ptr(&mut b_off),
+            arg_ptr(&mut n_u64),
+            arg_ptr(&mut eb_u32),
+        ];
+        // SAFETY: All device buffers belong to `self.pool` with validated bounds; `args` matches
+        // `int17_where_kernel` in `CUDA_WAVE13_RENORM_LP_SRC`.
+        unsafe {
+            self.launch_cached_kernel(
+                "int17_where_kernel",
+                CUDA_WAVE13_RENORM_LP_SRC,
+                &[],
+                grid,
+                [BLOCK_1D, 1, 1],
+                0,
+                &mut args,
+            )?;
+        }
+        Ok(out)
+    }
+
+    /// Native 17-dtype bounds-checked `gather(x, dim, index)` on CUDA supporting `I32`/`I64` indices.
+    pub fn run_gather17(
+        &self,
+        x: TensorView<'_>,
+        dim: usize,
+        index: TensorView<'_>,
+    ) -> FireResult<CudaBuffer> {
+        const OP: &str = "CudaContext::run_gather17";
+        let mut idx_is_i64: i32 = match index.dtype {
+            DType::I32 => 0,
+            DType::I64 => 1,
+            other => {
+                return Err(FireError::DTypeMismatch(format!(
+                    "{OP}: index must be I32 or I64, got {other}"
+                )));
+            }
+        };
+        let rank = x.shape.rank();
+        if rank == 0 || dim >= rank || index.shape.rank() != rank {
+            return Err(FireError::ShapeMismatch(format!(
+                "{OP}: incompatible x={}, index={}, dim={dim}",
+                x.shape, index.shape
+            )));
+        }
+        let xd = x.shape.dims();
+        let id = index.shape.dims();
+        for d in 0..rank {
+            if d != dim && id[d] != xd[d] {
+                return Err(FireError::ShapeMismatch(format!(
+                    "{OP}: index shape {} must match x shape {} along dim {d}",
+                    index.shape, x.shape
+                )));
+            }
+        }
+        let outer = xd[..dim].iter().try_fold(1usize, |acc, &d| {
+            acc.checked_mul(d)
+                .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: outer overflow")))
+        })?;
+        let inner = xd[dim + 1..].iter().try_fold(1usize, |acc, &d| {
+            acc.checked_mul(d)
+                .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: inner overflow")))
+        })?;
+        let src_dim = xd[dim];
+        let idx_dim = id[dim];
+
+        let x_owned = (!x.is_contiguous())
+            .then(|| self.run_contiguous_copy(x))
+            .transpose()?;
+        let i_owned = (!index.is_contiguous())
+            .then(|| self.run_contiguous_copy(index))
+            .transpose()?;
+        let (x_buf, x_off_sz) = match x_owned.as_ref() {
+            Some(buf) => (buf, 0usize),
+            None => match x.buf {
+                StorageBuffer::Cuda(buf) => {
+                    self.ensure_pool(buf, OP, "x")?;
+                    self.validate_strided_bounds_cuda(buf, &x, OP, "x")?;
+                    (buf, x.offset)
+                }
+                other => {
+                    return Err(FireError::DeviceMismatch(format!(
+                        "{OP}: expected Device::Cuda for 'x', got {}",
+                        other.device()
+                    )));
+                }
+            },
+        };
+        let (i_buf, i_off_sz) = match i_owned.as_ref() {
+            Some(buf) => (buf, 0usize),
+            None => match index.buf {
+                StorageBuffer::Cuda(buf) => {
+                    self.ensure_pool(buf, OP, "index")?;
+                    self.validate_strided_bounds_cuda(buf, &index, OP, "index")?;
+                    (buf, index.offset)
+                }
+                other => {
+                    return Err(FireError::DeviceMismatch(format!(
+                        "{OP}: expected Device::Cuda for 'index', got {}",
+                        other.device()
+                    )));
+                }
+            },
+        };
+
+        let total = index.shape.checked_numel()?;
+        let elem_bytes = x.dtype.byte_size();
+        let out_bytes = checked_elem_bytes(total, elem_bytes, OP, "out")?;
+        let out = self.pool.alloc_zeroed(out_bytes)?;
+        if total == 0 {
+            return Ok(out);
+        }
+        let err_flag = self.pool.alloc_zeroed(4)?;
+
+        let mut x_ptr = x_buf.device_ptr();
+        let mut idx_ptr = i_buf.device_ptr();
+        let mut out_ptr = out.device_ptr();
+        let mut err_ptr = err_flag.device_ptr();
+        let mut x_off = checked_u64(x_off_sz, OP, "x_off")?;
+        let mut idx_off = checked_u64(i_off_sz, OP, "idx_off")?;
+        let mut outer_u64 = checked_u64(outer, OP, "outer")?;
+        let mut src_dim_u64 = checked_u64(src_dim, OP, "src_dim")?;
+        let mut idx_dim_u64 = checked_u64(idx_dim, OP, "idx_dim")?;
+        let mut inner_u64 = checked_u64(inner, OP, "inner")?;
+        let mut eb_u32 = checked_u32(elem_bytes, OP, "elem_bytes")?;
+        let grid = grid_1d(total, BLOCK_1D, OP)?;
+
+        let mut args = [
+            arg_ptr(&mut x_ptr),
+            arg_ptr(&mut idx_ptr),
+            arg_ptr(&mut out_ptr),
+            arg_ptr(&mut err_ptr),
+            arg_ptr(&mut x_off),
+            arg_ptr(&mut idx_off),
+            arg_ptr(&mut outer_u64),
+            arg_ptr(&mut src_dim_u64),
+            arg_ptr(&mut idx_dim_u64),
+            arg_ptr(&mut inner_u64),
+            arg_ptr(&mut idx_is_i64),
+            arg_ptr(&mut eb_u32),
+        ];
+        // SAFETY: All device buffers belong to `self.pool` with validated bounds; `args` matches
+        // `int17_gather_kernel` in `CUDA_WAVE13_RENORM_LP_SRC`.
+        unsafe {
+            self.launch_cached_kernel(
+                "int17_gather_kernel",
+                CUDA_WAVE13_RENORM_LP_SRC,
+                &[],
+                grid,
+                [BLOCK_1D, 1, 1],
+                0,
+                &mut args,
+            )?;
+        }
+        let raw_flag = err_flag.read_to_host_bytes()?;
+        if raw_flag.len() >= 4
+            && u32::from_le_bytes([raw_flag[0], raw_flag[1], raw_flag[2], raw_flag[3]]) != 0
+        {
+            return Err(FireError::OutOfBounds(format!(
+                "{OP}: gather index out of bounds for dim {dim} size {src_dim}"
+            )));
+        }
+        Ok(out)
+    }
+
+    /// Native 17-dtype bounds-checked `index_select(x, dim, index)` on CUDA supporting `I32`/`I64`
+    /// 1D index tensors across all 17 dtypes (including `I16`, `U16`, `U32`, `U64`).
+    pub fn run_index_select17(
+        &self,
+        x: TensorView<'_>,
+        dim: usize,
+        index: TensorView<'_>,
+    ) -> FireResult<CudaBuffer> {
+        const OP: &str = "CudaContext::run_index_select17";
+        let mut idx_is_i64: i32 = match index.dtype {
+            DType::I32 => 0,
+            DType::I64 => 1,
+            other => {
+                return Err(FireError::DTypeMismatch(format!(
+                    "{OP}: index must be I32 or I64, got {other}"
+                )));
+            }
+        };
+        if index.shape.rank() != 1 {
+            return Err(FireError::ShapeMismatch(format!(
+                "{OP}: index must be 1D, got {}",
+                index.shape
+            )));
+        }
+        let rank = x.shape.rank();
+        if rank == 0 || dim >= rank {
+            return Err(FireError::InvalidArgument(format!(
+                "{OP}: dim {dim} out of range for shape {}",
+                x.shape
+            )));
+        }
+        let xd = x.shape.dims();
+        let outer = xd[..dim].iter().try_fold(1usize, |acc, &d| {
+            acc.checked_mul(d)
+                .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: outer overflow")))
+        })?;
+        let inner = xd[dim + 1..].iter().try_fold(1usize, |acc, &d| {
+            acc.checked_mul(d)
+                .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: inner overflow")))
+        })?;
+        let src_dim = xd[dim];
+        let idx_len = index.shape.dims()[0];
+
+        let x_owned = (!x.is_contiguous())
+            .then(|| self.run_contiguous_copy(x))
+            .transpose()?;
+        let i_owned = (!index.is_contiguous())
+            .then(|| self.run_contiguous_copy(index))
+            .transpose()?;
+        let (x_buf, x_off_sz) = match x_owned.as_ref() {
+            Some(buf) => (buf, 0usize),
+            None => match x.buf {
+                StorageBuffer::Cuda(buf) => {
+                    self.ensure_pool(buf, OP, "x")?;
+                    self.validate_strided_bounds_cuda(buf, &x, OP, "x")?;
+                    (buf, x.offset)
+                }
+                other => {
+                    return Err(FireError::DeviceMismatch(format!(
+                        "{OP}: expected Device::Cuda for 'x', got {}",
+                        other.device()
+                    )));
+                }
+            },
+        };
+        let (i_buf, i_off_sz) = match i_owned.as_ref() {
+            Some(buf) => (buf, 0usize),
+            None => match index.buf {
+                StorageBuffer::Cuda(buf) => {
+                    self.ensure_pool(buf, OP, "index")?;
+                    self.validate_strided_bounds_cuda(buf, &index, OP, "index")?;
+                    (buf, index.offset)
+                }
+                other => {
+                    return Err(FireError::DeviceMismatch(format!(
+                        "{OP}: expected Device::Cuda for 'index', got {}",
+                        other.device()
+                    )));
+                }
+            },
+        };
+
+        let total = outer
+            .checked_mul(idx_len)
+            .and_then(|v| v.checked_mul(inner))
+            .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: output numel overflow")))?;
+        let elem_bytes = x.dtype.byte_size();
+        let out_bytes = checked_elem_bytes(total, elem_bytes, OP, "out")?;
+        let out = self.pool.alloc_zeroed(out_bytes)?;
+        if total == 0 {
+            return Ok(out);
+        }
+        let err_flag = self.pool.alloc_zeroed(4)?;
+
+        let mut x_ptr = x_buf.device_ptr();
+        let mut idx_ptr = i_buf.device_ptr();
+        let mut out_ptr = out.device_ptr();
+        let mut err_ptr = err_flag.device_ptr();
+        let mut x_off = checked_u64(x_off_sz, OP, "x_off")?;
+        let mut idx_off = checked_u64(i_off_sz, OP, "idx_off")?;
+        let mut outer_u64 = checked_u64(outer, OP, "outer")?;
+        let mut src_dim_u64 = checked_u64(src_dim, OP, "src_dim")?;
+        let mut idx_len_u64 = checked_u64(idx_len, OP, "idx_len")?;
+        let mut inner_u64 = checked_u64(inner, OP, "inner")?;
+        let mut eb_u32 = checked_u32(elem_bytes, OP, "elem_bytes")?;
+        let grid = grid_1d(total, BLOCK_1D, OP)?;
+
+        let mut args = [
+            arg_ptr(&mut x_ptr),
+            arg_ptr(&mut idx_ptr),
+            arg_ptr(&mut out_ptr),
+            arg_ptr(&mut err_ptr),
+            arg_ptr(&mut x_off),
+            arg_ptr(&mut idx_off),
+            arg_ptr(&mut outer_u64),
+            arg_ptr(&mut src_dim_u64),
+            arg_ptr(&mut idx_len_u64),
+            arg_ptr(&mut inner_u64),
+            arg_ptr(&mut idx_is_i64),
+            arg_ptr(&mut eb_u32),
+        ];
+        // SAFETY: All device buffers belong to `self.pool` with validated bounds; `args` matches
+        // `int17_index_select_kernel` in `CUDA_WAVE13_RENORM_LP_SRC`.
+        unsafe {
+            self.launch_cached_kernel(
+                "int17_index_select_kernel",
+                CUDA_WAVE13_RENORM_LP_SRC,
+                &[],
+                grid,
+                [BLOCK_1D, 1, 1],
+                0,
+                &mut args,
+            )?;
+        }
+        let raw_flag = err_flag.read_to_host_bytes()?;
+        if raw_flag.len() >= 4
+            && u32::from_le_bytes([raw_flag[0], raw_flag[1], raw_flag[2], raw_flag[3]]) != 0
+        {
+            return Err(FireError::OutOfBounds(format!(
+                "{OP}: index_select index out of bounds for dim {dim} size {src_dim}"
+            )));
+        }
+        Ok(out)
     }
 }
 
@@ -3153,6 +4137,961 @@ pub(crate) mod mock_math {
             }
         }
     }
+
+    #[inline]
+    pub(crate) fn dtype17_elem_bytes(dt: i32) -> usize {
+        DType::from_u8(dt as u8).map_or(1, DType::byte_size)
+    }
+
+    #[inline]
+    fn dt17_is_float(dt: i32) -> bool {
+        matches!(dt, 0 | 1 | 2 | 8 | 9 | 10)
+    }
+
+    #[inline]
+    fn dt17_is_complex(dt: i32) -> bool {
+        matches!(dt, 11 | 12)
+    }
+
+    #[inline]
+    fn dt17_is_unsigned(dt: i32) -> bool {
+        matches!(dt, 5 | 14 | 15 | 16)
+    }
+
+    #[inline]
+    fn dt17_load_real_f64(buf: &[u8], idx: usize, dt: i32) -> f64 {
+        match dt {
+            0 => f64::from(read_f32_le(buf, idx)),
+            1 => {
+                let s = idx.saturating_mul(2);
+                buf.get(s..s + 2).map_or(0.0, |b| {
+                    f64::from(DType::f16_bits_to_f32(u16::from_le_bytes([b[0], b[1]])))
+                })
+            }
+            2 => {
+                let s = idx.saturating_mul(2);
+                buf.get(s..s + 2).map_or(0.0, |b| {
+                    f64::from(DType::bf16_bits_to_f32(u16::from_le_bytes([b[0], b[1]])))
+                })
+            }
+            3 => {
+                let s = idx.saturating_mul(4);
+                buf.get(s..s + 4).map_or(0.0, |b| {
+                    f64::from(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                })
+            }
+            4 => buf.get(idx).map_or(0.0, |&b| f64::from(b as i8)),
+            5 => buf.get(idx).map_or(0.0, |&b| f64::from(b)),
+            6 => buf
+                .get(idx)
+                .map_or(0.0, |&b| if b != 0 { 1.0 } else { 0.0 }),
+            7 => {
+                let s = idx.saturating_mul(8);
+                buf.get(s..s + 8).map_or(0.0, |b| {
+                    i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as f64
+                })
+            }
+            8 => {
+                let s = idx.saturating_mul(8);
+                buf.get(s..s + 8).map_or(0.0, |b| {
+                    f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+                })
+            }
+            9 => buf
+                .get(idx)
+                .map_or(0.0, |&b| f64::from(DType::f8e4m3fn_bits_to_f32(b))),
+            10 => buf
+                .get(idx)
+                .map_or(0.0, |&b| f64::from(DType::f8e5m2_bits_to_f32(b))),
+            11 => f64::from(read_f32_le(buf, idx.saturating_mul(2))),
+            12 => {
+                let s = idx.saturating_mul(16);
+                buf.get(s..s + 8).map_or(0.0, |b| {
+                    f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+                })
+            }
+            13 => {
+                let s = idx.saturating_mul(2);
+                buf.get(s..s + 2)
+                    .map_or(0.0, |b| f64::from(i16::from_le_bytes([b[0], b[1]])))
+            }
+            14 => {
+                let s = idx.saturating_mul(2);
+                buf.get(s..s + 2)
+                    .map_or(0.0, |b| f64::from(u16::from_le_bytes([b[0], b[1]])))
+            }
+            15 => {
+                let s = idx.saturating_mul(4);
+                buf.get(s..s + 4).map_or(0.0, |b| {
+                    f64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                })
+            }
+            16 => {
+                let s = idx.saturating_mul(8);
+                buf.get(s..s + 8).map_or(0.0, |b| {
+                    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as f64
+                })
+            }
+            _ => 0.0,
+        }
+    }
+
+    #[inline]
+    fn dt17_load_imag_f64(buf: &[u8], idx: usize, dt: i32) -> f64 {
+        match dt {
+            11 => f64::from(read_f32_le(buf, idx.saturating_mul(2).saturating_add(1))),
+            12 => {
+                let s = idx.saturating_mul(16).saturating_add(8);
+                buf.get(s..s + 8).map_or(0.0, |b| {
+                    f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+                })
+            }
+            _ => 0.0,
+        }
+    }
+
+    #[inline]
+    fn dt17_load_i64(buf: &[u8], idx: usize, dt: i32) -> i64 {
+        match dt {
+            3 => {
+                let s = idx.saturating_mul(4);
+                buf.get(s..s + 4).map_or(0, |b| {
+                    i64::from(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                })
+            }
+            4 => buf.get(idx).map_or(0, |&b| i64::from(b as i8)),
+            5 => buf.get(idx).map_or(0, |&b| i64::from(b)),
+            6 => buf.get(idx).map_or(0, |&b| i64::from(b != 0)),
+            7 => {
+                let s = idx.saturating_mul(8);
+                buf.get(s..s + 8).map_or(0, |b| {
+                    i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+                })
+            }
+            13 => {
+                let s = idx.saturating_mul(2);
+                buf.get(s..s + 2)
+                    .map_or(0, |b| i64::from(i16::from_le_bytes([b[0], b[1]])))
+            }
+            14 => {
+                let s = idx.saturating_mul(2);
+                buf.get(s..s + 2)
+                    .map_or(0, |b| i64::from(u16::from_le_bytes([b[0], b[1]])))
+            }
+            15 => {
+                let s = idx.saturating_mul(4);
+                buf.get(s..s + 4).map_or(0, |b| {
+                    i64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                })
+            }
+            16 => {
+                let s = idx.saturating_mul(8);
+                buf.get(s..s + 8).map_or(0, |b| {
+                    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as i64
+                })
+            }
+            _ => dt17_load_real_f64(buf, idx, dt) as i64,
+        }
+    }
+
+    #[inline]
+    fn dt17_load_u64(buf: &[u8], idx: usize, dt: i32) -> u64 {
+        match dt {
+            3 => dt17_load_i64(buf, idx, dt) as u64,
+            4 => dt17_load_i64(buf, idx, dt) as u64,
+            5 => buf.get(idx).map_or(0, |&b| u64::from(b)),
+            6 => buf.get(idx).map_or(0, |&b| u64::from(b != 0)),
+            7 => dt17_load_i64(buf, idx, dt) as u64,
+            13 => dt17_load_i64(buf, idx, dt) as u64,
+            14 => {
+                let s = idx.saturating_mul(2);
+                buf.get(s..s + 2)
+                    .map_or(0, |b| u64::from(u16::from_le_bytes([b[0], b[1]])))
+            }
+            15 => {
+                let s = idx.saturating_mul(4);
+                buf.get(s..s + 4).map_or(0, |b| {
+                    u64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                })
+            }
+            16 => {
+                let s = idx.saturating_mul(8);
+                buf.get(s..s + 8).map_or(0, |b| {
+                    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+                })
+            }
+            _ => dt17_load_real_f64(buf, idx, dt) as u64,
+        }
+    }
+
+    #[inline]
+    fn dt17_store_complex(buf: &mut [u8], idx: usize, dt: i32, re: f64, im: f64) {
+        match dt {
+            11 => {
+                write_f32_le(buf, idx.saturating_mul(2), re as f32);
+                write_f32_le(buf, idx.saturating_mul(2).saturating_add(1), im as f32);
+            }
+            12 => {
+                let s = idx.saturating_mul(16);
+                if let Some(dst) = buf.get_mut(s..s + 16) {
+                    dst[0..8].copy_from_slice(&re.to_le_bytes());
+                    dst[8..16].copy_from_slice(&im.to_le_bytes());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn dt17_store_from_f64(buf: &mut [u8], idx: usize, dt: i32, v: f64) {
+        match dt {
+            0 => write_f32_le(buf, idx, v as f32),
+            1 => {
+                let s = idx.saturating_mul(2);
+                if let Some(dst) = buf.get_mut(s..s + 2) {
+                    dst.copy_from_slice(&DType::f32_to_f16_bits(v as f32).to_le_bytes());
+                }
+            }
+            2 => {
+                let s = idx.saturating_mul(2);
+                if let Some(dst) = buf.get_mut(s..s + 2) {
+                    dst.copy_from_slice(&DType::f32_to_bf16_bits(v as f32).to_le_bytes());
+                }
+            }
+            3 => write_i32_le(buf, idx, v as i32),
+            4 => {
+                if let Some(dst) = buf.get_mut(idx) {
+                    *dst = (v as i8) as u8;
+                }
+            }
+            5 => {
+                if let Some(dst) = buf.get_mut(idx) {
+                    *dst = v as u8;
+                }
+            }
+            6 => {
+                if let Some(dst) = buf.get_mut(idx) {
+                    *dst = u8::from(v != 0.0);
+                }
+            }
+            7 => {
+                let s = idx.saturating_mul(8);
+                if let Some(dst) = buf.get_mut(s..s + 8) {
+                    dst.copy_from_slice(&(v as i64).to_le_bytes());
+                }
+            }
+            8 => {
+                let s = idx.saturating_mul(8);
+                if let Some(dst) = buf.get_mut(s..s + 8) {
+                    dst.copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            9 => {
+                if let Some(dst) = buf.get_mut(idx) {
+                    *dst = DType::f32_to_f8e4m3fn_bits(v as f32);
+                }
+            }
+            10 => {
+                if let Some(dst) = buf.get_mut(idx) {
+                    *dst = DType::f32_to_f8e5m2_bits(v as f32);
+                }
+            }
+            11 => dt17_store_complex(buf, idx, 11, v, 0.0),
+            12 => dt17_store_complex(buf, idx, 12, v, 0.0),
+            13 => {
+                let s = idx.saturating_mul(2);
+                if let Some(dst) = buf.get_mut(s..s + 2) {
+                    dst.copy_from_slice(&(v as i16).to_le_bytes());
+                }
+            }
+            14 => {
+                let s = idx.saturating_mul(2);
+                if let Some(dst) = buf.get_mut(s..s + 2) {
+                    dst.copy_from_slice(&(v as u16).to_le_bytes());
+                }
+            }
+            15 => {
+                let s = idx.saturating_mul(4);
+                if let Some(dst) = buf.get_mut(s..s + 4) {
+                    dst.copy_from_slice(&(v as u32).to_le_bytes());
+                }
+            }
+            16 => {
+                let s = idx.saturating_mul(8);
+                if let Some(dst) = buf.get_mut(s..s + 8) {
+                    dst.copy_from_slice(&(v as u64).to_le_bytes());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn dt17_store_from_i64(buf: &mut [u8], idx: usize, dt: i32, v: i64) {
+        match dt {
+            3 => write_i32_le(buf, idx, v as i32),
+            4 => {
+                if let Some(dst) = buf.get_mut(idx) {
+                    *dst = (v as i8) as u8;
+                }
+            }
+            5 => {
+                if let Some(dst) = buf.get_mut(idx) {
+                    *dst = v as u8;
+                }
+            }
+            6 => {
+                if let Some(dst) = buf.get_mut(idx) {
+                    *dst = u8::from(v != 0);
+                }
+            }
+            7 => {
+                let s = idx.saturating_mul(8);
+                if let Some(dst) = buf.get_mut(s..s + 8) {
+                    dst.copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            13 => {
+                let s = idx.saturating_mul(2);
+                if let Some(dst) = buf.get_mut(s..s + 2) {
+                    dst.copy_from_slice(&(v as i16).to_le_bytes());
+                }
+            }
+            14 => {
+                let s = idx.saturating_mul(2);
+                if let Some(dst) = buf.get_mut(s..s + 2) {
+                    dst.copy_from_slice(&(v as u16).to_le_bytes());
+                }
+            }
+            15 => {
+                let s = idx.saturating_mul(4);
+                if let Some(dst) = buf.get_mut(s..s + 4) {
+                    dst.copy_from_slice(&(v as u32).to_le_bytes());
+                }
+            }
+            16 => {
+                let s = idx.saturating_mul(8);
+                if let Some(dst) = buf.get_mut(s..s + 8) {
+                    dst.copy_from_slice(&(v as u64).to_le_bytes());
+                }
+            }
+            _ => dt17_store_from_f64(buf, idx, dt, v as f64),
+        }
+    }
+
+    #[inline]
+    fn dt17_store_from_u64(buf: &mut [u8], idx: usize, dt: i32, v: u64) {
+        match dt {
+            3 => write_i32_le(buf, idx, v as i32),
+            4 => {
+                if let Some(dst) = buf.get_mut(idx) {
+                    *dst = (v as i8) as u8;
+                }
+            }
+            5 => {
+                if let Some(dst) = buf.get_mut(idx) {
+                    *dst = v as u8;
+                }
+            }
+            6 => {
+                if let Some(dst) = buf.get_mut(idx) {
+                    *dst = u8::from(v != 0);
+                }
+            }
+            7 => {
+                let s = idx.saturating_mul(8);
+                if let Some(dst) = buf.get_mut(s..s + 8) {
+                    dst.copy_from_slice(&(v as i64).to_le_bytes());
+                }
+            }
+            13 => {
+                let s = idx.saturating_mul(2);
+                if let Some(dst) = buf.get_mut(s..s + 2) {
+                    dst.copy_from_slice(&(v as i16).to_le_bytes());
+                }
+            }
+            14 => {
+                let s = idx.saturating_mul(2);
+                if let Some(dst) = buf.get_mut(s..s + 2) {
+                    dst.copy_from_slice(&(v as u16).to_le_bytes());
+                }
+            }
+            15 => {
+                let s = idx.saturating_mul(4);
+                if let Some(dst) = buf.get_mut(s..s + 4) {
+                    dst.copy_from_slice(&(v as u32).to_le_bytes());
+                }
+            }
+            16 => {
+                let s = idx.saturating_mul(8);
+                if let Some(dst) = buf.get_mut(s..s + 8) {
+                    dst.copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            _ => dt17_store_from_f64(buf, idx, dt, v as f64),
+        }
+    }
+
+    #[inline]
+    fn read_meta_u64(meta: &[u8], idx: usize) -> usize {
+        let s = idx.saturating_mul(8);
+        meta.get(s..s + 8).map_or(0, |b| {
+            u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as usize
+        })
+    }
+
+    #[inline]
+    fn strided_elem_idx(meta: &[u8], rank: usize, src_off: usize, gid: usize) -> usize {
+        if rank == 0 {
+            return src_off;
+        }
+        let mut rem = gid;
+        let mut s_idx = src_off;
+        for d in (0..rank).rev() {
+            let dim_d = read_meta_u64(meta, d).max(1);
+            let coord = rem % dim_d;
+            rem /= dim_d;
+            let stride_d = read_meta_u64(meta, rank + d);
+            s_idx = s_idx.saturating_add(coord.saturating_mul(stride_d));
+        }
+        s_idx
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_cast_dtype17(
+        src: &[u8],
+        dst: &mut [u8],
+        meta: Option<&[u8]>,
+        src_off: usize,
+        n: usize,
+        rank: usize,
+        is_contig: bool,
+        src_dt: i32,
+        dst_dt: i32,
+    ) {
+        for gid in 0..n {
+            let s_idx = if is_contig {
+                src_off.saturating_add(gid)
+            } else {
+                strided_elem_idx(meta.unwrap_or(&[]), rank, src_off, gid)
+            };
+            if dt17_is_complex(src_dt) {
+                let re = dt17_load_real_f64(src, s_idx, src_dt);
+                let im = dt17_load_imag_f64(src, s_idx, src_dt);
+                if dt17_is_complex(dst_dt) {
+                    dt17_store_complex(dst, gid, dst_dt, re, im);
+                } else if dst_dt == 6 {
+                    if let Some(slot) = dst.get_mut(gid) {
+                        *slot = u8::from(re != 0.0 || im != 0.0);
+                    }
+                } else {
+                    dt17_store_from_f64(dst, gid, dst_dt, re);
+                }
+            } else if dt17_is_float(src_dt) {
+                let v = dt17_load_real_f64(src, s_idx, src_dt);
+                dt17_store_from_f64(dst, gid, dst_dt, v);
+            } else if dt17_is_unsigned(src_dt) {
+                let v = dt17_load_u64(src, s_idx, src_dt);
+                dt17_store_from_u64(dst, gid, dst_dt, v);
+            } else {
+                let v = dt17_load_i64(src, s_idx, src_dt);
+                dt17_store_from_i64(dst, gid, dst_dt, v);
+            }
+        }
+    }
+
+    pub(crate) fn eval_contiguous_copy17(
+        src: &[u8],
+        dst: &mut [u8],
+        meta: Option<&[u8]>,
+        src_off: usize,
+        n: usize,
+        rank: usize,
+        elem_bytes: usize,
+    ) {
+        let m = meta.unwrap_or(&[]);
+        for gid in 0..n {
+            let s_idx = strided_elem_idx(m, rank, src_off, gid);
+            let sb = s_idx.saturating_mul(elem_bytes);
+            let db = gid.saturating_mul(elem_bytes);
+            if let (Some(src_sl), Some(dst_sl)) = (
+                src.get(sb..sb + elem_bytes),
+                dst.get_mut(db..db + elem_bytes),
+            ) {
+                dst_sl.copy_from_slice(src_sl);
+            }
+        }
+    }
+
+    pub(crate) fn eval_int17_unary(
+        x: &[u8],
+        out: &mut [u8],
+        x_off: usize,
+        n: usize,
+        op_code: u32,
+        dt17: i32,
+    ) {
+        let is_u = dt17_is_unsigned(dt17);
+        for gid in 0..n {
+            if is_u {
+                let v = dt17_load_u64(x, x_off + gid, dt17);
+                let r = match op_code {
+                    0 => 0u64.wrapping_sub(v),
+                    1 | 8 => v,
+                    13 => v.wrapping_mul(v),
+                    28 => u64::from(v > 0),
+                    _ => v,
+                };
+                dt17_store_from_u64(out, gid, dt17, r);
+            } else {
+                let v = dt17_load_i64(x, x_off + gid, dt17);
+                let r = match op_code {
+                    0 => v.wrapping_neg(),
+                    1 => v.wrapping_abs(),
+                    8 => v.max(0),
+                    13 => v.wrapping_mul(v),
+                    28 => v.signum(),
+                    _ => v,
+                };
+                dt17_store_from_i64(out, gid, dt17, r);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_int17_binary(
+        a: &[u8],
+        b: &[u8],
+        out: &mut [u8],
+        a_off: usize,
+        b_off: usize,
+        n: usize,
+        op_code: u32,
+        dt17: i32,
+    ) {
+        let is_u = dt17_is_unsigned(dt17);
+        for gid in 0..n {
+            if is_u {
+                let av = dt17_load_u64(a, a_off + gid, dt17);
+                let bv = dt17_load_u64(b, b_off + gid, dt17);
+                let r = match op_code {
+                    0 => av.wrapping_add(bv),
+                    1 => av.wrapping_sub(bv),
+                    2 => av.wrapping_mul(bv),
+                    3 => av.checked_div(bv).unwrap_or(0),
+                    4 => av.max(bv),
+                    _ => av.min(bv),
+                };
+                dt17_store_from_u64(out, gid, dt17, r);
+            } else {
+                let av = dt17_load_i64(a, a_off + gid, dt17);
+                let bv = dt17_load_i64(b, b_off + gid, dt17);
+                let r = match op_code {
+                    0 => av.wrapping_add(bv),
+                    1 => av.wrapping_sub(bv),
+                    2 => av.wrapping_mul(bv),
+                    3 => {
+                        if bv == 0 {
+                            0
+                        } else if av == i64::MIN && bv == -1 {
+                            av
+                        } else {
+                            av / bv
+                        }
+                    }
+                    4 => av.max(bv),
+                    _ => av.min(bv),
+                };
+                dt17_store_from_i64(out, gid, dt17, r);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_int17_bitwise(
+        a: &[u8],
+        b: Option<&[u8]>,
+        out: &mut [u8],
+        a_off: usize,
+        b_off: usize,
+        n: usize,
+        op_code: u32,
+        dt17: i32,
+    ) {
+        let bits: u32 = match dt17 {
+            4..=6 => 8,
+            13 | 14 => 16,
+            3 | 15 => 32,
+            _ => 64,
+        };
+        let mask: u64 = if bits == 64 {
+            u64::MAX
+        } else {
+            (1u64 << bits) - 1
+        };
+        let is_u = dt17_is_unsigned(dt17);
+        for gid in 0..n {
+            if dt17 == 6 {
+                let av = u8::from(a.get(a_off + gid).copied().unwrap_or(0) != 0);
+                let bv = u8::from(b.and_then(|bb| bb.get(b_off + gid)).copied().unwrap_or(0) != 0);
+                let r = match op_code {
+                    0 => av & bv,
+                    1 => av | bv,
+                    2 => av ^ bv,
+                    3 => u8::from(av == 0),
+                    _ => 0,
+                };
+                if let Some(slot) = out.get_mut(gid) {
+                    *slot = r;
+                }
+                continue;
+            }
+            let au = dt17_load_u64(a, a_off + gid, dt17) & mask;
+            let bu = b.map_or(0u64, |bb| dt17_load_u64(bb, b_off + gid, dt17) & mask);
+            match op_code {
+                0 => dt17_store_from_u64(out, gid, dt17, (au & bu) & mask),
+                1 => dt17_store_from_u64(out, gid, dt17, (au | bu) & mask),
+                2 => dt17_store_from_u64(out, gid, dt17, (au ^ bu) & mask),
+                3 => dt17_store_from_u64(out, gid, dt17, (!au) & mask),
+                4 => {
+                    let r = if bu < u64::from(bits) {
+                        (au << (bu as u32)) & mask
+                    } else {
+                        0
+                    };
+                    dt17_store_from_u64(out, gid, dt17, r);
+                }
+                6 => {
+                    let r = if bu < u64::from(bits) {
+                        au >> (bu as u32)
+                    } else {
+                        0
+                    };
+                    dt17_store_from_u64(out, gid, dt17, r);
+                }
+                _ if is_u => {
+                    let r = if bu < u64::from(bits) {
+                        au >> (bu as u32)
+                    } else {
+                        0
+                    };
+                    dt17_store_from_u64(out, gid, dt17, r);
+                }
+                _ => {
+                    let ai = dt17_load_i64(a, a_off + gid, dt17);
+                    let bi = b.map_or(0i64, |bb| dt17_load_i64(bb, b_off + gid, dt17));
+                    let r = if bi >= 0 && bi < i64::from(bits) {
+                        ai >> (bi as u32)
+                    } else if ai < 0 {
+                        -1
+                    } else {
+                        0
+                    };
+                    dt17_store_from_i64(out, gid, dt17, r);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_int17_compare(
+        a: &[u8],
+        b: &[u8],
+        out: &mut [u8],
+        a_off: usize,
+        b_off: usize,
+        n: usize,
+        cmp_code: u32,
+        dt17: i32,
+    ) {
+        let is_flt = dt17_is_float(dt17);
+        let is_u = dt17_is_unsigned(dt17) || dt17 == 6;
+        for gid in 0..n {
+            let res = if is_flt {
+                let av = dt17_load_real_f64(a, a_off + gid, dt17);
+                let bv = dt17_load_real_f64(b, b_off + gid, dt17);
+                match cmp_code {
+                    0 => av == bv,
+                    1 => av != bv,
+                    2 => av < bv,
+                    3 => av <= bv,
+                    4 => av > bv,
+                    _ => av >= bv,
+                }
+            } else if is_u {
+                let av = dt17_load_u64(a, a_off + gid, dt17);
+                let bv = dt17_load_u64(b, b_off + gid, dt17);
+                match cmp_code {
+                    0 => av == bv,
+                    1 => av != bv,
+                    2 => av < bv,
+                    3 => av <= bv,
+                    4 => av > bv,
+                    _ => av >= bv,
+                }
+            } else {
+                let av = dt17_load_i64(a, a_off + gid, dt17);
+                let bv = dt17_load_i64(b, b_off + gid, dt17);
+                match cmp_code {
+                    0 => av == bv,
+                    1 => av != bv,
+                    2 => av < bv,
+                    3 => av <= bv,
+                    4 => av > bv,
+                    _ => av >= bv,
+                }
+            };
+            if let Some(slot) = out.get_mut(gid) {
+                *slot = u8::from(res);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_int17_reduce(
+        x: &[u8],
+        out: &mut [u8],
+        x_off: usize,
+        outer: usize,
+        axis: usize,
+        inner: usize,
+        op_code: u32,
+        in_dt17: i32,
+        out_dt17: i32,
+    ) {
+        let is_u = dt17_is_unsigned(in_dt17);
+        for o in 0..outer {
+            for inn in 0..inner {
+                let gid = o * inner + inn;
+                let base = x_off + o * axis * inner + inn;
+                if is_u {
+                    let mut acc = if op_code == 1 { 1u64 } else { 0u64 };
+                    if (op_code == 2 || op_code == 3) && axis > 0 {
+                        acc = dt17_load_u64(x, base, in_dt17);
+                    }
+                    for k in 0..axis {
+                        let v = dt17_load_u64(x, base + k * inner, in_dt17);
+                        match op_code {
+                            0 => acc = acc.wrapping_add(v),
+                            1 => acc = acc.wrapping_mul(v),
+                            2 => acc = acc.max(v),
+                            _ => acc = acc.min(v),
+                        }
+                    }
+                    dt17_store_from_u64(out, gid, out_dt17, acc);
+                } else {
+                    let mut acc = if op_code == 1 { 1i64 } else { 0i64 };
+                    if (op_code == 2 || op_code == 3) && axis > 0 {
+                        acc = dt17_load_i64(x, base, in_dt17);
+                    }
+                    for k in 0..axis {
+                        let v = dt17_load_i64(x, base + k * inner, in_dt17);
+                        match op_code {
+                            0 => acc = acc.wrapping_add(v),
+                            1 => acc = acc.wrapping_mul(v),
+                            2 => acc = acc.max(v),
+                            _ => acc = acc.min(v),
+                        }
+                    }
+                    dt17_store_from_i64(out, gid, out_dt17, acc);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_int17_pred(
+        x: &[u8],
+        y: Option<&[u8]>,
+        out: &mut [u8],
+        x_off: usize,
+        y_off: usize,
+        n: usize,
+        op_code: u32,
+        param0: f64,
+        param1: f64,
+        param2: f64,
+        dt17: i32,
+    ) {
+        let is_flt = dt17_is_float(dt17);
+        let is_u = dt17_is_unsigned(dt17);
+        for gid in 0..n {
+            if is_flt {
+                let v = dt17_load_real_f64(x, x_off + gid, dt17);
+                if op_code == 5 {
+                    let r = if v.is_nan() {
+                        param0
+                    } else if v.is_infinite() {
+                        if v > 0.0 {
+                            param1
+                        } else {
+                            param2
+                        }
+                    } else {
+                        v
+                    };
+                    dt17_store_from_f64(out, gid, dt17, r);
+                    continue;
+                }
+                let res = match op_code {
+                    0 => v.is_nan(),
+                    1 => v.is_infinite(),
+                    2 => v.is_finite(),
+                    3 => v.is_infinite() && v > 0.0,
+                    4 => v.is_infinite() && v < 0.0,
+                    _ => {
+                        let w = y.map_or(0.0, |yy| dt17_load_real_f64(yy, y_off + gid, dt17));
+                        let eq_nan = param2 != 0.0;
+                        if v.is_nan() && w.is_nan() {
+                            eq_nan
+                        } else if v.is_nan() || w.is_nan() {
+                            false
+                        } else if v == w {
+                            true
+                        } else if v.is_infinite() || w.is_infinite() {
+                            false
+                        } else {
+                            (v - w).abs() <= (param1 + param0 * w.abs())
+                        }
+                    }
+                };
+                if let Some(slot) = out.get_mut(gid) {
+                    *slot = u8::from(res);
+                }
+            } else if op_code == 5 {
+                if is_u {
+                    dt17_store_from_u64(out, gid, dt17, dt17_load_u64(x, x_off + gid, dt17));
+                } else {
+                    dt17_store_from_i64(out, gid, dt17, dt17_load_i64(x, x_off + gid, dt17));
+                }
+            } else {
+                let res = match op_code {
+                    2 => true,
+                    6 => {
+                        let v = dt17_load_real_f64(x, x_off + gid, dt17);
+                        let w = y.map_or(0.0, |yy| dt17_load_real_f64(yy, y_off + gid, dt17));
+                        (v - w).abs() <= (param1 + param0 * w.abs())
+                    }
+                    _ => false,
+                };
+                if let Some(slot) = out.get_mut(gid) {
+                    *slot = u8::from(res);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_int17_where(
+        cond: &[u8],
+        a: &[u8],
+        b: &[u8],
+        out: &mut [u8],
+        c_off: usize,
+        a_off: usize,
+        b_off: usize,
+        n: usize,
+        elem_bytes: usize,
+    ) {
+        for gid in 0..n {
+            let take_a = cond.get(c_off + gid).copied().unwrap_or(0) != 0;
+            let (src, s_elem) = if take_a {
+                (a, a_off + gid)
+            } else {
+                (b, b_off + gid)
+            };
+            let sb = s_elem.saturating_mul(elem_bytes);
+            let db = gid.saturating_mul(elem_bytes);
+            if let (Some(src_sl), Some(dst_sl)) = (
+                src.get(sb..sb + elem_bytes),
+                out.get_mut(db..db + elem_bytes),
+            ) {
+                dst_sl.copy_from_slice(src_sl);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_int17_gather(
+        x: &[u8],
+        index: &[u8],
+        out: &mut [u8],
+        x_off: usize,
+        idx_off: usize,
+        outer: usize,
+        src_dim: usize,
+        idx_dim: usize,
+        inner: usize,
+        idx_is_i64: bool,
+        elem_bytes: usize,
+    ) -> bool {
+        let total = outer.saturating_mul(idx_dim).saturating_mul(inner);
+        let mut oob = false;
+        for gid in 0..total {
+            let inn = gid % inner;
+            let o = (gid / inner) / idx_dim;
+            let raw_idx = if idx_is_i64 {
+                dt17_load_i64(index, idx_off + gid, 7)
+            } else {
+                dt17_load_i64(index, idx_off + gid, 3)
+            };
+            if raw_idx < 0 || (raw_idx as usize) >= src_dim {
+                oob = true;
+                continue;
+            }
+            let src_elem = x_off + (o * src_dim + raw_idx as usize) * inner + inn;
+            let sb = src_elem.saturating_mul(elem_bytes);
+            let db = gid.saturating_mul(elem_bytes);
+            if let (Some(src_sl), Some(dst_sl)) =
+                (x.get(sb..sb + elem_bytes), out.get_mut(db..db + elem_bytes))
+            {
+                dst_sl.copy_from_slice(src_sl);
+            }
+        }
+        oob
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_int17_index_select(
+        x: &[u8],
+        index: &[u8],
+        out: &mut [u8],
+        x_off: usize,
+        idx_off: usize,
+        outer: usize,
+        src_dim: usize,
+        idx_len: usize,
+        inner: usize,
+        idx_is_i64: bool,
+        elem_bytes: usize,
+    ) -> bool {
+        let total = outer.saturating_mul(idx_len).saturating_mul(inner);
+        let mut oob = false;
+        for gid in 0..total {
+            let inn = gid % inner;
+            let tmp = gid / inner;
+            let pos = tmp % idx_len;
+            let o = tmp / idx_len;
+            let raw_idx = if idx_is_i64 {
+                dt17_load_i64(index, idx_off + pos, 7)
+            } else {
+                dt17_load_i64(index, idx_off + pos, 3)
+            };
+            if raw_idx < 0 || (raw_idx as usize) >= src_dim {
+                oob = true;
+                continue;
+            }
+            let src_elem = x_off + (o * src_dim + raw_idx as usize) * inner + inn;
+            let sb = src_elem.saturating_mul(elem_bytes);
+            let db = gid.saturating_mul(elem_bytes);
+            if let (Some(src_sl), Some(dst_sl)) =
+                (x.get(sb..sb + elem_bytes), out.get_mut(db..db + elem_bytes))
+            {
+                dst_sl.copy_from_slice(src_sl);
+            }
+        }
+        oob
+    }
 }
 
 mod mock_cuda_runtime {
@@ -4350,6 +6289,521 @@ mod mock_cuda_runtime {
                 );
                 write_vram(out_ptr, &out);
             }
+            "cast_17dtype_kernel" => {
+                // SAFETY: `cast_17dtype_kernel` passes 9 typed args.
+                let (
+                    Some(src_ptr),
+                    Some(dst_ptr),
+                    Some(meta_ptr),
+                    Some(src_off),
+                    Some(n),
+                    Some(rank),
+                    Some(is_contig),
+                    Some(src_dt),
+                    Some(dst_dt),
+                ) = (unsafe {
+                    (
+                        read_arg::<u64>(params, 0),
+                        read_arg::<u64>(params, 1),
+                        read_arg::<u64>(params, 2),
+                        read_arg::<u64>(params, 3),
+                        read_arg::<u64>(params, 4),
+                        read_arg::<u32>(params, 5),
+                        read_arg::<i32>(params, 6),
+                        read_arg::<i32>(params, 7),
+                        read_arg::<i32>(params, 8),
+                    )
+                })
+                else {
+                    return;
+                };
+                if let Some(src) = clone_vram(src_ptr) {
+                    let meta = if is_contig == 0 && meta_ptr != 0 {
+                        clone_vram(meta_ptr)
+                    } else {
+                        None
+                    };
+                    let n_u = n as usize;
+                    let mut out =
+                        vec![0u8; n_u.saturating_mul(mock_math::dtype17_elem_bytes(dst_dt))];
+                    mock_math::eval_cast_dtype17(
+                        &src,
+                        &mut out,
+                        meta.as_deref(),
+                        src_off as usize,
+                        n_u,
+                        rank as usize,
+                        is_contig != 0,
+                        src_dt,
+                        dst_dt,
+                    );
+                    write_vram(dst_ptr, &out);
+                }
+            }
+            "contiguous_copy_17dtype_kernel" => {
+                // SAFETY: `contiguous_copy_17dtype_kernel` passes 7 typed args.
+                let (
+                    Some(src_ptr),
+                    Some(dst_ptr),
+                    Some(meta_ptr),
+                    Some(src_off),
+                    Some(n),
+                    Some(rank),
+                    Some(elem_bytes),
+                ) = (unsafe {
+                    (
+                        read_arg::<u64>(params, 0),
+                        read_arg::<u64>(params, 1),
+                        read_arg::<u64>(params, 2),
+                        read_arg::<u64>(params, 3),
+                        read_arg::<u64>(params, 4),
+                        read_arg::<u32>(params, 5),
+                        read_arg::<u32>(params, 6),
+                    )
+                })
+                else {
+                    return;
+                };
+                if let Some(src) = clone_vram(src_ptr) {
+                    let meta = if meta_ptr != 0 {
+                        clone_vram(meta_ptr)
+                    } else {
+                        None
+                    };
+                    let n_u = n as usize;
+                    let eb = elem_bytes as usize;
+                    let mut out = vec![0u8; n_u.saturating_mul(eb)];
+                    mock_math::eval_contiguous_copy17(
+                        &src,
+                        &mut out,
+                        meta.as_deref(),
+                        src_off as usize,
+                        n_u,
+                        rank as usize,
+                        eb,
+                    );
+                    write_vram(dst_ptr, &out);
+                }
+            }
+            "int17_unary_kernel" => {
+                // SAFETY: `int17_unary_kernel` passes 6 typed args.
+                let (Some(x_ptr), Some(out_ptr), Some(x_off), Some(n), Some(op), Some(dt17)) = (unsafe {
+                    (
+                        read_arg::<u64>(params, 0),
+                        read_arg::<u64>(params, 1),
+                        read_arg::<u64>(params, 2),
+                        read_arg::<u64>(params, 3),
+                        read_arg::<u32>(params, 4),
+                        read_arg::<i32>(params, 5),
+                    )
+                }) else {
+                    return;
+                };
+                if let Some(x) = clone_vram(x_ptr) {
+                    let n_u = n as usize;
+                    let mut out =
+                        vec![0u8; n_u.saturating_mul(mock_math::dtype17_elem_bytes(dt17))];
+                    mock_math::eval_int17_unary(&x, &mut out, x_off as usize, n_u, op, dt17);
+                    write_vram(out_ptr, &out);
+                }
+            }
+            "int17_binary_kernel" => {
+                // SAFETY: `int17_binary_kernel` passes 8 typed args.
+                let (
+                    Some(a_ptr),
+                    Some(b_ptr),
+                    Some(out_ptr),
+                    Some(a_off),
+                    Some(b_off),
+                    Some(n),
+                    Some(op),
+                    Some(dt17),
+                ) = (unsafe {
+                    (
+                        read_arg::<u64>(params, 0),
+                        read_arg::<u64>(params, 1),
+                        read_arg::<u64>(params, 2),
+                        read_arg::<u64>(params, 3),
+                        read_arg::<u64>(params, 4),
+                        read_arg::<u64>(params, 5),
+                        read_arg::<u32>(params, 6),
+                        read_arg::<i32>(params, 7),
+                    )
+                })
+                else {
+                    return;
+                };
+                if let (Some(a), Some(b)) = (clone_vram(a_ptr), clone_vram(b_ptr)) {
+                    let n_u = n as usize;
+                    let mut out =
+                        vec![0u8; n_u.saturating_mul(mock_math::dtype17_elem_bytes(dt17))];
+                    mock_math::eval_int17_binary(
+                        &a,
+                        &b,
+                        &mut out,
+                        a_off as usize,
+                        b_off as usize,
+                        n_u,
+                        op,
+                        dt17,
+                    );
+                    write_vram(out_ptr, &out);
+                }
+            }
+            "int17_bitwise_kernel" => {
+                // SAFETY: `int17_bitwise_kernel` passes 8 typed args.
+                let (
+                    Some(a_ptr),
+                    Some(b_ptr),
+                    Some(out_ptr),
+                    Some(a_off),
+                    Some(b_off),
+                    Some(n),
+                    Some(op),
+                    Some(dt17),
+                ) = (unsafe {
+                    (
+                        read_arg::<u64>(params, 0),
+                        read_arg::<u64>(params, 1),
+                        read_arg::<u64>(params, 2),
+                        read_arg::<u64>(params, 3),
+                        read_arg::<u64>(params, 4),
+                        read_arg::<u64>(params, 5),
+                        read_arg::<u32>(params, 6),
+                        read_arg::<i32>(params, 7),
+                    )
+                })
+                else {
+                    return;
+                };
+                if let Some(a) = clone_vram(a_ptr) {
+                    let b = if b_ptr != 0 { clone_vram(b_ptr) } else { None };
+                    let n_u = n as usize;
+                    let mut out =
+                        vec![0u8; n_u.saturating_mul(mock_math::dtype17_elem_bytes(dt17))];
+                    mock_math::eval_int17_bitwise(
+                        &a,
+                        b.as_deref(),
+                        &mut out,
+                        a_off as usize,
+                        b_off as usize,
+                        n_u,
+                        op,
+                        dt17,
+                    );
+                    write_vram(out_ptr, &out);
+                }
+            }
+            "int17_compare_kernel" => {
+                // SAFETY: `int17_compare_kernel` passes 8 typed args.
+                let (
+                    Some(a_ptr),
+                    Some(b_ptr),
+                    Some(out_ptr),
+                    Some(a_off),
+                    Some(b_off),
+                    Some(n),
+                    Some(cmp_code),
+                    Some(dt17),
+                ) = (unsafe {
+                    (
+                        read_arg::<u64>(params, 0),
+                        read_arg::<u64>(params, 1),
+                        read_arg::<u64>(params, 2),
+                        read_arg::<u64>(params, 3),
+                        read_arg::<u64>(params, 4),
+                        read_arg::<u64>(params, 5),
+                        read_arg::<u32>(params, 6),
+                        read_arg::<i32>(params, 7),
+                    )
+                })
+                else {
+                    return;
+                };
+                if let (Some(a), Some(b)) = (clone_vram(a_ptr), clone_vram(b_ptr)) {
+                    let n_u = n as usize;
+                    let mut out = vec![0u8; n_u];
+                    mock_math::eval_int17_compare(
+                        &a,
+                        &b,
+                        &mut out,
+                        a_off as usize,
+                        b_off as usize,
+                        n_u,
+                        cmp_code,
+                        dt17,
+                    );
+                    write_vram(out_ptr, &out);
+                }
+            }
+            "int17_reduce_kernel" => {
+                // SAFETY: `int17_reduce_kernel` passes 9 typed args.
+                let (
+                    Some(x_ptr),
+                    Some(out_ptr),
+                    Some(x_off),
+                    Some(outer),
+                    Some(axis),
+                    Some(inner),
+                    Some(op_code),
+                    Some(in_dt17),
+                    Some(out_dt17),
+                ) = (unsafe {
+                    (
+                        read_arg::<u64>(params, 0),
+                        read_arg::<u64>(params, 1),
+                        read_arg::<u64>(params, 2),
+                        read_arg::<u64>(params, 3),
+                        read_arg::<u64>(params, 4),
+                        read_arg::<u64>(params, 5),
+                        read_arg::<u32>(params, 6),
+                        read_arg::<i32>(params, 7),
+                        read_arg::<i32>(params, 8),
+                    )
+                })
+                else {
+                    return;
+                };
+                let x = clone_vram(x_ptr).unwrap_or_default();
+                let slices = (outer as usize).saturating_mul(inner as usize);
+                let mut out =
+                    vec![0u8; slices.saturating_mul(mock_math::dtype17_elem_bytes(out_dt17))];
+                mock_math::eval_int17_reduce(
+                    &x,
+                    &mut out,
+                    x_off as usize,
+                    outer as usize,
+                    axis as usize,
+                    inner as usize,
+                    op_code,
+                    in_dt17,
+                    out_dt17,
+                );
+                write_vram(out_ptr, &out);
+            }
+            "int17_pred_kernel" => {
+                // SAFETY: `int17_pred_kernel` passes 11 typed args.
+                let (
+                    Some(x_ptr),
+                    Some(y_ptr),
+                    Some(out_ptr),
+                    Some(x_off),
+                    Some(y_off),
+                    Some(n),
+                    Some(op_code),
+                    Some(p0),
+                    Some(p1),
+                    Some(p2),
+                    Some(dt17),
+                ) = (unsafe {
+                    (
+                        read_arg::<u64>(params, 0),
+                        read_arg::<u64>(params, 1),
+                        read_arg::<u64>(params, 2),
+                        read_arg::<u64>(params, 3),
+                        read_arg::<u64>(params, 4),
+                        read_arg::<u64>(params, 5),
+                        read_arg::<u32>(params, 6),
+                        read_arg::<f64>(params, 7),
+                        read_arg::<f64>(params, 8),
+                        read_arg::<f64>(params, 9),
+                        read_arg::<i32>(params, 10),
+                    )
+                })
+                else {
+                    return;
+                };
+                if let Some(x) = clone_vram(x_ptr) {
+                    let y = if y_ptr != 0 { clone_vram(y_ptr) } else { None };
+                    let n_u = n as usize;
+                    let elem_b = if op_code == 5 {
+                        mock_math::dtype17_elem_bytes(dt17)
+                    } else {
+                        1
+                    };
+                    let mut out = vec![0u8; n_u.saturating_mul(elem_b)];
+                    mock_math::eval_int17_pred(
+                        &x,
+                        y.as_deref(),
+                        &mut out,
+                        x_off as usize,
+                        y_off as usize,
+                        n_u,
+                        op_code,
+                        p0,
+                        p1,
+                        p2,
+                        dt17,
+                    );
+                    write_vram(out_ptr, &out);
+                }
+            }
+            "int17_where_kernel" => {
+                // SAFETY: `int17_where_kernel` passes 9 typed args.
+                let (
+                    Some(c_ptr),
+                    Some(a_ptr),
+                    Some(b_ptr),
+                    Some(out_ptr),
+                    Some(c_off),
+                    Some(a_off),
+                    Some(b_off),
+                    Some(n),
+                    Some(elem_bytes),
+                ) = (unsafe {
+                    (
+                        read_arg::<u64>(params, 0),
+                        read_arg::<u64>(params, 1),
+                        read_arg::<u64>(params, 2),
+                        read_arg::<u64>(params, 3),
+                        read_arg::<u64>(params, 4),
+                        read_arg::<u64>(params, 5),
+                        read_arg::<u64>(params, 6),
+                        read_arg::<u64>(params, 7),
+                        read_arg::<u32>(params, 8),
+                    )
+                })
+                else {
+                    return;
+                };
+                if let (Some(c), Some(a), Some(b)) =
+                    (clone_vram(c_ptr), clone_vram(a_ptr), clone_vram(b_ptr))
+                {
+                    let n_u = n as usize;
+                    let eb = elem_bytes as usize;
+                    let mut out = vec![0u8; n_u.saturating_mul(eb)];
+                    mock_math::eval_int17_where(
+                        &c,
+                        &a,
+                        &b,
+                        &mut out,
+                        c_off as usize,
+                        a_off as usize,
+                        b_off as usize,
+                        n_u,
+                        eb,
+                    );
+                    write_vram(out_ptr, &out);
+                }
+            }
+            "int17_gather_kernel" => {
+                // SAFETY: `int17_gather_kernel` passes 12 typed args.
+                let (
+                    Some(x_ptr),
+                    Some(idx_ptr),
+                    Some(out_ptr),
+                    Some(err_ptr),
+                    Some(x_off),
+                    Some(idx_off),
+                    Some(outer),
+                    Some(src_dim),
+                    Some(idx_dim),
+                    Some(inner),
+                    Some(idx_is_i64),
+                    Some(elem_bytes),
+                ) = (unsafe {
+                    (
+                        read_arg::<u64>(params, 0),
+                        read_arg::<u64>(params, 1),
+                        read_arg::<u64>(params, 2),
+                        read_arg::<u64>(params, 3),
+                        read_arg::<u64>(params, 4),
+                        read_arg::<u64>(params, 5),
+                        read_arg::<u64>(params, 6),
+                        read_arg::<u64>(params, 7),
+                        read_arg::<u64>(params, 8),
+                        read_arg::<u64>(params, 9),
+                        read_arg::<i32>(params, 10),
+                        read_arg::<u32>(params, 11),
+                    )
+                })
+                else {
+                    return;
+                };
+                if let (Some(x), Some(idx)) = (clone_vram(x_ptr), clone_vram(idx_ptr)) {
+                    let total = (outer as usize)
+                        .saturating_mul(idx_dim as usize)
+                        .saturating_mul(inner as usize);
+                    let eb = elem_bytes as usize;
+                    let mut out = vec![0u8; total.saturating_mul(eb)];
+                    let oob = mock_math::eval_int17_gather(
+                        &x,
+                        &idx,
+                        &mut out,
+                        x_off as usize,
+                        idx_off as usize,
+                        outer as usize,
+                        src_dim as usize,
+                        idx_dim as usize,
+                        inner as usize,
+                        idx_is_i64 != 0,
+                        eb,
+                    );
+                    write_vram(out_ptr, &out);
+                    if oob && err_ptr != 0 {
+                        write_vram(err_ptr, &1u32.to_le_bytes());
+                    }
+                }
+            }
+            "int17_index_select_kernel" => {
+                // SAFETY: `int17_index_select_kernel` passes 12 typed args.
+                let (
+                    Some(x_ptr),
+                    Some(idx_ptr),
+                    Some(out_ptr),
+                    Some(err_ptr),
+                    Some(x_off),
+                    Some(idx_off),
+                    Some(outer),
+                    Some(src_dim),
+                    Some(idx_len),
+                    Some(inner),
+                    Some(idx_is_i64),
+                    Some(elem_bytes),
+                ) = (unsafe {
+                    (
+                        read_arg::<u64>(params, 0),
+                        read_arg::<u64>(params, 1),
+                        read_arg::<u64>(params, 2),
+                        read_arg::<u64>(params, 3),
+                        read_arg::<u64>(params, 4),
+                        read_arg::<u64>(params, 5),
+                        read_arg::<u64>(params, 6),
+                        read_arg::<u64>(params, 7),
+                        read_arg::<u64>(params, 8),
+                        read_arg::<u64>(params, 9),
+                        read_arg::<i32>(params, 10),
+                        read_arg::<u32>(params, 11),
+                    )
+                })
+                else {
+                    return;
+                };
+                if let (Some(x), Some(idx)) = (clone_vram(x_ptr), clone_vram(idx_ptr)) {
+                    let total = (outer as usize)
+                        .saturating_mul(idx_len as usize)
+                        .saturating_mul(inner as usize);
+                    let eb = elem_bytes as usize;
+                    let mut out = vec![0u8; total.saturating_mul(eb)];
+                    let oob = mock_math::eval_int17_index_select(
+                        &x,
+                        &idx,
+                        &mut out,
+                        x_off as usize,
+                        idx_off as usize,
+                        outer as usize,
+                        src_dim as usize,
+                        idx_len as usize,
+                        inner as usize,
+                        idx_is_i64 != 0,
+                        eb,
+                    );
+                    write_vram(out_ptr, &out);
+                    if oob && err_ptr != 0 {
+                        write_vram(err_ptr, &1u32.to_le_bytes());
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -5298,7 +7752,7 @@ mod tests {
             Err(FireError::ShapeMismatch(_))
         ));
         assert!(matches!(
-            ctx_a.launch_unary(&a, &mut b, 0, 2, UnaryOp::Neg, DType::I32),
+            ctx_a.launch_unary(&a, &mut b, 0, 2, UnaryOp::Exp, DType::I32),
             Err(FireError::DTypeMismatch(_))
         ));
         assert!(matches!(
@@ -5462,5 +7916,200 @@ mod tests {
         let removed = mock_guard.remove();
         assert!(removed.is_some());
         assert!(existing_cuda_context(test_ord).is_none());
+    }
+
+    #[test]
+    fn wave13_cuda_17dtype_cast_copy_and_int_ops_execute_natively() {
+        let ctx = new_mock_cuda_context(0).expect("mock cuda ctx");
+        let sh = fire_types::Shape::new(&[4]);
+        let st = fire_types::Strides::contiguous(&sh);
+
+        // 17x17 cast: verify every (src, dst) pair succeeds on mock CUDA without fallback.
+        for &src_dt in &DType::ALL {
+            let mut raw = vec![0u8; 4 * src_dt.byte_size()];
+            for i in 0..4 {
+                if src_dt == DType::F32 {
+                    raw[i * 4..(i + 1) * 4].copy_from_slice(&(i as f32 + 1.0).to_le_bytes());
+                } else if src_dt == DType::I16 {
+                    raw[i * 2..(i + 1) * 2].copy_from_slice(&(i as i16 + 1).to_le_bytes());
+                } else if src_dt == DType::U16 {
+                    raw[i * 2..(i + 1) * 2].copy_from_slice(&(i as u16 + 1).to_le_bytes());
+                } else if src_dt == DType::U32 {
+                    raw[i * 4..(i + 1) * 4].copy_from_slice(&(i as u32 + 1).to_le_bytes());
+                } else if src_dt == DType::U64 {
+                    raw[i * 8..(i + 1) * 8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+                }
+            }
+            let src_buf = StorageBuffer::Cuda(ctx.alloc_from_bytes(&raw).expect("src"));
+            let view = TensorView {
+                buf: &src_buf,
+                shape: &sh,
+                strides: &st,
+                offset: 0,
+                dtype: src_dt,
+            };
+            for &dst_dt in &DType::ALL {
+                let out = ctx.run_cast_dtype(view, dst_dt).expect("17x17 cast");
+                assert_eq!(out.len(), 4 * dst_dt.byte_size());
+            }
+        }
+
+        // I16 unary, binary, bitwise, compare, reduce, where, gather, index_select
+        let a_i16: Vec<u8> = [-4i16, 2, -6, 8]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let b_i16: Vec<u8> = [2i16, 3, 2, 1]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let a_buf = ctx.alloc_from_bytes(&a_i16).expect("a_i16");
+        let b_buf = ctx.alloc_from_bytes(&b_i16).expect("b_i16");
+        let mut out_i16 = ctx.alloc_zeroed(8).expect("out_i16");
+
+        ctx.launch_unary(&a_buf, &mut out_i16, 0, 4, UnaryOp::Abs, DType::I16)
+            .expect("i16 abs");
+        let abs_vals: Vec<i16> = out_i16
+            .read_to_host_bytes()
+            .expect("d2h")
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| i16::from_le_bytes(*c))
+            .collect();
+        assert_eq!(abs_vals, vec![4, 2, 6, 8]);
+
+        ctx.launch_binary_dense(
+            &a_buf,
+            &b_buf,
+            &mut out_i16,
+            0,
+            0,
+            4,
+            BinaryOp::Add,
+            DType::I16,
+        )
+        .expect("i16 add");
+        let add_vals: Vec<i16> = out_i16
+            .read_to_host_bytes()
+            .expect("d2h")
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| i16::from_le_bytes(*c))
+            .collect();
+        assert_eq!(add_vals, vec![-2, 5, -4, 9]);
+
+        ctx.launch_bitwise_int(
+            &a_buf,
+            Some(&b_buf),
+            &mut out_i16,
+            0,
+            0,
+            4,
+            CudaBitwiseOp::Xor,
+            DType::I16,
+        )
+        .expect("i16 xor");
+        let xor_vals: Vec<i16> = out_i16
+            .read_to_host_bytes()
+            .expect("d2h")
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| i16::from_le_bytes(*c))
+            .collect();
+        assert_eq!(xor_vals, vec![-4 ^ 2, 2 ^ 3, -6 ^ 2, 8 ^ 1]);
+
+        let sa = StorageBuffer::Cuda(a_buf);
+        let sb = StorageBuffer::Cuda(b_buf);
+        let va = TensorView {
+            buf: &sa,
+            shape: &sh,
+            strides: &st,
+            offset: 0,
+            dtype: DType::I16,
+        };
+        let vb = TensorView {
+            buf: &sb,
+            shape: &sh,
+            strides: &st,
+            offset: 0,
+            dtype: DType::I16,
+        };
+        let cmp = ctx.run_int_compare(va, vb, 2).expect("i16 lt");
+        assert_eq!(cmp.read_to_host_bytes().expect("d2h"), vec![1, 1, 1, 0]);
+
+        let sum = ctx
+            .run_int_reduce17(va, 0, 0, DType::I64)
+            .expect("i16 sum -> i64");
+        let sum_bytes = sum.read_to_host_bytes().expect("d2h");
+        assert_eq!(
+            i64::from_le_bytes([
+                sum_bytes[0],
+                sum_bytes[1],
+                sum_bytes[2],
+                sum_bytes[3],
+                sum_bytes[4],
+                sum_bytes[5],
+                sum_bytes[6],
+                sum_bytes[7],
+            ]),
+            0
+        );
+
+        let cond_sb = StorageBuffer::Cuda(cmp);
+        let vcond = TensorView {
+            buf: &cond_sb,
+            shape: &sh,
+            strides: &st,
+            offset: 0,
+            dtype: DType::Bool,
+        };
+        let wh = ctx.run_where17(vcond, va, vb).expect("i16 where");
+        let wh_vals: Vec<i16> = wh
+            .read_to_host_bytes()
+            .expect("d2h")
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| i16::from_le_bytes(*c))
+            .collect();
+        assert_eq!(wh_vals, vec![-4, 2, -6, 1]);
+
+        let idx_sh = fire_types::Shape::new(&[2]);
+        let idx_st = fire_types::Strides::contiguous(&idx_sh);
+        let idx_bytes: Vec<u8> = [3i32, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let idx_sb = StorageBuffer::Cuda(ctx.alloc_from_bytes(&idx_bytes).expect("idx"));
+        let vidx = TensorView {
+            buf: &idx_sb,
+            shape: &idx_sh,
+            strides: &idx_st,
+            offset: 0,
+            dtype: DType::I32,
+        };
+        let gath = ctx.run_gather17(va, 0, vidx).expect("i16 gather");
+        let gath_vals: Vec<i16> = gath
+            .read_to_host_bytes()
+            .expect("d2h")
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| i16::from_le_bytes(*c))
+            .collect();
+        assert_eq!(gath_vals, vec![8, -4]);
+
+        let isel = ctx
+            .run_index_select17(va, 0, vidx)
+            .expect("i16 index_select");
+        let isel_vals: Vec<i16> = isel
+            .read_to_host_bytes()
+            .expect("d2h")
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| i16::from_le_bytes(*c))
+            .collect();
+        assert_eq!(isel_vals, vec![8, -4]);
     }
 }

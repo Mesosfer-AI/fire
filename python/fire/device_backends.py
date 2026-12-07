@@ -8,7 +8,7 @@ import threading
 from types import ModuleType
 from typing import Any, Callable
 
-from . import _ffi, _ffi_surface
+from . import _ffi, _ffi_surface, gpu_async
 from .types_surface import device as _FireDevice, normalize_device as _normalize_device
 
 _NAME_BUF_LEN: int = 256
@@ -238,6 +238,15 @@ cuda: ModuleType = _build_device_module(
         "get_device_capability": _cuda_get_device_capability,
         "is_bf16_supported": _cuda_is_bf16_supported,
         "kernel_catalog_count": _cuda_kernel_catalog_count,
+        "Stream": gpu_async.Stream,
+        "Event": gpu_async.Event,
+        "CUDAGraph": gpu_async.CUDAGraph,
+        "stream": gpu_async.cuda_stream,
+        "current_stream": gpu_async.current_stream,
+        "default_stream": gpu_async.default_stream,
+        "set_stream": gpu_async.cuda_set_stream,
+        "graph": gpu_async.cuda_graph,
+        "cusolver_available": gpu_async.cusolver_available,
     },
 )
 
@@ -268,7 +277,18 @@ rocm: ModuleType = _build_device_module(
     is_available_fn=_rocm_is_available,
     device_count_fn=_rocm_device_count,
     get_name_fn=_rocm_get_name,
-    extra={"kernel_catalog_count": _rocm_kernel_catalog_count},
+    extra={
+        "kernel_catalog_count": _rocm_kernel_catalog_count,
+        "Stream": gpu_async.RocmStream,
+        "Event": gpu_async.RocmEvent,
+        "HIPGraph": gpu_async.HIPGraph,
+        "stream": gpu_async.rocm_stream,
+        "current_stream": gpu_async.rocm_current_stream,
+        "default_stream": gpu_async.rocm_default_stream,
+        "set_stream": gpu_async.rocm_set_stream,
+        "graph": gpu_async.rocm_graph,
+        "rocsolver_available": gpu_async.rocsolver_available,
+    },
 )
 
 

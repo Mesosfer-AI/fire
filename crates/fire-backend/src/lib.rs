@@ -8,9 +8,11 @@ pub mod dispatch_comp_special;
 pub mod dispatch_comp_tensor;
 pub mod dispatch_cuda_rocm;
 pub mod dispatch_cuda_rocm_wave12;
+pub mod dispatch_cuda_rocm_wave13;
 pub mod dispatch_dropin;
 mod dispatch_ext;
 mod dispatch_hp;
+pub mod dispatch_longtail;
 pub mod dispatch_med;
 pub mod dispatch_surface;
 pub mod igpu;
@@ -24,6 +26,7 @@ pub use dispatch_comp_tensor::*;
 pub use dispatch_dropin::*;
 pub use dispatch_ext::*;
 pub use dispatch_hp::*;
+pub use dispatch_longtail::*;
 pub use dispatch_med::*;
 pub use dispatch_surface::*;
 
@@ -67,9 +70,15 @@ pub fn emit_profiler_event(op_name: &str, device: Device, duration_us: u64, byte
 use fire_alloc::{CpuSlabPool, PooledCpuBuffer};
 use fire_types::{DType, Device, FireError, FireResult, Shape, Strides};
 
+pub use cuda::async_rt::{
+    current_cuda_stream, set_current_cuda_stream, CudaEvent, CudaGraph, CudaStream,
+};
 pub use fire_alloc::MemoryStatsSnapshot;
 pub use igpu::pool::IgpuBuffer;
 pub use igpu::IgpuContext;
+pub use rocm::async_rt::{
+    current_rocm_stream, set_current_rocm_stream, HipGraph, RocmEvent, RocmStream,
+};
 pub use rocm::{RocmBuffer, RocmContext};
 
 /// Elementwise unary operation codes supported across CPU, OpenCL iGPU, and Meta backends.
@@ -463,6 +472,34 @@ impl StorageBuffer {
         }
     }
 
+    /// Allocates a zero-initialized pinned (page-locked or 4096-byte page-aligned) host buffer.
+    pub fn alloc_pinned_zeroed(byte_len: usize) -> FireResult<Self> {
+        if let Some(buf) = cuda::async_rt::try_alloc_cuda_pinned_host_zeroed(byte_len) {
+            return Ok(Self::Cpu(buf));
+        }
+        if let Some(buf) = rocm::async_rt::try_alloc_rocm_pinned_host_zeroed(byte_len) {
+            return Ok(Self::Cpu(buf));
+        }
+        Ok(Self::Cpu(cpu_pool().alloc_pinned_zeroed(byte_len)?))
+    }
+
+    /// Allocates a pinned (page-locked or 4096-byte page-aligned) host buffer initialized with `bytes`.
+    pub fn from_pinned_bytes(bytes: &[u8]) -> FireResult<Self> {
+        if let Some(buf) = cuda::async_rt::try_alloc_cuda_pinned_host(bytes) {
+            return Ok(Self::Cpu(buf));
+        }
+        if let Some(buf) = rocm::async_rt::try_alloc_rocm_pinned_host(bytes) {
+            return Ok(Self::Cpu(buf));
+        }
+        Ok(Self::Cpu(cpu_pool().alloc_pinned_from_bytes(bytes)?))
+    }
+
+    /// Returns `true` if this buffer resides in pinned host memory.
+    #[inline]
+    pub fn is_pinned(&self) -> bool {
+        matches!(self, Self::Cpu(b) if b.is_pinned())
+    }
+
     #[inline]
     pub fn device(&self) -> Device {
         match self {
@@ -586,6 +623,58 @@ impl StorageBuffer {
         }
     }
 
+    /// Copies buffer contents to host RAM as `Vec<i16>`.
+    pub fn copy_to_host_i16(&self) -> FireResult<Vec<i16>> {
+        match self {
+            Self::Cpu(b) => cpu::bytes_to_i16_vec(b.as_slice()),
+            Self::Igpu(b) => cpu::bytes_to_i16_vec(&b.read_to_host_bytes()?),
+            Self::Cuda(b) => cpu::bytes_to_i16_vec(&b.read_to_host_bytes()?),
+            Self::Rocm(b) => cpu::bytes_to_i16_vec(&b.read_to_host_bytes()?),
+            Self::Meta { .. } => Err(FireError::InvalidArgument(
+                "Cannot read i16 values from a zero-byte Meta tensor".into(),
+            )),
+        }
+    }
+
+    /// Copies buffer contents to host RAM as `Vec<u16>`.
+    pub fn copy_to_host_u16(&self) -> FireResult<Vec<u16>> {
+        match self {
+            Self::Cpu(b) => cpu::bytes_to_u16_vec(b.as_slice()),
+            Self::Igpu(b) => cpu::bytes_to_u16_vec(&b.read_to_host_bytes()?),
+            Self::Cuda(b) => cpu::bytes_to_u16_vec(&b.read_to_host_bytes()?),
+            Self::Rocm(b) => cpu::bytes_to_u16_vec(&b.read_to_host_bytes()?),
+            Self::Meta { .. } => Err(FireError::InvalidArgument(
+                "Cannot read u16 values from a zero-byte Meta tensor".into(),
+            )),
+        }
+    }
+
+    /// Copies buffer contents to host RAM as `Vec<u32>`.
+    pub fn copy_to_host_u32(&self) -> FireResult<Vec<u32>> {
+        match self {
+            Self::Cpu(b) => cpu::bytes_to_u32_vec(b.as_slice()),
+            Self::Igpu(b) => cpu::bytes_to_u32_vec(&b.read_to_host_bytes()?),
+            Self::Cuda(b) => cpu::bytes_to_u32_vec(&b.read_to_host_bytes()?),
+            Self::Rocm(b) => cpu::bytes_to_u32_vec(&b.read_to_host_bytes()?),
+            Self::Meta { .. } => Err(FireError::InvalidArgument(
+                "Cannot read u32 values from a zero-byte Meta tensor".into(),
+            )),
+        }
+    }
+
+    /// Copies buffer contents to host RAM as `Vec<u64>`.
+    pub fn copy_to_host_u64(&self) -> FireResult<Vec<u64>> {
+        match self {
+            Self::Cpu(b) => cpu::bytes_to_u64_vec(b.as_slice()),
+            Self::Igpu(b) => cpu::bytes_to_u64_vec(&b.read_to_host_bytes()?),
+            Self::Cuda(b) => cpu::bytes_to_u64_vec(&b.read_to_host_bytes()?),
+            Self::Rocm(b) => cpu::bytes_to_u64_vec(&b.read_to_host_bytes()?),
+            Self::Meta { .. } => Err(FireError::InvalidArgument(
+                "Cannot read u64 values from a zero-byte Meta tensor".into(),
+            )),
+        }
+    }
+
     /// Copies buffer contents to host RAM as `Vec<f64>`.
     pub fn copy_to_host_f64(&self) -> FireResult<Vec<f64>> {
         match self {
@@ -692,6 +781,82 @@ impl StorageBuffer {
             ))),
         }
     }
+
+    /// Copies this buffer to `target`, using asynchronous stream DMA transfers when `non_blocking`
+    /// is `true` and transferring between pinned host memory and `Device::Cuda` / `Device::Rocm`.
+    pub fn copy_to_device_async(&self, target: Device, non_blocking: bool) -> FireResult<Self> {
+        if target == Device::Meta {
+            return Ok(meta::alloc_zeroed(self.byte_len()));
+        }
+        if matches!(self, Self::Meta { .. }) {
+            return Err(FireError::InvalidArgument(format!(
+                "Cannot copy materialized data from Meta device to {target}"
+            )));
+        }
+
+        if non_blocking {
+            match (self, target) {
+                (Self::Cpu(b), Device::Cuda(ord)) if b.is_pinned() => {
+                    let ctx = cuda::cuda_context_for_ordinal(ord)?;
+                    let mut dst = ctx.alloc_zeroed(b.len())?;
+                    let stream = cuda::async_rt::current_cuda_stream(ord);
+                    // SAFETY: `stream` belongs to CUDA ordinal `ord`, `dst` is uniquely owned,
+                    // and both `b` and `dst` remain live and unmodified until `stream.synchronize()`
+                    // completes immediately below.
+                    unsafe { dst.write_from_host_async(b.as_slice(), stream.raw_handle()) }?;
+                    stream.synchronize()?;
+                    return Ok(Self::Cuda(dst));
+                }
+                (Self::Cpu(b), Device::Rocm(ord)) if b.is_pinned() => {
+                    let ctx = rocm::rocm_context_for_ordinal(ord)?;
+                    let mut dst = ctx.alloc_zeroed(b.len())?;
+                    let stream = rocm::async_rt::current_rocm_stream(ord);
+                    // SAFETY: `stream` belongs to ROCm ordinal `ord`, `dst` is uniquely owned,
+                    // and both `b` and `dst` remain live and unmodified until `stream.synchronize()`
+                    // completes immediately below.
+                    unsafe { dst.write_from_host_async(b.as_slice(), stream.raw_handle()) }?;
+                    stream.synchronize()?;
+                    return Ok(Self::Rocm(dst));
+                }
+                (Self::Cuda(b), Device::Cpu) => {
+                    let mut host = Self::alloc_pinned_zeroed(b.len())?;
+                    let stream = cuda::async_rt::current_cuda_stream(b.ordinal());
+                    // SAFETY: `stream` belongs to `b.ordinal()`, `host` is uniquely owned and
+                    // unaccessed until `stream.synchronize()` completes immediately below, and
+                    // `b` remains live for the duration of the transfer.
+                    unsafe { b.read_to_host_async(host.cpu_bytes_mut()?, stream.raw_handle()) }?;
+                    stream.synchronize()?;
+                    return Ok(host);
+                }
+                (Self::Rocm(b), Device::Cpu) => {
+                    let mut host = Self::alloc_pinned_zeroed(b.len())?;
+                    let stream = rocm::async_rt::current_rocm_stream(b.ordinal());
+                    // SAFETY: `stream` belongs to `b.ordinal()`, `host` is uniquely owned and
+                    // unaccessed until `stream.synchronize()` completes immediately below, and
+                    // `b` remains live for the duration of the transfer.
+                    unsafe { b.read_to_host_async(host.cpu_bytes_mut()?, stream.raw_handle()) }?;
+                    stream.synchronize()?;
+                    return Ok(host);
+                }
+                _ => {}
+            }
+        }
+
+        if self.device() == target {
+            return match self {
+                Self::Cpu(b) => Ok(Self::Cpu(cpu_pool().alloc_from_bytes(b.as_slice())?)),
+                Self::Igpu(_) | Self::Cuda(_) | Self::Rocm(_) => {
+                    let mut dst = Self::alloc_zeroed(target, self.byte_len())?;
+                    dst.copy_from_device(self)?;
+                    Ok(dst)
+                }
+                Self::Meta { byte_len } => Ok(meta::alloc_zeroed(*byte_len)),
+            };
+        }
+
+        let bytes = self.copy_to_host_bytes()?;
+        Self::from_bytes(target, &bytes)
+    }
 }
 
 /// Lightweight borrowed descriptor of a tensor view passed into backend kernels.
@@ -780,7 +945,10 @@ pub fn materialize_contiguous(view: TensorView<'_>) -> FireResult<StorageBuffer>
 
 /// Dispatches an elementwise unary kernel on `x.device()`.
 pub fn run_unary(op: UnaryOp, x: TensorView<'_>) -> FireResult<StorageBuffer> {
-    cpu::ensure_float_dtype(x.dtype, "unary")?;
+    let i16_ok = x.dtype == DType::I16 && matches!(op, UnaryOp::Neg | UnaryOp::Abs | UnaryOp::Sign);
+    if !i16_ok {
+        cpu::ensure_float_dtype(x.dtype, "unary")?;
+    }
     match x.device() {
         Device::Cpu => {
             let out = cpu::elementwise::run_unary(cpu_pool(), op, x)?;
@@ -789,7 +957,7 @@ pub fn run_unary(op: UnaryOp, x: TensorView<'_>) -> FireResult<StorageBuffer> {
         }
         Device::Igpu => {
             let ctx = require_igpu()?;
-            if is_igpu_native_float(x.dtype) {
+            if is_igpu_native_float(x.dtype) || x.dtype == DType::I16 {
                 let (out, cu, hit) = ctx.run_unary(op, x)?;
                 record_igpu_op(cu, hit);
                 return Ok(StorageBuffer::Igpu(out));
@@ -821,7 +989,9 @@ pub fn run_binary(
             a.dtype, b.dtype
         )));
     }
-    cpu::ensure_float_dtype(a.dtype, "binary")?;
+    if a.dtype != DType::I16 {
+        cpu::ensure_float_dtype(a.dtype, "binary")?;
+    }
     match a.device() {
         Device::Cpu => {
             let out = cpu::elementwise::run_binary(cpu_pool(), op, a, b, out_shape)?;
@@ -830,7 +1000,7 @@ pub fn run_binary(
         }
         Device::Igpu => {
             let ctx = require_igpu()?;
-            if is_igpu_native_float(a.dtype) {
+            if is_igpu_native_float(a.dtype) || a.dtype == DType::I16 {
                 let (out, cu, hit) = ctx.run_binary(op, a, b, out_shape)?;
                 record_igpu_op(cu, hit);
                 return Ok(StorageBuffer::Igpu(out));
@@ -866,7 +1036,10 @@ pub fn run_reduce(
     dim: usize,
     keepdim: bool,
 ) -> FireResult<(Shape, StorageBuffer)> {
-    cpu::ensure_float_dtype(x.dtype, "reduce")?;
+    let i16_ok = x.dtype == DType::I16 && matches!(op, ReduceOp::Sum | ReduceOp::Max);
+    if !i16_ok {
+        cpu::ensure_float_dtype(x.dtype, "reduce")?;
+    }
     match x.device() {
         Device::Cpu => {
             let (shape, out) = cpu::reduce::run_reduce(cpu_pool(), op, x, dim, keepdim)?;
@@ -875,7 +1048,7 @@ pub fn run_reduce(
         }
         Device::Igpu => {
             let ctx = require_igpu()?;
-            if is_igpu_native_float(x.dtype) {
+            if is_igpu_native_float(x.dtype) || x.dtype == DType::I16 {
                 let (shape, out, cu, hit) = ctx.run_reduce(op, x, dim, keepdim)?;
                 record_igpu_op(cu, hit);
                 return Ok((shape, StorageBuffer::Igpu(out)));
@@ -910,7 +1083,9 @@ pub fn run_argmax(
     dim: usize,
     keepdim: bool,
 ) -> FireResult<(Shape, StorageBuffer)> {
-    cpu::ensure_float_dtype(x.dtype, "argmax")?;
+    if x.dtype != DType::I16 {
+        cpu::ensure_float_dtype(x.dtype, "argmax")?;
+    }
     match x.device() {
         Device::Cpu => {
             let (shape, out) = cpu::reduce::run_argmax(cpu_pool(), x, dim, keepdim)?;
@@ -919,7 +1094,7 @@ pub fn run_argmax(
         }
         Device::Igpu => {
             let ctx = require_igpu()?;
-            if is_igpu_native_float(x.dtype) {
+            if is_igpu_native_float(x.dtype) || x.dtype == DType::I16 {
                 let (shape, out, cu, hit) = ctx.run_argmax(x, dim, keepdim)?;
                 record_igpu_op(cu, hit);
                 return Ok((shape, StorageBuffer::Igpu(out)));
@@ -1463,6 +1638,8 @@ mod tests {
     /// Builds an intentionally 1-byte-misaligned (`ptr % 4 == 1`) `StorageBuffer::Cpu`
     /// wrapping `payload` inside a heap-allocated `Vec<u8>` freed by its custom deleter.
     fn misaligned_external_cpu_buffer(payload: &[u8]) -> StorageBuffer {
+        // SAFETY: Passed as the `ExternalCpuBuffer` deleter; `ctx` is either null or the raw
+        // pointer produced by `Box::into_raw(Box::new(backing))` below and freed exactly once.
         unsafe extern "C" fn drop_backing_vec(ctx: *mut std::ffi::c_void) {
             if !ctx.is_null() {
                 // SAFETY: `ctx` was produced by `Box::into_raw(Box::new(backing))`.
@@ -1487,6 +1664,8 @@ mod tests {
         // its allocation for `payload.len()` bytes.
         let data_ptr = unsafe { (*raw_box).as_mut_ptr().add(shift) };
         assert_eq!((data_ptr as usize) % 4, 1);
+        // SAFETY: `data_ptr` is valid for `payload.len()` bytes inside the boxed `Vec<u8>` owned
+        // by `raw_box`, and `drop_backing_vec` reclaims `raw_box` on drop.
         let ext = unsafe {
             ExternalCpuBuffer::from_raw(
                 data_ptr,
@@ -1753,5 +1932,99 @@ mod tests {
             reset_peak_memory(Device::Rocm(0));
             empty_cache(Device::Rocm(0));
         }
+    }
+
+    #[test]
+    fn pinned_storage_buffer_async_copy_and_new_int_host_copies() {
+        let pz = StorageBuffer::alloc_pinned_zeroed(16).expect("pinned zeroed");
+        assert!(pz.is_pinned());
+        assert_eq!(pz.device(), Device::Cpu);
+        assert_eq!(pz.byte_len(), 16);
+        assert!(pz
+            .copy_to_host_bytes()
+            .expect("bytes")
+            .iter()
+            .all(|&b| b == 0));
+
+        let unpinned = StorageBuffer::alloc_zeroed(Device::Cpu, 16).expect("unpinned");
+        assert!(!unpinned.is_pinned());
+
+        let i16_vals = [-32768i16, -1, 0, 1234, 32767];
+        let mut i16_bytes = Vec::with_capacity(i16_vals.len() * 2);
+        for v in i16_vals {
+            i16_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let sb_i16 = StorageBuffer::from_pinned_bytes(&i16_bytes).expect("pinned i16");
+        assert!(sb_i16.is_pinned());
+        assert_eq!(sb_i16.copy_to_host_i16().expect("host i16"), i16_vals);
+
+        let u16_vals = [0u16, 1, 255, 65535];
+        let mut u16_bytes = Vec::with_capacity(u16_vals.len() * 2);
+        for v in u16_vals {
+            u16_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let sb_u16 = StorageBuffer::from_bytes(Device::Cpu, &u16_bytes).expect("u16");
+        assert_eq!(sb_u16.copy_to_host_u16().expect("host u16"), u16_vals);
+
+        let u32_vals = [0u32, 42, u32::MAX];
+        let mut u32_bytes = Vec::with_capacity(u32_vals.len() * 4);
+        for v in u32_vals {
+            u32_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let sb_u32 = StorageBuffer::from_bytes(Device::Cpu, &u32_bytes).expect("u32");
+        assert_eq!(sb_u32.copy_to_host_u32().expect("host u32"), u32_vals);
+
+        let u64_vals = [0u64, 9_000_000_000, u64::MAX];
+        let mut u64_bytes = Vec::with_capacity(u64_vals.len() * 8);
+        for v in u64_vals {
+            u64_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let sb_u64 = StorageBuffer::from_bytes(Device::Cpu, &u64_bytes).expect("u64");
+        assert_eq!(sb_u64.copy_to_host_u64().expect("host u64"), u64_vals);
+
+        // Meta copy_to_device_async preserves zero-byte length and rejects materialization.
+        let to_meta = sb_i16
+            .copy_to_device_async(Device::Meta, true)
+            .expect("cpu to meta");
+        assert_eq!(to_meta.device(), Device::Meta);
+        assert_eq!(to_meta.byte_len(), i16_bytes.len());
+        assert!(matches!(
+            to_meta.copy_to_device_async(Device::Cpu, true),
+            Err(FireError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            to_meta.copy_to_host_i16(),
+            Err(FireError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            to_meta.copy_to_host_u16(),
+            Err(FireError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            to_meta.copy_to_host_u32(),
+            Err(FireError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            to_meta.copy_to_host_u64(),
+            Err(FireError::InvalidArgument(_))
+        ));
+
+        // Async D2H on mock ROCm buffer returns pinned host buffer with exact bytes.
+        let drv = rocm::pool::mock_vram::mock_driver_with_async();
+        let ctx = rocm::RocmContext::from_parts(0, drv, None, None, None).expect("mock rocm");
+        let rocm_buf = StorageBuffer::Rocm(ctx.alloc_from_bytes(&u32_bytes).expect("rocm alloc"));
+        let d2h_async = rocm_buf
+            .copy_to_device_async(Device::Cpu, true)
+            .expect("rocm async d2h");
+        assert!(d2h_async.is_pinned());
+        assert_eq!(d2h_async.copy_to_host_u32().expect("d2h u32"), u32_vals);
+
+        // Verify re-exported stream/event/graph symbols compile and work cleanly.
+        let cs = current_cuda_stream(0);
+        assert!(cs.is_default());
+        let rs = current_rocm_stream(0);
+        assert!(rs.is_default());
+        let _cg = CudaGraph::new(0);
+        let _hg = HipGraph::new(0);
     }
 }

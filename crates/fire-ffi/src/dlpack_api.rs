@@ -15,7 +15,7 @@ use fire_types::{DType, Device, FireError, FireResult, Shape, Strides};
 
 use crate::handles::{
     catch_handle, catch_i32, catch_ptr, catch_status, decode_dtype, get_tensor, insert_tensor,
-    read_slice, write_slice,
+    read_slice, validate_out_ptr, write_out_scalar,
 };
 
 // ---------------------------------------------------------------------------
@@ -175,6 +175,26 @@ fn dtype_to_dlpack(dtype: DType) -> DLDataType {
             bits: 128,
             lanes: 1,
         },
+        DType::I16 => DLDataType {
+            code: K_DL_INT,
+            bits: 16,
+            lanes: 1,
+        },
+        DType::U16 => DLDataType {
+            code: K_DL_UINT,
+            bits: 16,
+            lanes: 1,
+        },
+        DType::U32 => DLDataType {
+            code: K_DL_UINT,
+            bits: 32,
+            lanes: 1,
+        },
+        DType::U64 => DLDataType {
+            code: K_DL_UINT,
+            bits: 64,
+            lanes: 1,
+        },
     }
 }
 
@@ -199,6 +219,10 @@ fn dtype_from_dlpack(dl: DLDataType) -> FireResult<DType> {
         (K_DL_FLOAT8_E5M2, 8) => Ok(DType::F8E5M2),
         (K_DL_COMPLEX, 64) => Ok(DType::Complex64),
         (K_DL_COMPLEX, 128) => Ok(DType::Complex128),
+        (K_DL_INT, 16) => Ok(DType::I16),
+        (K_DL_UINT, 16) => Ok(DType::U16),
+        (K_DL_UINT, 32) => Ok(DType::U32),
+        (K_DL_UINT, 64) => Ok(DType::U64),
         _ => Err(FireError::DTypeMismatch(format!(
             "Unsupported DLPack dtype (code={}, bits={}, lanes={})",
             dl.code, dl.bits, dl.lanes
@@ -420,6 +444,11 @@ fn validate_external_bounds(
     if byte_len > 0 && ptr.is_null() {
         return Err(FireError::InvalidArgument(format!(
             "{op}: null data pointer with non-zero byte_len {byte_len}"
+        )));
+    }
+    if (ptr as usize).checked_add(byte_len).is_none() {
+        return Err(FireError::InvalidArgument(format!(
+            "{op}: buffer address range wraps address space (ptr={ptr:p}, byte_len={byte_len})"
         )));
     }
     let elem_size = dtype.byte_size();
@@ -663,17 +692,9 @@ pub unsafe extern "C" fn fire_tensor_from_dlpack(
         // shared allocation occupy strictly non-overlapping `ExternalCpuBuffer` byte ranges.
         let numel = shape_obj.checked_numel()?;
         let (shifted_ptr, byte_len): (*mut u8, usize) = if numel == 0 {
-            if dl_tensor.data.is_null() {
-                (ptr::null_mut(), 0)
-            } else {
-                let ptr_u8 = if byte_offset == 0 {
-                    dl_tensor.data.cast::<u8>()
-                } else {
-                    // SAFETY: `dl_tensor.data` is non-null and `byte_offset <= isize::MAX`.
-                    unsafe { dl_tensor.data.cast::<u8>().add(byte_offset) }
-                };
-                (ptr_u8, 0)
-            }
+            // Zero-element tensors never dereference `data`; avoid pointer arithmetic on an
+            // arbitrary `byte_offset` that may not point within an active allocation.
+            (ptr::null_mut(), 0)
         } else {
             if dl_tensor.data.is_null() {
                 return Err(FireError::InvalidArgument(
@@ -696,16 +717,23 @@ pub unsafe extern "C" fn fire_tensor_from_dlpack(
             let span_bytes = required_elems
                 .checked_mul(elem_size)
                 .ok_or_else(|| FireError::OutOfBounds("DLPack byte span overflow".into()))?;
-            let _ = byte_offset
+            let total_bytes = byte_offset
                 .checked_add(span_bytes)
                 .filter(|&end| end <= isize::MAX as usize)
                 .ok_or_else(|| {
                     FireError::OutOfBounds("DLPack total byte span exceeds isize::MAX".into())
                 })?;
+            if (dl_tensor.data as usize).checked_add(total_bytes).is_none() {
+                return Err(FireError::OutOfBounds(
+                    "fire_tensor_from_dlpack: data pointer + byte_offset + span wraps address space"
+                        .into(),
+                ));
+            }
             let ptr_u8 = if byte_offset == 0 {
                 dl_tensor.data.cast::<u8>()
             } else {
-                // SAFETY: `dl_tensor.data` is non-null and `byte_offset + span_bytes <= isize::MAX`.
+                // SAFETY: `dl_tensor.data` is non-null, `byte_offset + span_bytes <= isize::MAX`,
+                // and `(dl_tensor.data as usize) + byte_offset + span_bytes` does not wrap.
                 unsafe { dl_tensor.data.cast::<u8>().add(byte_offset) }
             };
             (ptr_u8, span_bytes)
@@ -745,14 +773,14 @@ pub unsafe extern "C" fn fire_tensor_from_dlpack(
 /// into `*out_ptr`, returning `0` on success or `-1` on error (e.g. non-CPU tensor).
 ///
 /// # Safety
-/// `out_ptr` must be a valid non-null writable pointer to a `usize`.
+/// `out_ptr` must be a valid non-null, aligned, writable pointer to a `usize` (may be uninitialized).
 #[no_mangle]
 pub unsafe extern "C" fn fire_tensor_data_ptr(handle: u64, out_ptr: *mut usize) -> i32 {
     catch_status(|| {
-        // SAFETY: Caller guarantees `out_ptr` is writable; `write_slice` rejects null pointers.
-        let slot = unsafe { write_slice(out_ptr, 1, "out_ptr")? };
+        validate_out_ptr(out_ptr, 1, "out_ptr")?;
         let addr = get_tensor(handle)?.cpu_data_ptr()?;
-        slot[0] = addr;
+        // SAFETY: `out_ptr` was validated non-null, aligned, and non-wrapping; caller guarantees writability for one `usize`.
+        unsafe { write_out_scalar(out_ptr, addr) };
         Ok(())
     })
 }
@@ -878,6 +906,7 @@ mod tests {
 
     unsafe extern "C" fn count_deleter(ctx: *mut c_void) {
         if !ctx.is_null() {
+            // SAFETY: Test passes a valid `&AtomicUsize` pointer alive for the entire test.
             let counter = unsafe { &*(ctx as *const AtomicUsize) };
             counter.fetch_add(1, Ordering::SeqCst);
         }
@@ -889,6 +918,7 @@ mod tests {
         let mut c64_data: Vec<f32> = vec![1.0, 2.0, -3.5, 4.25, 0.5, -1.5];
         let c64_shape = [3usize];
         let c64_counter = AtomicUsize::new(0);
+        // SAFETY: `c64_data` and `c64_shape` outlive both handles; `c64_counter` stays alive.
         let h64 = unsafe {
             fire_tensor_from_external_cpu(
                 c64_data.as_mut_ptr().cast::<u8>(),
@@ -911,16 +941,20 @@ mod tests {
 
         let dl_v1 = fire_tensor_to_dlpack_versioned(h64);
         assert!(!dl_v1.is_null());
+        // SAFETY: `dl_v1` is a valid non-null `DLManagedTensorVersioned*` returned above.
         let managed = unsafe { &*dl_v1.cast::<DLManagedTensorVersioned>() };
         assert_eq!(managed.dl_tensor.dtype.code, K_DL_COMPLEX);
         assert_eq!(managed.dl_tensor.dtype.bits, 64);
         assert_eq!(managed.dl_tensor.dtype.lanes, 1);
 
+        // SAFETY: `dl_v1` is a valid owning versioned DLPack pointer transferred to Fire.
         let h64_imp = unsafe { fire_tensor_from_dlpack(dl_v1, 1) };
         assert_ne!(h64_imp, 0);
         let mut addr_orig = 0usize;
         let mut addr_imp = 0usize;
+        // SAFETY: `&mut addr_orig` is a valid writable `usize` slot.
         assert_eq!(unsafe { fire_tensor_data_ptr(h64, &mut addr_orig) }, 0);
+        // SAFETY: `&mut addr_imp` is a valid writable `usize` slot.
         assert_eq!(unsafe { fire_tensor_data_ptr(h64_imp, &mut addr_imp) }, 0);
         assert_eq!(addr_orig, addr_imp);
         assert_eq!(
@@ -936,6 +970,7 @@ mod tests {
         // Complex128 (16-byte elem, dtype code 12) read-only external + versioned DLPack roundtrip
         let mut c128_data: Vec<f64> = vec![10.25, -2.5, 3.75, 8.125];
         let c128_shape = [2usize];
+        // SAFETY: `c128_data` and `c128_shape` outlive both handles.
         let h128 = unsafe {
             fire_tensor_from_external_cpu_ro(
                 c128_data.as_mut_ptr().cast::<u8>(),
@@ -960,12 +995,14 @@ mod tests {
         assert!(fire_tensor_to_dlpack(h128).is_null());
         let dl128 = fire_tensor_to_dlpack_versioned(h128);
         assert!(!dl128.is_null());
+        // SAFETY: `dl128` is a valid non-null `DLManagedTensorVersioned*` returned above.
         let m128 = unsafe { &*dl128.cast::<DLManagedTensorVersioned>() };
         assert_eq!(m128.dl_tensor.dtype.code, K_DL_COMPLEX);
         assert_eq!(m128.dl_tensor.dtype.bits, 128);
         assert_eq!(m128.dl_tensor.dtype.lanes, 1);
         assert_ne!(m128.flags & DLPACK_FLAG_BITMASK_READ_ONLY, 0);
 
+        // SAFETY: `dl128` is a valid owning versioned DLPack pointer transferred to Fire.
         let h128_imp = unsafe { fire_tensor_from_dlpack(dl128, 1) };
         assert_ne!(h128_imp, 0);
         assert_eq!(fire_tensor_is_read_only(h128_imp), 1);
@@ -975,5 +1012,247 @@ mod tests {
         );
         remove_tensor(h128).unwrap();
         remove_tensor(h128_imp).unwrap();
+    }
+
+    #[test]
+    fn test_dlpack_roundtrip_i16_u16_u32_u64() {
+        // I16 (code 0, bits 16)
+        let t_i16 = Tensor::from_i16(&[i16::MIN, -42, 0, i16::MAX], &[2, 2], Device::Cpu).unwrap();
+        let h_i16 = insert_tensor(t_i16).unwrap();
+        let dl_i16 = fire_tensor_to_dlpack(h_i16);
+        assert!(!dl_i16.is_null());
+        // SAFETY: `dl_i16` is a valid `DLManagedTensor*` returned above.
+        let m_i16 = unsafe { &*dl_i16.cast::<DLManagedTensor>() };
+        assert_eq!(
+            m_i16.dl_tensor.dtype,
+            DLDataType {
+                code: K_DL_INT,
+                bits: 16,
+                lanes: 1
+            }
+        );
+        // SAFETY: `dl_i16` ownership transfers into Fire.
+        let h_i16_imp = unsafe { fire_tensor_from_dlpack(dl_i16, 0) };
+        assert_ne!(h_i16_imp, 0);
+        assert_eq!(
+            get_tensor(h_i16_imp).unwrap().to_i16_vec().unwrap(),
+            vec![i16::MIN, -42, 0, i16::MAX]
+        );
+        remove_tensor(h_i16).unwrap();
+        remove_tensor(h_i16_imp).unwrap();
+
+        // U16 (code 1, bits 16)
+        let t_u16 = Tensor::from_u16(&[0, 123, 65535], &[3], Device::Cpu).unwrap();
+        let h_u16 = insert_tensor(t_u16).unwrap();
+        let dl_u16 = fire_tensor_to_dlpack_versioned(h_u16);
+        assert!(!dl_u16.is_null());
+        // SAFETY: `dl_u16` is a valid `DLManagedTensorVersioned*` returned above.
+        let m_u16 = unsafe { &*dl_u16.cast::<DLManagedTensorVersioned>() };
+        assert_eq!(
+            m_u16.dl_tensor.dtype,
+            DLDataType {
+                code: K_DL_UINT,
+                bits: 16,
+                lanes: 1
+            }
+        );
+        // SAFETY: `dl_u16` ownership transfers into Fire.
+        let h_u16_imp = unsafe { fire_tensor_from_dlpack(dl_u16, 1) };
+        assert_ne!(h_u16_imp, 0);
+        assert_eq!(
+            get_tensor(h_u16_imp).unwrap().to_u16_vec().unwrap(),
+            vec![0, 123, 65535]
+        );
+        remove_tensor(h_u16).unwrap();
+        remove_tensor(h_u16_imp).unwrap();
+
+        // U32 (code 1, bits 32)
+        let t_u32 = Tensor::from_u32(&[0, 1_000_000, u32::MAX], &[3], Device::Cpu).unwrap();
+        let h_u32 = insert_tensor(t_u32).unwrap();
+        let dl_u32 = fire_tensor_to_dlpack_versioned(h_u32);
+        assert!(!dl_u32.is_null());
+        // SAFETY: `dl_u32` is a valid `DLManagedTensorVersioned*` returned above.
+        let m_u32 = unsafe { &*dl_u32.cast::<DLManagedTensorVersioned>() };
+        assert_eq!(
+            m_u32.dl_tensor.dtype,
+            DLDataType {
+                code: K_DL_UINT,
+                bits: 32,
+                lanes: 1
+            }
+        );
+        // SAFETY: `dl_u32` ownership transfers into Fire.
+        let h_u32_imp = unsafe { fire_tensor_from_dlpack(dl_u32, 1) };
+        assert_ne!(h_u32_imp, 0);
+        assert_eq!(
+            get_tensor(h_u32_imp).unwrap().to_u32_vec().unwrap(),
+            vec![0, 1_000_000, u32::MAX]
+        );
+        remove_tensor(h_u32).unwrap();
+        remove_tensor(h_u32_imp).unwrap();
+
+        // U64 (code 1, bits 64)
+        let t_u64 = Tensor::from_u64(&[0, 1u64 << 62, u64::MAX], &[3], Device::Cpu).unwrap();
+        let h_u64 = insert_tensor(t_u64).unwrap();
+        let dl_u64 = fire_tensor_to_dlpack_versioned(h_u64);
+        assert!(!dl_u64.is_null());
+        // SAFETY: `dl_u64` is a valid `DLManagedTensorVersioned*` returned above.
+        let m_u64 = unsafe { &*dl_u64.cast::<DLManagedTensorVersioned>() };
+        assert_eq!(
+            m_u64.dl_tensor.dtype,
+            DLDataType {
+                code: K_DL_UINT,
+                bits: 64,
+                lanes: 1
+            }
+        );
+        // SAFETY: `dl_u64` ownership transfers into Fire.
+        let h_u64_imp = unsafe { fire_tensor_from_dlpack(dl_u64, 1) };
+        assert_ne!(h_u64_imp, 0);
+        assert_eq!(
+            get_tensor(h_u64_imp).unwrap().to_u64_vec().unwrap(),
+            vec![0, 1u64 << 62, u64::MAX]
+        );
+        remove_tensor(h_u64).unwrap();
+        remove_tensor(h_u64_imp).unwrap();
+    }
+
+    #[test]
+    fn test_data_ptr_uninit_empty_dlpack_wraparound_and_reentrant_drop() {
+        use std::mem::MaybeUninit;
+        use std::sync::atomic::AtomicU64;
+
+        // 1. `fire_tensor_data_ptr` writes into uninitialized `MaybeUninit<usize>` without UB.
+        let t = Tensor::from_f32(&[1.0, 2.0], &[2], Device::Cpu).unwrap();
+        let ht = insert_tensor(t).unwrap();
+        let mut uninit_addr = MaybeUninit::<usize>::uninit();
+        // SAFETY: `uninit_addr` is aligned and writable for one `usize`.
+        assert_eq!(
+            unsafe { fire_tensor_data_ptr(ht, uninit_addr.as_mut_ptr()) },
+            0
+        );
+        // SAFETY: `fire_tensor_data_ptr` returned 0 after initializing `uninit_addr`.
+        assert_ne!(unsafe { uninit_addr.assume_init() }, 0);
+        // SAFETY: Null pointer is rejected cleanly before writing.
+        assert_eq!(unsafe { fire_tensor_data_ptr(ht, ptr::null_mut()) }, -1);
+        remove_tensor(ht).unwrap();
+
+        // 2. Zero-element DLPack import ignores `byte_offset` without pointer arithmetic and still
+        //    invokes deleter once on drop.
+        let empty_deleter_hits = AtomicUsize::new(0);
+        unsafe extern "C" fn empty_dl_deleter(managed: *mut DLManagedTensor) {
+            if !managed.is_null() {
+                // SAFETY: `managed` was allocated via `Box::into_raw` below and deleted once.
+                let boxed = unsafe { Box::from_raw(managed) };
+                if !boxed.manager_ctx.is_null() {
+                    // SAFETY: `manager_ctx` points to `empty_deleter_hits` alive for the test.
+                    let counter = unsafe { &*(boxed.manager_ctx as *const AtomicUsize) };
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+        let mut empty_shape = [0i64, 4i64];
+        let managed_empty = Box::into_raw(Box::new(DLManagedTensor {
+            dl_tensor: DLTensor {
+                data: (usize::MAX - 3) as *mut c_void,
+                device: DLDevice {
+                    device_type: K_DL_CPU,
+                    device_id: 0,
+                },
+                ndim: 2,
+                dtype: dtype_to_dlpack(DType::F32),
+                shape: empty_shape.as_mut_ptr(),
+                strides: ptr::null_mut(),
+                byte_offset: 64,
+            },
+            manager_ctx: (&empty_deleter_hits as *const AtomicUsize as *mut AtomicUsize)
+                .cast::<c_void>(),
+            deleter: Some(empty_dl_deleter),
+        }));
+        // SAFETY: `managed_empty` is a valid aligned `DLManagedTensor*` with valid shape array.
+        let h_empty = unsafe { fire_tensor_from_dlpack(managed_empty.cast::<c_void>(), 0) };
+        assert_ne!(h_empty, 0);
+        assert_eq!(get_tensor(h_empty).unwrap().numel(), 0);
+        assert_eq!(empty_deleter_hits.load(Ordering::SeqCst), 0);
+        remove_tensor(h_empty).unwrap();
+        assert_eq!(empty_deleter_hits.load(Ordering::SeqCst), 1);
+
+        // 3. Non-empty DLPack & external CPU buffers reject address wrap-around without calling deleter.
+        let mut wrap_shape_dl = [2i64];
+        let wrap_hits = AtomicUsize::new(0);
+        let mut managed_wrap = DLManagedTensor {
+            dl_tensor: DLTensor {
+                data: (usize::MAX - 3) as *mut c_void,
+                device: DLDevice {
+                    device_type: K_DL_CPU,
+                    device_id: 0,
+                },
+                ndim: 1,
+                dtype: dtype_to_dlpack(DType::F32),
+                shape: wrap_shape_dl.as_mut_ptr(),
+                strides: ptr::null_mut(),
+                byte_offset: 0,
+            },
+            manager_ctx: (&wrap_hits as *const AtomicUsize as *mut AtomicUsize).cast::<c_void>(),
+            deleter: Some(empty_dl_deleter),
+        };
+        // SAFETY: `managed_wrap` is a valid aligned `DLManagedTensor` whose data pointer wraps.
+        let h_wrap_dl = unsafe {
+            fire_tensor_from_dlpack((&mut managed_wrap as *mut DLManagedTensor).cast(), 0)
+        };
+        assert_eq!(h_wrap_dl, 0);
+        assert_eq!(wrap_hits.load(Ordering::SeqCst), 0);
+
+        let wrap_shape_ext = [2usize];
+        // SAFETY: Wrap-around pointer is rejected before `ExternalCpuBuffer::from_raw` or dereference.
+        let h_wrap_ext = unsafe {
+            fire_tensor_from_external_cpu_ro(
+                (usize::MAX - 3) as *mut u8,
+                8,
+                wrap_shape_ext.as_ptr(),
+                ptr::null(),
+                1,
+                0,
+                0,
+                (&wrap_hits as *const AtomicUsize as *mut AtomicUsize).cast::<c_void>(),
+                Some(count_deleter),
+            )
+        };
+        assert_eq!(h_wrap_ext, 0);
+        assert_eq!(wrap_hits.load(Ordering::SeqCst), 0);
+
+        // 4. Re-entrant `remove_tensor` inside an external buffer deleter must not self-deadlock.
+        let companion =
+            insert_tensor(Tensor::from_f32(&[9.0], &[1], Device::Cpu).unwrap()).unwrap();
+        let companion_slot = AtomicU64::new(companion);
+        unsafe extern "C" fn reentrant_deleter(ctx: *mut c_void) {
+            if !ctx.is_null() {
+                // SAFETY: `ctx` points to `companion_slot` alive for the test.
+                let slot = unsafe { &*(ctx as *const AtomicU64) };
+                let other = slot.swap(0, Ordering::AcqRel);
+                if other != 0 {
+                    let _ = remove_tensor(other);
+                }
+            }
+        }
+        let mut backing = vec![42.0f32; 2];
+        let ext_shape = [2usize];
+        // SAFETY: `backing`, `ext_shape`, and `companion_slot` outlive `h_reent`.
+        let h_reent = unsafe {
+            fire_tensor_from_external_cpu(
+                backing.as_mut_ptr().cast::<u8>(),
+                backing.len() * 4,
+                ext_shape.as_ptr(),
+                ptr::null(),
+                1,
+                0,
+                (&companion_slot as *const AtomicU64 as *mut AtomicU64).cast::<c_void>(),
+                Some(reentrant_deleter),
+            )
+        };
+        assert_ne!(h_reent, 0);
+        remove_tensor(h_reent).unwrap();
+        assert_eq!(companion_slot.load(Ordering::Acquire), 0);
+        assert!(get_tensor(companion).is_err());
     }
 }

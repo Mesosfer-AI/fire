@@ -14,6 +14,6 @@ pub use onnx::{
 };
 pub use profiler::{
     record_function, record_function_with_shapes, OpProfileRow, ProfileEvent, ProfileSession,
-    ProfilerActivity, ProfilerConfig, RecordScope,
+    ProfilerAction, ProfilerActivity, ProfilerConfig, ProfilerSchedule, RecordScope,
 };
 pub use proto_wire::{ProtoField, ProtoReader, ProtoWriter, WireType};

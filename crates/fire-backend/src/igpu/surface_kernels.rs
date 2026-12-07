@@ -24,13 +24,23 @@ pub(crate) fn is_igpu_surface_float(dtype: DType) -> bool {
 }
 
 /// Returns `true` iff `dtype` is a signed/unsigned integer format natively handled on OpenCL iGPU
-/// (`I64`, `I32`, `I8`, `U8`).
+/// (`I64`, `U64`, `I32`, `U32`, `I16`, `U16`, `I8`, `U8`).
 #[inline]
 pub(crate) fn is_igpu_surface_int(dtype: DType) -> bool {
-    matches!(dtype, DType::I64 | DType::I32 | DType::I8 | DType::U8)
+    matches!(
+        dtype,
+        DType::I64
+            | DType::U64
+            | DType::I32
+            | DType::U32
+            | DType::I16
+            | DType::U16
+            | DType::I8
+            | DType::U8
+    )
 }
 
-/// Returns `true` iff `dtype` is a real scalar (`F32`/`F16`/`BF16`/`F8*`/`I64`/`I32`/`I8`/`U8`/`Bool`)
+/// Returns `true` iff `dtype` is a real scalar (`F32`/`F16`/`BF16`/`F8*`/all 8 int dtypes/`Bool`)
 /// natively handled on OpenCL iGPU.
 #[inline]
 pub(crate) fn is_igpu_surface_real_scalar(dtype: DType) -> bool {
@@ -44,7 +54,8 @@ pub(crate) fn is_igpu_surface_any(dtype: DType) -> bool {
 }
 
 /// Maps any native OpenCL iGPU dtype to its unified kernel code:
-/// `0=F32, 1=F16, 2=BF16, 3=I32, 4=I8, 5=U8, 6=Bool, 7=I64, 8=F8E4M3Fn, 9=F8E5M2, 10=Complex64`.
+/// `0=F32, 1=F16, 2=BF16, 3=I32, 4=I8, 5=U8, 6=Bool, 7=I64, 8=F8E4M3Fn, 9=F8E5M2, 10=Complex64,
+/// 11=I16, 12=U16, 13=U32, 14=U64`.
 #[inline]
 pub(crate) fn surface_scalar_dtype_code(dtype: DType) -> FireResult<i32> {
     if is_igpu_surface_float(dtype) {
@@ -57,6 +68,10 @@ pub(crate) fn surface_scalar_dtype_code(dtype: DType) -> FireResult<i32> {
         DType::Bool => Ok(6),
         DType::I64 => Ok(7),
         DType::Complex64 => Ok(10),
+        DType::I16 => Ok(11),
+        DType::U16 => Ok(12),
+        DType::U32 => Ok(13),
+        DType::U64 => Ok(14),
         other => Err(FireError::DTypeMismatch(format!(
             "OpenCL iGPU surface kernel does not natively support dtype {other}"
         ))),
@@ -79,8 +94,16 @@ static inline int surface_is_float_code(int code) {
 static inline long surface_load_i64(const __global uchar* buf, ulong idx, int code) {
     if (code == 7) {
         return ((const __global long*)buf)[idx];
+    } else if (code == 14) {
+        return (long)(((const __global ulong*)buf)[idx]);
     } else if (code == 3) {
         return (long)(((const __global int*)buf)[idx]);
+    } else if (code == 13) {
+        return (long)(ulong)(((const __global uint*)buf)[idx]);
+    } else if (code == 11) {
+        return (long)(((const __global short*)buf)[idx]);
+    } else if (code == 12) {
+        return (long)(((const __global ushort*)buf)[idx]);
     } else if (code == 4) {
         return (long)(((const __global char*)buf)[idx]);
     } else if (code == 5) {
@@ -93,8 +116,16 @@ static inline long surface_load_i64(const __global uchar* buf, ulong idx, int co
 static inline void surface_store_i64(__global uchar* buf, ulong idx, int code, long val) {
     if (code == 7) {
         ((__global long*)buf)[idx] = val;
+    } else if (code == 14) {
+        ((__global ulong*)buf)[idx] = (ulong)val;
     } else if (code == 3) {
         ((__global int*)buf)[idx] = (int)val;
+    } else if (code == 13) {
+        ((__global uint*)buf)[idx] = (uint)val;
+    } else if (code == 11) {
+        ((__global short*)buf)[idx] = (short)val;
+    } else if (code == 12) {
+        ((__global ushort*)buf)[idx] = (ushort)val;
     } else if (code == 4) {
         ((__global char*)buf)[idx] = (char)val;
     } else if (code == 5) {
@@ -423,10 +454,17 @@ __kernel void surface_amax_amin_i64(
 
     ulong pos0 = (ulong)x_off + (o * (ulong)axis_len) * (ulong)inner + i;
     long acc = surface_load_i64(x, pos0, dtype_code);
+    int is_u64 = (dtype_code == 14) ? 1 : 0;
     for (uint k = 1u; k < axis_len; ++k) {
         ulong pos = (ulong)x_off + (o * (ulong)axis_len + (ulong)k) * (ulong)inner + i;
         long v = surface_load_i64(x, pos, dtype_code);
-        if (is_max != 0u) {
+        if (is_u64 != 0) {
+            if (is_max != 0u) {
+                if ((ulong)v > (ulong)acc) acc = v;
+            } else {
+                if ((ulong)v < (ulong)acc) acc = v;
+            }
+        } else if (is_max != 0u) {
             if (v > acc) acc = v;
         } else {
             if (v < acc) acc = v;

@@ -10,7 +10,7 @@ from . import _ffi, _ffi_surface, factories, memory, ops, ops_algebra_surface, o
 
 _DTYPE_TYPE_NAMES: dict[str, str] = {
     "f32": "FloatTensor", "f64": "DoubleTensor", "f16": "HalfTensor", "bf16": "BFloat16Tensor",
-    "i32": "IntTensor", "i64": "LongTensor", "i8": "CharTensor", "u8": "ByteTensor",
+    "i32": "IntTensor", "i64": "LongTensor", "i16": "ShortTensor", "i8": "CharTensor", "u8": "ByteTensor",
     "bool": "BoolTensor", "c64": "ComplexFloatTensor", "c128": "ComplexDoubleTensor",
     "f8e4m3fn": "Float8E4M3FNTensor", "f8e5m2": "Float8E5M2Tensor",
 }
@@ -172,9 +172,9 @@ def attach_surface_methods(Tensor: Any) -> None:
             raise _ffi.FireError(f"Unsupported add operand type: {type(other).__name__}", code="INVALID_ARGUMENT")
         rhs = other if alpha == 1 else (ops_math_surface.multiply(other, alpha) if isinstance(other, Tensor) else other * alpha)
         if isinstance(rhs, Tensor) and str(self.dtype) == str(rhs.dtype):
-            return ops.add(self, rhs)
+            return ops_math_surface._exec_arith(ops.add, self, rhs)
         a, b = ops_math_surface._pair_tensors(self, rhs)
-        return ops.add(a, b)
+        return ops_math_surface._exec_arith(ops.add, a, b)
 
     def _aminmax(self: Any, dim: int | None = None, keepdim: bool = False) -> Any:
         return ops_math_surface.aminmax(self, dim=dim, keepdim=keepdim)
