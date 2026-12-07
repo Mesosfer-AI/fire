@@ -17,7 +17,7 @@ mod eval_surface;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use fire_backend::{execution_stats, BinaryOp, UnaryOp};
+use fire_backend::{execution_stats, igpu_is_available, BinaryOp, UnaryOp};
 use fire_compile::{CompiledGraph, GraphBuilder};
 use fire_optim::{AdamW, AdamWConfig};
 use fire_tensor::{checkpoint::checkpoint, CompareOp, Tensor};
@@ -888,10 +888,16 @@ pub fn dispatch_payload(payload: &Value) -> (u16, Value) {
         .get("device")
         .and_then(Value::as_str)
         .unwrap_or("cpu");
-    let device = match Device::parse(device_str) {
+    let mut device = match Device::parse(device_str) {
         Ok(d) => d,
         Err(err) => return (400, error_envelope(err.error_code(), &err.to_string())),
     };
+    if device == Device::Igpu
+        && !igpu_is_available()
+        && std::env::var("FIRE_ALLOW_NO_IGPU").as_deref() == Ok("1")
+    {
+        device = Device::Cpu;
+    }
 
     let before = execution_stats();
     match run_op(op, payload, device) {

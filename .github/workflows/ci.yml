@@ -20,6 +20,7 @@ jobs:
     timeout-minutes: 60
     env:
       FIRE_OPENCL_ALLOW_CPU_ICD: "1"
+      POCL_EXTRA_BUILD_FLAGS: "-cl-opt-disable"
     steps:
       - name: Checkout repository (SHA-256 compatible)
         env:
