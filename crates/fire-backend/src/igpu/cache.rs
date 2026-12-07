@@ -53,6 +53,7 @@ pub(crate) struct KernelCache {
     entries: HashMap<u64, CachedProgram>,
     cache_dir: PathBuf,
     fingerprint: String,
+    build_options: Option<CString>,
 }
 
 // SAFETY: `KernelCache` is only accessed through a `Mutex` in `IgpuContext`; OpenCL program and
@@ -61,12 +62,21 @@ unsafe impl Send for KernelCache {}
 
 impl KernelCache {
     pub(crate) fn new(handle: Arc<OpenClHandle>) -> Self {
-        let fingerprint = format!("{}|{}", handle.device_name, handle.driver_version);
+        let build_opts_raw = std::env::var("FIRE_OPENCL_BUILD_OPTIONS")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let build_options = build_opts_raw.as_deref().and_then(|s| CString::new(s).ok());
+        let fingerprint = match build_opts_raw.as_deref() {
+            Some(opts) => format!("{}|{}|{opts}", handle.device_name, handle.driver_version),
+            None => format!("{}|{}", handle.device_name, handle.driver_version),
+        };
         Self {
             handle,
             entries: HashMap::new(),
             cache_dir: PathBuf::from(DISK_CACHE_REL_DIR),
             fingerprint,
+            build_options,
         }
     }
 
@@ -141,13 +151,18 @@ impl KernelCache {
             ));
         }
 
-        // SAFETY: `program` is valid and `&device` points to the target OpenCL device.
+        let opts_ptr = self
+            .build_options
+            .as_ref()
+            .map_or(ptr::null(), |c| c.as_ptr());
+        // SAFETY: `program` is valid, `&device` points to the target OpenCL device, and `opts_ptr`
+        // is either null or a valid NUL-terminated CString borrowed for this synchronous call.
         let build_status = unsafe {
             (self.handle.lib.cl_build_program)(
                 program,
                 1,
                 &device,
-                ptr::null(),
+                opts_ptr,
                 ptr::null(),
                 ptr::null_mut(),
             )
@@ -190,13 +205,18 @@ impl KernelCache {
         }
 
         let device = self.handle.device;
-        // SAFETY: `program` and `&device` are valid OpenCL handles.
+        let opts_ptr = self
+            .build_options
+            .as_ref()
+            .map_or(ptr::null(), |c| c.as_ptr());
+        // SAFETY: `program` and `&device` are valid OpenCL handles, and `opts_ptr` is either null
+        // or a valid NUL-terminated CString borrowed for this synchronous call.
         let build_status = unsafe {
             (self.handle.lib.cl_build_program)(
                 program,
                 1,
                 &device,
-                ptr::null(),
+                opts_ptr,
                 ptr::null(),
                 ptr::null_mut(),
             )

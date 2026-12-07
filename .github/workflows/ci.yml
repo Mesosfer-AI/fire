@@ -16,11 +16,13 @@ env:
 jobs:
   ubuntu-parity:
     name: Linux Rust + Python + OpenCL (pocl) Parity
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       FIRE_OPENCL_ALLOW_CPU_ICD: "1"
+      FIRE_OPENCL_BUILD_OPTIONS: "-cl-opt-disable"
       POCL_EXTRA_BUILD_FLAGS: "-cl-opt-disable"
+      POCL_WORK_GROUP_METHOD: "loops"
     steps:
       - name: Checkout repository (SHA-256 compatible)
         env:
