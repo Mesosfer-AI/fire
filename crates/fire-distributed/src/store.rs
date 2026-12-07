@@ -334,16 +334,14 @@ struct FileLockGuard {
 
 #[inline]
 fn is_lock_contention_err(err: &std::io::Error) -> bool {
-    if err.kind() == ErrorKind::AlreadyExists {
-        return true;
-    }
     #[cfg(windows)]
     {
-        if err.kind() == ErrorKind::PermissionDenied {
-            return true;
-        }
+        err.kind() == ErrorKind::AlreadyExists || err.kind() == ErrorKind::PermissionDenied
     }
-    false
+    #[cfg(not(windows))]
+    {
+        err.kind() == ErrorKind::AlreadyExists
+    }
 }
 
 impl FileLockGuard {
@@ -1716,11 +1714,23 @@ fn run_accept_loop(listener: TcpListener, state: Arc<TcpServerState>, io_timeout
                 }
                 workers = active;
 
-                let acquired = active_conns
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                        (cur < MAX_ACTIVE_CONNECTIONS).then_some(cur + 1)
-                    })
-                    .is_ok();
+                let acquired = {
+                    let mut cur = active_conns.load(Ordering::Acquire);
+                    loop {
+                        if cur >= MAX_ACTIVE_CONNECTIONS {
+                            break false;
+                        }
+                        match active_conns.compare_exchange_weak(
+                            cur,
+                            cur + 1,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ) {
+                            Ok(_) => break true,
+                            Err(actual) => cur = actual,
+                        }
+                    }
+                };
                 if !acquired {
                     let _ = stream.set_nonblocking(false);
                     let _ =
