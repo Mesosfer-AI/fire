@@ -18,6 +18,131 @@ pub(crate) fn next_multi_output_group_id() -> u64 {
 thread_local! {
     static GRAD_ENABLED: Cell<bool> = const { Cell::new(true) };
     static INFERENCE_MODE: Cell<bool> = const { Cell::new(false) };
+    static ANOMALY_ENABLED: Cell<bool> = const { Cell::new(false) };
+    static ANOMALY_CHECK_NAN: Cell<bool> = const { Cell::new(true) };
+}
+
+/// Returns `true` if autograd anomaly detection is active on the current thread.
+#[inline]
+pub fn is_anomaly_enabled() -> bool {
+    ANOMALY_ENABLED.with(Cell::get)
+}
+
+/// Returns `true` if NaN anomaly checking is enabled while anomaly detection is active.
+#[inline]
+pub fn is_anomaly_check_nan_enabled() -> bool {
+    ANOMALY_CHECK_NAN.with(Cell::get)
+}
+
+/// Sets thread-local autograd anomaly detection flags (`torch.autograd.set_detect_anomaly`).
+pub fn set_detect_anomaly(mode: bool, check_nan: bool) {
+    ANOMALY_ENABLED.with(|f| f.set(mode));
+    ANOMALY_CHECK_NAN.with(|f| f.set(check_nan));
+}
+
+/// RAII guard that enables autograd anomaly detection and restores previous settings on drop.
+pub struct AnomalyModeGuard {
+    prev_mode: bool,
+    prev_check_nan: bool,
+}
+
+impl AnomalyModeGuard {
+    /// Activates anomaly detection on the current thread until dropped.
+    pub fn new(mode: bool, check_nan: bool) -> Self {
+        let prev_mode = ANOMALY_ENABLED.with(|f| {
+            let old = f.get();
+            f.set(mode);
+            old
+        });
+        let prev_check_nan = ANOMALY_CHECK_NAN.with(|f| {
+            let old = f.get();
+            f.set(check_nan);
+            old
+        });
+        Self {
+            prev_mode,
+            prev_check_nan,
+        }
+    }
+}
+
+impl Drop for AnomalyModeGuard {
+    fn drop(&mut self) {
+        ANOMALY_ENABLED.with(|f| f.set(self.prev_mode));
+        ANOMALY_CHECK_NAN.with(|f| f.set(self.prev_check_nan));
+    }
+}
+
+/// Runs `f` with thread-local autograd anomaly detection enabled (`torch.autograd.detect_anomaly`).
+pub fn detect_anomaly<F, R>(check_nan: bool, f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    let _guard = AnomalyModeGuard::new(true, check_nan);
+    f()
+}
+
+/// Sets thread-local gradient recording state (`torch.set_grad_enabled`), returning the prior value.
+pub fn set_grad_enabled(mode: bool) -> bool {
+    GRAD_ENABLED.with(|f| {
+        let old = f.get();
+        f.set(mode);
+        old
+    })
+}
+
+/// Public RAII guard that sets thread-local gradient tracking to `mode` and restores it on drop.
+pub struct SetGradEnabledGuard {
+    prev: bool,
+}
+
+impl SetGradEnabledGuard {
+    /// Sets gradient tracking to `mode` until this guard is dropped.
+    pub fn new(mode: bool) -> Self {
+        Self {
+            prev: set_grad_enabled(mode),
+        }
+    }
+}
+
+impl Drop for SetGradEnabledGuard {
+    fn drop(&mut self) {
+        GRAD_ENABLED.with(|f| f.set(self.prev));
+    }
+}
+
+/// Runs `f` with autograd recording explicitly enabled on the current thread (`torch.enable_grad`).
+pub fn enable_grad<F, R>(f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    let _guard = SetGradEnabledGuard::new(true);
+    f()
+}
+
+fn check_grad_anomaly(g: &Tensor, node_id: u64) -> FireResult<()> {
+    if !is_anomaly_enabled() || !is_anomaly_check_nan_enabled() {
+        return Ok(());
+    }
+    if g.device() == fire_types::Device::Meta || g.numel() == 0 {
+        return Ok(());
+    }
+    let has_nan = if g.dtype().is_floating_point() {
+        g.isnan()?.to_bool_vec()?.into_iter().any(|b| b)
+    } else if g.dtype().is_complex() {
+        no_grad(|| -> FireResult<bool> {
+            Ok(g.real()?.isnan()?.to_bool_vec()?.into_iter().any(|b| b)
+                || g.imag()?.isnan()?.to_bool_vec()?.into_iter().any(|b| b))
+        })?
+    } else {
+        false
+    };
+    if has_nan {
+        return Err(FireError::InvalidArgument(format!(
+            "Function backward (node_id={node_id}) returned nan values in its gradient."
+        )));
+    }
+    Ok(())
 }
 
 /// Returns `true` if autograd graph recording is enabled on the current thread.
@@ -1115,6 +1240,7 @@ fn grad_impl(
                 let Some(g) = maybe_g else {
                     continue;
                 };
+                check_grad_anomaly(&g, tensor_id)?;
                 if !inp.requires_grad() {
                     continue;
                 }
@@ -1374,6 +1500,7 @@ impl Tensor {
                         let Some(g) = maybe_g else {
                             continue;
                         };
+                        check_grad_anomaly(&g, tensor_id)?;
                         if !inp.requires_grad() {
                             continue;
                         }

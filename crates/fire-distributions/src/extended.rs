@@ -407,15 +407,16 @@ pub struct LogisticNormal {
 }
 
 impl LogisticNormal {
-    /// Creates a `LogisticNormal(loc, scale)` distribution (`loc`, `scale` have rank `>= 1`
-    /// with trailing dimension $K - 1 \ge 1$, producing events of shape `[K]`).
+    /// Creates a `LogisticNormal(loc, scale)` distribution. Scalar 0-D `loc`/`scale` inputs are
+    /// expanded to `[1]` (producing 2-simplex events of shape `[2]`), matching PyTorch 2.14.1;
+    /// higher-rank inputs with trailing dimension $K - 1 \ge 1$ produce events of shape `[K]`.
     pub fn new(loc: Tensor, scale: Tensor) -> FireResult<Self> {
         let base = Normal::new(loc, scale)?;
-        if base.batch_shape().is_empty() {
-            return Err(FireError::InvalidArgument(
-                "LogisticNormal::new: `loc` and `scale` must have rank >= 1".into(),
-            ));
-        }
+        let base = if base.batch_shape().is_empty() {
+            Normal::new(base.loc().expand(&[1])?, base.scale().expand(&[1])?)?
+        } else {
+            base
+        };
         let inner = TransformedDistribution::new(base, vec![StickBreakingTransform.into()])?;
         Ok(Self { inner })
     }
@@ -3033,6 +3034,24 @@ mod tests {
             &[-TAU.ln() + 3.0 * 3.0_f64.ln()],
             1e-13,
         );
+        // 0-D scalar loc/scale expand to [1] -> event_shape [2] (matching PyTorch 2.14.1)
+        let s_loc = Tensor::from_f64(&[0.0], &[], Device::Cpu)?.with_requires_grad(true);
+        let s_scale = Tensor::from_f64(&[1.0], &[], Device::Cpu)?.with_requires_grad(true);
+        let lgn_scalar = LogisticNormal::new(s_loc.clone(), s_scale.clone())?;
+        assert_eq!(lgn_scalar.batch_shape(), &[] as &[usize]);
+        assert_eq!(lgn_scalar.event_shape(), &[2]);
+        let y_2 = Tensor::from_f64(&[0.5, 0.5], &[2], Device::Cpu)?;
+        assert_close(
+            "lgn_scalar_lp",
+            &lgn_scalar.log_prob(&y_2)?.to_f64_vec()?,
+            &[-0.5 * TAU.ln() + 2.0 * LN_2],
+            1e-13,
+        );
+        let s_draw = lgn_scalar.rsample(&[3], &mut Generator::new(19))?;
+        assert_eq!(s_draw.dims(), &[3, 2]);
+        s_draw.sum_dims(&[], false)?.backward()?;
+        assert!(s_loc.grad().is_some());
+        assert!(s_scale.grad().is_some());
 
         // 3. StudentT(df=1) == Cauchy
         let st1 = StudentT::new(

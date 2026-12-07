@@ -3,9 +3,10 @@
 
 use std::time::Instant;
 
+use fire_backend::cpu::spatial_ext::{Conv3dParams, InterpolateMode};
 use fire_backend::{
-    BinaryOp, Conv1dParams, Conv2dParams, CrossEntropyOpts, Pool2dParams, ReduceOp, SdpaOpts,
-    StorageBuffer, TensorView, UnaryOp,
+    BinaryOp, Conv1dParams, Conv2dParams, CrossEntropyOpts, GridSampleMode, GridSamplePaddingMode,
+    Pool2dParams, ReduceOp, SdpaOpts, StorageBuffer, TensorView, UnaryOp,
 };
 use fire_tensor::{no_grad, Tensor};
 use fire_types::{DType, Device, FireError, FireResult, Shape};
@@ -672,6 +673,174 @@ pub(crate) fn exec_ir_op(
                 run_global_reduce(&elem, ReduceOp::Mean)
             }
         }
+        IrOp::Permute { input, dims } => get_env(env, *input)?.permute(dims),
+        IrOp::Slice {
+            input,
+            dim,
+            start,
+            end,
+            step,
+        } => {
+            let d = dim_usize_to_isize(*dim, "Slice")?;
+            let s = (*start).min(isize::MAX as usize) as isize;
+            let e = (*end).min(isize::MAX as usize) as isize;
+            get_env(env, *input)?.slice(d, Some(s), Some(e), *step)
+        }
+        IrOp::Select { input, dim, index } => {
+            let d = dim_usize_to_isize(*dim, "Select")?;
+            let idx = isize::try_from(*index).map_err(|_| {
+                FireError::InvalidArgument(format!("Select: index {index} exceeds isize::MAX"))
+            })?;
+            get_env(env, *input)?.select(d, idx)
+        }
+        IrOp::Unsqueeze { input, dim } => {
+            let d = dim_usize_to_isize(*dim, "Unsqueeze")?;
+            get_env(env, *input)?.unsqueeze(d)
+        }
+        IrOp::Squeeze { input, dim } => {
+            let tx = get_env(env, *input)?;
+            match dim {
+                Some(d) => tx.squeeze_dim(dim_usize_to_isize(*d, "Squeeze")?),
+                None => tx.squeeze(),
+            }
+        }
+        IrOp::Cat { inputs, dim } => {
+            let d = dim_usize_to_isize(*dim, "Cat")?;
+            let mut refs = Vec::with_capacity(inputs.len());
+            for &id in inputs {
+                refs.push(get_env(env, id)?);
+            }
+            Tensor::cat(&refs, d)
+        }
+        IrOp::Stack { inputs, dim } => {
+            let d = dim_usize_to_isize(*dim, "Stack")?;
+            let mut refs = Vec::with_capacity(inputs.len());
+            for &id in inputs {
+                refs.push(get_env(env, id)?);
+            }
+            Tensor::stack(&refs, d)
+        }
+        IrOp::LogSoftmax { input, dim } => {
+            let tx = get_env(env, *input)?;
+            let d = tx
+                .shape()
+                .resolve_dim(dim_usize_to_isize(*dim, "LogSoftmax")?)?;
+            let buf = tx.with_view(|vx| fire_backend::run_softmax(vx, d, true))?;
+            Ok(Tensor::from_storage_buffer(
+                buf,
+                tx.shape().clone(),
+                tx.dtype(),
+            ))
+        }
+        IrOp::LogSumExp {
+            input,
+            dims,
+            keepdim,
+        } => {
+            let dims_isize = dims_usize_to_isize(dims, "LogSumExp")?;
+            get_env(env, *input)?.logsumexp(&dims_isize, *keepdim)
+        }
+        IrOp::Amax {
+            input,
+            dims,
+            keepdim,
+        } => {
+            let dims_isize = dims_usize_to_isize(dims, "Amax")?;
+            get_env(env, *input)?.amax(&dims_isize, *keepdim)
+        }
+        IrOp::Amin {
+            input,
+            dims,
+            keepdim,
+        } => {
+            let dims_isize = dims_usize_to_isize(dims, "Amin")?;
+            get_env(env, *input)?.amin(&dims_isize, *keepdim)
+        }
+        IrOp::Conv3d {
+            input,
+            weight,
+            bias,
+            stride,
+            padding,
+            dilation,
+            groups,
+        } => {
+            let tx = get_env(env, *input)?;
+            let tw = get_env(env, *weight)?;
+            let params = Conv3dParams {
+                stride: *stride,
+                padding: *padding,
+                dilation: *dilation,
+                groups: *groups,
+            };
+            let (out_shape, buf) = match bias {
+                Some(b_id) => {
+                    let tb = get_env(env, *b_id)?;
+                    with_tensor_views(&[tx, tw, tb], |vs| {
+                        fire_backend::cpu::spatial_ext::run_conv3d(
+                            vs[0],
+                            vs[1],
+                            Some(vs[2]),
+                            params,
+                        )
+                    })?
+                }
+                None => with_tensor_views(&[tx, tw], |vs| {
+                    fire_backend::cpu::spatial_ext::run_conv3d(vs[0], vs[1], None, params)
+                })?,
+            };
+            Ok(Tensor::from_storage_buffer(buf, out_shape, tx.dtype()))
+        }
+        IrOp::Interpolate {
+            input,
+            out_h,
+            out_w,
+            mode,
+            align_corners,
+        } => {
+            let tx = get_env(env, *input)?;
+            let interp_mode = decode_interpolate_mode(*mode)?;
+            let (out_shape, buf) = tx.with_view(|vx| {
+                fire_backend::cpu::spatial_ext::run_interpolate(
+                    vx,
+                    &[*out_h, *out_w],
+                    interp_mode,
+                    *align_corners,
+                )
+            })?;
+            Ok(Tensor::from_storage_buffer(buf, out_shape, tx.dtype()))
+        }
+        IrOp::GridSample {
+            input,
+            grid,
+            mode,
+            padding_mode,
+            align_corners,
+        } => {
+            let tx = get_env(env, *input)?;
+            let tg = get_env(env, *grid)?;
+            let gs_mode = decode_grid_sample_mode(*mode)?;
+            let gs_pad = decode_grid_sample_padding_mode(*padding_mode)?;
+            let (out_shape, buf) = with_tensor_views(&[tx, tg], |vs| {
+                fire_backend::run_grid_sample(vs[0], vs[1], gs_mode, gs_pad, *align_corners)
+            })?;
+            Ok(Tensor::from_storage_buffer(buf, out_shape, tx.dtype()))
+        }
+        IrOp::Addcmul {
+            input,
+            tensor1,
+            tensor2,
+            value,
+        } => {
+            let ti = get_env(env, *input)?;
+            let t1 = get_env(env, *tensor1)?;
+            let t2 = get_env(env, *tensor2)?;
+            let dt = DType::promote(ti.dtype(), DType::promote(t1.dtype(), t2.dtype()));
+            let ti_c = cast_if_needed(ti, dt)?;
+            let t1_c = cast_if_needed(t1, dt)?;
+            let t2_c = cast_if_needed(t2, dt)?;
+            ti_c.addcmul(&t1_c, &t2_c, *value)
+        }
     }
 }
 
@@ -1153,6 +1322,55 @@ pub(crate) fn run_pad_fwd(
     Ok(cur)
 }
 
+/// Converts a `usize` axis index to `isize` without wrapping overflow.
+#[inline]
+pub(crate) fn dim_usize_to_isize(dim: usize, op: &str) -> FireResult<isize> {
+    isize::try_from(dim)
+        .map_err(|_| FireError::InvalidArgument(format!("{op}: dim {dim} exceeds isize::MAX")))
+}
+
+fn dims_usize_to_isize(dims: &[usize], op: &str) -> FireResult<Vec<isize>> {
+    dims.iter().map(|&d| dim_usize_to_isize(d, op)).collect()
+}
+
+/// Decodes an [`IrOp::Interpolate`] mode byte (`0=Nearest, 1=Bilinear, 2=Bicubic`).
+pub(crate) fn decode_interpolate_mode(mode: u8) -> FireResult<InterpolateMode> {
+    match mode {
+        0 => Ok(InterpolateMode::Nearest),
+        1 => Ok(InterpolateMode::Bilinear),
+        2 => Ok(InterpolateMode::Bicubic),
+        other => Err(FireError::InvalidArgument(format!(
+            "Unsupported IrOp::Interpolate mode code {other} (expected 0=Nearest, 1=Bilinear, 2=Bicubic)"
+        ))),
+    }
+}
+
+/// Decodes an [`IrOp::GridSample`] interpolation mode byte (`0=Bilinear, 1=Nearest, 2=Bicubic`).
+pub(crate) fn decode_grid_sample_mode(mode: u8) -> FireResult<GridSampleMode> {
+    match mode {
+        0 => Ok(GridSampleMode::Bilinear),
+        1 => Ok(GridSampleMode::Nearest),
+        2 => Ok(GridSampleMode::Bicubic),
+        other => Err(FireError::InvalidArgument(format!(
+            "Unsupported IrOp::GridSample mode code {other} (expected 0=Bilinear, 1=Nearest, 2=Bicubic)"
+        ))),
+    }
+}
+
+/// Decodes an [`IrOp::GridSample`] padding mode byte (`0=Zeros, 1=Border, 2=Reflection`).
+pub(crate) fn decode_grid_sample_padding_mode(
+    padding_mode: u8,
+) -> FireResult<GridSamplePaddingMode> {
+    match padding_mode {
+        0 => Ok(GridSamplePaddingMode::Zeros),
+        1 => Ok(GridSamplePaddingMode::Border),
+        2 => Ok(GridSamplePaddingMode::Reflection),
+        other => Err(FireError::InvalidArgument(format!(
+            "Unsupported IrOp::GridSample padding_mode code {other} (expected 0=Zeros, 1=Border, 2=Reflection)"
+        ))),
+    }
+}
+
 /// Coerces `I32` or `I64` index tensors to `I32` with strict bounds validation.
 pub(crate) fn coerce_indices_to_i32(indices: &Tensor, op: &str) -> FireResult<Tensor> {
     match indices.dtype() {
@@ -1239,4 +1457,46 @@ where
     }
 
     recurse(tensors, &unique, &[], f)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::GraphBuilder;
+
+    #[test]
+    fn compiled_addcmul_promotes_mixed_f16_and_f32_operands() {
+        let inp_f16 = Tensor::from_f32(&[1.0, -2.0, 0.5, 3.0, -0.5, 2.0], &[2, 3], Device::Cpu)
+            .expect("inp_f32")
+            .to_dtype(DType::F16)
+            .expect("inp_f16");
+        let t1_f32 = Tensor::from_f32(&[2.0, -1.5], &[2, 1], Device::Cpu).expect("t1_f32");
+        let t2_f32 = Tensor::from_f32(&[0.5, 1.5, -2.0], &[1, 3], Device::Cpu).expect("t2_f32");
+
+        let mut gb = GraphBuilder::new();
+        let i0 = gb.input(inp_f16.shape().clone(), DType::F16);
+        let i1 = gb.input(t1_f32.shape().clone(), DType::F32);
+        let i2 = gb.input(t2_f32.shape().clone(), DType::F32);
+        let out_id = gb.addcmul(i0, i1, i2, 0.75).expect("ir addcmul");
+        let graph = gb.finish(out_id).expect("finish");
+
+        let compiled = CompiledGraph::compile(graph, Device::Cpu).expect("compile");
+        let got = compiled
+            .run(&[&inp_f16, &t1_f32, &t2_f32])
+            .expect("run mixed addcmul");
+        assert_eq!(got.dtype(), DType::F32);
+        assert_eq!(got.dims(), &[2, 3]);
+
+        let expected = inp_f16
+            .to_dtype(DType::F32)
+            .expect("cast inp")
+            .addcmul(&t1_f32, &t2_f32, 0.75)
+            .expect("eager addcmul");
+        let got_v = got.to_f32_vec().expect("got vec");
+        let exp_v = expected.to_f32_vec().expect("exp vec");
+        assert_eq!(got_v.len(), exp_v.len());
+        for (a, b) in got_v.iter().zip(&exp_v) {
+            assert!((a - b).abs() < 1e-5, "mismatch: {a} vs {b}");
+        }
+    }
 }

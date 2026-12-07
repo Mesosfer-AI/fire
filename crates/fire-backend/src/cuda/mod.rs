@@ -5,8 +5,10 @@
 pub mod driver;
 pub mod kernels;
 pub mod kernels_wave10;
+pub mod kernels_wave12;
 pub mod nvrtc;
 pub mod ops_dispatch;
+pub mod ops_dispatch_wave12;
 pub mod pool;
 
 pub use driver::{

@@ -35,6 +35,26 @@ pub(crate) fn is_discrete_gpu_native_float(dtype: DType) -> bool {
     matches!(dtype, DType::F32 | DType::F16 | DType::BF16)
 }
 
+/// Returns `true` for floating-point and FP8 dtypes supported natively by Wave 12 CUDA/ROCm kernels.
+#[inline]
+pub(crate) fn is_discrete_gpu_wave12_float(dtype: DType) -> bool {
+    matches!(
+        dtype,
+        DType::F32 | DType::F16 | DType::BF16 | DType::F8E4M3Fn | DType::F8E5M2
+    )
+}
+
+/// Returns `true` for real floating-point, FP8, integer, and boolean dtypes supported natively
+/// by Wave 12 CUDA/ROCm scalar kernels.
+#[inline]
+pub(crate) fn is_discrete_gpu_wave12_scalar(dtype: DType) -> bool {
+    is_discrete_gpu_wave12_float(dtype)
+        || matches!(
+            dtype,
+            DType::I32 | DType::I64 | DType::I8 | DType::U8 | DType::Bool
+        )
+}
+
 /// Validates that a live or test-injected CUDA/ROCm context is available for `device`.
 ///
 /// Must be called BEFORE executing any CPU fallback or incrementing `CPU_FALLBACK_OPS`,
@@ -1737,5 +1757,9 @@ mod tests {
         let after = execution_stats();
         assert!(after.cuda_ops >= before.cuda_ops + 5);
         assert!(after.rocm_ops >= before.rocm_ops + 5);
+        assert_eq!(
+            after.cpu_fallback_ops, before.cpu_fallback_ops,
+            "Discrete-GPU core op routing must incur zero CPU fallbacks"
+        );
     }
 }

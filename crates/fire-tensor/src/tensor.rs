@@ -3,6 +3,7 @@
 mod convert;
 pub(crate) mod factories;
 mod inplace;
+mod inplace_surface;
 mod shape_ops;
 mod views;
 
@@ -42,6 +43,7 @@ pub(crate) struct TensorInner {
     strides: Strides,
     storage_offset: usize,
     is_view: bool,
+    pub(crate) view_base_is_leaf_req_grad: bool,
     is_inference: bool,
     dtype: DType,
     requires_grad: bool,
@@ -152,6 +154,12 @@ impl Tensor {
         self.inner.is_view
     }
 
+    /// Returns `true` if this view originates from a leaf tensor with `requires_grad == true`.
+    #[inline]
+    pub(crate) fn view_base_is_leaf_req_grad(&self) -> bool {
+        self.inner.view_base_is_leaf_req_grad
+    }
+
     /// Returns `true` if the tensor has standard dense row-major C-contiguous strides.
     #[inline]
     pub fn is_contiguous(&self) -> bool {
@@ -174,6 +182,18 @@ impl Tensor {
     #[inline]
     pub fn requires_grad(&self) -> bool {
         self.inner.requires_grad
+    }
+
+    /// Returns `true` if this tensor was produced by a differentiable operation (`grad_fn` is set).
+    #[inline]
+    pub fn has_grad_fn(&self) -> bool {
+        self.inner.grad_fn.is_some()
+    }
+
+    /// Returns `true` if this tensor is a leaf node in the autograd graph (matches PyTorch `Tensor.is_leaf`).
+    #[inline]
+    pub fn is_leaf(&self) -> bool {
+        !self.inner.requires_grad || self.inner.grad_fn.is_none()
     }
 
     /// Returns `true` if this tensor was created inside `inference_mode()`.
@@ -201,6 +221,7 @@ impl Tensor {
             strides: self.inner.strides.clone(),
             storage_offset: self.inner.storage_offset,
             is_view: self.inner.is_view,
+            view_base_is_leaf_req_grad: false,
             is_inference: is_inf,
             dtype: self.inner.dtype,
             requires_grad: effective_req,
@@ -538,6 +559,7 @@ impl Tensor {
                 strides,
                 storage_offset: 0,
                 is_view: false,
+                view_base_is_leaf_req_grad: false,
                 is_inference: crate::autograd::is_inference_mode(),
                 dtype,
                 requires_grad,
@@ -557,6 +579,17 @@ impl Tensor {
         storage_offset: usize,
         grad_fn: Option<Arc<dyn GradNode>>,
     ) -> Self {
+        self.make_view_tensor_with_dtype(shape, strides, storage_offset, self.inner.dtype, grad_fn)
+    }
+
+    pub(crate) fn make_view_tensor_with_dtype(
+        &self,
+        shape: Shape,
+        strides: Strides,
+        storage_offset: usize,
+        dtype: DType,
+        grad_fn: Option<Arc<dyn GradNode>>,
+    ) -> Self {
         let requires_grad = grad_fn.is_some();
         Self {
             inner: Arc::new(TensorInner {
@@ -566,8 +599,14 @@ impl Tensor {
                 strides,
                 storage_offset,
                 is_view: true,
+                view_base_is_leaf_req_grad: if self.inner.is_view {
+                    self.inner.view_base_is_leaf_req_grad
+                        || (self.inner.requires_grad && self.inner.grad_fn.is_none())
+                } else {
+                    self.inner.requires_grad && self.inner.grad_fn.is_none()
+                },
                 is_inference: self.inner.is_inference || crate::autograd::is_inference_mode(),
-                dtype: self.inner.dtype,
+                dtype,
                 requires_grad,
                 has_hooks: AtomicBool::new(false),
                 grad_owner_alive: AtomicBool::new(true),
@@ -587,6 +626,7 @@ impl Tensor {
                 strides: self.inner.strides.clone(),
                 storage_offset: self.inner.storage_offset,
                 is_view: self.inner.is_view,
+                view_base_is_leaf_req_grad: self.inner.view_base_is_leaf_req_grad,
                 is_inference: self.inner.is_inference || crate::autograd::is_inference_mode(),
                 dtype: self.inner.dtype,
                 requires_grad: true,

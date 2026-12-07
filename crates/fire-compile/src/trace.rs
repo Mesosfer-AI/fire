@@ -313,6 +313,21 @@ impl TracedTensor {
         self.record_unary(UnaryOp::Sigmoid)
     }
 
+    /// Elementwise inverse hyperbolic cosine `acosh(self)`.
+    pub fn acosh(&self) -> FireResult<TracedTensor> {
+        self.record_unary(UnaryOp::Acosh)
+    }
+
+    /// Elementwise inverse hyperbolic sine `asinh(self)`.
+    pub fn asinh(&self) -> FireResult<TracedTensor> {
+        self.record_unary(UnaryOp::Asinh)
+    }
+
+    /// Elementwise inverse hyperbolic tangent `atanh(self)`.
+    pub fn atanh(&self) -> FireResult<TracedTensor> {
+        self.record_unary(UnaryOp::Atanh)
+    }
+
     /// Matrix multiplication `self @ other` (supports 1D..N-D PyTorch broadcasting).
     pub fn matmul(&self, other: &TracedTensor) -> FireResult<TracedTensor> {
         self.check_compat(other, "matmul")?;
@@ -666,6 +681,146 @@ impl TracedTensor {
         self.check_compat(target, "kl_div_loss")?;
         self.record_op(|gb| gb.kl_div_loss(self.id, target.id, batchmean, log_target))
     }
+
+    /// Reorders dimensions according to permutation `dims` (`Tensor::permute`).
+    pub fn permute(&self, dims: &[usize]) -> FireResult<TracedTensor> {
+        self.record_op(|gb| gb.permute(self.id, dims.to_vec()))
+    }
+
+    /// Strided slice along `dim` over `[start, end)` with positive `step` (`Tensor::slice`).
+    pub fn slice(
+        &self,
+        dim: usize,
+        start: usize,
+        end: usize,
+        step: usize,
+    ) -> FireResult<TracedTensor> {
+        self.record_op(|gb| gb.slice(self.id, dim, start, end, step))
+    }
+
+    /// Slices a single `index` along `dim`, removing that axis (`Tensor::select`).
+    pub fn select(&self, dim: usize, index: usize) -> FireResult<TracedTensor> {
+        self.record_op(|gb| gb.select(self.id, dim, index))
+    }
+
+    /// Inserts a size-1 dimension at `dim` (`Tensor::unsqueeze`).
+    pub fn unsqueeze(&self, dim: usize) -> FireResult<TracedTensor> {
+        self.record_op(|gb| gb.unsqueeze(self.id, dim))
+    }
+
+    /// Removes axis `dim` (if size 1) or all size-1 dimensions when `None` (`Tensor::squeeze`).
+    pub fn squeeze(&self, dim: Option<usize>) -> FireResult<TracedTensor> {
+        self.record_op(|gb| gb.squeeze(self.id, dim))
+    }
+
+    /// Concatenates `tensors` along existing dimension `dim` (`Tensor::cat`).
+    pub fn cat(tensors: &[&TracedTensor], dim: usize) -> FireResult<TracedTensor> {
+        let Some(&first) = tensors.first() else {
+            return Err(FireError::InvalidArgument(
+                "cat() expects at least one TracedTensor".into(),
+            ));
+        };
+        for &t in &tensors[1..] {
+            first.check_compat(t, "cat")?;
+        }
+        let ids: Vec<ValueId> = tensors.iter().map(|t| t.id).collect();
+        first.record_op(|gb| gb.cat(ids, dim))
+    }
+
+    /// Stacks equal-shaped `tensors` along a newly inserted dimension `dim` (`Tensor::stack`).
+    pub fn stack(tensors: &[&TracedTensor], dim: usize) -> FireResult<TracedTensor> {
+        let Some(&first) = tensors.first() else {
+            return Err(FireError::InvalidArgument(
+                "stack() expects at least one TracedTensor".into(),
+            ));
+        };
+        for &t in &tensors[1..] {
+            first.check_compat(t, "stack")?;
+        }
+        let ids: Vec<ValueId> = tensors.iter().map(|t| t.id).collect();
+        first.record_op(|gb| gb.stack(ids, dim))
+    }
+
+    /// Numerically stable `log_softmax` along `dim`.
+    pub fn log_softmax(&self, dim: usize) -> FireResult<TracedTensor> {
+        self.record_op(|gb| gb.log_softmax(self.id, dim))
+    }
+
+    /// Numerically stable `logsumexp` over `dims` (empty = all axes) with optional `keepdim`.
+    pub fn logsumexp(&self, dims: &[usize], keepdim: bool) -> FireResult<TracedTensor> {
+        self.record_op(|gb| gb.logsumexp(self.id, dims.to_vec(), keepdim))
+    }
+
+    /// Elementwise maximum reduction over `dims` (empty = all axes) with optional `keepdim`.
+    pub fn amax(&self, dims: &[usize], keepdim: bool) -> FireResult<TracedTensor> {
+        self.record_op(|gb| gb.amax(self.id, dims.to_vec(), keepdim))
+    }
+
+    /// Elementwise minimum reduction over `dims` (empty = all axes) with optional `keepdim`.
+    pub fn amin(&self, dims: &[usize], keepdim: bool) -> FireResult<TracedTensor> {
+        self.record_op(|gb| gb.amin(self.id, dims.to_vec(), keepdim))
+    }
+
+    /// 3D convolution over `[N, C_in, D, H, W]` with `weight [C_out, C_in/groups, KD, KH, KW]` and optional `bias [C_out]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv3d(
+        &self,
+        weight: &TracedTensor,
+        bias: Option<&TracedTensor>,
+        stride: [usize; 3],
+        padding: [usize; 3],
+        dilation: [usize; 3],
+        groups: usize,
+    ) -> FireResult<TracedTensor> {
+        self.check_compat(weight, "conv3d")?;
+        let bias_id = match bias {
+            Some(b) => {
+                self.check_compat(b, "conv3d")?;
+                Some(b.id)
+            }
+            None => None,
+        };
+        self.record_op(|gb| {
+            gb.conv3d(
+                self.id, weight.id, bias_id, stride, padding, dilation, groups,
+            )
+        })
+    }
+
+    /// 2D spatial interpolation (`mode`: 0=nearest, 1=bilinear, 2=bicubic, `align_corners`).
+    pub fn interpolate(
+        &self,
+        out_h: usize,
+        out_w: usize,
+        mode: u8,
+        align_corners: bool,
+    ) -> FireResult<TracedTensor> {
+        self.record_op(|gb| gb.interpolate(self.id, out_h, out_w, mode, align_corners))
+    }
+
+    /// 2D/3D differentiable grid sampling (`mode`: 0=bilinear, 1=nearest, 2=bicubic(4D); `padding_mode`: 0=zeros, 1=border, 2=reflection).
+    pub fn grid_sample(
+        &self,
+        grid: &TracedTensor,
+        mode: u8,
+        padding_mode: u8,
+        align_corners: bool,
+    ) -> FireResult<TracedTensor> {
+        self.check_compat(grid, "grid_sample")?;
+        self.record_op(|gb| gb.grid_sample(self.id, grid.id, mode, padding_mode, align_corners))
+    }
+
+    /// Fused multiply-add `self + value * tensor1 * tensor2` (`Tensor::addcmul`).
+    pub fn addcmul(
+        &self,
+        tensor1: &TracedTensor,
+        tensor2: &TracedTensor,
+        value: f64,
+    ) -> FireResult<TracedTensor> {
+        self.check_compat(tensor1, "addcmul")?;
+        self.check_compat(tensor2, "addcmul")?;
+        self.record_op(|gb| gb.addcmul(self.id, tensor1.id, tensor2.id, value))
+    }
 }
 
 /// Traces a Rust closure `f` using `example_inputs` (shapes, dtypes, and devices) into a
@@ -700,4 +855,35 @@ where
     }
     let outputs = f(&traced_inputs)?;
     tracer.finish(&outputs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::IrOp;
+
+    #[test]
+    fn traced_tensor_records_inverse_hyperbolic_unary_ops() {
+        let x = Tensor::from_f32(&[1.5, 2.0], &[2], Device::Cpu).expect("x");
+        let graph = trace_fn(&[&x], |ins| {
+            let a = ins[0].acosh()?;
+            let b = a.asinh()?;
+            let c = b.atanh()?;
+            Ok(vec![c])
+        })
+        .expect("trace inverse hyperbolic ops");
+
+        let unary_ops: Vec<UnaryOp> = graph
+            .nodes
+            .iter()
+            .filter_map(|n| match n.op {
+                IrOp::Unary { op, .. } => Some(op),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            unary_ops,
+            vec![UnaryOp::Acosh, UnaryOp::Asinh, UnaryOp::Atanh]
+        );
+    }
 }

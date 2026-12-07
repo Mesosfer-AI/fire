@@ -221,33 +221,89 @@ pub enum IrOp {
         batchmean: bool,
         log_target: bool,
     },
+    /// Dimension permutation (`Tensor::permute`).
+    Permute { input: ValueId, dims: Vec<usize> },
+    /// Strided slice along one dimension (`Tensor::slice`).
+    Slice {
+        input: ValueId,
+        dim: usize,
+        start: usize,
+        end: usize,
+        step: usize,
+    },
+    /// Dimension-removing index select (`Tensor::select`).
+    Select {
+        input: ValueId,
+        dim: usize,
+        index: usize,
+    },
+    /// Inserts a size-1 axis at `dim` (`Tensor::unsqueeze`).
+    Unsqueeze { input: ValueId, dim: usize },
+    /// Removes size-1 axes (specific `dim` or all size-1 axes when `None`).
+    Squeeze { input: ValueId, dim: Option<usize> },
+    /// Concatenates tensors along `dim` (`Tensor::cat`).
+    Cat { inputs: Vec<ValueId>, dim: usize },
+    /// Stacks equal-shaped tensors along new axis `dim` (`Tensor::stack`).
+    Stack { inputs: Vec<ValueId>, dim: usize },
+    /// Numerically stable `log_softmax` along `dim`.
+    LogSoftmax { input: ValueId, dim: usize },
+    /// Numerically stable `logsumexp` over `dims` with optional `keepdim`.
+    LogSumExp {
+        input: ValueId,
+        dims: Vec<usize>,
+        keepdim: bool,
+    },
+    /// Elementwise maximum reduction over `dims` with optional `keepdim`.
+    Amax {
+        input: ValueId,
+        dims: Vec<usize>,
+        keepdim: bool,
+    },
+    /// Elementwise minimum reduction over `dims` with optional `keepdim`.
+    Amin {
+        input: ValueId,
+        dims: Vec<usize>,
+        keepdim: bool,
+    },
+    /// 3-D convolution (`NCDHW`) with optional bias.
+    Conv3d {
+        input: ValueId,
+        weight: ValueId,
+        bias: Option<ValueId>,
+        stride: [usize; 3],
+        padding: [usize; 3],
+        dilation: [usize; 3],
+        groups: usize,
+    },
+    /// 2-D spatial interpolation (`mode`: 0=nearest, 1=bilinear, 2=bicubic, `align_corners`).
+    Interpolate {
+        input: ValueId,
+        out_h: usize,
+        out_w: usize,
+        mode: u8,
+        align_corners: bool,
+    },
+    /// 2-D/3-D differentiable grid sampling (`mode`: 0=bilinear, 1=nearest, 2=bicubic(4D); `padding_mode`: 0=zeros, 1=border, 2=reflection).
+    GridSample {
+        input: ValueId,
+        grid: ValueId,
+        mode: u8,
+        padding_mode: u8,
+        align_corners: bool,
+    },
+    /// Fused multiply-add `input + value * tensor1 * tensor2` (`Tensor::addcmul`).
+    Addcmul {
+        input: ValueId,
+        tensor1: ValueId,
+        tensor2: ValueId,
+        value: f64,
+    },
 }
 
-/// Single SSA node carrying its value id, operation, static/example output shape, and scalar dtype.
-#[derive(Debug, Clone)]
-pub struct IrNode {
-    pub id: ValueId,
-    pub op: IrOp,
-    pub shape: Shape,
-    pub dtype: DType,
-}
-
-impl IrNode {
-    /// Byte size required to materialize this node's output tensor.
-    #[inline]
-    pub fn byte_size(&self) -> usize {
-        self.shape.numel().saturating_mul(self.dtype.byte_size())
-    }
-
-    /// Returns true if this node represents an external graph input.
-    #[inline]
-    pub fn is_input(&self) -> bool {
-        matches!(self.op, IrOp::Input(_))
-    }
-
-    /// Invokes `f` with every [`ValueId`] consumed by this node.
+impl IrOp {
+    /// Invokes `f` with every [`ValueId`] consumed by this operation.
     pub fn for_each_operand<F: FnMut(ValueId)>(&self, mut f: F) {
-        match &self.op {
+        match self {
             IrOp::Input(_) => {}
             IrOp::Unary { x, .. }
             | IrOp::Softmax { x, .. }
@@ -265,7 +321,17 @@ impl IrNode {
             | IrOp::AvgPool2d { input, .. }
             | IrOp::AdaptiveAvgPool2d { input, .. }
             | IrOp::Pad { input, .. }
-            | IrOp::Clamp { input, .. } => f(*input),
+            | IrOp::Clamp { input, .. }
+            | IrOp::Permute { input, .. }
+            | IrOp::Slice { input, .. }
+            | IrOp::Select { input, .. }
+            | IrOp::Unsqueeze { input, .. }
+            | IrOp::Squeeze { input, .. }
+            | IrOp::LogSoftmax { input, .. }
+            | IrOp::LogSumExp { input, .. }
+            | IrOp::Amax { input, .. }
+            | IrOp::Amin { input, .. }
+            | IrOp::Interpolate { input, .. } => f(*input),
             IrOp::Binary { a, b, .. } | IrOp::Matmul { a, b } => {
                 f(*a);
                 f(*b);
@@ -311,6 +377,12 @@ impl IrNode {
                 ..
             }
             | IrOp::Conv2d {
+                input,
+                weight,
+                bias,
+                ..
+            }
+            | IrOp::Conv3d {
                 input,
                 weight,
                 bias,
@@ -373,12 +445,64 @@ impl IrNode {
                 f(*input);
                 f(*target);
             }
-            IrOp::FusedChain { inputs, .. } => {
+            IrOp::GridSample { input, grid, .. } => {
+                f(*input);
+                f(*grid);
+            }
+            IrOp::Addcmul {
+                input,
+                tensor1,
+                tensor2,
+                ..
+            } => {
+                f(*input);
+                f(*tensor1);
+                f(*tensor2);
+            }
+            IrOp::FusedChain { inputs, .. }
+            | IrOp::Cat { inputs, .. }
+            | IrOp::Stack { inputs, .. } => {
                 for &inp in inputs {
                     f(inp);
                 }
             }
         }
+    }
+
+    /// Returns all input [`ValueId`]s consumed by this operation in operand order.
+    pub fn inputs(&self) -> Vec<ValueId> {
+        let mut out = Vec::new();
+        self.for_each_operand(|id| out.push(id));
+        out
+    }
+}
+
+/// Single SSA node carrying its value id, operation, static/example output shape, and scalar dtype.
+#[derive(Debug, Clone)]
+pub struct IrNode {
+    pub id: ValueId,
+    pub op: IrOp,
+    pub shape: Shape,
+    pub dtype: DType,
+}
+
+impl IrNode {
+    /// Byte size required to materialize this node's output tensor.
+    #[inline]
+    pub fn byte_size(&self) -> usize {
+        self.shape.numel().saturating_mul(self.dtype.byte_size())
+    }
+
+    /// Returns true if this node represents an external graph input.
+    #[inline]
+    pub fn is_input(&self) -> bool {
+        matches!(self.op, IrOp::Input(_))
+    }
+
+    /// Invokes `f` with every [`ValueId`] consumed by this node.
+    #[inline]
+    pub fn for_each_operand<F: FnMut(ValueId)>(&self, f: F) {
+        self.op.for_each_operand(f);
     }
 }
 
@@ -1526,6 +1650,508 @@ impl GraphBuilder {
         )
     }
 
+    /// Appends a dimension permutation node (`Tensor::permute`).
+    pub fn permute(&mut self, input: ValueId, dims: Vec<usize>) -> FireResult<ValueId> {
+        let nx = self.require_node(input)?;
+        let out_shape = infer_permute_shape(&nx.shape, &dims)?;
+        let dtype = nx.dtype;
+        let id = self.nodes.len();
+        self.nodes.push(IrNode {
+            id,
+            op: IrOp::Permute { input, dims },
+            shape: out_shape,
+            dtype,
+        });
+        Ok(id)
+    }
+
+    /// Appends a strided slice node along `dim` over `[start, end)` with positive `step`.
+    pub fn slice(
+        &mut self,
+        input: ValueId,
+        dim: usize,
+        start: usize,
+        end: usize,
+        step: usize,
+    ) -> FireResult<ValueId> {
+        let nx = self.require_node(input)?;
+        let out_shape = infer_slice_shape(&nx.shape, dim, start, end, step)?;
+        let dtype = nx.dtype;
+        let id = self.nodes.len();
+        self.nodes.push(IrNode {
+            id,
+            op: IrOp::Slice {
+                input,
+                dim,
+                start,
+                end,
+                step,
+            },
+            shape: out_shape,
+            dtype,
+        });
+        Ok(id)
+    }
+
+    /// Appends a dimension-removing index select node (`Tensor::select`).
+    pub fn select(&mut self, input: ValueId, dim: usize, index: usize) -> FireResult<ValueId> {
+        let nx = self.require_node(input)?;
+        let out_shape = infer_select_shape(&nx.shape, dim, index)?;
+        let dtype = nx.dtype;
+        let id = self.nodes.len();
+        self.nodes.push(IrNode {
+            id,
+            op: IrOp::Select { input, dim, index },
+            shape: out_shape,
+            dtype,
+        });
+        Ok(id)
+    }
+
+    /// Appends an axis-inserting unsqueeze node at `dim` (`Tensor::unsqueeze`).
+    pub fn unsqueeze(&mut self, input: ValueId, dim: usize) -> FireResult<ValueId> {
+        let nx = self.require_node(input)?;
+        let out_shape = infer_unsqueeze_shape(&nx.shape, dim)?;
+        let dtype = nx.dtype;
+        let id = self.nodes.len();
+        self.nodes.push(IrNode {
+            id,
+            op: IrOp::Unsqueeze { input, dim },
+            shape: out_shape,
+            dtype,
+        });
+        Ok(id)
+    }
+
+    /// Appends a squeeze node removing axis `dim` (if size 1) or all size-1 axes when `None`.
+    pub fn squeeze(&mut self, input: ValueId, dim: Option<usize>) -> FireResult<ValueId> {
+        let nx = self.require_node(input)?;
+        let out_shape = infer_squeeze_shape(&nx.shape, dim)?;
+        let dtype = nx.dtype;
+        let id = self.nodes.len();
+        self.nodes.push(IrNode {
+            id,
+            op: IrOp::Squeeze { input, dim },
+            shape: out_shape,
+            dtype,
+        });
+        Ok(id)
+    }
+
+    /// Appends a concatenation node joining `inputs` along existing axis `dim`.
+    pub fn cat(&mut self, inputs: Vec<ValueId>, dim: usize) -> FireResult<ValueId> {
+        let Some(&first_id) = inputs.first() else {
+            return Err(FireError::InvalidArgument(
+                "Cat requires at least one input".into(),
+            ));
+        };
+        let n0 = self.require_node(first_id)?;
+        let rank = n0.shape.rank();
+        if rank == 0 {
+            return Err(FireError::InvalidArgument(
+                "Cat cannot concatenate 0-D scalar tensors".into(),
+            ));
+        }
+        if dim >= rank {
+            return Err(FireError::InvalidArgument(format!(
+                "Cat dim {dim} out of range for shape {}",
+                n0.shape
+            )));
+        }
+        let dtype = n0.dtype;
+        let ref_dims = n0.shape.dims().to_vec();
+
+        let mut axis_total = 0usize;
+        for &inp_id in &inputs {
+            let ni = self.require_node(inp_id)?;
+            if ni.dtype != dtype {
+                return Err(FireError::DTypeMismatch(format!(
+                    "Cat dtype mismatch: expected {dtype}, got {}",
+                    ni.dtype
+                )));
+            }
+            if ni.shape.rank() != rank {
+                return Err(FireError::ShapeMismatch(format!(
+                    "Cat rank mismatch: expected {rank}, got {}",
+                    ni.shape.rank()
+                )));
+            }
+            for (axis, (&expected, &actual)) in ref_dims.iter().zip(ni.shape.dims()).enumerate() {
+                if axis != dim && expected != actual {
+                    return Err(FireError::ShapeMismatch(format!(
+                        "Cat size mismatch at dim {axis}: expected {expected}, got {actual}"
+                    )));
+                }
+            }
+            axis_total = axis_total
+                .checked_add(ni.shape.dims()[dim])
+                .ok_or_else(|| FireError::InvalidArgument("Cat output dim overflow".into()))?;
+        }
+        let mut out_dims = ref_dims;
+        out_dims[dim] = axis_total;
+        let out_shape = Shape::try_new(&out_dims)?;
+        let id = self.nodes.len();
+        self.nodes.push(IrNode {
+            id,
+            op: IrOp::Cat { inputs, dim },
+            shape: out_shape,
+            dtype,
+        });
+        Ok(id)
+    }
+
+    /// Appends a stack node joining equal-shaped `inputs` along new axis `dim`.
+    pub fn stack(&mut self, inputs: Vec<ValueId>, dim: usize) -> FireResult<ValueId> {
+        let Some(&first_id) = inputs.first() else {
+            return Err(FireError::InvalidArgument(
+                "Stack requires at least one input".into(),
+            ));
+        };
+        let n0 = self.require_node(first_id)?;
+        let rank = n0.shape.rank();
+        if dim > rank {
+            return Err(FireError::InvalidArgument(format!(
+                "Stack dim {dim} out of range for shape {} (expected 0..={rank})",
+                n0.shape
+            )));
+        }
+        let dtype = n0.dtype;
+        let ref_shape = n0.shape.clone();
+        for &inp_id in &inputs[1..] {
+            let ni = self.require_node(inp_id)?;
+            if ni.dtype != dtype {
+                return Err(FireError::DTypeMismatch(format!(
+                    "Stack dtype mismatch: expected {dtype}, got {}",
+                    ni.dtype
+                )));
+            }
+            if ni.shape != ref_shape {
+                return Err(FireError::ShapeMismatch(format!(
+                    "Stack shape mismatch: expected {ref_shape}, got {}",
+                    ni.shape
+                )));
+            }
+        }
+        let mut out_dims = Vec::with_capacity(rank + 1);
+        out_dims.extend_from_slice(&ref_shape.dims()[..dim]);
+        out_dims.push(inputs.len());
+        out_dims.extend_from_slice(&ref_shape.dims()[dim..]);
+        let out_shape = Shape::try_new(&out_dims)?;
+        let id = self.nodes.len();
+        self.nodes.push(IrNode {
+            id,
+            op: IrOp::Stack { inputs, dim },
+            shape: out_shape,
+            dtype,
+        });
+        Ok(id)
+    }
+
+    /// Appends a numerically stable `log_softmax` node along `dim`.
+    pub fn log_softmax(&mut self, input: ValueId, dim: usize) -> FireResult<ValueId> {
+        let nx = self.require_node(input)?;
+        if !nx.dtype.is_floating_point() {
+            return Err(FireError::DTypeMismatch(format!(
+                "LogSoftmax requires floating-point dtype, got {}",
+                nx.dtype
+            )));
+        }
+        if nx.shape.rank() == 0 || dim >= nx.shape.rank() {
+            return Err(FireError::InvalidArgument(format!(
+                "LogSoftmax dim {dim} out of range for shape {}",
+                nx.shape
+            )));
+        }
+        let shape = nx.shape.clone();
+        let dtype = nx.dtype;
+        let id = self.nodes.len();
+        self.nodes.push(IrNode {
+            id,
+            op: IrOp::LogSoftmax { input, dim },
+            shape,
+            dtype,
+        });
+        Ok(id)
+    }
+
+    /// Appends a numerically stable `logsumexp` reduction node over `dims` (empty = all axes).
+    pub fn logsumexp(
+        &mut self,
+        input: ValueId,
+        dims: Vec<usize>,
+        keepdim: bool,
+    ) -> FireResult<ValueId> {
+        let nx = self.require_node(input)?;
+        if !nx.dtype.is_floating_point() {
+            return Err(FireError::DTypeMismatch(format!(
+                "LogSumExp requires floating-point dtype, got {}",
+                nx.dtype
+            )));
+        }
+        let (out_shape, _) = infer_usize_reduce_shape(&nx.shape, &dims, keepdim, "LogSumExp")?;
+        let dtype = nx.dtype;
+        let id = self.nodes.len();
+        self.nodes.push(IrNode {
+            id,
+            op: IrOp::LogSumExp {
+                input,
+                dims,
+                keepdim,
+            },
+            shape: out_shape,
+            dtype,
+        });
+        Ok(id)
+    }
+
+    /// Appends an elementwise maximum reduction node over `dims` (empty = all axes).
+    pub fn amax(&mut self, input: ValueId, dims: Vec<usize>, keepdim: bool) -> FireResult<ValueId> {
+        let nx = self.require_node(input)?;
+        if !nx.dtype.is_floating_point() {
+            return Err(FireError::DTypeMismatch(format!(
+                "Amax requires floating-point dtype, got {}",
+                nx.dtype
+            )));
+        }
+        let (out_shape, _) = infer_usize_reduce_shape(&nx.shape, &dims, keepdim, "Amax")?;
+        let dtype = nx.dtype;
+        let id = self.nodes.len();
+        self.nodes.push(IrNode {
+            id,
+            op: IrOp::Amax {
+                input,
+                dims,
+                keepdim,
+            },
+            shape: out_shape,
+            dtype,
+        });
+        Ok(id)
+    }
+
+    /// Appends an elementwise minimum reduction node over `dims` (empty = all axes).
+    pub fn amin(&mut self, input: ValueId, dims: Vec<usize>, keepdim: bool) -> FireResult<ValueId> {
+        let nx = self.require_node(input)?;
+        if !nx.dtype.is_floating_point() {
+            return Err(FireError::DTypeMismatch(format!(
+                "Amin requires floating-point dtype, got {}",
+                nx.dtype
+            )));
+        }
+        let (out_shape, _) = infer_usize_reduce_shape(&nx.shape, &dims, keepdim, "Amin")?;
+        let dtype = nx.dtype;
+        let id = self.nodes.len();
+        self.nodes.push(IrNode {
+            id,
+            op: IrOp::Amin {
+                input,
+                dims,
+                keepdim,
+            },
+            shape: out_shape,
+            dtype,
+        });
+        Ok(id)
+    }
+
+    /// Appends a 3D convolution node (`input [N, C_in, D, H, W]`, `weight [C_out, C_in/groups, KD, KH, KW]`, optional `bias [C_out]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv3d(
+        &mut self,
+        input: ValueId,
+        weight: ValueId,
+        bias: Option<ValueId>,
+        stride: [usize; 3],
+        padding: [usize; 3],
+        dilation: [usize; 3],
+        groups: usize,
+    ) -> FireResult<ValueId> {
+        let nx = self.require_node(input)?;
+        let nw = self.require_node(weight)?;
+        if !nx.dtype.is_floating_point() {
+            return Err(FireError::DTypeMismatch(format!(
+                "Conv3d requires floating-point dtype, got {}",
+                nx.dtype
+            )));
+        }
+        if nx.dtype != nw.dtype {
+            return Err(FireError::DTypeMismatch(format!(
+                "Conv3d dtype mismatch: input {} vs weight {}",
+                nx.dtype, nw.dtype
+            )));
+        }
+        let bias_shape = if let Some(b_id) = bias {
+            let nb = self.require_node(b_id)?;
+            if nb.dtype != nx.dtype {
+                return Err(FireError::DTypeMismatch(format!(
+                    "Conv3d bias dtype mismatch: expected {}, got {}",
+                    nx.dtype, nb.dtype
+                )));
+            }
+            Some(&nb.shape)
+        } else {
+            None
+        };
+        let out_shape = infer_conv3d_shape(
+            &nx.shape, &nw.shape, bias_shape, stride, padding, dilation, groups,
+        )?;
+        let dtype = nx.dtype;
+        let id = self.nodes.len();
+        self.nodes.push(IrNode {
+            id,
+            op: IrOp::Conv3d {
+                input,
+                weight,
+                bias,
+                stride,
+                padding,
+                dilation,
+                groups,
+            },
+            shape: out_shape,
+            dtype,
+        });
+        Ok(id)
+    }
+
+    /// Appends a 2D spatial interpolation node (`mode`: 0=nearest, 1=bilinear, 2=bicubic).
+    pub fn interpolate(
+        &mut self,
+        input: ValueId,
+        out_h: usize,
+        out_w: usize,
+        mode: u8,
+        align_corners: bool,
+    ) -> FireResult<ValueId> {
+        let nx = self.require_node(input)?;
+        if !nx.dtype.is_floating_point() {
+            return Err(FireError::DTypeMismatch(format!(
+                "Interpolate requires floating-point dtype, got {}",
+                nx.dtype
+            )));
+        }
+        if mode > 2 {
+            return Err(FireError::InvalidArgument(format!(
+                "Interpolate mode must be 0 (nearest), 1 (bilinear), or 2 (bicubic), got {mode}"
+            )));
+        }
+        if mode == 0 && align_corners {
+            return Err(FireError::InvalidArgument(
+                "Interpolate align_corners cannot be true for nearest mode (0)".into(),
+            ));
+        }
+        let out_shape = infer_interpolate_shape(&nx.shape, out_h, out_w)?;
+        let dtype = nx.dtype;
+        let id = self.nodes.len();
+        self.nodes.push(IrNode {
+            id,
+            op: IrOp::Interpolate {
+                input,
+                out_h,
+                out_w,
+                mode,
+                align_corners,
+            },
+            shape: out_shape,
+            dtype,
+        });
+        Ok(id)
+    }
+
+    /// Appends a 2D/3D differentiable grid sampling node (`mode`: 0=bilinear, 1=nearest, 2=bicubic(4D); `padding_mode`: 0=zeros, 1=border, 2=reflection).
+    pub fn grid_sample(
+        &mut self,
+        input: ValueId,
+        grid: ValueId,
+        mode: u8,
+        padding_mode: u8,
+        align_corners: bool,
+    ) -> FireResult<ValueId> {
+        let nx = self.require_node(input)?;
+        let ng = self.require_node(grid)?;
+        if !nx.dtype.is_floating_point() {
+            return Err(FireError::DTypeMismatch(format!(
+                "GridSample requires floating-point dtype, got {}",
+                nx.dtype
+            )));
+        }
+        if nx.dtype != ng.dtype {
+            return Err(FireError::DTypeMismatch(format!(
+                "GridSample dtype mismatch: input {} vs grid {}",
+                nx.dtype, ng.dtype
+            )));
+        }
+        if mode > 2 {
+            return Err(FireError::InvalidArgument(format!(
+                "GridSample mode must be 0 (bilinear), 1 (nearest), or 2 (bicubic), got {mode}"
+            )));
+        }
+        if padding_mode > 2 {
+            return Err(FireError::InvalidArgument(format!(
+                "GridSample padding_mode must be 0 (zeros), 1 (border), or 2 (reflection), got {padding_mode}"
+            )));
+        }
+        let out_shape = infer_grid_sample_shape(&nx.shape, &ng.shape, mode)?;
+        let dtype = nx.dtype;
+        let id = self.nodes.len();
+        self.nodes.push(IrNode {
+            id,
+            op: IrOp::GridSample {
+                input,
+                grid,
+                mode,
+                padding_mode,
+                align_corners,
+            },
+            shape: out_shape,
+            dtype,
+        });
+        Ok(id)
+    }
+
+    /// Appends a fused multiply-add node `input + value * tensor1 * tensor2` (`Tensor::addcmul`).
+    pub fn addcmul(
+        &mut self,
+        input: ValueId,
+        tensor1: ValueId,
+        tensor2: ValueId,
+        value: f64,
+    ) -> FireResult<ValueId> {
+        let ni = self.require_node(input)?;
+        let nt1 = self.require_node(tensor1)?;
+        let nt2 = self.require_node(tensor2)?;
+        if !ni.dtype.is_floating_point()
+            || !nt1.dtype.is_floating_point()
+            || !nt2.dtype.is_floating_point()
+        {
+            return Err(FireError::DTypeMismatch(format!(
+                "Addcmul requires floating-point dtypes, got {}, {}, {}",
+                ni.dtype, nt1.dtype, nt2.dtype
+            )));
+        }
+        if !value.is_finite() {
+            return Err(FireError::InvalidArgument(format!(
+                "Addcmul value must be finite, got {value}"
+            )));
+        }
+        let t12_shape = Shape::broadcast(&nt1.shape, &nt2.shape)?;
+        let out_shape = Shape::broadcast(&ni.shape, &t12_shape)?;
+        let dtype = DType::promote(ni.dtype, DType::promote(nt1.dtype, nt2.dtype));
+        let id = self.nodes.len();
+        self.nodes.push(IrNode {
+            id,
+            op: IrOp::Addcmul {
+                input,
+                tensor1,
+                tensor2,
+                value,
+            },
+            shape: out_shape,
+            dtype,
+        });
+        Ok(id)
+    }
+
     /// Validates all SSA references and finalizes a single-output graph.
     pub fn finish(self, output: ValueId) -> FireResult<IrGraph> {
         self.build_multi(vec![output])
@@ -2185,6 +2811,295 @@ pub(crate) fn infer_index_select_shape(
     }
 }
 
+/// Validates and computes output shape for `Permute`.
+pub(crate) fn infer_permute_shape(shape: &Shape, dims: &[usize]) -> FireResult<Shape> {
+    let rank = shape.rank();
+    if dims.len() != rank {
+        return Err(FireError::ShapeMismatch(format!(
+            "Permute expected {rank} dims for rank {rank} shape {shape}, got {}",
+            dims.len()
+        )));
+    }
+    let mut seen = vec![false; rank];
+    let mut out_dims = Vec::with_capacity(rank);
+    let in_dims = shape.dims();
+    for &d in dims {
+        if d >= rank || seen[d] {
+            return Err(FireError::InvalidArgument(format!(
+                "Invalid permutation {dims:?} for rank {rank}"
+            )));
+        }
+        seen[d] = true;
+        out_dims.push(in_dims[d]);
+    }
+    Shape::try_new(&out_dims)
+}
+
+/// Validates and computes output shape for strided `Slice`.
+pub(crate) fn infer_slice_shape(
+    shape: &Shape,
+    dim: usize,
+    start: usize,
+    end: usize,
+    step: usize,
+) -> FireResult<Shape> {
+    if shape.rank() == 0 {
+        return Err(FireError::InvalidArgument(
+            "Slice cannot be applied to a 0-D scalar tensor".into(),
+        ));
+    }
+    if dim >= shape.rank() {
+        return Err(FireError::OutOfBounds(format!(
+            "Slice dim {dim} out of range for shape {shape}"
+        )));
+    }
+    if step == 0 {
+        return Err(FireError::InvalidArgument("Slice step must be > 0".into()));
+    }
+    let dim_size = shape.dims()[dim];
+    let s = start.min(dim_size);
+    let e = end.min(dim_size);
+    let mut out_dims = shape.dims().to_vec();
+    out_dims[dim] = if e <= s { 0 } else { (e - s).div_ceil(step) };
+    Shape::try_new(&out_dims)
+}
+
+/// Validates and computes output shape for dimension-removing `Select`.
+pub(crate) fn infer_select_shape(shape: &Shape, dim: usize, index: usize) -> FireResult<Shape> {
+    if shape.rank() == 0 {
+        return Err(FireError::InvalidArgument(
+            "Select cannot be applied to a 0-D scalar tensor".into(),
+        ));
+    }
+    if dim >= shape.rank() {
+        return Err(FireError::InvalidArgument(format!(
+            "Select dim {dim} out of range for shape {shape}"
+        )));
+    }
+    let dim_size = shape.dims()[dim];
+    if index >= dim_size {
+        return Err(FireError::OutOfBounds(format!(
+            "Select index {index} out of bounds for dim {dim} of size {dim_size}"
+        )));
+    }
+    let mut out_dims = shape.dims().to_vec();
+    out_dims.remove(dim);
+    Shape::try_new(&out_dims)
+}
+
+/// Validates and computes output shape for `Unsqueeze`.
+pub(crate) fn infer_unsqueeze_shape(shape: &Shape, dim: usize) -> FireResult<Shape> {
+    let rank = shape.rank();
+    if dim > rank {
+        return Err(FireError::InvalidArgument(format!(
+            "Unsqueeze dim {dim} out of range for shape {shape} (expected 0..={rank})"
+        )));
+    }
+    let mut out_dims = Vec::with_capacity(rank + 1);
+    out_dims.extend_from_slice(&shape.dims()[..dim]);
+    out_dims.push(1);
+    out_dims.extend_from_slice(&shape.dims()[dim..]);
+    Shape::try_new(&out_dims)
+}
+
+/// Validates and computes output shape for `Squeeze` (`None` removes all size-1 axes).
+pub(crate) fn infer_squeeze_shape(shape: &Shape, dim: Option<usize>) -> FireResult<Shape> {
+    match dim {
+        None => {
+            let out_dims: Vec<usize> = shape.dims().iter().copied().filter(|&s| s != 1).collect();
+            Ok(Shape::from(out_dims))
+        }
+        Some(d) => {
+            let rank = shape.rank();
+            if rank == 0 {
+                if d == 0 {
+                    return Ok(Shape::scalar());
+                }
+                return Err(FireError::InvalidArgument(format!(
+                    "Squeeze dim {d} out of range for 0-D scalar shape"
+                )));
+            }
+            if d >= rank {
+                return Err(FireError::InvalidArgument(format!(
+                    "Squeeze dim {d} out of range for shape {shape}"
+                )));
+            }
+            let mut out_dims = shape.dims().to_vec();
+            if out_dims[d] == 1 {
+                out_dims.remove(d);
+            }
+            Ok(Shape::from(out_dims))
+        }
+    }
+}
+
+/// Validates and computes `(output_shape, sorted_dims)` for unsigned-axis reductions
+/// (`LogSumExp`, `Amax`, `Amin`; `dims.is_empty()` reduces all axes).
+pub(crate) fn infer_usize_reduce_shape(
+    shape: &Shape,
+    dims: &[usize],
+    keepdim: bool,
+    op_name: &str,
+) -> FireResult<(Shape, Vec<usize>)> {
+    let rank = shape.rank();
+    let resolved: Vec<usize> = if dims.is_empty() {
+        (0..rank).collect()
+    } else {
+        let mut out = Vec::with_capacity(dims.len());
+        for &d in dims {
+            if d >= rank {
+                return Err(FireError::InvalidArgument(format!(
+                    "{op_name} dim {d} out of range for shape {shape}"
+                )));
+            }
+            if out.contains(&d) {
+                return Err(FireError::InvalidArgument(format!(
+                    "{op_name}: duplicate reduction dimension {d} for shape {shape}"
+                )));
+            }
+            out.push(d);
+        }
+        out.sort_unstable();
+        out
+    };
+
+    let reduced_numel: usize = resolved
+        .iter()
+        .map(|&d| shape.dims()[d])
+        .fold(1usize, usize::saturating_mul);
+    if reduced_numel == 0 {
+        return Err(FireError::InvalidArgument(format!(
+            "Cannot compute {op_name} over an empty dimension"
+        )));
+    }
+
+    let mut out_dims = Vec::with_capacity(rank);
+    for (axis, &sz) in shape.dims().iter().enumerate() {
+        if resolved.binary_search(&axis).is_ok() {
+            if keepdim {
+                out_dims.push(1);
+            }
+        } else {
+            out_dims.push(sz);
+        }
+    }
+    Ok((Shape::from(out_dims), resolved))
+}
+
+/// Validates and computes output shape `[N, C_out, D_out, H_out, W_out]` for 3D convolution.
+pub(crate) fn infer_conv3d_shape(
+    input: &Shape,
+    weight: &Shape,
+    bias: Option<&Shape>,
+    stride: [usize; 3],
+    padding: [usize; 3],
+    dilation: [usize; 3],
+    groups: usize,
+) -> FireResult<Shape> {
+    if stride.contains(&0) || dilation.contains(&0) || groups == 0 {
+        return Err(FireError::InvalidArgument(format!(
+            "Conv3d requires positive stride ({stride:?}), dilation ({dilation:?}), and groups ({groups})"
+        )));
+    }
+    if input.rank() != 5 || weight.rank() != 5 {
+        return Err(FireError::ShapeMismatch(format!(
+            "Conv3d expects 5D input [N, C_in, D, H, W] and 5D weight [C_out, C_in/groups, KD, KH, KW], got {input} and {weight}"
+        )));
+    }
+    let id = input.dims();
+    let wd = weight.dims();
+    let (n, c_in, d_in, h_in, w_in) = (id[0], id[1], id[2], id[3], id[4]);
+    let (c_out, w_cin, kd, kh, kw) = (wd[0], wd[1], wd[2], wd[3], wd[4]);
+    let expected_cin = w_cin.checked_mul(groups).ok_or_else(|| {
+        FireError::InvalidArgument("Conv3d weight channels * groups overflow".into())
+    })?;
+    if c_in != expected_cin || c_out < groups || !c_out.is_multiple_of(groups) {
+        return Err(FireError::ShapeMismatch(format!(
+            "Conv3d channel/groups mismatch: input={input}, weight={weight}, groups={groups}"
+        )));
+    }
+    if let Some(b) = bias {
+        if b.dims() != [c_out] {
+            return Err(FireError::ShapeMismatch(format!(
+                "Conv3d bias shape {b} must match [{c_out}]"
+            )));
+        }
+    }
+    let d_out = conv_output_dim(d_in, kd, padding[0], stride[0], dilation[0], "Conv3d")?;
+    let h_out = conv_output_dim(h_in, kh, padding[1], stride[1], dilation[1], "Conv3d")?;
+    let w_out = conv_output_dim(w_in, kw, padding[2], stride[2], dilation[2], "Conv3d")?;
+    Shape::try_new(&[n, c_out, d_out, h_out, w_out])
+}
+
+/// Validates and computes output shape `[N, C, out_h, out_w]` for 2D `Interpolate`.
+pub(crate) fn infer_interpolate_shape(
+    input: &Shape,
+    out_h: usize,
+    out_w: usize,
+) -> FireResult<Shape> {
+    if input.rank() != 4 {
+        return Err(FireError::ShapeMismatch(format!(
+            "Interpolate expects 4D [N, C, H, W] input, got {input}"
+        )));
+    }
+    if out_h == 0 || out_w == 0 {
+        return Err(FireError::InvalidArgument(format!(
+            "Interpolate requires positive output size, got ({out_h}, {out_w})"
+        )));
+    }
+    let dims = input.dims();
+    if dims[2] == 0 || dims[3] == 0 {
+        return Err(FireError::InvalidArgument(format!(
+            "Interpolate requires non-zero input spatial dimensions, got {input}"
+        )));
+    }
+    Shape::try_new(&[dims[0], dims[1], out_h, out_w])
+}
+
+/// Validates and computes output shape for 4D/5D `GridSample`.
+pub(crate) fn infer_grid_sample_shape(input: &Shape, grid: &Shape, mode: u8) -> FireResult<Shape> {
+    let id = input.dims();
+    let gd = grid.dims();
+    match input.rank() {
+        4 => {
+            if grid.rank() != 4 || gd[0] != id[0] || gd[3] != 2 {
+                return Err(FireError::ShapeMismatch(format!(
+                    "GridSample expects 4D grid [{}, H_out, W_out, 2] for 4D input {input}, got {grid}",
+                    id[0]
+                )));
+            }
+            if id[2] == 0 || id[3] == 0 {
+                return Err(FireError::InvalidArgument(format!(
+                    "GridSample requires non-zero input spatial dimensions, got {input}"
+                )));
+            }
+            Shape::try_new(&[id[0], id[1], gd[1], gd[2]])
+        }
+        5 => {
+            if mode == 2 {
+                return Err(FireError::InvalidArgument(
+                    "GridSample bicubic mode (2) only supports 4D inputs, not 5D".into(),
+                ));
+            }
+            if grid.rank() != 5 || gd[0] != id[0] || gd[4] != 3 {
+                return Err(FireError::ShapeMismatch(format!(
+                    "GridSample expects 5D grid [{}, D_out, H_out, W_out, 3] for 5D input {input}, got {grid}",
+                    id[0]
+                )));
+            }
+            if id[2] == 0 || id[3] == 0 || id[4] == 0 {
+                return Err(FireError::InvalidArgument(format!(
+                    "GridSample requires non-zero input spatial dimensions, got {input}"
+                )));
+            }
+            Shape::try_new(&[id[0], id[1], gd[1], gd[2], gd[3]])
+        }
+        other => Err(FireError::ShapeMismatch(format!(
+            "GridSample expects 4D or 5D input, got {other}D shape {input}"
+        ))),
+    }
+}
+
 /// Validates runtime input shapes against optional symbolic dimension specs and returns the
 /// resolved `symbol -> concrete_size` map.
 pub(crate) fn validate_sym_binding(
@@ -2234,4 +3149,45 @@ pub(crate) fn validate_sym_binding(
         }
     }
     Ok(bindings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn infer_slice_shape_clamps_bounds_and_handles_empty_slices() {
+        let s = Shape::new(&[2, 6, 3]);
+        // Overshooting end clamps to dim_size (matches eager Tensor::slice).
+        assert_eq!(
+            infer_slice_shape(&s, 1, 1, 100, 2).expect("clamped end"),
+            Shape::new(&[2, 3, 3])
+        );
+        assert_eq!(
+            infer_slice_shape(&s, 1, 0, usize::MAX, 1).expect("usize max end"),
+            Shape::new(&[2, 6, 3])
+        );
+        // start >= end or start >= dim_size yields an empty 0-length axis.
+        assert_eq!(
+            infer_slice_shape(&s, 1, 4, 2, 1).expect("start > end"),
+            Shape::new(&[2, 0, 3])
+        );
+        assert_eq!(
+            infer_slice_shape(&s, 1, 10, 20, 1).expect("start > dim_size"),
+            Shape::new(&[2, 0, 3])
+        );
+        assert_eq!(
+            infer_slice_shape(&s, 1, 3, 3, 2).expect("start == end"),
+            Shape::new(&[2, 0, 3])
+        );
+        // step == 0 returns InvalidArgument; dim >= rank returns OutOfBounds.
+        assert!(matches!(
+            infer_slice_shape(&s, 1, 0, 4, 0),
+            Err(FireError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            infer_slice_shape(&s, 3, 0, 1, 1),
+            Err(FireError::OutOfBounds(_))
+        ));
+    }
 }

@@ -12,6 +12,8 @@ mod eval_full;
 mod eval_hp;
 #[path = "eval_med.rs"]
 mod eval_med;
+#[path = "eval_surface.rs"]
+mod eval_surface;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -855,6 +857,13 @@ fn run_op(op: &str, payload: &Value, device: Device) -> FireResult<(Value, f64)>
         | "dropin_dist_sparse_ops" => {
             Ok((eval_dropin::dispatch_dropin_op(op, payload, device)?, 0.0))
         }
+        "surf_types_init_ops"
+        | "surf_math_reduce_ops"
+        | "surf_algebra_ops"
+        | "surf_inplace_ops"
+        | "surf_nn_autograd_ops"
+        | "surf_dist_tails_ops"
+        | "surf_compile_ops" => Ok((eval_surface::dispatch_surface_op(op, payload, device)?, 0.0)),
         other => Err(FireError::UnknownOp(format!("Unknown op: {other}"))),
     }
 }

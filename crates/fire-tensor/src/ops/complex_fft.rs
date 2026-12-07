@@ -942,20 +942,20 @@ pub fn view_as_real(x: &Tensor) -> FireResult<Tensor> {
         .checked_mul(2)
         .ok_or_else(|| FireError::OutOfBounds("view_as_real() storage offset overflow".into()))?;
 
-    let raw = Tensor::from_storage_with_meta(
-        x.storage().clone(),
+    let grad_fn: Option<Arc<dyn GradNode>> = if is_grad_enabled() && x.requires_grad() {
+        Some(Arc::new(ViewAsRealBackward {
+            input: SavedSlot::new(x.clone()),
+        }))
+    } else {
+        None
+    };
+    Ok(x.make_view_tensor_with_dtype(
         new_shape,
         Strides::new(&new_strides),
         new_offset,
         real_dtype,
-    );
-    if is_grad_enabled() && x.requires_grad() {
-        Ok(raw.attach_grad_fn(Arc::new(ViewAsRealBackward {
-            input: SavedSlot::new(x.clone()),
-        })))
-    } else {
-        Ok(raw)
-    }
+        grad_fn,
+    ))
 }
 
 /// Views a real tensor `[..., 2]` (`F32`/`F64`) as a complex tensor `[...]`
@@ -991,7 +991,9 @@ pub fn view_as_complex(x: &Tensor) -> FireResult<Tensor> {
     let src = if zero_copy_ok {
         x.clone()
     } else {
-        no_grad(|| x.contiguous())?
+        // Always allocate fresh contiguous storage when not zero-copy (`contiguous()` can return
+        // `x.clone()` when `is_dense_packed()` is true with odd size-1 strides such as `[1, 2]`).
+        no_grad(|| x.clone_tensor())?
     };
     let src_strides = src.strides().as_slice();
     let mut new_strides = Vec::with_capacity(out_shape.rank());
@@ -1000,19 +1002,34 @@ pub fn view_as_complex(x: &Tensor) -> FireResult<Tensor> {
     }
     let new_offset = src.storage_offset() / 2;
 
-    let raw = Tensor::from_storage_with_meta(
-        src.storage().clone(),
-        out_shape,
-        Strides::new(&new_strides),
-        new_offset,
-        complex_dtype,
-    );
-    if is_grad_enabled() && x.requires_grad() {
-        Ok(raw.attach_grad_fn(Arc::new(ViewAsComplexBackward {
+    let grad_fn: Option<Arc<dyn GradNode>> = if is_grad_enabled() && x.requires_grad() {
+        Some(Arc::new(ViewAsComplexBackward {
             input: SavedSlot::new(x.clone()),
-        })))
+        }))
     } else {
-        Ok(raw)
+        None
+    };
+    if zero_copy_ok {
+        Ok(x.make_view_tensor_with_dtype(
+            out_shape,
+            Strides::new(&new_strides),
+            new_offset,
+            complex_dtype,
+            grad_fn,
+        ))
+    } else {
+        let raw = Tensor::from_storage_with_meta(
+            src.storage().clone(),
+            out_shape,
+            Strides::new(&new_strides),
+            new_offset,
+            complex_dtype,
+        );
+        if let Some(node) = grad_fn {
+            Ok(raw.attach_grad_fn(node))
+        } else {
+            Ok(raw)
+        }
     }
 }
 

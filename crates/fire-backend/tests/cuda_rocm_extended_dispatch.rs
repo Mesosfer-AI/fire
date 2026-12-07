@@ -98,7 +98,7 @@ fn mock_cuda_and_rocm_extended_dispatchers_route_and_reject_unmocked() {
         let _cuda_guard = MockCudaGuard(cuda_ord);
         let _rocm_guard = MockRocmGuard(rocm_ord);
 
-        let fb_before = execution_stats().cpu_fallback_ops;
+        let stats_before = execution_stats();
 
         for dev in [Device::Cuda(cuda_ord), Device::Rocm(rocm_ord)] {
             // 1. cpu/fft.rs: rfft -> irfft roundtrip, complex pack + abs
@@ -402,10 +402,19 @@ fn mock_cuda_and_rocm_extended_dispatchers_route_and_reject_unmocked() {
             unmocked_samples.push((a_buf, c_buf, x3_buf));
         }
 
-        let fb_after = execution_stats().cpu_fallback_ops;
+        let stats_after = execution_stats();
+        let native_cuda = stats_after.cuda_ops.saturating_sub(stats_before.cuda_ops);
+        let native_rocm = stats_after.rocm_ops.saturating_sub(stats_before.rocm_ops);
+        let fallback_ops = stats_after
+            .cpu_fallback_ops
+            .saturating_sub(stats_before.cpu_fallback_ops);
         assert!(
-            fb_after >= fb_before + 32,
-            "expected at least 32 recorded host-fallback ops across CUDA and ROCm"
+            native_cuda > 0 && native_rocm > 0,
+            "expected native Wave 12 CUDA/ROCm ops (cuda={native_cuda}, rocm={native_rocm})"
+        );
+        assert!(
+            native_cuda + native_rocm + fallback_ops >= 32,
+            "expected at least 32 recorded GPU + fallback ops across CUDA and ROCm"
         );
     }
 

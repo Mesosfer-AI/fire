@@ -6,9 +6,11 @@ use fire_types::{DType, Device, FireResult, Shape};
 
 use crate::cpu::grid_pool_adv as cpu_ops;
 use crate::dispatch_cuda_rocm::{
-    run_discrete_gpu_host_fallback, run_discrete_gpu_host_fallback_opt_pair,
-    run_discrete_gpu_host_fallback_shaped, run_discrete_gpu_host_fallback_shaped_pair,
+    ensure_discrete_gpu_ready, run_discrete_gpu_host_fallback,
+    run_discrete_gpu_host_fallback_opt_pair, run_discrete_gpu_host_fallback_shaped,
+    run_discrete_gpu_host_fallback_shaped_pair,
 };
+use crate::dispatch_cuda_rocm_wave12;
 use crate::dispatch_ext::is_igpu_native_float;
 use crate::{
     cpu_pool, ensure_same_device, host_copy_buffer, meta, rebind_view, record_cpu_op,
@@ -109,6 +111,11 @@ pub fn run_affine_grid(
             ))
         }
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            if let Some(res) =
+                dispatch_cuda_rocm_wave12::try_run_affine_grid_gpu(theta, size, align_corners)
+            {
+                return Ok((out_shape, res?));
+            }
             run_discrete_gpu_host_fallback_shaped(dev, || {
                 let ht = host_copy_buffer(theta)?;
                 cpu_ops::run_affine_grid(cpu_pool(), rebind_view(theta, &ht), size, align_corners)
@@ -233,6 +240,25 @@ pub fn run_grid_sample(
             ))
         }
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            let mode_u32 = match mode {
+                GridSampleMode::Bilinear => 0u32,
+                GridSampleMode::Nearest => 1u32,
+                GridSampleMode::Bicubic => 2u32,
+            };
+            let pad_u32 = match padding_mode {
+                GridSamplePaddingMode::Zeros => 0u32,
+                GridSamplePaddingMode::Border => 1u32,
+                GridSamplePaddingMode::Reflection => 2u32,
+            };
+            if let Some(res) = dispatch_cuda_rocm_wave12::try_run_grid_sample_fwd_gpu(
+                input,
+                grid,
+                mode_u32,
+                pad_u32,
+                align_corners,
+            ) {
+                return Ok((out_shape, res?));
+            }
             run_discrete_gpu_host_fallback_shaped(dev, || {
                 let hi = host_copy_buffer(input)?;
                 let hg = host_copy_buffer(grid)?;
@@ -334,6 +360,31 @@ pub fn run_grid_sample_backward(
             Ok((gi, gg))
         }
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            if !need_grad_input && !need_grad_grid {
+                ensure_discrete_gpu_ready(dev)?;
+                return Ok((None, None));
+            }
+            let mode_u32 = match mode {
+                GridSampleMode::Bilinear => 0u32,
+                GridSampleMode::Nearest => 1u32,
+                GridSampleMode::Bicubic => 2u32,
+            };
+            let pad_u32 = match padding_mode {
+                GridSamplePaddingMode::Zeros => 0u32,
+                GridSamplePaddingMode::Border => 1u32,
+                GridSamplePaddingMode::Reflection => 2u32,
+            };
+            if let Some(res) = dispatch_cuda_rocm_wave12::try_run_grid_sample_bwd_gpu(
+                grad_out,
+                input,
+                grid,
+                mode_u32,
+                pad_u32,
+                align_corners,
+            ) {
+                let (gi, gg) = res?;
+                return Ok((need_grad_input.then_some(gi), need_grad_grid.then_some(gg)));
+            }
             run_discrete_gpu_host_fallback_opt_pair(dev, || {
                 let hgo = host_copy_buffer(grad_out)?;
                 let hi = host_copy_buffer(input)?;

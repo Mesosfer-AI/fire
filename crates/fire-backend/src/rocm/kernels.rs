@@ -55,6 +55,9 @@ pub const fn rocm_unary_op_code(op: UnaryOp) -> u32 {
         UnaryOp::Round => 26,
         UnaryOp::Trunc => 27,
         UnaryOp::Sign => 28,
+        UnaryOp::Acosh => 29,
+        UnaryOp::Asinh => 30,
+        UnaryOp::Atanh => 31,
     }
 }
 
@@ -264,10 +267,12 @@ __device__ __forceinline__ void fire_store_elem(unsigned char* buf, unsigned lon
     };
 }
 
+pub(crate) use hip_dtype_header_str;
+
 /// Self-contained IEEE-754 F32/F16/BF16/F8E4M3Fn/F8E5M2 conversion preamble for HIPRTC.
 pub const HIP_DTYPE_HEADER: &str = hip_dtype_header_str!();
 
-/// HIP C++ elementwise unary kernel (`fire_hip_unary`) covering all 29 [`UnaryOp`] variants.
+/// HIP C++ elementwise unary kernel (`fire_hip_unary`) covering all 32 [`UnaryOp`] variants.
 pub const HIP_UNARY_SRC: &str = concat!(
     hip_dtype_header_str!(),
     r#"
@@ -313,6 +318,9 @@ extern "C" __global__ void fire_hip_unary(
         case 26u: r = rintf(v); break;
         case 27u: r = truncf(v); break;
         case 28u: r = fire_isnan_f32(v) ? v : ((v > 0.0f) ? 1.0f : ((v < 0.0f) ? -1.0f : 0.0f)); break;
+        case 29u: r = acoshf(v); break;
+        case 30u: r = asinhf(v); break;
+        case 31u: r = atanhf(v); break;
         default:  r = v; break;
     }
     fire_store_elem(out, idx, dtype_code, r);
@@ -2024,9 +2032,18 @@ extern "C" __global__ void fire_hip_masked_reduce(
 "#
 );
 
-/// Complete catalog of `(entry_symbol_name, hip_cpp_source)` pairs covering all 38 standalone
-/// ROCm HIP C++ kernels matching CUDA Waves 1–10.
+/// Complete catalog of `(entry_symbol_name, hip_cpp_source)` pairs covering all 56 standalone
+/// ROCm HIP C++ kernels (Waves 1–10 core/extended + 18 Wave 12 kernels).
 pub fn full_kernel_catalog() -> &'static [(&'static str, &'static str)] {
+    use crate::rocm::kernels_wave12::{
+        HIP_WAVE12_AMAX_AMIN_BWD_SRC, HIP_WAVE12_AMAX_AMIN_FWD_SRC, HIP_WAVE12_BINARY_FUSED_SRC,
+        HIP_WAVE12_CONV3D_FWD_SRC, HIP_WAVE12_CONV_TRANSPOSE2D_FWD_SRC, HIP_WAVE12_FFT_SPMM_SRC,
+        HIP_WAVE12_GRID_SAMPLE_SRC, HIP_WAVE12_LOGSUMEXP_BWD_SRC, HIP_WAVE12_LOGSUMEXP_FWD_SRC,
+        HIP_WAVE12_NAN_REDUCE_SRC, HIP_WAVE12_ORDER_STATS_SRC, HIP_WAVE12_PROD_BWD_SRC,
+        HIP_WAVE12_PROD_FWD_SRC, HIP_WAVE12_SCATTER_REDUCE_BWD_SRC,
+        HIP_WAVE12_SCATTER_REDUCE_FWD_SRC, HIP_WAVE12_SEGMENT_REDUCE_BWD_SRC,
+        HIP_WAVE12_SEGMENT_REDUCE_FWD_SRC, HIP_WAVE12_UNARY_PRED_SRC,
+    };
     &[
         ("fire_hip_unary", HIP_UNARY_SRC),
         ("fire_hip_binary_dense", HIP_BINARY_SRC),
@@ -2066,6 +2083,54 @@ pub fn full_kernel_catalog() -> &'static [(&'static str, &'static str)] {
         ("fire_hip_special_binary", HIP_SPECIAL_BITWISE_MASKED_SRC),
         ("fire_hip_bitwise_int", HIP_SPECIAL_BITWISE_MASKED_SRC),
         ("fire_hip_masked_reduce", HIP_SPECIAL_BITWISE_MASKED_SRC),
+        ("fire_hip_wave12_unary_pred", HIP_WAVE12_UNARY_PRED_SRC),
+        ("fire_hip_wave12_binary_fused", HIP_WAVE12_BINARY_FUSED_SRC),
+        (
+            "fire_hip_wave12_logsumexp_fwd",
+            HIP_WAVE12_LOGSUMEXP_FWD_SRC,
+        ),
+        (
+            "fire_hip_wave12_logsumexp_bwd",
+            HIP_WAVE12_LOGSUMEXP_BWD_SRC,
+        ),
+        (
+            "fire_hip_wave12_amax_amin_fwd",
+            HIP_WAVE12_AMAX_AMIN_FWD_SRC,
+        ),
+        (
+            "fire_hip_wave12_amax_amin_bwd",
+            HIP_WAVE12_AMAX_AMIN_BWD_SRC,
+        ),
+        ("fire_hip_wave12_nan_reduce", HIP_WAVE12_NAN_REDUCE_SRC),
+        ("fire_hip_wave12_prod_fwd", HIP_WAVE12_PROD_FWD_SRC),
+        ("fire_hip_wave12_prod_bwd", HIP_WAVE12_PROD_BWD_SRC),
+        (
+            "fire_hip_wave12_scatter_reduce_fwd",
+            HIP_WAVE12_SCATTER_REDUCE_FWD_SRC,
+        ),
+        (
+            "fire_hip_wave12_scatter_reduce_bwd",
+            HIP_WAVE12_SCATTER_REDUCE_BWD_SRC,
+        ),
+        (
+            "fire_hip_wave12_segment_reduce_fwd",
+            HIP_WAVE12_SEGMENT_REDUCE_FWD_SRC,
+        ),
+        (
+            "fire_hip_wave12_segment_reduce_bwd",
+            HIP_WAVE12_SEGMENT_REDUCE_BWD_SRC,
+        ),
+        ("fire_hip_wave12_order_stats", HIP_WAVE12_ORDER_STATS_SRC),
+        ("fire_hip_wave12_conv3d_fwd", HIP_WAVE12_CONV3D_FWD_SRC),
+        (
+            "fire_hip_wave12_conv_transpose2d_fwd",
+            HIP_WAVE12_CONV_TRANSPOSE2D_FWD_SRC,
+        ),
+        (
+            "fire_hip_wave12_grid_sample_fwd",
+            HIP_WAVE12_GRID_SAMPLE_SRC,
+        ),
+        ("fire_hip_wave12_fft1d", HIP_WAVE12_FFT_SPMM_SRC),
     ]
 }
 
@@ -2083,9 +2148,9 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn full_hip_kernel_catalog_declares_38_standalone_entry_points() {
+    fn full_hip_kernel_catalog_declares_56_standalone_entry_points() {
         let catalog = full_kernel_catalog();
-        assert_eq!(catalog.len(), 38);
+        assert_eq!(catalog.len(), 56);
         assert!(catalog.len() >= 31);
 
         let names = rocm_kernel_names();
@@ -2139,6 +2204,9 @@ mod tests {
             UnaryOp::Round,
             UnaryOp::Trunc,
             UnaryOp::Sign,
+            UnaryOp::Acosh,
+            UnaryOp::Asinh,
+            UnaryOp::Atanh,
         ];
         let unary_codes: HashSet<u32> =
             all_unary.iter().map(|&op| rocm_unary_op_code(op)).collect();

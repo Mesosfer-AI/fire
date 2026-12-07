@@ -622,6 +622,7 @@ from pytorch_oracle_dropin_ops import build_dropin_handlers
 from pytorch_oracle_full_ops import build_full_handlers
 from pytorch_oracle_hp_ops import build_hp_handlers
 from pytorch_oracle_med_ops import build_med_handlers
+from pytorch_oracle_surface_ops import build_surface_handlers
 
 HANDLERS = {
     "view_meta": _eval_view_meta,
@@ -645,6 +646,7 @@ HANDLERS = {
     **build_adv_handlers(make_tensor, canon_f32, canon_tensor, _validate_dim, ContractError),
     **build_comp_handlers(make_tensor, canon_f32, canon_tensor, _validate_dim, ContractError),
     **build_dropin_handlers(make_tensor, canon_f32, canon_tensor, _validate_dim, ContractError),
+    **build_surface_handlers(make_tensor, canon_f32, canon_tensor, _validate_dim, ContractError),
 }
 
 

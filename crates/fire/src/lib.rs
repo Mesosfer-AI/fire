@@ -76,8 +76,11 @@ pub mod prelude {
         save_safetensors_with_metadata,
     };
     pub use fire_nn::{
-        BatchNorm2d, CausalSelfAttention, Conv1d, Conv2d, DoRALinear, Dropout, Embedding,
-        FakeQuantize, GPTConfig, GroupNorm, Int4Linear, Int8Linear, KVCache, LayerNorm, Linear,
+        fuse_conv_bn_weights, fuse_linear_bn_weights, parameters_to_vector, remove_spectral_norm,
+        remove_weight_norm, skip_init, vector_to_parameters, BatchNorm2d, CausalSelfAttention,
+        Conv1d, Conv2d, DoRALinear, Dropout, Embedding, FakeQuantize, GPTConfig, GroupNorm,
+        Int4Linear, Int8Linear, KVCache, LayerNorm, LazyConvTranspose1d, LazyConvTranspose2d,
+        LazyConvTranspose3d, LazyInstanceNorm1d, LazyInstanceNorm2d, LazyInstanceNorm3d, Linear,
         LoRALinear, LoadStateDictReport, MlpActivation, Module, ModuleDict, ModuleList, Nf4Linear,
         PackedSequence, RMSNorm, RotaryEmbedding, Sequential, TransformerBlock, GPT, MLP,
     };
@@ -87,9 +90,12 @@ pub mod prelude {
         Sgd, StepLR, WarmupCosineScheduler,
     };
     pub use fire_tensor::{
-        autocast, autocast_dtype, checkpoint, checkpoint_multi, grad, gradcheck, inference_mode,
-        is_autocast_enabled, is_grad_enabled, is_inference_mode, no_grad, AutocastGuard,
-        GradScaler, GradScalerConfig, GradcheckConfig, InferenceModeGuard, NoGradGuard, Tensor,
+        autocast, autocast_dtype, broadcast_shapes, checkpoint, checkpoint_multi, detect_anomaly,
+        enable_grad, grad, gradcheck, gradgradcheck, inference_mode, is_anomaly_check_nan_enabled,
+        is_anomaly_enabled, is_autocast_enabled, is_grad_enabled, is_inference_mode, no_grad,
+        set_detect_anomaly, set_grad_enabled, AnomalyModeGuard, AutocastGuard, GradScaler,
+        GradScalerConfig, GradcheckConfig, GradgradcheckConfig, InferenceModeGuard, NoGradGuard,
+        SetGradEnabledGuard, Tensor,
     };
     pub use fire_types::{DType, Device, FireError, FireResult, Generator, Shape, Strides};
 }

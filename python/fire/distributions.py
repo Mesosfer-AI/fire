@@ -281,6 +281,11 @@ from .distributions_transforms import (
     ReshapeTransform, SigmoidTransform, SoftplusTransform, StickBreakingTransform,
     TanhTransform, Transform, TransformedDistribution, biject_to, transform_to,
 )
+from .distributions_tails import (
+    CatTransform, ContinuousBernoulli, CorrCholeskyTransform, CumulativeDistributionTransform,
+    FisherSnedecor, GeneralizedPareto, IndependentTransform, InverseGamma, Kumaraswamy,
+    LowRankMultivariateNormal, OneHotCategoricalStraightThrough, SoftmaxTransform, StackTransform,
+)
 
 __all__ = [
     "Distribution", "Normal", "Uniform", "Exponential", "Laplace", "Gumbel",
@@ -290,8 +295,12 @@ __all__ = [
     "PowerTransform", "SigmoidTransform", "TanhTransform", "SoftplusTransform",
     "AbsTransform", "ReshapeTransform", "StickBreakingTransform", "LowerCholeskyTransform",
     "PositiveDefiniteTransform", "ComposeTransform", "biject_to", "transform_to", "TransformedDistribution",
+    "SoftmaxTransform", "CorrCholeskyTransform", "CatTransform", "StackTransform",
+    "CumulativeDistributionTransform", "IndependentTransform",
     "LogNormal", "LogisticNormal", "StudentT", "Chi2", "Cauchy", "HalfNormal", "HalfCauchy",
     "Pareto", "Weibull", "VonMises", "Poisson", "Geometric", "Binomial", "NegativeBinomial",
     "Multinomial", "Wishart", "LKJCholesky", "Independent", "MixtureSameFamily",
     "OneHotCategorical", "RelaxedBernoulli", "RelaxedOneHotCategorical",
+    "LowRankMultivariateNormal", "Kumaraswamy", "InverseGamma", "FisherSnedecor",
+    "GeneralizedPareto", "ContinuousBernoulli", "OneHotCategoricalStraightThrough",
 ]

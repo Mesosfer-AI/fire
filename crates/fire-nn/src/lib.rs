@@ -9,6 +9,7 @@ pub mod dropin_layers;
 pub mod embedding;
 pub mod fp8_linear;
 pub mod init;
+pub mod init_ext;
 pub mod linear;
 pub mod lora_dora;
 pub mod losses_act_layers;
@@ -22,6 +23,7 @@ pub mod rnn_transformer;
 pub mod rope_kv;
 pub mod safetensors;
 pub mod spatial_layers;
+pub mod utils_and_lazy_ext;
 pub mod vision_metric_layers;
 
 pub use attention::{CausalSelfAttention, GPTConfig, TransformerBlock, GPT};
@@ -49,4 +51,5 @@ pub use safetensors::{
     save_safetensors_with_metadata,
 };
 pub use spatial_layers::*;
+pub use utils_and_lazy_ext::*;
 pub use vision_metric_layers::*;

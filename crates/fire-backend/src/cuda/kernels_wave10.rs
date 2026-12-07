@@ -7,6 +7,7 @@
 use fire_types::{DType, FireError, FireResult};
 
 use crate::cuda::kernels::{core_kernel_catalog, cuda_dtype_header_str};
+use crate::cuda::kernels_wave12::wave12_kernel_catalog;
 use crate::ReduceOp;
 
 /// Reduction opcode switched inside [`CUDA_REDUCE_AXIS_SRC`].
@@ -2094,17 +2095,20 @@ pub fn extended_kernel_catalog() -> &'static [(&'static str, &'static str)] {
     ]
 }
 
-/// Returns the combined standalone NVRTC kernel catalog (`core_kernel_catalog()` + `extended_kernel_catalog()`).
+/// Returns the combined standalone NVRTC kernel catalog (`core_kernel_catalog()` +
+/// `extended_kernel_catalog()` + `wave12_kernel_catalog()` — 56 kernels total).
 pub fn full_kernel_catalog() -> Vec<(&'static str, &'static str)> {
     let core = core_kernel_catalog();
     let ext = extended_kernel_catalog();
-    let mut all = Vec::with_capacity(core.len() + ext.len());
+    let w12 = wave12_kernel_catalog();
+    let mut all = Vec::with_capacity(core.len() + ext.len() + w12.len());
     all.extend_from_slice(core);
     all.extend_from_slice(ext);
+    all.extend_from_slice(&w12);
     all
 }
 
-/// Returns every standalone CUDA kernel entry symbol name in [`full_kernel_catalog()`].
+/// Returns every standalone CUDA kernel entry symbol name in [`full_kernel_catalog()`] (all 56).
 pub fn cuda_kernel_names() -> Vec<&'static str> {
     full_kernel_catalog()
         .into_iter()
@@ -2162,7 +2166,10 @@ mod tests {
 
         let full = full_kernel_catalog();
         assert!(full.len() >= 31);
-        assert_eq!(full.len(), core_kernel_catalog().len() + ext.len());
+        assert_eq!(
+            full.len(),
+            core_kernel_catalog().len() + ext.len() + wave12_kernel_catalog().len()
+        );
 
         let names = cuda_kernel_names();
         assert_eq!(names.len(), full.len());
@@ -2200,7 +2207,7 @@ mod tests {
 
             assert_balanced_delimiters(entry, src);
         }
-        assert_eq!(seen.len(), 38);
+        assert_eq!(seen.len(), 56);
     }
 
     #[test]

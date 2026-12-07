@@ -257,7 +257,7 @@ impl ExportedProgram {
             graph.input_devices.resize(total_expected, None);
         }
 
-        let output_specs = derive_output_specs(&graph, &all_input_sym_shapes);
+        let output_specs = derive_output_specs(&graph, &all_input_sym_shapes)?;
 
         Ok(Self {
             graph,
@@ -541,7 +541,11 @@ pub fn export_program(
 // Symbolic shape propagation for `output_specs`
 // ---------------------------------------------------------------------------
 
-fn derive_output_specs(graph: &IrGraph, input_sym: &[Vec<SymDim>]) -> Vec<TensorSpec> {
+/// Propagates symbolic dimensions through every node in `graph` from `input_sym`.
+pub(crate) fn derive_node_sym_shapes(
+    graph: &IrGraph,
+    input_sym: &[Vec<SymDim>],
+) -> FireResult<Vec<Vec<SymDim>>> {
     let mut node_syms: Vec<Vec<SymDim>> = Vec::with_capacity(graph.nodes.len());
 
     for node in &graph.nodes {
@@ -560,6 +564,7 @@ fn derive_output_specs(graph: &IrGraph, input_sym: &[Vec<SymDim>]) -> Vec<Tensor
                 .unwrap_or_else(fallback_static),
             IrOp::Unary { x, .. }
             | IrOp::Softmax { x, .. }
+            | IrOp::LogSoftmax { input: x, .. }
             | IrOp::RmsNorm { x, .. }
             | IrOp::LayerNorm { input: x, .. }
             | IrOp::BatchNorm2d { input: x, .. }
@@ -576,6 +581,7 @@ fn derive_output_specs(graph: &IrGraph, input_sym: &[Vec<SymDim>]) -> Vec<Tensor
             }
             IrOp::Conv1d { input, .. }
             | IrOp::Conv2d { input, .. }
+            | IrOp::Conv3d { input, .. }
             | IrOp::MaxPool2d { input, .. }
             | IrOp::AvgPool2d { input, .. }
             | IrOp::AdaptiveAvgPool2d { input, .. } => {
@@ -747,12 +753,280 @@ fn derive_output_specs(graph: &IrGraph, input_sym: &[Vec<SymDim>]) -> Vec<Tensor
                 input,
                 target_shape,
             } => infer_reshape_sym_shape(node_syms.get(*input), target_shape, node.shape.dims()),
+            IrOp::Permute { input, dims } => {
+                if let Some(src) = node_syms.get(*input) {
+                    if dims.len() == src.len() && dims.iter().all(|&d| d < src.len()) {
+                        dims.iter().map(|&d| src[d].clone()).collect()
+                    } else {
+                        fallback_static()
+                    }
+                } else {
+                    fallback_static()
+                }
+            }
+            IrOp::Slice {
+                input,
+                dim,
+                start,
+                end,
+                step,
+            } => {
+                if *step == 0 {
+                    return Err(FireError::InvalidArgument("Slice step must be > 0".into()));
+                }
+                if let Some(src) = node_syms.get(*input) {
+                    let mut out = src.clone();
+                    if *dim < out.len() {
+                        match &out[*dim] {
+                            SymDim::Static(n) => {
+                                let s = (*start).min(*n);
+                                let e = (*end).min(*n);
+                                out[*dim] = SymDim::Static(if e <= s {
+                                    0
+                                } else {
+                                    (e - s).div_ceil(*step)
+                                });
+                            }
+                            SymDim::Symbolic(_) => {
+                                if *end <= *start {
+                                    out[*dim] = SymDim::Static(0);
+                                } else if let Some(&fb) = node.shape.dims().get(*dim) {
+                                    out[*dim] = SymDim::Static(fb);
+                                }
+                            }
+                        }
+                    }
+                    out
+                } else {
+                    fallback_static()
+                }
+            }
+            IrOp::Select { input, dim, .. } => {
+                if let Some(src) = node_syms.get(*input) {
+                    let mut out = src.clone();
+                    if *dim < out.len() {
+                        out.remove(*dim);
+                    }
+                    out
+                } else {
+                    fallback_static()
+                }
+            }
+            IrOp::Unsqueeze { input, dim } => {
+                if let Some(src) = node_syms.get(*input) {
+                    let mut out = src.clone();
+                    if *dim <= out.len() {
+                        out.insert(*dim, SymDim::Static(1));
+                    }
+                    out
+                } else {
+                    fallback_static()
+                }
+            }
+            IrOp::Squeeze { input, dim } => {
+                if let Some(src) = node_syms.get(*input) {
+                    match dim {
+                        Some(d) => {
+                            let mut out = src.clone();
+                            if matches!(out.get(*d), Some(SymDim::Static(1))) {
+                                out.remove(*d);
+                            }
+                            out
+                        }
+                        None => src
+                            .iter()
+                            .filter(|sym| !matches!(sym, SymDim::Static(1)))
+                            .cloned()
+                            .collect(),
+                    }
+                } else {
+                    fallback_static()
+                }
+            }
+            IrOp::Cat { inputs, dim } => {
+                if let Some(src) = inputs.first().and_then(|&id| node_syms.get(id)) {
+                    let mut out = src.clone();
+                    for &inp in &inputs[1..] {
+                        if let Some(other) = node_syms.get(inp) {
+                            if other.len() == out.len() {
+                                for (axis, od) in other.iter().enumerate() {
+                                    if axis != *dim
+                                        && matches!(
+                                            (&out[axis], od),
+                                            (SymDim::Static(_), SymDim::Symbolic(_))
+                                        )
+                                    {
+                                        out[axis] = od.clone();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if *dim < out.len() {
+                        let mut static_sum: Option<usize> = Some(0);
+                        for &inp in inputs {
+                            match node_syms.get(inp).and_then(|s| s.get(*dim)) {
+                                Some(SymDim::Static(n)) => {
+                                    static_sum = static_sum.and_then(|acc| acc.checked_add(*n));
+                                }
+                                _ => {
+                                    static_sum = None;
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(total) = static_sum {
+                            out[*dim] = SymDim::Static(total);
+                        } else if inputs.len() > 1 {
+                            if let Some(&fb) = node.shape.dims().get(*dim) {
+                                out[*dim] = SymDim::Static(fb);
+                            }
+                        }
+                    }
+                    out
+                } else {
+                    fallback_static()
+                }
+            }
+            IrOp::Stack { inputs, dim } => {
+                if let Some(src) = inputs.first().and_then(|&id| node_syms.get(id)) {
+                    let mut out = src.clone();
+                    for &inp in &inputs[1..] {
+                        if let Some(other) = node_syms.get(inp) {
+                            if other.len() == out.len() {
+                                for (axis, od) in other.iter().enumerate() {
+                                    if matches!(
+                                        (&out[axis], od),
+                                        (SymDim::Static(_), SymDim::Symbolic(_))
+                                    ) {
+                                        out[axis] = od.clone();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if *dim <= out.len() {
+                        out.insert(*dim, SymDim::Static(inputs.len()));
+                    }
+                    out
+                } else {
+                    fallback_static()
+                }
+            }
+            IrOp::LogSumExp {
+                input,
+                dims,
+                keepdim,
+            }
+            | IrOp::Amax {
+                input,
+                dims,
+                keepdim,
+            }
+            | IrOp::Amin {
+                input,
+                dims,
+                keepdim,
+            } => {
+                if let Some(src) = node_syms.get(*input) {
+                    let rank = src.len();
+                    let reduced: HashSet<usize> = if dims.is_empty() {
+                        (0..rank).collect()
+                    } else {
+                        dims.iter().copied().collect()
+                    };
+                    let mut out = Vec::with_capacity(rank);
+                    for (axis, dim) in src.iter().enumerate() {
+                        if reduced.contains(&axis) {
+                            if *keepdim {
+                                out.push(SymDim::Static(1));
+                            }
+                        } else {
+                            out.push(dim.clone());
+                        }
+                    }
+                    out
+                } else {
+                    fallback_static()
+                }
+            }
+            IrOp::Interpolate {
+                input,
+                out_h,
+                out_w,
+                ..
+            } => {
+                if let Some(src) = node_syms.get(*input) {
+                    if src.len() == 4 {
+                        vec![
+                            src[0].clone(),
+                            src[1].clone(),
+                            SymDim::Static(*out_h),
+                            SymDim::Static(*out_w),
+                        ]
+                    } else {
+                        fallback_static()
+                    }
+                } else {
+                    fallback_static()
+                }
+            }
+            IrOp::GridSample { input, grid, .. } => {
+                match (node_syms.get(*input), node_syms.get(*grid)) {
+                    (Some(si), Some(sg)) if si.len() == 4 && sg.len() == 4 => {
+                        vec![si[0].clone(), si[1].clone(), sg[1].clone(), sg[2].clone()]
+                    }
+                    (Some(si), Some(sg)) if si.len() == 5 && sg.len() == 5 => vec![
+                        si[0].clone(),
+                        si[1].clone(),
+                        sg[1].clone(),
+                        sg[2].clone(),
+                        sg[3].clone(),
+                    ],
+                    _ => fallback_static(),
+                }
+            }
+            IrOp::Addcmul {
+                input,
+                tensor1,
+                tensor2,
+                ..
+            } => match (
+                node_syms.get(*input),
+                node_syms.get(*tensor1),
+                node_syms.get(*tensor2),
+            ) {
+                (Some(si), Some(s1), Some(s2)) => {
+                    let s12 = broadcast_sym_shapes(s1, s2, node.shape.dims());
+                    broadcast_sym_shapes(si, &s12, node.shape.dims())
+                }
+                _ => fallback_static(),
+            },
         };
 
         node_syms.push(sym_shape);
     }
 
-    graph
+    Ok(node_syms)
+}
+
+/// Computes propagated symbolic shapes for every node in `program.graph`.
+pub(crate) fn propagate_program_sym_shapes(
+    program: &ExportedProgram,
+) -> FireResult<Vec<Vec<SymDim>>> {
+    let mut input_sym = Vec::with_capacity(program.user_input_specs.len() + program.params.len());
+    for spec in &program.user_input_specs {
+        input_sym.push(spec.shape.clone());
+    }
+    for param in &program.params {
+        input_sym.push(param.dims().iter().map(|&d| SymDim::Static(d)).collect());
+    }
+    derive_node_sym_shapes(&program.graph, &input_sym)
+}
+
+fn derive_output_specs(graph: &IrGraph, input_sym: &[Vec<SymDim>]) -> FireResult<Vec<TensorSpec>> {
+    let node_syms = derive_node_sym_shapes(graph, input_sym)?;
+    Ok(graph
         .outputs()
         .iter()
         .enumerate()
@@ -765,7 +1039,7 @@ fn derive_output_specs(graph: &IrGraph, input_sym: &[Vec<SymDim>]) -> Vec<Tensor
                 dtype,
             }
         })
-        .collect()
+        .collect())
 }
 
 fn broadcast_sym_shapes(a: &[SymDim], b: &[SymDim], fallback: &[usize]) -> Vec<SymDim> {
@@ -1039,6 +1313,18 @@ fn usize_pair_to_json(pair: [usize; 2]) -> Value {
         Value::from(pair[0] as u64),
         Value::from(pair[1] as u64),
     ])
+}
+
+fn usize_triple_to_json(triple: [usize; 3]) -> Value {
+    Value::Array(vec![
+        Value::from(triple[0] as u64),
+        Value::from(triple[1] as u64),
+        Value::from(triple[2] as u64),
+    ])
+}
+
+fn usize_vec_to_json(vals: &[usize]) -> Value {
+    Value::Array(vals.iter().map(|&v| Value::from(v as u64)).collect())
 }
 
 fn pad_mode_to_str(mode: IrPadMode) -> &'static str {
@@ -1430,6 +1716,147 @@ fn serialize_ir_op(op: &IrOp) -> FireResult<Value> {
             obj.insert("target".to_string(), Value::from(*target as u64));
             obj.insert("batchmean".to_string(), Value::Bool(*batchmean));
             obj.insert("log_target".to_string(), Value::Bool(*log_target));
+        }
+        IrOp::Permute { input, dims } => {
+            obj.insert("kind".to_string(), Value::String("Permute".to_string()));
+            obj.insert("input".to_string(), Value::from(*input as u64));
+            obj.insert("dims".to_string(), usize_vec_to_json(dims));
+        }
+        IrOp::Slice {
+            input,
+            dim,
+            start,
+            end,
+            step,
+        } => {
+            obj.insert("kind".to_string(), Value::String("Slice".to_string()));
+            obj.insert("input".to_string(), Value::from(*input as u64));
+            obj.insert("dim".to_string(), Value::from(*dim as u64));
+            obj.insert("start".to_string(), Value::from(*start as u64));
+            obj.insert("end".to_string(), Value::from(*end as u64));
+            obj.insert("step".to_string(), Value::from(*step as u64));
+        }
+        IrOp::Select { input, dim, index } => {
+            obj.insert("kind".to_string(), Value::String("Select".to_string()));
+            obj.insert("input".to_string(), Value::from(*input as u64));
+            obj.insert("dim".to_string(), Value::from(*dim as u64));
+            obj.insert("index".to_string(), Value::from(*index as u64));
+        }
+        IrOp::Unsqueeze { input, dim } => {
+            obj.insert("kind".to_string(), Value::String("Unsqueeze".to_string()));
+            obj.insert("input".to_string(), Value::from(*input as u64));
+            obj.insert("dim".to_string(), Value::from(*dim as u64));
+        }
+        IrOp::Squeeze { input, dim } => {
+            obj.insert("kind".to_string(), Value::String("Squeeze".to_string()));
+            obj.insert("input".to_string(), Value::from(*input as u64));
+            obj.insert("dim".to_string(), opt_usize_to_json(*dim));
+        }
+        IrOp::Cat { inputs, dim } => {
+            obj.insert("kind".to_string(), Value::String("Cat".to_string()));
+            obj.insert("inputs".to_string(), usize_vec_to_json(inputs));
+            obj.insert("dim".to_string(), Value::from(*dim as u64));
+        }
+        IrOp::Stack { inputs, dim } => {
+            obj.insert("kind".to_string(), Value::String("Stack".to_string()));
+            obj.insert("inputs".to_string(), usize_vec_to_json(inputs));
+            obj.insert("dim".to_string(), Value::from(*dim as u64));
+        }
+        IrOp::LogSoftmax { input, dim } => {
+            obj.insert("kind".to_string(), Value::String("LogSoftmax".to_string()));
+            obj.insert("input".to_string(), Value::from(*input as u64));
+            obj.insert("dim".to_string(), Value::from(*dim as u64));
+        }
+        IrOp::LogSumExp {
+            input,
+            dims,
+            keepdim,
+        } => {
+            obj.insert("kind".to_string(), Value::String("LogSumExp".to_string()));
+            obj.insert("input".to_string(), Value::from(*input as u64));
+            obj.insert("dims".to_string(), usize_vec_to_json(dims));
+            obj.insert("keepdim".to_string(), Value::Bool(*keepdim));
+        }
+        IrOp::Amax {
+            input,
+            dims,
+            keepdim,
+        } => {
+            obj.insert("kind".to_string(), Value::String("Amax".to_string()));
+            obj.insert("input".to_string(), Value::from(*input as u64));
+            obj.insert("dims".to_string(), usize_vec_to_json(dims));
+            obj.insert("keepdim".to_string(), Value::Bool(*keepdim));
+        }
+        IrOp::Amin {
+            input,
+            dims,
+            keepdim,
+        } => {
+            obj.insert("kind".to_string(), Value::String("Amin".to_string()));
+            obj.insert("input".to_string(), Value::from(*input as u64));
+            obj.insert("dims".to_string(), usize_vec_to_json(dims));
+            obj.insert("keepdim".to_string(), Value::Bool(*keepdim));
+        }
+        IrOp::Conv3d {
+            input,
+            weight,
+            bias,
+            stride,
+            padding,
+            dilation,
+            groups,
+        } => {
+            obj.insert("kind".to_string(), Value::String("Conv3d".to_string()));
+            obj.insert("input".to_string(), Value::from(*input as u64));
+            obj.insert("weight".to_string(), Value::from(*weight as u64));
+            obj.insert("bias".to_string(), opt_usize_to_json(*bias));
+            obj.insert("stride".to_string(), usize_triple_to_json(*stride));
+            obj.insert("padding".to_string(), usize_triple_to_json(*padding));
+            obj.insert("dilation".to_string(), usize_triple_to_json(*dilation));
+            obj.insert("groups".to_string(), Value::from(*groups as u64));
+        }
+        IrOp::Interpolate {
+            input,
+            out_h,
+            out_w,
+            mode,
+            align_corners,
+        } => {
+            obj.insert("kind".to_string(), Value::String("Interpolate".to_string()));
+            obj.insert("input".to_string(), Value::from(*input as u64));
+            obj.insert("out_h".to_string(), Value::from(*out_h as u64));
+            obj.insert("out_w".to_string(), Value::from(*out_w as u64));
+            obj.insert("mode".to_string(), Value::from(u64::from(*mode)));
+            obj.insert("align_corners".to_string(), Value::Bool(*align_corners));
+        }
+        IrOp::GridSample {
+            input,
+            grid,
+            mode,
+            padding_mode,
+            align_corners,
+        } => {
+            obj.insert("kind".to_string(), Value::String("GridSample".to_string()));
+            obj.insert("input".to_string(), Value::from(*input as u64));
+            obj.insert("grid".to_string(), Value::from(*grid as u64));
+            obj.insert("mode".to_string(), Value::from(u64::from(*mode)));
+            obj.insert(
+                "padding_mode".to_string(),
+                Value::from(u64::from(*padding_mode)),
+            );
+            obj.insert("align_corners".to_string(), Value::Bool(*align_corners));
+        }
+        IrOp::Addcmul {
+            input,
+            tensor1,
+            tensor2,
+            value,
+        } => {
+            obj.insert("kind".to_string(), Value::String("Addcmul".to_string()));
+            obj.insert("input".to_string(), Value::from(*input as u64));
+            obj.insert("tensor1".to_string(), Value::from(*tensor1 as u64));
+            obj.insert("tensor2".to_string(), Value::from(*tensor2 as u64));
+            obj.insert("value".to_string(), f64_to_json(*value)?);
         }
     }
     Ok(Value::Object(obj))
@@ -1937,6 +2364,86 @@ fn deserialize_ir_op(val: &Value) -> FireResult<IrOp> {
             batchmean: req_bool(obj, "batchmean")?,
             log_target: req_bool(obj, "log_target")?,
         }),
+        "Permute" => Ok(IrOp::Permute {
+            input: req_usize(obj, "input")?,
+            dims: req_usize_vec(obj, "dims")?,
+        }),
+        "Slice" => Ok(IrOp::Slice {
+            input: req_usize(obj, "input")?,
+            dim: req_usize(obj, "dim")?,
+            start: req_usize(obj, "start")?,
+            end: req_usize(obj, "end")?,
+            step: req_usize(obj, "step")?,
+        }),
+        "Select" => Ok(IrOp::Select {
+            input: req_usize(obj, "input")?,
+            dim: req_usize(obj, "dim")?,
+            index: req_usize(obj, "index")?,
+        }),
+        "Unsqueeze" => Ok(IrOp::Unsqueeze {
+            input: req_usize(obj, "input")?,
+            dim: req_usize(obj, "dim")?,
+        }),
+        "Squeeze" => Ok(IrOp::Squeeze {
+            input: req_usize(obj, "input")?,
+            dim: opt_usize(obj, "dim")?,
+        }),
+        "Cat" => Ok(IrOp::Cat {
+            inputs: req_usize_vec(obj, "inputs")?,
+            dim: req_usize(obj, "dim")?,
+        }),
+        "Stack" => Ok(IrOp::Stack {
+            inputs: req_usize_vec(obj, "inputs")?,
+            dim: req_usize(obj, "dim")?,
+        }),
+        "LogSoftmax" => Ok(IrOp::LogSoftmax {
+            input: req_usize(obj, "input")?,
+            dim: req_usize(obj, "dim")?,
+        }),
+        "LogSumExp" => Ok(IrOp::LogSumExp {
+            input: req_usize(obj, "input")?,
+            dims: req_usize_vec(obj, "dims")?,
+            keepdim: req_bool(obj, "keepdim")?,
+        }),
+        "Amax" => Ok(IrOp::Amax {
+            input: req_usize(obj, "input")?,
+            dims: req_usize_vec(obj, "dims")?,
+            keepdim: req_bool(obj, "keepdim")?,
+        }),
+        "Amin" => Ok(IrOp::Amin {
+            input: req_usize(obj, "input")?,
+            dims: req_usize_vec(obj, "dims")?,
+            keepdim: req_bool(obj, "keepdim")?,
+        }),
+        "Conv3d" => Ok(IrOp::Conv3d {
+            input: req_usize(obj, "input")?,
+            weight: req_usize(obj, "weight")?,
+            bias: opt_usize(obj, "bias")?,
+            stride: req_usize_triple(obj, "stride")?,
+            padding: req_usize_triple(obj, "padding")?,
+            dilation: req_usize_triple(obj, "dilation")?,
+            groups: req_usize(obj, "groups")?,
+        }),
+        "Interpolate" => Ok(IrOp::Interpolate {
+            input: req_usize(obj, "input")?,
+            out_h: req_usize(obj, "out_h")?,
+            out_w: req_usize(obj, "out_w")?,
+            mode: req_u8(obj, "mode")?,
+            align_corners: req_bool(obj, "align_corners")?,
+        }),
+        "GridSample" => Ok(IrOp::GridSample {
+            input: req_usize(obj, "input")?,
+            grid: req_usize(obj, "grid")?,
+            mode: req_u8(obj, "mode")?,
+            padding_mode: req_u8(obj, "padding_mode")?,
+            align_corners: req_bool(obj, "align_corners")?,
+        }),
+        "Addcmul" => Ok(IrOp::Addcmul {
+            input: req_usize(obj, "input")?,
+            tensor1: req_usize(obj, "tensor1")?,
+            tensor2: req_usize(obj, "tensor2")?,
+            value: req_f64(obj, "value")?,
+        }),
         other => Err(FireError::UnknownOp(format!(
             "Unknown IR op kind '{other}' in program.json"
         ))),
@@ -1993,6 +2500,9 @@ fn unary_op_to_str(op: UnaryOp) -> &'static str {
         UnaryOp::Round => "Round",
         UnaryOp::Trunc => "Trunc",
         UnaryOp::Sign => "Sign",
+        UnaryOp::Acosh => "Acosh",
+        UnaryOp::Asinh => "Asinh",
+        UnaryOp::Atanh => "Atanh",
     }
 }
 
@@ -2027,6 +2537,9 @@ fn str_to_unary_op(s: &str) -> FireResult<UnaryOp> {
         "Round" => Ok(UnaryOp::Round),
         "Trunc" => Ok(UnaryOp::Trunc),
         "Sign" => Ok(UnaryOp::Sign),
+        "Acosh" => Ok(UnaryOp::Acosh),
+        "Asinh" => Ok(UnaryOp::Asinh),
+        "Atanh" => Ok(UnaryOp::Atanh),
         other => Err(FireError::UnknownOp(format!("Unknown UnaryOp '{other}'"))),
     }
 }
@@ -2162,6 +2675,34 @@ fn req_usize_pair(obj: &Map<String, Value>, key: &str) -> FireResult<[usize; 2]>
         )));
     }
     Ok([json_to_usize(&arr[0], key)?, json_to_usize(&arr[1], key)?])
+}
+
+fn req_usize_triple(obj: &Map<String, Value>, key: &str) -> FireResult<[usize; 3]> {
+    let arr = req_array(obj, key)?;
+    if arr.len() != 3 {
+        return Err(FireError::IoError(format!(
+            "Field '{key}' expected 3-element array, got {}",
+            arr.len()
+        )));
+    }
+    Ok([
+        json_to_usize(&arr[0], key)?,
+        json_to_usize(&arr[1], key)?,
+        json_to_usize(&arr[2], key)?,
+    ])
+}
+
+fn req_usize_vec(obj: &Map<String, Value>, key: &str) -> FireResult<Vec<usize>> {
+    req_array(obj, key)?
+        .iter()
+        .map(|v| json_to_usize(v, key))
+        .collect()
+}
+
+fn req_u8(obj: &Map<String, Value>, key: &str) -> FireResult<u8> {
+    let raw = req_u64(obj, key)?;
+    u8::try_from(raw)
+        .map_err(|_| FireError::IoError(format!("Field '{key}' value {raw} overflows u8")))
 }
 
 fn json_to_usize(val: &Value, ctx: &str) -> FireResult<usize> {
@@ -2383,5 +2924,105 @@ mod tests {
             prog.validate_inputs(&[ta, tb]),
             Err(FireError::ShapeMismatch(_))
         ));
+    }
+
+    #[test]
+    fn slice_squeeze_and_cat_preserve_symbolic_specs_and_clamping() {
+        // 1. Clamped & empty Slice on static dim.
+        let mut gb = GraphBuilder::new();
+        let x = gb.input(Shape::new(&[2, 6]), DType::F32);
+        let sl_clamped = gb.slice(x, 1, 2, 100, 2).expect("clamped slice");
+        let sl_empty = gb.slice(x, 1, 5, 2, 1).expect("empty slice");
+        let graph = gb.finish_multi(vec![sl_clamped, sl_empty]).expect("finish");
+        let prog = export_program(
+            graph,
+            Vec::new(),
+            vec![TensorSpec {
+                name: "x".into(),
+                shape: vec![SymDim::Symbolic("B".into()), SymDim::Static(6)],
+                dtype: DType::F32,
+            }],
+            Vec::new(),
+        )
+        .expect("export slice");
+        assert_eq!(
+            prog.output_specs()[0].shape,
+            vec![SymDim::Symbolic("B".into()), SymDim::Static(2)]
+        );
+        assert_eq!(
+            prog.output_specs()[1].shape,
+            vec![SymDim::Symbolic("B".into()), SymDim::Static(0)]
+        );
+
+        // 2. Squeeze keeps SymDim::Symbolic("B") even when trace example has B = 1,
+        //    and only drops SymDim::Static(1).
+        let mut gb_sq = GraphBuilder::new();
+        let xs = gb_sq.input(Shape::new(&[1, 1, 4]), DType::F32);
+        let sq_all = gb_sq.squeeze(xs, None).expect("squeeze all");
+        let sq_sym = gb_sq.squeeze(xs, Some(0)).expect("squeeze sym");
+        let sq_stat = gb_sq.squeeze(xs, Some(1)).expect("squeeze static 1");
+        let g_sq = gb_sq
+            .finish_multi(vec![sq_all, sq_sym, sq_stat])
+            .expect("finish sq");
+        let prog_sq = export_program(
+            g_sq,
+            Vec::new(),
+            vec![TensorSpec {
+                name: "xs".into(),
+                shape: vec![
+                    SymDim::Symbolic("B".into()),
+                    SymDim::Static(1),
+                    SymDim::Static(4),
+                ],
+                dtype: DType::F32,
+            }],
+            Vec::new(),
+        )
+        .expect("export squeeze");
+        assert_eq!(
+            prog_sq.output_specs()[0].shape,
+            vec![SymDim::Symbolic("B".into()), SymDim::Static(4)]
+        );
+        assert_eq!(
+            prog_sq.output_specs()[1].shape,
+            vec![
+                SymDim::Symbolic("B".into()),
+                SymDim::Static(1),
+                SymDim::Static(4),
+            ]
+        );
+        assert_eq!(
+            prog_sq.output_specs()[2].shape,
+            vec![SymDim::Symbolic("B".into()), SymDim::Static(4)]
+        );
+
+        // 3. Cat merges non-cat dims across ALL inputs, preferring Symbolic over Static.
+        let mut gb_cat = GraphBuilder::new();
+        let a = gb_cat.input(Shape::new(&[2, 3]), DType::F32);
+        let b = gb_cat.input(Shape::new(&[2, 4]), DType::F32);
+        let c = gb_cat.cat(vec![a, b], 1).expect("cat");
+        let g_cat = gb_cat.finish(c).expect("finish cat");
+        let prog_cat = export_program(
+            g_cat,
+            Vec::new(),
+            vec![
+                TensorSpec {
+                    name: "a".into(),
+                    shape: vec![SymDim::Static(2), SymDim::Static(3)],
+                    dtype: DType::F32,
+                },
+                TensorSpec {
+                    name: "b".into(),
+                    shape: vec![SymDim::Symbolic("B".into()), SymDim::Static(4)],
+                    dtype: DType::F32,
+                },
+            ],
+            Vec::new(),
+        )
+        .expect("export cat");
+        assert_eq!(
+            prog_cat.output_specs()[0].shape,
+            vec![SymDim::Symbolic("B".into()), SymDim::Static(7)]
+        );
     }
 }

@@ -268,6 +268,9 @@ pub(crate) const fn unary_op_code(op: UnaryOp) -> u32 {
         UnaryOp::Round => 26,
         UnaryOp::Trunc => 27,
         UnaryOp::Sign => 28,
+        UnaryOp::Acosh => 29,
+        UnaryOp::Asinh => 30,
+        UnaryOp::Atanh => 31,
     }
 }
 
@@ -402,7 +405,8 @@ __kernel void cast_f32_to_dtype(
 "#
 );
 
-/// OpenCL C kernel implementing all 29 unary ops natively for `F32`, `F16`, and `BF16`.
+/// OpenCL C kernel implementing all 32 unary ops natively for `F32`, `F16`, `BF16`,
+/// `F8E4M3Fn`, and `F8E5M2`.
 pub(crate) const UNARY_SRC: &str = concat!(
     dtype_conv_header_str!(),
     r#"
@@ -448,6 +452,9 @@ __kernel void unary_float(
         case 26u: res = rint(v); break;
         case 27u: res = trunc(v); break;
         case 28u: res = isnan(v) ? v : ((v > 0.0f) ? 1.0f : ((v < 0.0f) ? -1.0f : 0.0f)); break;
+        case 29u: res = acosh(v); break;
+        case 30u: res = asinh(v); break;
+        case 31u: res = atanh(v); break;
         default: break;
     }
     store_elem(out, (ulong)gid, dtype_code, res);
@@ -870,6 +877,9 @@ pub(crate) fn build_fused_opencl_source(steps: &[FusedStep], num_inputs: usize) 
                     UnaryOp::Sign => {
                         "    acc = isnan(acc) ? acc : ((acc > 0.0f) ? 1.0f : ((acc < 0.0f) ? -1.0f : 0.0f));\n"
                     }
+                    UnaryOp::Acosh => "    acc = acosh(acc);\n",
+                    UnaryOp::Asinh => "    acc = asinh(acc);\n",
+                    UnaryOp::Atanh => "    acc = atanh(acc);\n",
                 });
             }
             FusedStep::BinaryWithInput(op, idx) => {

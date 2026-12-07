@@ -3,14 +3,16 @@
 //!
 //! Zero `unsafe` code and zero panics in production paths.
 
-use fire_types::{DType, Device, FireResult, Shape};
+use fire_types::{DType, Device, FireError, FireResult, Shape, Strides};
 
 use crate::cpu::dropin_ops as cpu_ops;
 use crate::cpu::ensure_float_dtype;
 use crate::dispatch_cuda_rocm::{
     run_discrete_gpu_host_fallback, run_discrete_gpu_host_fallback_pair,
     run_discrete_gpu_host_fallback_shaped, run_discrete_gpu_host_fallback_shaped_pair,
+    upload_to_discrete_gpu,
 };
+use crate::dispatch_cuda_rocm_wave12;
 use crate::igpu::dropin_kernels::{is_igpu_dropin_float, is_igpu_dropin_scalar};
 use crate::{
     cpu_pool, ensure_same_device, host_copy_buffer, meta, rebind_view, record_cpu_op,
@@ -86,6 +88,39 @@ pub enum DropinChebKind {
     ShiftedW,
 }
 
+#[inline]
+const fn scatter_reduce_mode_code(mode: ScatterReduceMode) -> u32 {
+    match mode {
+        ScatterReduceMode::Sum => 0,
+        ScatterReduceMode::Prod => 1,
+        ScatterReduceMode::Mean => 2,
+        ScatterReduceMode::Amax => 3,
+        ScatterReduceMode::Amin => 4,
+    }
+}
+
+#[inline]
+const fn segment_reduce_mode_code(mode: SegmentReduceMode) -> u32 {
+    match mode {
+        SegmentReduceMode::Sum => 0,
+        SegmentReduceMode::Mean => 1,
+        SegmentReduceMode::Max => 2,
+        SegmentReduceMode::Min => 3,
+        SegmentReduceMode::Prod => 4,
+    }
+}
+
+fn upload_segment_lengths_i64(dev: Device, lengths: &[usize]) -> FireResult<StorageBuffer> {
+    let mut bytes = Vec::with_capacity(lengths.len().saturating_mul(8));
+    for &len in lengths {
+        let v = i64::try_from(len).map_err(|_| {
+            FireError::InvalidArgument(format!("segment_reduce: length {len} overflows i64"))
+        })?;
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    upload_to_discrete_gpu(dev, &bytes)
+}
+
 // ============================================================================
 // 1. Predicates: `isfinite`, `isposinf`, `isneginf`, `signbit`
 // ============================================================================
@@ -112,10 +147,23 @@ pub fn run_dropin_pred(op: DropinPredOp, x: TensorView<'_>) -> FireResult<Storag
             record_fallback_op();
             Ok(gpu)
         }
-        dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback(dev, || {
-            let hx = host_copy_buffer(x)?;
-            cpu_ops::run_dropin_pred(cpu_pool(), op, rebind_view(x, &hx))
-        }),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            let op_code = match op {
+                DropinPredOp::IsFinite => 2u32,
+                DropinPredOp::IsPosInf => 3u32,
+                DropinPredOp::IsNegInf => 4u32,
+                DropinPredOp::SignBit => 7u32,
+            };
+            if let Some(res) =
+                dispatch_cuda_rocm_wave12::try_run_predicates_gpu(x, op_code, 0.0, 0.0, 0.0)
+            {
+                return res;
+            }
+            run_discrete_gpu_host_fallback(dev, || {
+                let hx = host_copy_buffer(x)?;
+                cpu_ops::run_dropin_pred(cpu_pool(), op, rebind_view(x, &hx))
+            })
+        }
         Device::Meta => {
             record_meta_op();
             Ok(meta::empty_output(x.shape, DType::Bool))
@@ -283,6 +331,13 @@ pub fn run_median_dim(
             Ok((shape, gvals, gidxs))
         }
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            let (mode, param) = if ignore_nan { (4u32, 1.0) } else { (0u32, 0.0) };
+            if let Some(res) =
+                dispatch_cuda_rocm_wave12::try_run_order_stats_gpu(x, dim, mode, param)
+            {
+                let (vals, idxs) = res?;
+                return Ok((out_shape, vals, idxs));
+            }
             run_discrete_gpu_host_fallback_shaped_pair(dev, || {
                 let hx = host_copy_buffer(x)?;
                 cpu_ops::run_median_dim(cpu_pool(), rebind_view(x, &hx), dim, keepdim, ignore_nan)
@@ -329,6 +384,14 @@ pub fn run_kthvalue_dim(
             Ok((shape, gvals, gidxs))
         }
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            if k <= (1usize << 24) {
+                if let Some(res) =
+                    dispatch_cuda_rocm_wave12::try_run_order_stats_gpu(x, dim, 2, k as f64)
+                {
+                    let (vals, idxs) = res?;
+                    return Ok((out_shape, vals, idxs));
+                }
+            }
             run_discrete_gpu_host_fallback_shaped_pair(dev, || {
                 let hx = host_copy_buffer(x)?;
                 cpu_ops::run_kthvalue_dim(cpu_pool(), rebind_view(x, &hx), k, dim, keepdim)
@@ -374,6 +437,10 @@ pub fn run_mode_dim(
             Ok((shape, gvals, gidxs))
         }
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            if let Some(res) = dispatch_cuda_rocm_wave12::try_run_order_stats_gpu(x, dim, 3, 0.0) {
+                let (vals, idxs) = res?;
+                return Ok((out_shape, vals, idxs));
+            }
             run_discrete_gpu_host_fallback_shaped_pair(dev, || {
                 let hx = host_copy_buffer(x)?;
                 cpu_ops::run_mode_dim(cpu_pool(), rebind_view(x, &hx), dim, keepdim)
@@ -430,6 +497,15 @@ pub fn run_quantile_dim(
             Ok((shape, gpu))
         }
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            if qs.len() == 1 && interp == QuantileInterp::Linear {
+                let mode = if ignore_nan { 5u32 } else { 1u32 };
+                if let Some(res) =
+                    dispatch_cuda_rocm_wave12::try_run_order_stats_gpu(x, dim, mode, qs[0])
+                {
+                    let (vals, _idxs) = res?;
+                    return Ok((out_shape, vals));
+                }
+            }
             run_discrete_gpu_host_fallback_shaped(dev, || {
                 let hx = host_copy_buffer(x)?;
                 cpu_ops::run_quantile_dim(
@@ -493,6 +569,9 @@ pub fn run_nan_reduce_dim(
             Ok((shape, gpu))
         }
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            if let Some(res) = dispatch_cuda_rocm_wave12::try_run_nan_reduce_gpu(x, dim, is_mean) {
+                return Ok((out_shape, res?));
+            }
             run_discrete_gpu_host_fallback_shaped(dev, || {
                 let hx = host_copy_buffer(x)?;
                 cpu_ops::run_nan_reduce_dim(cpu_pool(), rebind_view(x, &hx), dim, keepdim, is_mean)
@@ -559,20 +638,32 @@ pub fn run_scatter_reduce(
             record_fallback_op();
             Ok(gpu)
         }
-        dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback(dev, || {
-            let hi = host_copy_buffer(input)?;
-            let hk = host_copy_buffer(index)?;
-            let hs = host_copy_buffer(src)?;
-            cpu_ops::run_scatter_reduce(
-                cpu_pool(),
-                rebind_view(input, &hi),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            if let Some(res) = dispatch_cuda_rocm_wave12::try_run_scatter_reduce_fwd_gpu(
+                input,
                 dim,
-                rebind_view(index, &hk),
-                rebind_view(src, &hs),
-                mode,
+                index,
+                src,
+                scatter_reduce_mode_code(mode),
                 include_self,
-            )
-        }),
+            ) {
+                return res;
+            }
+            run_discrete_gpu_host_fallback(dev, || {
+                let hi = host_copy_buffer(input)?;
+                let hk = host_copy_buffer(index)?;
+                let hs = host_copy_buffer(src)?;
+                cpu_ops::run_scatter_reduce(
+                    cpu_pool(),
+                    rebind_view(input, &hi),
+                    dim,
+                    rebind_view(index, &hk),
+                    rebind_view(src, &hs),
+                    mode,
+                    include_self,
+                )
+            })
+        }
         Device::Meta => {
             record_meta_op();
             Ok(meta::empty_output(input.shape, input.dtype))
@@ -651,6 +742,18 @@ pub fn run_scatter_reduce_backward(
             Ok((ggi, ggs))
         }
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            if let Some(res) = dispatch_cuda_rocm_wave12::try_run_scatter_reduce_bwd_gpu(
+                grad_out,
+                output,
+                input,
+                dim,
+                index,
+                src,
+                scatter_reduce_mode_code(mode),
+                include_self,
+            ) {
+                return res;
+            }
             run_discrete_gpu_host_fallback_pair(dev, || {
                 let hg = host_copy_buffer(grad_out)?;
                 let hi = host_copy_buffer(input)?;
@@ -727,6 +830,26 @@ pub fn run_segment_reduce(
             Ok((shape, gpu))
         }
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            let mode_u32 = segment_reduce_mode_code(mode);
+            if axis == 0
+                && dispatch_cuda_rocm_wave12::supports_segment_reduce_fwd(dev, data.dtype, mode_u32)
+            {
+                let len_buf = upload_segment_lengths_i64(dev, lengths)?;
+                let len_shape = Shape::new(&[lengths.len()]);
+                let len_strides = Strides::contiguous(&len_shape);
+                let len_view = TensorView {
+                    buf: &len_buf,
+                    shape: &len_shape,
+                    strides: &len_strides,
+                    offset: 0,
+                    dtype: DType::I64,
+                };
+                if let Some(res) = dispatch_cuda_rocm_wave12::try_run_segment_reduce_fwd_gpu(
+                    data, len_view, mode_u32, initial,
+                ) {
+                    return Ok((out_shape, res?));
+                }
+            }
             run_discrete_gpu_host_fallback_shaped(dev, || {
                 let hd = host_copy_buffer(data)?;
                 cpu_ops::run_segment_reduce(
@@ -804,21 +927,47 @@ pub fn run_segment_reduce_backward(
             record_fallback_op();
             Ok(gpu)
         }
-        dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback(dev, || {
-            let hg = host_copy_buffer(grad_out)?;
-            let hd = host_copy_buffer(data)?;
-            let ho = host_copy_buffer(output)?;
-            cpu_ops::run_segment_reduce_backward(
-                cpu_pool(),
-                rebind_view(grad_out, &hg),
-                rebind_view(data, &hd),
-                rebind_view(output, &ho),
-                lengths,
-                axis,
-                mode,
-                initial,
-            )
-        }),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            let mode_u32 = segment_reduce_mode_code(mode);
+            if axis == 0
+                && (initial.is_none()
+                    || matches!(mode, SegmentReduceMode::Sum | SegmentReduceMode::Mean))
+                && grad_out.dtype == data.dtype
+                && output.dtype == data.dtype
+                && dispatch_cuda_rocm_wave12::supports_segment_reduce_bwd(dev, data.dtype, mode_u32)
+            {
+                let len_buf = upload_segment_lengths_i64(dev, lengths)?;
+                let len_shape = Shape::new(&[lengths.len()]);
+                let len_strides = Strides::contiguous(&len_shape);
+                let len_view = TensorView {
+                    buf: &len_buf,
+                    shape: &len_shape,
+                    strides: &len_strides,
+                    offset: 0,
+                    dtype: DType::I64,
+                };
+                if let Some(res) = dispatch_cuda_rocm_wave12::try_run_segment_reduce_bwd_gpu(
+                    grad_out, output, data, len_view, mode_u32,
+                ) {
+                    return res;
+                }
+            }
+            run_discrete_gpu_host_fallback(dev, || {
+                let hg = host_copy_buffer(grad_out)?;
+                let hd = host_copy_buffer(data)?;
+                let ho = host_copy_buffer(output)?;
+                cpu_ops::run_segment_reduce_backward(
+                    cpu_pool(),
+                    rebind_view(grad_out, &hg),
+                    rebind_view(data, &hd),
+                    rebind_view(output, &ho),
+                    lengths,
+                    axis,
+                    mode,
+                    initial,
+                )
+            })
+        }
         Device::Meta => {
             record_meta_op();
             Ok(meta::empty_output(data.shape, data.dtype))

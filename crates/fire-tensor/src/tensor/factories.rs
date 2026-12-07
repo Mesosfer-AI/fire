@@ -277,6 +277,7 @@ impl Tensor {
                 strides,
                 storage_offset,
                 is_view: false,
+                view_base_is_leaf_req_grad: false,
                 is_inference: crate::autograd::is_inference_mode(),
                 dtype,
                 requires_grad: false,
@@ -631,13 +632,8 @@ impl Tensor {
         let mut bytes = Vec::with_capacity(byte_len);
         for _ in 0..numel {
             let v = rng.next_i64_range(low, high);
-            match dtype {
-                DType::I64 => bytes.extend_from_slice(&v.to_le_bytes()),
-                DType::I32 => bytes.extend_from_slice(&(v as i32).to_le_bytes()),
-                DType::I8 => bytes.push((v as i8) as u8),
-                DType::U8 => bytes.push(v as u8),
-                _ => unreachable!(),
-            }
+            let (pat, width) = encode_scalar_i64(v, dtype);
+            bytes.extend_from_slice(&pat[..width]);
         }
         let buf = StorageBuffer::from_bytes(device, &bytes)?;
         Ok(Self::from_storage_buffer(buf, shape_obj, dtype))

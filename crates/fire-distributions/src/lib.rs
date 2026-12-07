@@ -4,9 +4,11 @@
 pub mod continuous;
 pub mod discrete_mv;
 pub mod extended;
+pub mod extended_tails;
 pub mod kl;
 pub mod special;
 pub mod transforms;
+pub mod transforms_tails;
 
 pub use continuous::{Beta, Distribution, Exponential, Gamma, Gumbel, Laplace, Normal, Uniform};
 pub use discrete_mv::{
@@ -14,6 +16,7 @@ pub use discrete_mv::{
     MultivariateNormal,
 };
 pub use extended::*;
+pub use extended_tails::*;
 pub use kl::{
     kl_bernoulli_bernoulli, kl_beta_beta, kl_categorical_categorical, kl_dirichlet_dirichlet,
     kl_divergence, kl_exponential_exponential, kl_gamma_gamma, kl_gumbel_gumbel,
@@ -31,3 +34,4 @@ pub use transforms::{
     ReshapeTransform, SigmoidTransform, SoftplusTransform, StickBreakingTransform, TanhTransform,
     Transform, TransformedDistribution,
 };
+pub use transforms_tails::*;

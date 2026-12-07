@@ -18,8 +18,9 @@ use crate::{ReduceOp, StorageBuffer, TensorView, UnaryOp};
 // OpenCL C 1.2 / 3.0 Kernel Sources (64-bit ulong indexing, no cl_khr_fp16)
 // ============================================================================
 
-/// Analytical backward kernel for all 14 Wave 7 unary ops (plus `Relu`, `Abs`, `Gelu`)
-/// on `F32`, `F16`, and `BF16`. `saved` is always the forward input `x`.
+/// Analytical backward kernel for all 14 Wave 7 unary ops plus `Relu`, `Abs`, `Gelu`,
+/// `Acosh`, `Asinh`, and `Atanh` on `F32`, `F16`, `BF16`, and `FP8`. `saved` is always
+/// the forward input `x`.
 const UNARY_BWD_HP_SRC: &str = concat!(
     dtype_conv_header_str!(),
     r#"
@@ -89,6 +90,15 @@ __kernel void unary_bwd_hp_float(
             res = gv * (cdf + x_pdf);
             break;
         }
+        case 13u: // Acosh
+            res = gv / sqrt((xv - 1.0f) * (xv + 1.0f) + 0.0f);
+            break;
+        case 14u: // Asinh
+            res = gv / sqrt(xv * xv + 1.0f);
+            break;
+        case 15u: // Atanh
+            res = gv / (1.0f - xv * xv);
+            break;
         default:
             res = 0.0f;
             break;
@@ -2912,8 +2922,9 @@ impl IgpuContext {
         Ok((out, cu, hit))
     }
 
-    /// Runs analytical unary backward for all 14 Wave 7 `UnaryOp` variants (plus `Relu`/`Abs`/`Gelu`)
-    /// natively on iGPU (`F32`/`F16`/`BF16`/`FP8`). `saved` is the forward input tensor `x`.
+    /// Runs analytical unary backward for all 14 Wave 7 `UnaryOp` variants plus `Relu`/`Abs`/`Gelu`
+    /// and `Acosh`/`Asinh`/`Atanh` natively on iGPU (`F32`/`F16`/`BF16`/`FP8`). `saved` is the
+    /// forward input tensor `x`.
     pub fn run_unary_backward_hp(
         &self,
         op: UnaryOp,
@@ -2934,6 +2945,9 @@ impl IgpuContext {
             UnaryOp::Relu => 10,
             UnaryOp::Abs => 11,
             UnaryOp::Gelu => 12,
+            UnaryOp::Acosh => 13,
+            UnaryOp::Asinh => 14,
+            UnaryOp::Atanh => 15,
             _ => {
                 return Err(FireError::InvalidArgument(format!(
                     "unary_backward_hp does not support {op:?}"

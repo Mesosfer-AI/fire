@@ -323,6 +323,14 @@ class TripletMarginWithDistanceLoss(Module):
 # ParameterList & ParameterDict Containers
 # ============================================================================
 
+def _move_param(p: Tensor, args: tuple[Any, ...], device: Any, dtype: Any) -> Tensor:
+    from .nn_utils_ext import Parameter
+    moved = p.detach().to(*args, device=device, dtype=dtype)
+    if isinstance(p, Parameter):
+        return Parameter(moved, requires_grad=p.requires_grad)
+    return moved.requires_grad_(True) if p.requires_grad else moved
+
+
 class ParameterList(Module):
     """Indexed list container for parameter tensors matching `torch.nn.ParameterList`."""
 
@@ -347,14 +355,10 @@ class ParameterList(Module):
     def named_parameters(self, prefix: str = "") -> list[tuple[str, Tensor]]:
         return [(f"{prefix}.{i}" if prefix else str(i), p) for i, p in enumerate(self._params_list)]
 
-    def to(
-        self, device_or_dtype: str | None = None, *, device: str | None = None, dtype: str | None = None
-    ) -> ParameterList:
+    def to(self, *args: Any, device: Any = None, dtype: Any = None) -> ParameterList:
         with memory.no_grad():
             for i, p in enumerate(self._params_list):
-                req = p.requires_grad
-                moved = p.detach().to(device_or_dtype, device=device, dtype=dtype)
-                self._params_list[i] = moved.requires_grad_(True) if req else moved
+                self._params_list[i] = _move_param(p, args, device, dtype)
         return self
 
 
@@ -379,14 +383,10 @@ class ParameterDict(Module):
     def named_parameters(self, prefix: str = "") -> list[tuple[str, Tensor]]:
         return [(f"{prefix}.{k}" if prefix else k, p) for k, p in self._params_map.items()]
 
-    def to(
-        self, device_or_dtype: str | None = None, *, device: str | None = None, dtype: str | None = None
-    ) -> ParameterDict:
+    def to(self, *args: Any, device: Any = None, dtype: Any = None) -> ParameterDict:
         with memory.no_grad():
             for k, p in list(self._params_map.items()):
-                req = p.requires_grad
-                moved = p.detach().to(device_or_dtype, device=device, dtype=dtype)
-                self._params_map[k] = moved.requires_grad_(True) if req else moved
+                self._params_map[k] = _move_param(p, args, device, dtype)
         return self
 
 

@@ -61,18 +61,17 @@ def is_grad_enabled() -> bool:
 
 def set_grad_enabled(enabled: bool) -> None:
     """Sets autograd graph recording on the current thread."""
-    _ffi.check_status(_ffi.get_lib().fire_set_grad_enabled(int(bool(enabled))))
+    _ffi.check_nonneg(_ffi.get_lib().fire_autograd_set_grad_enabled(int(bool(enabled))))
 
 
 @contextmanager
 def no_grad() -> Iterator[None]:
     """Context manager disabling autograd recording, restoring the prior state on exit."""
-    prev = is_grad_enabled()
-    set_grad_enabled(False)
+    prev = _ffi.check_nonneg(_ffi.get_lib().fire_autograd_set_grad_enabled(0))
     try:
         yield
     finally:
-        set_grad_enabled(prev)
+        _ffi.check_nonneg(_ffi.get_lib().fire_autograd_set_grad_enabled(prev))
 
 
 def cuda_kernel_names() -> list[str]:

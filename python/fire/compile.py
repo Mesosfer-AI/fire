@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 from ctypes import c_uint64
-from typing import Any, Sequence
+import sys
+from types import ModuleType
+from typing import Any, Callable, Sequence
 
 from . import _ffi
+from ._compile_trace_helpers import (
+    _bcast_shape, _conv1d_shape, _conv2d_shape, _index_int, _index_select_shape,
+    _matmul_shape, _node_shape, _pad_shape, _pool2d_shape, _set_shape,
+)
 from .tensor import Tensor
 
 
@@ -69,15 +75,14 @@ class CompiledTrainingGraph:
         """Executes one fused forward+backward step, returning `(loss, parameter_grads)`."""
         in_arr, in_count = _ffi.handle_array([t.handle for t in inputs])
         grad_buf = (c_uint64 * self._num_grads)() if self._num_grads > 0 else None
-        loss_h = _ffi.check_handle(
+        loss_h = int(
             _ffi.get_lib().fire_joint_graph_run_step(self._handle, in_arr, in_count, grad_buf, self._num_grads)
         )
-        grads: list[Tensor | None] = (
-            [Tensor(int(grad_buf[i])) if int(grad_buf[i]) != 0 else None for i in range(self._num_grads)]
-            if grad_buf is not None
-            else []
-        )
-        return (Tensor(loss_h), grads)
+        raw_grads = [int(grad_buf[i]) for i in range(self._num_grads)] if grad_buf is not None else []
+        wrapped = _ffi.wrap_handles_safe([loss_h, *(h for h in raw_grads if h != 0)], Tensor._from_handle)
+        it = iter(wrapped[1:])
+        grads: list[Tensor | None] = [next(it) if h != 0 else None for h in raw_grads]
+        return (wrapped[0], grads)
 
     def __call__(self, *inputs: Tensor) -> tuple[Tensor, list[Tensor | None]]:
         return self.run_step(*inputs)
@@ -86,11 +91,12 @@ class CompiledTrainingGraph:
 class Graph:
     """Declarative SSA graph builder targeting `fire-compile` fusion, AOT autograd, and memory planning."""
 
-    __slots__ = ("_handle", "_last_node")
+    __slots__ = ("_handle", "_last_node", "_shapes")
 
     def __init__(self) -> None:
         self._handle = _ffi.check_handle(_ffi.get_lib().fire_graph_new())
         self._last_node: int | None = None
+        self._shapes: dict[int, tuple[int, ...]] = {}
 
     def __del__(self) -> None:
         h = getattr(self, "_handle", 0)
@@ -108,19 +114,24 @@ class Graph:
 
     def input(self, shape: Sequence[int], dtype: str = "f32") -> int:
         arr, rank = _ffi.shape_array(shape)
-        return self._record(_ffi.get_lib().fire_graph_input(self._handle, arr, rank, _ffi.parse_dtype(dtype)))
+        nid = self._record(_ffi.get_lib().fire_graph_input(self._handle, arr, rank, _ffi.parse_dtype(dtype)))
+        self._shapes[nid] = tuple(int(d) for d in shape)
+        return nid
 
     def unary(self, op: str, x: int) -> int:
         key = op.strip().lower()
         if key not in _ffi.UNARY_OP_CODES:
             raise _ffi.FireError(f"Unknown unary graph op '{op}'", code="INVALID_ARGUMENT")
-        return self._record(_ffi.get_lib().fire_graph_unary(self._handle, _ffi.UNARY_OP_CODES[key], int(x)))
+        nid = self._record(_ffi.get_lib().fire_graph_unary(self._handle, _ffi.UNARY_OP_CODES[key], int(x)))
+        return _set_shape(self, nid, _node_shape(self, x))
 
     def binary(self, op: str, a: int, b: int) -> int:
         key = op.strip().lower()
         if key not in _ffi.BINARY_OP_CODES:
             raise _ffi.FireError(f"Unknown binary graph op '{op}'", code="INVALID_ARGUMENT")
-        return self._record(_ffi.get_lib().fire_graph_binary(self._handle, _ffi.BINARY_OP_CODES[key], int(a), int(b)))
+        nid = self._record(_ffi.get_lib().fire_graph_binary(self._handle, _ffi.BINARY_OP_CODES[key], int(a), int(b)))
+        sa, sb = _node_shape(self, a), _node_shape(self, b)
+        return _set_shape(self, nid, _bcast_shape(sa, sb) if (sa is not None and sb is not None) else None)
 
     def add(self, a: int, b: int) -> int: return self.binary("add", a, b)
     def sub(self, a: int, b: int) -> int: return self.binary("sub", a, b)
@@ -142,26 +153,31 @@ class Graph:
     def reciprocal(self, x: int) -> int: return self.unary("reciprocal", x)
 
     def matmul(self, a: int, b: int) -> int:
-        return self._record(_ffi.get_lib().fire_graph_matmul(self._handle, int(a), int(b)))
+        nid = self._record(_ffi.get_lib().fire_graph_matmul(self._handle, int(a), int(b)))
+        sa, sb = _node_shape(self, a), _node_shape(self, b)
+        return _set_shape(self, nid, _matmul_shape(sa, sb) if (sa is not None and sb is not None) else None)
 
     def rms_norm(self, x: int, weight: int, eps: float = 1e-5) -> int:
-        return self._record(_ffi.get_lib().fire_graph_rms_norm(self._handle, int(x), int(weight), float(eps)))
+        nid = self._record(_ffi.get_lib().fire_graph_rms_norm(self._handle, int(x), int(weight), float(eps)))
+        return _set_shape(self, nid, _node_shape(self, x))
 
     def layer_norm(self, x: int, weight: int, bias: int, eps: float = 1e-5) -> int:
-        return self._record(_ffi.get_lib().fire_graph_add_layer_norm(self._handle, int(x), int(weight), int(bias), float(eps)))
+        nid = self._record(_ffi.get_lib().fire_graph_add_layer_norm(self._handle, int(x), int(weight), int(bias), float(eps)))
+        return _set_shape(self, nid, _node_shape(self, x))
 
     def softmax(self, x: int, dim: int = -1) -> int:
-        return self._record(_ffi.get_lib().fire_graph_softmax(self._handle, int(x), int(dim)))
+        nid = self._record(_ffi.get_lib().fire_graph_softmax(self._handle, int(x), int(dim)))
+        return _set_shape(self, nid, _node_shape(self, x))
 
     def cross_entropy(self, logits: int, targets: int) -> int:
-        return self._record(_ffi.get_lib().fire_graph_add_cross_entropy(self._handle, int(logits), int(targets)))
+        return _set_shape(self, self._record(_ffi.get_lib().fire_graph_add_cross_entropy(self._handle, int(logits), int(targets))), ())
 
     @staticmethod
     def _pair(val: int | Sequence[int], name: str) -> tuple[int, int]:
         if isinstance(val, int) and not isinstance(val, bool):
             return (int(val), int(val))
         if isinstance(val, (list, tuple)) and len(val) == 2:
-            return (int(val[0]), int(val[1]))
+            return (_index_int(val[0], name), _index_int(val[1], name))
         raise _ffi.FireError(f"'{name}' must be an int or 2-element sequence", code="INVALID_ARGUMENT")
 
     @staticmethod
@@ -178,12 +194,13 @@ class Graph:
         dilation: int = 1,
         groups: int = 1,
     ) -> int:
-        return self._record(
+        st, pd, dl = int(stride), int(padding), int(dilation)
+        nid = self._record(
             _ffi.get_lib().fire_graph_conv1d(
-                self._handle, int(input), int(weight), self._opt_id(bias),
-                int(stride), int(padding), int(dilation), int(groups),
+                self._handle, int(input), int(weight), self._opt_id(bias), st, pd, dl, int(groups),
             )
         )
+        return _set_shape(self, nid, _conv1d_shape(_node_shape(self, input), _node_shape(self, weight), st, pd, dl))
 
     def conv2d(
         self,
@@ -198,12 +215,13 @@ class Graph:
         sh, sw = self._pair(stride, "stride")
         ph, pw = self._pair(padding, "padding")
         dh, dw = self._pair(dilation, "dilation")
-        return self._record(
+        nid = self._record(
             _ffi.get_lib().fire_graph_conv2d(
                 self._handle, int(input), int(weight), self._opt_id(bias),
                 sh, sw, ph, pw, dh, dw, int(groups),
             )
         )
+        return _set_shape(self, nid, _conv2d_shape(_node_shape(self, input), _node_shape(self, weight), (sh, sw), (ph, pw), (dh, dw)))
 
     def max_pool2d(
         self,
@@ -215,7 +233,8 @@ class Graph:
         kh, kw = self._pair(kernel_size, "kernel_size")
         sh, sw = (kh, kw) if stride is None else self._pair(stride, "stride")
         ph, pw = self._pair(padding, "padding")
-        return self._record(_ffi.get_lib().fire_graph_max_pool2d(self._handle, int(input), kh, kw, sh, sw, ph, pw))
+        nid = self._record(_ffi.get_lib().fire_graph_max_pool2d(self._handle, int(input), kh, kw, sh, sw, ph, pw))
+        return _set_shape(self, nid, _pool2d_shape(_node_shape(self, input), (kh, kw), (sh, sw), (ph, pw)))
 
     def avg_pool2d(
         self,
@@ -227,11 +246,14 @@ class Graph:
         kh, kw = self._pair(kernel_size, "kernel_size")
         sh, sw = (kh, kw) if stride is None else self._pair(stride, "stride")
         ph, pw = self._pair(padding, "padding")
-        return self._record(_ffi.get_lib().fire_graph_avg_pool2d(self._handle, int(input), kh, kw, sh, sw, ph, pw))
+        nid = self._record(_ffi.get_lib().fire_graph_avg_pool2d(self._handle, int(input), kh, kw, sh, sw, ph, pw))
+        return _set_shape(self, nid, _pool2d_shape(_node_shape(self, input), (kh, kw), (sh, sw), (ph, pw)))
 
     def adaptive_avg_pool2d(self, input: int, output_size: int | Sequence[int]) -> int:
         oh, ow = self._pair(output_size, "output_size")
-        return self._record(_ffi.get_lib().fire_graph_adaptive_avg_pool2d(self._handle, int(input), oh, ow))
+        nid = self._record(_ffi.get_lib().fire_graph_adaptive_avg_pool2d(self._handle, int(input), oh, ow))
+        sx = _node_shape(self, input)
+        return _set_shape(self, nid, (*sx[:-2], oh, ow) if (sx is not None and len(sx) in (3, 4)) else None)
 
     def batch_norm2d(
         self,
@@ -244,13 +266,14 @@ class Graph:
         momentum: float = 0.1,
         eps: float = 1e-5,
     ) -> int:
-        return self._record(
+        nid = self._record(
             _ffi.get_lib().fire_graph_batch_norm2d(
                 self._handle, int(input), self._opt_id(weight), self._opt_id(bias),
                 self._opt_id(running_mean), self._opt_id(running_var),
                 int(bool(training)), float(momentum), float(eps),
             )
         )
+        return _set_shape(self, nid, _node_shape(self, input))
 
     def group_norm(
         self,
@@ -260,11 +283,12 @@ class Graph:
         bias: int | None = None,
         eps: float = 1e-5,
     ) -> int:
-        return self._record(
+        nid = self._record(
             _ffi.get_lib().fire_graph_group_norm(
                 self._handle, int(input), self._opt_id(weight), self._opt_id(bias), int(num_groups), float(eps)
             )
         )
+        return _set_shape(self, nid, _node_shape(self, input))
 
     def pad(self, input: int, pad: Sequence[int], mode: str = "constant", value: float = 0.0) -> int:
         from . import _ffi_med
@@ -272,60 +296,67 @@ class Graph:
         key = mode.strip().lower()
         if key not in _ffi_med.PAD_MODE_CODES:
             raise _ffi.FireError(f"Unknown graph pad mode '{mode}'", code="INVALID_ARGUMENT")
-        arr, n = _ffi.signed_shape_array(list(pad))
-        return self._record(
+        pad_list = list(pad)
+        arr, n = _ffi.signed_shape_array(pad_list)
+        nid = self._record(
             _ffi.get_lib().fire_graph_pad(self._handle, int(input), arr, n, _ffi_med.PAD_MODE_CODES[key], float(value))
         )
+        return _set_shape(self, nid, _pad_shape(_node_shape(self, input), pad_list))
 
     def clamp(self, input: int, min: float | None = None, max: float | None = None) -> int:
         has_lo, lo = (0, 0.0) if min is None else (1, float(min))
         has_hi, hi = (0, 0.0) if max is None else (1, float(max))
-        return self._record(_ffi.get_lib().fire_graph_clamp(self._handle, int(input), has_lo, lo, has_hi, hi))
+        nid = self._record(_ffi.get_lib().fire_graph_clamp(self._handle, int(input), has_lo, lo, has_hi, hi))
+        return _set_shape(self, nid, _node_shape(self, input))
 
     def where(self, condition: int, x: int, y: int) -> int:
-        return self._record(_ffi.get_lib().fire_graph_where(self._handle, int(condition), int(x), int(y)))
+        nid = self._record(_ffi.get_lib().fire_graph_where(self._handle, int(condition), int(x), int(y)))
+        sc, sx, sy = _node_shape(self, condition), _node_shape(self, x), _node_shape(self, y)
+        return _set_shape(self, nid, _bcast_shape(sc, sx, sy) if (sc is not None and sx is not None and sy is not None) else None)
 
     def gather(self, input: int, dim: int, index: int) -> int:
-        return self._record(_ffi.get_lib().fire_graph_gather(self._handle, int(input), int(dim), int(index)))
+        nid = self._record(_ffi.get_lib().fire_graph_gather(self._handle, int(input), int(dim), int(index)))
+        return _set_shape(self, nid, _node_shape(self, index))
 
     def index_select(self, input: int, dim: int, index: int) -> int:
-        return self._record(_ffi.get_lib().fire_graph_index_select(self._handle, int(input), int(dim), int(index)))
+        nid = self._record(_ffi.get_lib().fire_graph_index_select(self._handle, int(input), int(dim), int(index)))
+        return _set_shape(self, nid, _index_select_shape(_node_shape(self, input), int(dim), _node_shape(self, index)))
 
     def leaky_relu(self, x: int, negative_slope: float = 0.01) -> int:
-        return self._record(_ffi.get_lib().fire_graph_ext_activation(self._handle, 0, int(x), float(negative_slope), 0.0))
+        return _set_shape(self, self._record(_ffi.get_lib().fire_graph_ext_activation(self._handle, 0, int(x), float(negative_slope), 0.0)), _node_shape(self, x))
 
     def elu(self, x: int, alpha: float = 1.0) -> int:
-        return self._record(_ffi.get_lib().fire_graph_ext_activation(self._handle, 1, int(x), float(alpha), 0.0))
+        return _set_shape(self, self._record(_ffi.get_lib().fire_graph_ext_activation(self._handle, 1, int(x), float(alpha), 0.0)), _node_shape(self, x))
 
     def selu(self, x: int) -> int:
-        return self._record(_ffi.get_lib().fire_graph_ext_activation(self._handle, 2, int(x), 0.0, 0.0))
+        return _set_shape(self, self._record(_ffi.get_lib().fire_graph_ext_activation(self._handle, 2, int(x), 0.0, 0.0)), _node_shape(self, x))
 
     def mish(self, x: int) -> int:
-        return self._record(_ffi.get_lib().fire_graph_ext_activation(self._handle, 3, int(x), 0.0, 0.0))
+        return _set_shape(self, self._record(_ffi.get_lib().fire_graph_ext_activation(self._handle, 3, int(x), 0.0, 0.0)), _node_shape(self, x))
 
     def hardswish(self, x: int) -> int:
-        return self._record(_ffi.get_lib().fire_graph_ext_activation(self._handle, 4, int(x), 0.0, 0.0))
+        return _set_shape(self, self._record(_ffi.get_lib().fire_graph_ext_activation(self._handle, 4, int(x), 0.0, 0.0)), _node_shape(self, x))
 
     def hardsigmoid(self, x: int) -> int:
-        return self._record(_ffi.get_lib().fire_graph_ext_activation(self._handle, 5, int(x), 0.0, 0.0))
+        return _set_shape(self, self._record(_ffi.get_lib().fire_graph_ext_activation(self._handle, 5, int(x), 0.0, 0.0)), _node_shape(self, x))
 
     def softplus(self, x: int, beta: float = 1.0, threshold: float = 20.0) -> int:
-        return self._record(
-            _ffi.get_lib().fire_graph_ext_activation(self._handle, 6, int(x), float(beta), float(threshold))
-        )
+        nid = self._record(_ffi.get_lib().fire_graph_ext_activation(self._handle, 6, int(x), float(beta), float(threshold)))
+        return _set_shape(self, nid, _node_shape(self, x))
 
     def mse_loss(self, input: int, target: int) -> int:
-        return self._record(_ffi.get_lib().fire_graph_mse_loss(self._handle, int(input), int(target)))
+        return _set_shape(self, self._record(_ffi.get_lib().fire_graph_mse_loss(self._handle, int(input), int(target))), ())
 
     def bce_with_logits_loss(self, input: int, target: int) -> int:
-        return self._record(_ffi.get_lib().fire_graph_bce_with_logits_loss(self._handle, int(input), int(target)))
+        return _set_shape(self, self._record(_ffi.get_lib().fire_graph_bce_with_logits_loss(self._handle, int(input), int(target))), ())
 
     def kl_div_loss(self, input: int, target: int, *, batchmean: bool = True, log_target: bool = False) -> int:
-        return self._record(
+        nid = self._record(
             _ffi.get_lib().fire_graph_kl_div_loss(
                 self._handle, int(input), int(target), int(bool(batchmean)), int(bool(log_target))
             )
         )
+        return _set_shape(self, nid, ())
 
     def compile(self, output: int | str | None = None, *, device: str = "cpu") -> CompiledGraph:
         """Consumes this graph builder and compiles a forward `CompiledGraph` for `device`."""
@@ -367,4 +398,19 @@ class Graph:
         return CompiledTrainingGraph(joint_h, p_len)
 
 
-__all__ = ["Graph", "CompiledGraph", "CompiledTrainingGraph"]
+from .compile_ext import TracedTensor, attach_wave12_graph_methods, compile_fn
+
+attach_wave12_graph_methods(Graph)
+GraphBuilder = Graph
+
+
+class _CallableCompileModule(ModuleType):
+    """Makes `fire.compile` usable both as a submodule and as `@fire.compile`."""
+
+    def __call__(self, fn: Callable[..., Any] | None = None, *, device: str | None = None) -> Callable[..., Any]:
+        return compile_fn(fn, device=device)
+
+
+sys.modules[__name__].__class__ = _CallableCompileModule
+
+__all__ = ["Graph", "GraphBuilder", "CompiledGraph", "CompiledTrainingGraph", "TracedTensor", "compile_fn"]

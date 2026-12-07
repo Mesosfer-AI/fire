@@ -1997,6 +1997,9 @@ pub(crate) mod mock_math {
             26 => Some(UnaryOp::Round),
             27 => Some(UnaryOp::Trunc),
             28 => Some(UnaryOp::Sign),
+            29 => Some(UnaryOp::Acosh),
+            30 => Some(UnaryOp::Asinh),
+            31 => Some(UnaryOp::Atanh),
             _ => None,
         }
     }

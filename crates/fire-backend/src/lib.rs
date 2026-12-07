@@ -7,10 +7,12 @@ pub mod dispatch_adv_vision;
 pub mod dispatch_comp_special;
 pub mod dispatch_comp_tensor;
 pub mod dispatch_cuda_rocm;
+pub mod dispatch_cuda_rocm_wave12;
 pub mod dispatch_dropin;
 mod dispatch_ext;
 mod dispatch_hp;
 pub mod dispatch_med;
+pub mod dispatch_surface;
 pub mod igpu;
 pub mod meta;
 pub mod rocm;
@@ -23,6 +25,7 @@ pub use dispatch_dropin::*;
 pub use dispatch_ext::*;
 pub use dispatch_hp::*;
 pub use dispatch_med::*;
+pub use dispatch_surface::*;
 
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -101,6 +104,9 @@ pub enum UnaryOp {
     Round,
     Trunc,
     Sign,
+    Acosh,
+    Asinh,
+    Atanh,
 }
 
 /// Elementwise broadcast binary operation codes.

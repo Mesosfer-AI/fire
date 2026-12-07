@@ -72,7 +72,8 @@ class FirePyTorchParityTest(unittest.TestCase):
         x = fire.tensor([1.0, 2.0, 3.0, 4.0], requires_grad=True)
         y = x * x
         loss = fire.sum(y, dim=0)
-        x.add_(fire.ones([4]), alpha=1.0)
+        with fire.no_grad():
+            x.add_(fire.ones([4]), alpha=1.0)
         with self.assertRaises(fire.FireError) as ctx_ver:
             loss.backward()
         self.assertIn("VersionMismatch", str(ctx_ver.exception))

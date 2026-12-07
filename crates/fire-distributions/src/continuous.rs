@@ -4,14 +4,16 @@
 
 use std::f64::consts::{FRAC_1_SQRT_2, PI, SQRT_2};
 
+use fire_tensor::autograd::reduce_grad_to_shape;
+use fire_tensor::custom_fn::apply_custom_function;
 use fire_tensor::{no_grad, Tensor};
 use fire_types::{finfo, Device, FireError, FireResult, Generator};
 
 use crate::special::{
-    betaln_tensor, broadcast_float_pair, digamma_tensor, extended_shape, f64_vec_to_tensor,
-    lgamma_tensor, ndtri_tensor, rand_tensor, randn_tensor, sample_standard_gamma_f64, scalar_like,
-    validate_float_tensor, validate_no_nan, validate_positive_finite, validate_same_float_pair,
-    xlogy_tensor, EULER_GAMMA,
+    betaln_tensor, broadcast_float_pair, digamma_f64, digamma_tensor, extended_shape,
+    f64_vec_to_tensor, lgamma_tensor, ndtri_tensor, rand_tensor, randn_tensor,
+    sample_standard_gamma_f64, scalar_like, validate_float_tensor, validate_no_nan,
+    validate_positive_finite, validate_same_float_pair, xlogy_tensor, EULER_GAMMA,
 };
 
 /// Common interface implemented by all probability distributions in `fire-distributions`.
@@ -603,6 +605,162 @@ impl Distribution for Gumbel {
 // 6. Gamma
 // ---------------------------------------------------------------------------
 
+/// First-order dual number `(value, derivative)` for exact forward-mode differentiation
+/// of Legendre's continued fraction in [`standard_gamma_grad_f64`].
+#[derive(Clone, Copy)]
+struct Dual {
+    v: f64,
+    d: f64,
+}
+
+impl Dual {
+    #[inline]
+    const fn new(v: f64, d: f64) -> Self {
+        Self { v, d }
+    }
+
+    #[inline]
+    fn add(self, rhs: Self) -> Self {
+        Self {
+            v: self.v + rhs.v,
+            d: self.d + rhs.d,
+        }
+    }
+
+    #[inline]
+    fn mul(self, rhs: Self) -> Self {
+        Self {
+            v: self.v * rhs.v,
+            d: self.v * rhs.d + self.d * rhs.v,
+        }
+    }
+
+    #[inline]
+    fn inv(self) -> Self {
+        let iv = 1.0 / self.v;
+        Self {
+            v: iv,
+            d: -self.d * iv * iv,
+        }
+    }
+
+    #[inline]
+    fn div(self, rhs: Self) -> Self {
+        self.mul(rhs.inv())
+    }
+}
+
+/// Exact implicit reparameterization derivative $\frac{\partial x}{\partial \alpha}
+/// = -\frac{\partial P(\alpha, x) / \partial \alpha}{p(x; \alpha)}$ for a standard Gamma draw
+/// $x \sim \operatorname{Gamma}(\alpha, 1)$ (Figurnov et al., 2018).
+pub(crate) fn standard_gamma_grad_f64(a: f64, x: f64) -> f64 {
+    if a <= 0.0 || x <= 0.0 || !a.is_finite() || !x.is_finite() {
+        return 0.0;
+    }
+    if a >= 1e6 {
+        return 1.0 + (x - a) / (2.0 * a);
+    }
+    let ln_x = x.ln();
+    if x < a + 1.0 {
+        // Cancellation-free power series for P(alpha, x) where e^{-x} x^{a-1} / Gamma(a) cancels.
+        let mut term = 1.0 / a;
+        let mut psi = digamma_f64(a) + 1.0 / a;
+        let mut sum = term * (ln_x - psi);
+        for k in 1..12_000 {
+            let ak = a + k as f64;
+            term *= x / ak;
+            psi += 1.0 / ak;
+            let delta = term * (ln_x - psi);
+            sum += delta;
+            if delta.abs() <= 1e-15 * sum.abs() && k > 4 {
+                break;
+            }
+        }
+        -x * sum
+    } else {
+        // Dual-number Modified Lentz evaluation of Legendre's continued fraction for Q(alpha, x):
+        // Q(a, x) = x * p(x; a) * CF(a, x) => dx/da = x * ((ln x - psi(a)) * CF + dCF/da).
+        const FPMIN: f64 = 1e-30;
+        let mut b = Dual::new(x + 1.0 - a, -1.0);
+        let mut c = Dual::new(1.0 / FPMIN, 0.0);
+        let mut d = b.inv();
+        let mut h = d;
+        for i in 1..2_000 {
+            let fi = i as f64;
+            let an = Dual::new(-fi * (fi - a), fi);
+            b = Dual::new(x + (2 * i + 1) as f64 - a, -1.0);
+            d = an.mul(d).add(b);
+            if d.v.abs() < FPMIN {
+                d.v = FPMIN;
+            }
+            c = b.add(an.div(c));
+            if c.v.abs() < FPMIN {
+                c.v = FPMIN;
+            }
+            d = d.inv();
+            let del = c.mul(d);
+            h = h.mul(del);
+            if (del.v - 1.0).abs() < 1e-14 && del.d.abs() < 1e-14 {
+                break;
+            }
+        }
+        x * ((ln_x - digamma_f64(a)) * h.v + h.d)
+    }
+}
+
+/// Draws differentiable standard Gamma samples $X \sim \operatorname{Gamma}(\alpha, 1)$
+/// of shape `sample_shape + alpha.dims()` using implicit reparameterization gradients
+/// (Figurnov et al., 2018).
+pub(crate) fn standard_gamma_rsample(
+    alpha: &Tensor,
+    sample_shape: &[usize],
+    rng: &mut Generator,
+) -> FireResult<Tensor> {
+    let x = no_grad(|| -> FireResult<Tensor> {
+        let alpha_det = alpha.detach();
+        let ones = Tensor::ones_like(&alpha_det)?;
+        Gamma::new(alpha_det, ones)?.sample(sample_shape, rng)
+    })?;
+    let saved_x = x.clone();
+    apply_custom_function(
+        std::slice::from_ref(alpha),
+        x,
+        &[alpha.clone(), saved_x],
+        |saved, grad_out| {
+            let alpha_saved = &saved[0];
+            let x_saved = &saved[1];
+            if alpha_saved.device() == Device::Meta || grad_out.numel() == 0 {
+                return Ok(vec![Some(Tensor::zeros(
+                    alpha_saved.dims(),
+                    alpha_saved.dtype(),
+                    alpha_saved.device(),
+                )?)]);
+            }
+            let dx_da = no_grad(|| -> FireResult<Tensor> {
+                let alpha_exp = if alpha_saved.dims() == x_saved.dims() {
+                    alpha_saved.clone()
+                } else {
+                    alpha_saved.expand(x_saved.dims())?
+                };
+                let a_vals = alpha_exp.to_f64_vec()?;
+                let x_vals = x_saved.to_f64_vec()?;
+                let grads: Vec<f64> = a_vals
+                    .iter()
+                    .zip(&x_vals)
+                    .map(|(&a, &xv)| standard_gamma_grad_f64(a, xv))
+                    .collect();
+                f64_vec_to_tensor(&grads, x_saved.dims(), grad_out.dtype(), grad_out.device())
+            })?;
+            let weighted = grad_out.mul(&dx_da)?;
+            let mut g_alpha = reduce_grad_to_shape(&weighted, alpha_saved.shape())?;
+            if g_alpha.dtype() != alpha_saved.dtype() {
+                g_alpha = g_alpha.to_dtype(alpha_saved.dtype())?;
+            }
+            Ok(vec![Some(g_alpha)])
+        },
+    )
+}
+
 /// Gamma distribution $\operatorname{Gamma}(\alpha, \beta)$ parameterized by `concentration`
 /// ($\alpha > 0$) and `rate` ($\beta > 0$).
 #[derive(Debug, Clone)]
@@ -702,6 +860,15 @@ impl Distribution for Gamma {
             out.push(g.max(min_pos));
         }
         no_grad(|| f64_vec_to_tensor(&out, shape.dims(), dtype, device))
+    }
+
+    fn rsample(&self, sample_shape: &[usize], rng: &mut Generator) -> FireResult<Tensor> {
+        standard_gamma_rsample(&self.concentration, sample_shape, rng)?.div(&self.rate)
+    }
+
+    #[inline]
+    fn has_rsample(&self) -> bool {
+        true
     }
 }
 
@@ -818,7 +985,7 @@ impl Distribution for Beta {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::special::{betaln_f64, digamma_f64, lgamma_f64};
+    use crate::special::{betaln_f64, lgamma_f64};
     use fire_tensor::{gradcheck, GradcheckConfig};
     use fire_types::Device;
 
@@ -1115,11 +1282,24 @@ mod tests {
         let b = Tensor::from_f64(&[1.5, 0.8], &[2], Device::Cpu)?.with_requires_grad(true);
         let x = Tensor::from_f64(&[0.7, 3.2], &[2], Device::Cpu)?;
         let gam = Gamma::new(a.clone(), b.clone())?;
-        assert!(!gam.has_rsample());
-        assert!(matches!(
-            gam.rsample(&[2], &mut Generator::new(1)),
-            Err(FireError::InvalidArgument(_))
-        ));
+        assert!(gam.has_rsample());
+        let a_rs = Tensor::from_f64(&[0.5, 2.5], &[2], Device::Cpu)?.with_requires_grad(true);
+        let b_rs = Tensor::from_f64(&[1.5, 0.8], &[2], Device::Cpu)?.with_requires_grad(true);
+        let gam_rs = Gamma::new(a_rs.clone(), b_rs.clone())?;
+        let rs = gam_rs.rsample(&[4], &mut Generator::new(1))?;
+        assert_eq!(rs.dims(), &[4, 2]);
+        assert!(rs.requires_grad());
+        rs.sum_dims(&[], false)?.backward()?;
+        let ga_rs = a_rs
+            .grad()
+            .ok_or_else(|| FireError::BackendError("missing gamma rsample grad_a".into()))?
+            .to_f64_vec()?;
+        let gb_rs = b_rs
+            .grad()
+            .ok_or_else(|| FireError::BackendError("missing gamma rsample grad_b".into()))?
+            .to_f64_vec()?;
+        assert!(ga_rs.iter().all(|v| v.is_finite() && *v > 0.0));
+        assert!(gb_rs.iter().all(|v| v.is_finite() && *v < 0.0));
 
         let exp_lp = [
             0.5 * 1.5_f64.ln() - lgamma_f64(0.5) - 0.5 * 0.7_f64.ln() - 1.5 * 0.7,

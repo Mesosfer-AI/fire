@@ -1290,7 +1290,7 @@ pub(crate) fn validate_csr_spmm(
 // CPU Kernels: Conv3d & ConvTranspose1d/2d/3d
 // ============================================================================
 
-fn cpu_conv3d(
+pub(crate) fn cpu_conv3d(
     pool: &Arc<CpuSlabPool>,
     x: TensorView<'_>,
     w: TensorView<'_>,
@@ -1702,7 +1702,7 @@ fn cpu_conv_transpose1d_backward(
     Ok((gx_buf, gw_buf, gb_buf))
 }
 
-fn cpu_conv_transpose2d(
+pub(crate) fn cpu_conv_transpose2d(
     pool: &Arc<CpuSlabPool>,
     x: TensorView<'_>,
     w: TensorView<'_>,
@@ -3349,7 +3349,7 @@ fn cpu_embedding_bag_backward(
 // ============================================================================
 
 #[allow(clippy::too_many_arguments)]
-fn cpu_csr_spmm(
+pub(crate) fn cpu_csr_spmm(
     pool: &Arc<CpuSlabPool>,
     crow: TensorView<'_>,
     col: TensorView<'_>,
@@ -3457,6 +3457,19 @@ pub fn run_conv3d(
             Ok((out_shape.clone(), meta::empty_output(&out_shape, x.dtype)))
         }
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            if let Some(res) = crate::dispatch_cuda_rocm_wave12::try_run_conv3d_fwd_gpu(
+                x,
+                w,
+                bias,
+                params.stride,
+                params.padding,
+                params.dilation,
+                params.groups,
+            ) {
+                let out = res?;
+                let out_shape = validate_conv3d(&x, &w, bias.as_ref(), params)?;
+                return Ok((out_shape, out));
+            }
             run_discrete_gpu_host_fallback_shaped(dev, || {
                 let hx = host_copy_buffer(x)?;
                 let hw = host_copy_buffer(w)?;
@@ -3744,6 +3757,20 @@ pub fn run_conv_transpose2d(
             Ok((out_shape.clone(), meta::empty_output(&out_shape, x.dtype)))
         }
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            if let Some(res) = crate::dispatch_cuda_rocm_wave12::try_run_conv_transpose2d_fwd_gpu(
+                x,
+                w,
+                bias,
+                params.stride,
+                params.padding,
+                params.output_padding,
+                params.dilation,
+                params.groups,
+            ) {
+                let out = res?;
+                let out_shape = validate_conv_transpose2d(&x, &w, bias.as_ref(), params)?;
+                return Ok((out_shape, out));
+            }
             run_discrete_gpu_host_fallback_shaped(dev, || {
                 let hx = host_copy_buffer(x)?;
                 let hw = host_copy_buffer(w)?;
@@ -4752,22 +4779,29 @@ pub fn run_csr_spmm_dispatch(
             record_meta_op();
             Ok(meta::empty_output(&out_shape, values.dtype))
         }
-        Device::Cuda(_) | Device::Rocm(_) => run_discrete_gpu_host_fallback(dev, || {
-            let hcrow = host_copy_buffer(crow)?;
-            let hcol = host_copy_buffer(col)?;
-            let hval = host_copy_buffer(values)?;
-            let hb = host_copy_buffer(dense_b)?;
-            cpu_csr_spmm(
-                cpu_pool(),
-                rebind_view(crow, &hcrow),
-                rebind_view(col, &hcol),
-                rebind_view(values, &hval),
-                rebind_view(dense_b, &hb),
-                m,
-                k,
-                n,
-            )
-        }),
+        Device::Cuda(_) | Device::Rocm(_) => {
+            if let Some(res) = crate::dispatch_cuda_rocm_wave12::try_run_csr_spmm_gpu(
+                crow, col, values, dense_b, m, k, n,
+            ) {
+                return res;
+            }
+            run_discrete_gpu_host_fallback(dev, || {
+                let hcrow = host_copy_buffer(crow)?;
+                let hcol = host_copy_buffer(col)?;
+                let hval = host_copy_buffer(values)?;
+                let hb = host_copy_buffer(dense_b)?;
+                cpu_csr_spmm(
+                    cpu_pool(),
+                    rebind_view(crow, &hcrow),
+                    rebind_view(col, &hcol),
+                    rebind_view(values, &hval),
+                    rebind_view(dense_b, &hb),
+                    m,
+                    k,
+                    n,
+                )
+            })
+        }
     }
 }
 

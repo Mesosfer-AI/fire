@@ -5,6 +5,7 @@
 //! analysis, lowers explicit reverse-mode backward rules for every supported [`IrOp`], and
 //! computes joint forward+backward linear-scan memory planning statistics.
 
+use fire_backend::cpu::spatial_ext::Conv3dParams;
 use fire_backend::{
     BinaryOp, Conv1dParams, Conv2dParams, CrossEntropyOpts, FusedStep, Pool2dParams, ReduceOp,
     SdpaOpts, UnaryOp,
@@ -14,8 +15,10 @@ use fire_types::{DType, Device, FireError, FireResult, Shape};
 
 use crate::executor::{
     build_adaptive_pool_1d_matrix, build_pad_axis_indices, cast_if_needed, coerce_indices_to_i32,
-    exec_ir_op, get_env, run_binary_op, run_clamp_op, run_matmul_any, run_matmul_epilogue_parts,
-    run_softplus_fwd, run_unary_op, scalar_const_like, with_tensor_views, SELU_ALPHA, SELU_SCALE,
+    decode_grid_sample_mode, decode_grid_sample_padding_mode, decode_interpolate_mode,
+    dim_usize_to_isize, exec_ir_op, get_env, run_binary_op, run_matmul_any,
+    run_matmul_epilogue_parts, run_softplus_fwd, run_unary_op, scalar_const_like,
+    with_tensor_views, SELU_ALPHA, SELU_SCALE,
 };
 use crate::fusion::optimize_graph;
 use crate::ir::{
@@ -990,24 +993,15 @@ impl CompiledTrainingGraph {
                     ReduceOp::Max => {
                         let tx = get_env(fwd_env, *input)?;
                         let ty = get_env(fwd_env, fwd_id)?;
-                        let y_restored = restore_reduced_shape(ty, in_shape, &resolved, *keepdim)?;
-                        let eq_bool = tx.eq_tensor(&y_restored)?;
-                        let one = scalar_const_like(1.0, tx)?;
-                        let zero = scalar_const_like(0.0, tx)?;
-                        let eq_mask = Tensor::where_cond(&eq_bool, &one, &zero)?;
-                        let (cnt_shape, cnt_buf) = if dims.is_empty() {
-                            eq_mask.with_view(|vm| {
-                                fire_backend::run_reduce_dims(ReduceOp::Sum, vm, &[], true)
-                            })?
-                        } else {
-                            eq_mask.with_view(|vm| {
-                                fire_backend::run_reduce_dims(ReduceOp::Sum, vm, &resolved, true)
-                            })?
-                        };
-                        let tie_count = Tensor::from_storage_buffer(cnt_buf, cnt_shape, tx.dtype());
-                        let safe_cnt = run_clamp_op(&tie_count, Some(1.0), None)?;
-                        let scaled_g = run_binary_op(BinaryOp::Div, &g_restored, &safe_cnt)?;
-                        Tensor::where_cond(&eq_bool, &scaled_g, &zero)?
+                        extrema_reduce_backward(
+                            tx,
+                            ty,
+                            grad_out,
+                            in_shape,
+                            dims.is_empty(),
+                            &resolved,
+                            *keepdim,
+                        )?
                     }
                 };
                 self.accumulate_grad(grad_env, *input, gx)
@@ -1937,6 +1931,430 @@ impl CompiledTrainingGraph {
                 }
                 Ok(())
             }
+
+            IrOp::Permute { input, dims } => {
+                if !self.val_needs_grad[*input] {
+                    return Ok(());
+                }
+                let rank = dims.len();
+                let mut seen = vec![false; rank];
+                let mut inv_dims = vec![0usize; rank];
+                for (out_idx, &src_dim) in dims.iter().enumerate() {
+                    if src_dim >= rank || seen[src_dim] {
+                        return Err(FireError::InvalidArgument(format!(
+                            "Permute backward: invalid permutation {dims:?} for rank {rank}"
+                        )));
+                    }
+                    seen[src_dim] = true;
+                    inv_dims[src_dim] = out_idx;
+                }
+                let gx = grad_out.permute(&inv_dims)?;
+                self.accumulate_grad(grad_env, *input, gx)
+            }
+
+            IrOp::Slice {
+                input,
+                dim,
+                start,
+                step,
+                ..
+            } => {
+                if !self.val_needs_grad[*input] {
+                    return Ok(());
+                }
+                let in_shape = &runtime_shapes[*input];
+                let gx = if grad_out.numel() == 0
+                    || in_shape.numel() == 0
+                    || grad_out.device() == Device::Meta
+                {
+                    Tensor::zeros(in_shape.dims(), grad_out.dtype(), grad_out.device())?
+                } else {
+                    let rank = in_shape.rank();
+                    if *dim >= rank {
+                        return Err(FireError::InvalidArgument(format!(
+                            "Slice backward: dim {dim} out of range for shape {in_shape}"
+                        )));
+                    }
+                    if *step == 0 {
+                        return Err(FireError::InvalidArgument(
+                            "Slice backward: step must be positive".into(),
+                        ));
+                    }
+                    let dim_size = in_shape.dims()[*dim];
+                    let start_val = (*start).min(dim_size);
+                    let out_len = grad_out.dims()[*dim];
+                    let mut cur = if *step == 1 || out_len <= 1 {
+                        grad_out.clone()
+                    } else {
+                        let expanded =
+                            grad_out.unsqueeze(dim_usize_to_isize(*dim + 1, "Slice backward")?)?;
+                        let mut step_pad = vec![0isize; 2 * (rank - *dim)];
+                        let step_pair = step_pad.len() - 2;
+                        step_pad[step_pair + 1] = isize::try_from(*step - 1).map_err(|_| {
+                            FireError::InvalidArgument(
+                                "Slice backward: step exceeds isize::MAX".into(),
+                            )
+                        })?;
+                        let dilated = expanded.pad(&step_pad, 0.0)?;
+                        let mut flat_dims = grad_out.dims().to_vec();
+                        flat_dims[*dim] = out_len.checked_mul(*step).ok_or_else(|| {
+                            FireError::InvalidArgument(
+                                "Slice backward: dilated size overflow".into(),
+                            )
+                        })?;
+                        dilated.reshape(&flat_dims)?
+                    };
+                    let avail = dim_size.saturating_sub(start_val);
+                    if cur.dims()[*dim] > avail {
+                        cur = cur.narrow(dim_usize_to_isize(*dim, "Slice backward")?, 0, avail)?;
+                    }
+                    let right = avail.saturating_sub(cur.dims()[*dim]);
+                    if start_val == 0 && right == 0 {
+                        cur
+                    } else {
+                        let mut pad_pairs = vec![0isize; 2 * (rank - *dim)];
+                        let pair_start = pad_pairs.len() - 2;
+                        pad_pairs[pair_start] = start_val as isize;
+                        pad_pairs[pair_start + 1] = right as isize;
+                        cur.pad(&pad_pairs, 0.0)?
+                    }
+                };
+                self.accumulate_grad(grad_env, *input, gx)
+            }
+
+            IrOp::Select { input, dim, index } => {
+                if !self.val_needs_grad[*input] {
+                    return Ok(());
+                }
+                let in_shape = &runtime_shapes[*input];
+                let gx = if grad_out.numel() == 0
+                    || in_shape.numel() == 0
+                    || grad_out.device() == Device::Meta
+                {
+                    Tensor::zeros(in_shape.dims(), grad_out.dtype(), grad_out.device())?
+                } else {
+                    let rank = in_shape.rank();
+                    if *dim >= rank {
+                        return Err(FireError::InvalidArgument(format!(
+                            "Select backward: dim {dim} out of range for shape {in_shape}"
+                        )));
+                    }
+                    let dim_size = in_shape.dims()[*dim];
+                    if *index >= dim_size {
+                        return Err(FireError::OutOfBounds(format!(
+                            "Select backward: index {index} out of range for dim {dim} of size {dim_size}"
+                        )));
+                    }
+                    let unsqueezed =
+                        grad_out.unsqueeze(dim_usize_to_isize(*dim, "Select backward")?)?;
+                    let left = *index;
+                    let right = dim_size - *index - 1;
+                    if left == 0 && right == 0 {
+                        unsqueezed
+                    } else {
+                        let mut pad_pairs = vec![0isize; 2 * (rank - *dim)];
+                        let pair_start = pad_pairs.len() - 2;
+                        pad_pairs[pair_start] = left as isize;
+                        pad_pairs[pair_start + 1] = right as isize;
+                        unsqueezed.pad(&pad_pairs, 0.0)?
+                    }
+                };
+                self.accumulate_grad(grad_env, *input, gx)
+            }
+
+            IrOp::Unsqueeze { input, dim } => {
+                if !self.val_needs_grad[*input] {
+                    return Ok(());
+                }
+                let d = dim_usize_to_isize(*dim, "Unsqueeze backward")?;
+                let gx = grad_out.squeeze_dim(d)?;
+                self.accumulate_grad(grad_env, *input, gx)
+            }
+
+            IrOp::Squeeze { input, .. } => {
+                if !self.val_needs_grad[*input] {
+                    return Ok(());
+                }
+                let gx = grad_out.reshape(runtime_shapes[*input].dims())?;
+                self.accumulate_grad(grad_env, *input, gx)
+            }
+
+            IrOp::Cat { inputs, dim } => {
+                let d = dim_usize_to_isize(*dim, "Cat backward")?;
+                let mut offset = 0usize;
+                for &inp_id in inputs {
+                    let inp_shape = &runtime_shapes[inp_id];
+                    if *dim >= inp_shape.rank() {
+                        return Err(FireError::InvalidArgument(format!(
+                            "Cat backward: dim {dim} out of range for shape {inp_shape}"
+                        )));
+                    }
+                    let len = inp_shape.dims()[*dim];
+                    if self.val_needs_grad[inp_id] {
+                        let slice = grad_out.narrow(d, offset, len)?;
+                        self.accumulate_grad(grad_env, inp_id, slice)?;
+                    }
+                    offset = offset.checked_add(len).ok_or_else(|| {
+                        FireError::InvalidArgument("Cat backward: offset overflow".into())
+                    })?;
+                }
+                Ok(())
+            }
+
+            IrOp::Stack { inputs, dim } => {
+                let d = dim_usize_to_isize(*dim, "Stack backward")?;
+                for (i, &inp_id) in inputs.iter().enumerate() {
+                    if self.val_needs_grad[inp_id] {
+                        let idx = isize::try_from(i).map_err(|_| {
+                            FireError::InvalidArgument(format!(
+                                "Stack backward: index {i} exceeds isize::MAX"
+                            ))
+                        })?;
+                        let gi = grad_out.select(d, idx)?;
+                        self.accumulate_grad(grad_env, inp_id, gi)?;
+                    }
+                }
+                Ok(())
+            }
+
+            IrOp::LogSoftmax { input, dim } => {
+                if !self.val_needs_grad[*input] {
+                    return Ok(());
+                }
+                let y = get_env(fwd_env, fwd_id)?;
+                if y.numel() == 0 || grad_out.device() == Device::Meta {
+                    let z = Tensor::zeros(y.dims(), y.dtype(), y.device())?;
+                    return self.accumulate_grad(grad_env, *input, z);
+                }
+                let d = y
+                    .shape()
+                    .resolve_dim(dim_usize_to_isize(*dim, "LogSoftmax backward")?)?;
+                let (sum_shape, sum_buf) = grad_out
+                    .with_view(|vg| fire_backend::run_reduce(ReduceOp::Sum, vg, d, true))?;
+                let sum_g = Tensor::from_storage_buffer(sum_buf, sum_shape, grad_out.dtype());
+                let probs = run_unary_op(UnaryOp::Exp, y)?;
+                let prod = run_binary_op(BinaryOp::Mul, &probs, &sum_g)?;
+                let gx = run_binary_op(BinaryOp::Sub, grad_out, &prod)?;
+                self.accumulate_grad(grad_env, *input, gx)
+            }
+
+            IrOp::LogSumExp {
+                input,
+                dims,
+                keepdim,
+            } => {
+                if !self.val_needs_grad[*input] {
+                    return Ok(());
+                }
+                let in_shape = &runtime_shapes[*input];
+                if in_shape.numel() == 0 || grad_out.device() == Device::Meta {
+                    let z = Tensor::zeros(in_shape.dims(), grad_out.dtype(), grad_out.device())?;
+                    return self.accumulate_grad(grad_env, *input, z);
+                }
+                if in_shape.rank() == 0 {
+                    let gx = grad_out.reshape(&[])?;
+                    return self.accumulate_grad(grad_env, *input, gx);
+                }
+                let resolved = resolve_usize_reduce_dims(in_shape, dims, "LogSumExp backward")?;
+                let tx = get_env(fwd_env, *input)?;
+                let lse = get_env(fwd_env, fwd_id)?;
+                let g_restored = restore_reduced_shape(grad_out, in_shape, &resolved, *keepdim)?;
+                let lse_restored = restore_reduced_shape(lse, in_shape, &resolved, *keepdim)?;
+                let diff = run_binary_op(BinaryOp::Sub, tx, &lse_restored)?;
+                let prob = run_unary_op(UnaryOp::Exp, &diff)?;
+                let gx = run_binary_op(BinaryOp::Mul, &g_restored, &prob)?;
+                self.accumulate_grad(grad_env, *input, gx)
+            }
+
+            IrOp::Amax {
+                input,
+                dims,
+                keepdim,
+            }
+            | IrOp::Amin {
+                input,
+                dims,
+                keepdim,
+            } => {
+                if !self.val_needs_grad[*input] {
+                    return Ok(());
+                }
+                let in_shape = &runtime_shapes[*input];
+                let resolved = resolve_usize_reduce_dims(in_shape, dims, "Amax/Amin backward")?;
+                let tx = get_env(fwd_env, *input)?;
+                let ty = get_env(fwd_env, fwd_id)?;
+                let gx = extrema_reduce_backward(
+                    tx,
+                    ty,
+                    grad_out,
+                    in_shape,
+                    dims.is_empty(),
+                    &resolved,
+                    *keepdim,
+                )?;
+                self.accumulate_grad(grad_env, *input, gx)
+            }
+
+            IrOp::Conv3d {
+                input,
+                weight,
+                bias,
+                stride,
+                padding,
+                dilation,
+                groups,
+            } => {
+                let need_x = self.val_needs_grad[*input];
+                let need_w = self.val_needs_grad[*weight];
+                let need_b = bias.is_some_and(|b| self.val_needs_grad[b]);
+                if !need_x && !need_w && !need_b {
+                    return Ok(());
+                }
+                let tx = get_env(fwd_env, *input)?;
+                let tw = get_env(fwd_env, *weight)?;
+                let params = Conv3dParams {
+                    stride: *stride,
+                    padding: *padding,
+                    dilation: *dilation,
+                    groups: *groups,
+                };
+                let (gx_buf, gw_buf, gb_buf) = with_tensor_views(&[grad_out, tx, tw], |vs| {
+                    fire_backend::cpu::spatial_ext::run_conv3d_backward(
+                        vs[0], vs[1], vs[2], need_b, params,
+                    )
+                })?;
+                if need_x {
+                    let gx = Tensor::from_storage_buffer(gx_buf, tx.shape().clone(), tx.dtype());
+                    self.accumulate_grad(grad_env, *input, gx)?;
+                }
+                if need_w {
+                    let gw = Tensor::from_storage_buffer(gw_buf, tw.shape().clone(), tw.dtype());
+                    self.accumulate_grad(grad_env, *weight, gw)?;
+                }
+                if let (Some(b_id), true) = (*bias, need_b) {
+                    let buf = gb_buf.ok_or_else(|| {
+                        FireError::BackendError(
+                            "conv3d_backward omitted required bias gradient".into(),
+                        )
+                    })?;
+                    let gb =
+                        Tensor::from_storage_buffer(buf, runtime_shapes[b_id].clone(), tx.dtype());
+                    self.accumulate_grad(grad_env, b_id, gb)?;
+                }
+                Ok(())
+            }
+
+            IrOp::Interpolate {
+                input,
+                mode,
+                align_corners,
+                ..
+            } => {
+                if !self.val_needs_grad[*input] {
+                    return Ok(());
+                }
+                let in_shape = &runtime_shapes[*input];
+                let interp_mode = decode_interpolate_mode(*mode)?;
+                let gx_buf = grad_out.with_view(|vgo| {
+                    fire_backend::cpu::spatial_ext::run_interpolate_backward(
+                        vgo,
+                        in_shape,
+                        interp_mode,
+                        *align_corners,
+                    )
+                })?;
+                let gx = Tensor::from_storage_buffer(gx_buf, in_shape.clone(), grad_out.dtype());
+                self.accumulate_grad(grad_env, *input, gx)
+            }
+
+            IrOp::GridSample {
+                input,
+                grid,
+                mode,
+                padding_mode,
+                align_corners,
+            } => {
+                let need_input = self.val_needs_grad[*input];
+                let need_grid = self.val_needs_grad[*grid];
+                if !need_input && !need_grid {
+                    return Ok(());
+                }
+                let tx = get_env(fwd_env, *input)?;
+                let tg = get_env(fwd_env, *grid)?;
+                let gs_mode = decode_grid_sample_mode(*mode)?;
+                let gs_pad = decode_grid_sample_padding_mode(*padding_mode)?;
+                let (gi_buf, gg_buf) = with_tensor_views(&[grad_out, tx, tg], |vs| {
+                    fire_backend::run_grid_sample_backward(
+                        vs[0],
+                        vs[1],
+                        vs[2],
+                        gs_mode,
+                        gs_pad,
+                        *align_corners,
+                        need_input,
+                        need_grid,
+                    )
+                })?;
+                if need_input {
+                    let buf = gi_buf.ok_or_else(|| {
+                        FireError::BackendError(
+                            "grid_sample_backward omitted required input gradient".into(),
+                        )
+                    })?;
+                    let gi = Tensor::from_storage_buffer(buf, tx.shape().clone(), tx.dtype());
+                    self.accumulate_grad(grad_env, *input, gi)?;
+                }
+                if need_grid {
+                    let buf = gg_buf.ok_or_else(|| {
+                        FireError::BackendError(
+                            "grid_sample_backward omitted required grid gradient".into(),
+                        )
+                    })?;
+                    let gg = Tensor::from_storage_buffer(buf, tg.shape().clone(), tg.dtype());
+                    self.accumulate_grad(grad_env, *grid, gg)?;
+                }
+                Ok(())
+            }
+
+            IrOp::Addcmul {
+                input,
+                tensor1,
+                tensor2,
+                value,
+            } => {
+                let need_in = self.val_needs_grad[*input];
+                let need_t1 = self.val_needs_grad[*tensor1];
+                let need_t2 = self.val_needs_grad[*tensor2];
+                if !need_in && !need_t1 && !need_t2 {
+                    return Ok(());
+                }
+                let promoted_dt = node.dtype;
+                let g = cast_if_needed(grad_out, promoted_dt)?;
+                if need_in {
+                    let gi = reduce_grad_to_shape(&g, &runtime_shapes[*input])?;
+                    let grad_input = cast_if_needed(&gi, self.fwd_graph.nodes[*input].dtype)?;
+                    self.accumulate_grad(grad_env, *input, grad_input)?;
+                }
+                if need_t1 || need_t2 {
+                    let val_t = scalar_const_like(*value, &g)?;
+                    let g_scaled = run_binary_op(BinaryOp::Mul, &g, &val_t)?;
+                    if need_t1 {
+                        let t2 = cast_if_needed(get_env(fwd_env, *tensor2)?, promoted_dt)?;
+                        let raw = run_binary_op(BinaryOp::Mul, &g_scaled, &t2)?;
+                        let gt1 = reduce_grad_to_shape(&raw, &runtime_shapes[*tensor1])?;
+                        let grad_t1 = cast_if_needed(&gt1, self.fwd_graph.nodes[*tensor1].dtype)?;
+                        self.accumulate_grad(grad_env, *tensor1, grad_t1)?;
+                    }
+                    if need_t2 {
+                        let t1 = cast_if_needed(get_env(fwd_env, *tensor1)?, promoted_dt)?;
+                        let raw = run_binary_op(BinaryOp::Mul, &g_scaled, &t1)?;
+                        let gt2 = reduce_grad_to_shape(&raw, &runtime_shapes[*tensor2])?;
+                        let grad_t2 = cast_if_needed(&gt2, self.fwd_graph.nodes[*tensor2].dtype)?;
+                        self.accumulate_grad(grad_env, *tensor2, grad_t2)?;
+                    }
+                }
+                Ok(())
+            }
         }
     }
 
@@ -1970,7 +2388,17 @@ fn required_saved_for_op(
     val_needs_grad: &[bool],
 ) -> (Vec<ValueId>, bool) {
     match op {
-        IrOp::Input(_) | IrOp::Reshape { .. } | IrOp::Transpose { .. } => (Vec::new(), false),
+        IrOp::Input(_)
+        | IrOp::Reshape { .. }
+        | IrOp::Transpose { .. }
+        | IrOp::Permute { .. }
+        | IrOp::Slice { .. }
+        | IrOp::Select { .. }
+        | IrOp::Unsqueeze { .. }
+        | IrOp::Squeeze { .. }
+        | IrOp::Cat { .. }
+        | IrOp::Stack { .. }
+        | IrOp::Interpolate { .. } => (Vec::new(), false),
         IrOp::Unary { op, x } => {
             if unary_saves_output(*op) {
                 (vec![node_id], false)
@@ -2071,7 +2499,9 @@ fn required_saved_for_op(
             }
             (saved, false)
         }
-        IrOp::Conv1d { input, weight, .. } | IrOp::Conv2d { input, weight, .. } => {
+        IrOp::Conv1d { input, weight, .. }
+        | IrOp::Conv2d { input, weight, .. }
+        | IrOp::Conv3d { input, weight, .. } => {
             let mut saved = vec![*input];
             if !saved.contains(weight) {
                 saved.push(*weight);
@@ -2164,6 +2594,29 @@ fn required_saved_for_op(
             }
             (saved, false)
         }
+        IrOp::LogSoftmax { .. } => (vec![node_id], false),
+        IrOp::LogSumExp { input, .. } | IrOp::Amax { input, .. } | IrOp::Amin { input, .. } => {
+            (vec![*input, node_id], false)
+        }
+        IrOp::GridSample { input, grid, .. } => {
+            let mut saved = vec![*input];
+            if !saved.contains(grid) {
+                saved.push(*grid);
+            }
+            (saved, false)
+        }
+        IrOp::Addcmul {
+            tensor1, tensor2, ..
+        } => {
+            let mut saved = Vec::new();
+            if val_needs_grad[*tensor2] {
+                saved.push(*tensor1);
+            }
+            if val_needs_grad[*tensor1] && !saved.contains(tensor2) {
+                saved.push(*tensor2);
+            }
+            (saved, false)
+        }
     }
 }
 
@@ -2217,6 +2670,9 @@ fn unary_saves_input(op: UnaryOp) -> bool {
             | UnaryOp::Erfc
             | UnaryOp::Expm1
             | UnaryOp::Log1p
+            | UnaryOp::Acosh
+            | UnaryOp::Asinh
+            | UnaryOp::Atanh
     )
 }
 
@@ -2251,7 +2707,7 @@ fn reduce_sum_axes(t: &Tensor, axes: &[usize]) -> FireResult<Tensor> {
     Ok(Tensor::from_storage_buffer(buf, out_shape, t.dtype()))
 }
 
-/// 100% device-native reverse-mode VJP for all 29 `UnaryOp` variants (zero CPU fallback on iGPU).
+/// 100% device-native reverse-mode VJP for all 32 `UnaryOp` variants (zero CPU fallback on iGPU).
 fn unary_backward(op: UnaryOp, grad_out: &Tensor, saved: Option<&Tensor>) -> FireResult<Tensor> {
     let req = || {
         saved.ok_or_else(|| {
@@ -2343,7 +2799,10 @@ fn unary_backward(op: UnaryOp, grad_out: &Tensor, saved: Option<&Tensor>) -> Fir
         | UnaryOp::Erf
         | UnaryOp::Erfc
         | UnaryOp::Expm1
-        | UnaryOp::Log1p => {
+        | UnaryOp::Log1p
+        | UnaryOp::Acosh
+        | UnaryOp::Asinh
+        | UnaryOp::Atanh => {
             let x = req()?;
             let buf = with_tensor_views(&[grad_out, x], |vs| {
                 fire_backend::run_unary_backward_hp(op, vs[0], vs[1])
@@ -2574,6 +3033,73 @@ fn matmul_backward(
             Ok((ga, gb))
         }
     }
+}
+
+/// Resolves `usize` reduction axes into a sorted, deduplicated axis list.
+///
+/// An empty `dims` slice represents global reduction over all axes `0..in_shape.rank()`.
+fn resolve_usize_reduce_dims(in_shape: &Shape, dims: &[usize], op: &str) -> FireResult<Vec<usize>> {
+    let rank = in_shape.rank();
+    if dims.is_empty() {
+        return Ok((0..rank).collect());
+    }
+    if rank == 0 {
+        if dims.len() == 1 && dims[0] == 0 {
+            return Ok(Vec::new());
+        }
+        return Err(FireError::InvalidArgument(format!(
+            "{op}: reduction dims {dims:?} invalid for 0-D shape {in_shape}"
+        )));
+    }
+    let mut resolved = Vec::with_capacity(dims.len());
+    for &d in dims {
+        if d >= rank {
+            return Err(FireError::InvalidArgument(format!(
+                "{op}: reduction dim {d} out of range for shape {in_shape}"
+            )));
+        }
+        if resolved.contains(&d) {
+            return Err(FireError::InvalidArgument(format!(
+                "{op}: duplicate reduction dim {d} for shape {in_shape}"
+            )));
+        }
+        resolved.push(d);
+    }
+    resolved.sort_unstable();
+    Ok(resolved)
+}
+
+/// Device-native even tie-splitting reverse-mode VJP shared by `Reduce(Max)`, `Amax`, and `Amin`,
+/// aligned with PyTorch 2.14.1 `value_selecting_reduction_backward` (`g_exp * mask / counts`).
+fn extrema_reduce_backward(
+    tx: &Tensor,
+    ty: &Tensor,
+    grad_out: &Tensor,
+    in_shape: &Shape,
+    is_global: bool,
+    resolved: &[usize],
+    keepdim: bool,
+) -> FireResult<Tensor> {
+    if in_shape.numel() == 0 || grad_out.device() == Device::Meta {
+        return Tensor::zeros(in_shape.dims(), grad_out.dtype(), grad_out.device());
+    }
+    if in_shape.rank() == 0 {
+        return grad_out.reshape(&[]);
+    }
+    let g_restored = restore_reduced_shape(grad_out, in_shape, resolved, keepdim)?;
+    let y_restored = restore_reduced_shape(ty, in_shape, resolved, keepdim)?;
+    let mask = tx.eq_tensor(&y_restored)?.to_dtype(tx.dtype())?;
+    let norm_dims: Vec<isize> = if is_global {
+        Vec::new()
+    } else {
+        resolved
+            .iter()
+            .map(|&d| dim_usize_to_isize(d, "extrema_reduce_backward"))
+            .collect::<FireResult<_>>()?
+    };
+    let counts = mask.sum_dims(&norm_dims, true)?;
+    let g_exp = g_restored.expand(in_shape.dims())?;
+    g_exp.mul(&mask)?.div(&counts)
 }
 
 /// Restores singleton dimensions of size `1` at every reduced axis when `keepdim == false`.
@@ -4134,5 +4660,718 @@ mod tests {
                 1e-5,
             );
         }
+    }
+
+    #[test]
+    fn wave12_inverse_hyperbolic_unary_aot_backward() {
+        type InvHypCase = (UnaryOp, [f32; 4], fn(f32) -> f32, fn(f32) -> f32);
+        let cases: [InvHypCase; 3] = [
+            (UnaryOp::Acosh, [1.25, 1.6, 2.2, 3.5], f32::acosh, |v| {
+                1.0 / (v * v - 1.0).sqrt()
+            }),
+            (UnaryOp::Asinh, [-1.4, -0.3, 0.45, 2.1], f32::asinh, |v| {
+                1.0 / (v * v + 1.0).sqrt()
+            }),
+            (UnaryOp::Atanh, [-0.65, -0.2, 0.15, 0.7], f32::atanh, |v| {
+                1.0 / (1.0 - v * v)
+            }),
+        ];
+
+        for (uop, vals, fwd_fn, deriv_fn) in cases {
+            let x = Tensor::from_f32(&vals, &[4], Device::Cpu).unwrap();
+            let mut gb = GraphBuilder::new();
+            let ix = gb.input(x.shape().clone(), x.dtype());
+            let uy = gb.unary(uop, ix);
+            let loss = gb.reduce(ReduceOp::Sum, uy, vec![], false).unwrap();
+            let ir = gb.finish(loss).unwrap();
+
+            let train = compile_training_graph(ir, vec![0]).unwrap();
+            let (c_loss, c_grads, _) = train.run_step(&[&x]).unwrap();
+
+            let want_loss: f32 = vals.iter().copied().map(fwd_fn).sum();
+            let want_grad: Vec<f32> = vals.iter().copied().map(deriv_fn).collect();
+            assert_close(
+                &format!("aot_unary_{uop:?}_loss"),
+                &[c_loss.item_f32().unwrap()],
+                &[want_loss],
+                1e-5,
+            );
+            assert_close(
+                &format!("aot_unary_{uop:?}_grad"),
+                &c_grads[0].as_ref().unwrap().to_f32_vec().unwrap(),
+                &want_grad,
+                1e-5,
+            );
+        }
+    }
+
+    #[test]
+    fn wave12_all_15_new_irops_forward_and_aot_backward_match_eager() {
+        use crate::ir::IrNode;
+        use fire_backend::cpu::spatial_ext::InterpolateMode;
+        use fire_backend::{GridSampleMode, GridSamplePaddingMode};
+
+        fn build_ir_graph(inputs: &[&Tensor], extra_nodes: Vec<(IrOp, Shape, DType)>) -> IrGraph {
+            let mut nodes = Vec::with_capacity(inputs.len() + extra_nodes.len());
+            let mut input_ids = Vec::with_capacity(inputs.len());
+            let mut input_sym_shapes = Vec::with_capacity(inputs.len());
+            let mut input_devices = Vec::with_capacity(inputs.len());
+            for (slot, t) in inputs.iter().enumerate() {
+                nodes.push(IrNode {
+                    id: slot,
+                    op: IrOp::Input(slot),
+                    shape: t.shape().clone(),
+                    dtype: t.dtype(),
+                });
+                input_ids.push(slot);
+                input_sym_shapes.push(None);
+                input_devices.push(Some(t.device()));
+            }
+            for (op, shape, dtype) in extra_nodes {
+                let id = nodes.len();
+                nodes.push(IrNode {
+                    id,
+                    op,
+                    shape,
+                    dtype,
+                });
+            }
+            let output = nodes.len() - 1;
+            IrGraph {
+                nodes,
+                input_ids,
+                input_sym_shapes,
+                input_devices,
+                output,
+                outputs: vec![output],
+            }
+        }
+
+        fn check_op_fwd_and_bwd(
+            inputs: &[&Tensor],
+            op: IrOp,
+            eager_fn: impl FnOnce(&[Tensor]) -> Tensor,
+            tol: f32,
+            label: &str,
+        ) {
+            let eager_ins: Vec<Tensor> =
+                inputs.iter().map(|t| t.with_requires_grad(true)).collect();
+            let eager_out = eager_fn(&eager_ins);
+            let out_shape = eager_out.shape().clone();
+            let out_dtype = eager_out.dtype();
+            let weights = if out_shape.rank() == 0 {
+                Tensor::from_f32(&[1.37], &[], Device::Cpu).unwrap()
+            } else {
+                Tensor::deterministic_sin(out_shape.dims(), 912.0, 0.9, Device::Cpu).unwrap()
+            };
+            let eager_loss = eager_out
+                .mul(&weights)
+                .unwrap()
+                .sum_dims(&[], false)
+                .unwrap();
+            eager_loss.backward().unwrap();
+
+            // 1) Forward-only CompiledGraph parity.
+            let fwd_ir = build_ir_graph(inputs, vec![(op.clone(), out_shape.clone(), out_dtype)]);
+            let compiled = CompiledGraph::compile(fwd_ir, Device::Cpu).unwrap();
+            let c_out = compiled.run(inputs).unwrap();
+            assert_eq!(c_out.dims(), eager_out.dims(), "{label}: fwd shape");
+            assert_close(
+                &format!("{label}_fwd"),
+                &c_out.to_f32_vec().unwrap(),
+                &eager_out.to_f32_vec().unwrap(),
+                tol,
+            );
+
+            // 2) Joint AOT forward+backward parity.
+            let w_slot = inputs.len();
+            let op_id = w_slot + 1;
+            let mul_id = w_slot + 2;
+            let mut train_inputs: Vec<&Tensor> = inputs.to_vec();
+            train_inputs.push(&weights);
+            let train_ir = build_ir_graph(
+                &train_inputs,
+                vec![
+                    (op, out_shape.clone(), out_dtype),
+                    (
+                        IrOp::Binary {
+                            op: BinaryOp::Mul,
+                            a: op_id,
+                            b: w_slot,
+                        },
+                        out_shape,
+                        out_dtype,
+                    ),
+                    (
+                        IrOp::Reduce {
+                            op: ReduceOp::Sum,
+                            input: mul_id,
+                            dims: vec![],
+                            keepdim: false,
+                        },
+                        Shape::scalar(),
+                        out_dtype,
+                    ),
+                ],
+            );
+            let grad_indices: Vec<usize> = (0..inputs.len()).collect();
+            let train = compile_training_graph(train_ir, grad_indices).unwrap();
+            let (c_loss, c_grads, _) = train.run_step(&train_inputs).unwrap();
+
+            assert_close(
+                &format!("{label}_loss"),
+                &[c_loss.item_f32().unwrap()],
+                &[eager_loss.item_f32().unwrap()],
+                tol,
+            );
+            for (i, ein) in eager_ins.iter().enumerate() {
+                let want = ein.grad().unwrap().to_f32_vec().unwrap();
+                let got = c_grads[i].as_ref().unwrap().to_f32_vec().unwrap();
+                assert_close(&format!("{label}_grad_{i}"), &got, &want, tol);
+            }
+        }
+
+        // 1) Permute
+        let x3 = Tensor::deterministic_sin(&[2, 3, 4], 1201.0, 0.8, Device::Cpu).unwrap();
+        check_op_fwd_and_bwd(
+            &[&x3],
+            IrOp::Permute {
+                input: 0,
+                dims: vec![2, 0, 1],
+            },
+            |ins| ins[0].permute(&[2, 0, 1]).unwrap(),
+            1e-5,
+            "permute",
+        );
+
+        // 2) Slice (step=1 and step=2)
+        let xs = Tensor::deterministic_sin(&[2, 7, 3], 1202.0, 0.7, Device::Cpu).unwrap();
+        check_op_fwd_and_bwd(
+            &[&xs],
+            IrOp::Slice {
+                input: 0,
+                dim: 1,
+                start: 2,
+                end: 5,
+                step: 1,
+            },
+            |ins| ins[0].slice(1, Some(2), Some(5), 1).unwrap(),
+            1e-5,
+            "slice_step1",
+        );
+        check_op_fwd_and_bwd(
+            &[&xs],
+            IrOp::Slice {
+                input: 0,
+                dim: 1,
+                start: 1,
+                end: 6,
+                step: 2,
+            },
+            |ins| ins[0].slice(1, Some(1), Some(6), 2).unwrap(),
+            1e-5,
+            "slice_step2",
+        );
+
+        // 3) Select
+        let xsel = Tensor::deterministic_sin(&[2, 4, 3], 1203.0, 0.6, Device::Cpu).unwrap();
+        check_op_fwd_and_bwd(
+            &[&xsel],
+            IrOp::Select {
+                input: 0,
+                dim: 1,
+                index: 2,
+            },
+            |ins| ins[0].select(1, 2).unwrap(),
+            1e-5,
+            "select",
+        );
+
+        // 4) Unsqueeze
+        let x2 = Tensor::deterministic_sin(&[2, 3], 1204.0, 0.9, Device::Cpu).unwrap();
+        check_op_fwd_and_bwd(
+            &[&x2],
+            IrOp::Unsqueeze { input: 0, dim: 1 },
+            |ins| ins[0].unsqueeze(1).unwrap(),
+            1e-5,
+            "unsqueeze",
+        );
+
+        // 5) Squeeze (dim=None and dim=Some)
+        let xsq = Tensor::deterministic_sin(&[1, 3, 1, 2], 1205.0, 0.8, Device::Cpu).unwrap();
+        check_op_fwd_and_bwd(
+            &[&xsq],
+            IrOp::Squeeze {
+                input: 0,
+                dim: None,
+            },
+            |ins| ins[0].squeeze().unwrap(),
+            1e-5,
+            "squeeze_all",
+        );
+        check_op_fwd_and_bwd(
+            &[&xsq],
+            IrOp::Squeeze {
+                input: 0,
+                dim: Some(2),
+            },
+            |ins| ins[0].squeeze_dim(2).unwrap(),
+            1e-5,
+            "squeeze_dim",
+        );
+
+        // 6) Cat
+        let ca = Tensor::deterministic_sin(&[2, 2, 3], 1206.0, 0.7, Device::Cpu).unwrap();
+        let cb = Tensor::deterministic_sin(&[2, 4, 3], 1207.0, 0.7, Device::Cpu).unwrap();
+        check_op_fwd_and_bwd(
+            &[&ca, &cb],
+            IrOp::Cat {
+                inputs: vec![0, 1],
+                dim: 1,
+            },
+            |ins| Tensor::cat(&[&ins[0], &ins[1]], 1).unwrap(),
+            1e-5,
+            "cat",
+        );
+
+        // 7) Stack
+        let sa = Tensor::deterministic_sin(&[2, 3], 1208.0, 0.6, Device::Cpu).unwrap();
+        let sb = Tensor::deterministic_sin(&[2, 3], 1209.0, 0.6, Device::Cpu).unwrap();
+        let sc = Tensor::deterministic_sin(&[2, 3], 1210.0, 0.6, Device::Cpu).unwrap();
+        check_op_fwd_and_bwd(
+            &[&sa, &sb, &sc],
+            IrOp::Stack {
+                inputs: vec![0, 1, 2],
+                dim: 1,
+            },
+            |ins| Tensor::stack(&[&ins[0], &ins[1], &ins[2]], 1).unwrap(),
+            1e-5,
+            "stack",
+        );
+
+        // 8) LogSoftmax
+        let xlsm = Tensor::deterministic_sin(&[3, 5], 1211.0, 1.2, Device::Cpu).unwrap();
+        check_op_fwd_and_bwd(
+            &[&xlsm],
+            IrOp::LogSoftmax { input: 0, dim: 1 },
+            |ins| ins[0].log_softmax(1).unwrap(),
+            1e-5,
+            "log_softmax",
+        );
+
+        // 9) LogSumExp (single-dim keepdim=false and multi-dim keepdim=true)
+        check_op_fwd_and_bwd(
+            &[&x3],
+            IrOp::LogSumExp {
+                input: 0,
+                dims: vec![1],
+                keepdim: false,
+            },
+            |ins| ins[0].logsumexp(&[1], false).unwrap(),
+            1e-5,
+            "logsumexp_1d",
+        );
+        check_op_fwd_and_bwd(
+            &[&x3],
+            IrOp::LogSumExp {
+                input: 0,
+                dims: vec![0, 2],
+                keepdim: true,
+            },
+            |ins| ins[0].logsumexp(&[0, 2], true).unwrap(),
+            1e-5,
+            "logsumexp_2d_keepdim",
+        );
+
+        // 10 & 11) Amax & Amin (including exact even tie-splitting and multi-dim)
+        let xtie_max =
+            Tensor::from_f32(&[2.0, 2.0, 1.0, 3.0, 1.0, 3.0], &[2, 3], Device::Cpu).unwrap();
+        check_op_fwd_and_bwd(
+            &[&xtie_max],
+            IrOp::Amax {
+                input: 0,
+                dims: vec![1],
+                keepdim: false,
+            },
+            |ins| ins[0].amax(&[1], false).unwrap(),
+            1e-5,
+            "amax_ties",
+        );
+        check_op_fwd_and_bwd(
+            &[&x3],
+            IrOp::Amax {
+                input: 0,
+                dims: vec![0, 2],
+                keepdim: true,
+            },
+            |ins| ins[0].amax(&[0, 2], true).unwrap(),
+            1e-5,
+            "amax_2d_keepdim",
+        );
+
+        let xtie_min =
+            Tensor::from_f32(&[1.0, 1.0, 4.0, 2.0, 5.0, 2.0], &[2, 3], Device::Cpu).unwrap();
+        check_op_fwd_and_bwd(
+            &[&xtie_min],
+            IrOp::Amin {
+                input: 0,
+                dims: vec![1],
+                keepdim: false,
+            },
+            |ins| ins[0].amin(&[1], false).unwrap(),
+            1e-5,
+            "amin_ties",
+        );
+        check_op_fwd_and_bwd(
+            &[&x3],
+            IrOp::Amin {
+                input: 0,
+                dims: vec![0, 2],
+                keepdim: true,
+            },
+            |ins| ins[0].amin(&[0, 2], true).unwrap(),
+            1e-5,
+            "amin_2d_keepdim",
+        );
+
+        // 12) Conv3d
+        let c3x = Tensor::deterministic_sin(&[1, 2, 3, 4, 4], 1212.0, 0.5, Device::Cpu).unwrap();
+        let c3w = Tensor::deterministic_sin(&[3, 2, 2, 2, 2], 1213.0, 0.4, Device::Cpu).unwrap();
+        let c3b = Tensor::deterministic_sin(&[3], 1214.0, 0.3, Device::Cpu).unwrap();
+        check_op_fwd_and_bwd(
+            &[&c3x, &c3w, &c3b],
+            IrOp::Conv3d {
+                input: 0,
+                weight: 1,
+                bias: Some(2),
+                stride: [1, 1, 1],
+                padding: [0, 0, 0],
+                dilation: [1, 1, 1],
+                groups: 1,
+            },
+            |ins| {
+                ins[0]
+                    .conv3d(&ins[1], Some(&ins[2]), Conv3dParams::default())
+                    .unwrap()
+            },
+            1e-4,
+            "conv3d",
+        );
+
+        // 13) Interpolate (Nearest, Bilinear, Bicubic)
+        let ximg = Tensor::deterministic_sin(&[1, 2, 3, 4], 1215.0, 0.7, Device::Cpu).unwrap();
+        check_op_fwd_and_bwd(
+            &[&ximg],
+            IrOp::Interpolate {
+                input: 0,
+                out_h: 5,
+                out_w: 6,
+                mode: 0,
+                align_corners: false,
+            },
+            |ins| {
+                ins[0]
+                    .interpolate(Some(&[5, 6]), None, InterpolateMode::Nearest, None)
+                    .unwrap()
+            },
+            1e-5,
+            "interpolate_nearest",
+        );
+        check_op_fwd_and_bwd(
+            &[&ximg],
+            IrOp::Interpolate {
+                input: 0,
+                out_h: 5,
+                out_w: 6,
+                mode: 1,
+                align_corners: true,
+            },
+            |ins| {
+                ins[0]
+                    .interpolate(Some(&[5, 6]), None, InterpolateMode::Bilinear, Some(true))
+                    .unwrap()
+            },
+            1e-5,
+            "interpolate_bilinear",
+        );
+        check_op_fwd_and_bwd(
+            &[&ximg],
+            IrOp::Interpolate {
+                input: 0,
+                out_h: 5,
+                out_w: 6,
+                mode: 2,
+                align_corners: false,
+            },
+            |ins| {
+                ins[0]
+                    .interpolate(Some(&[5, 6]), None, InterpolateMode::Bicubic, Some(false))
+                    .unwrap()
+            },
+            1e-4,
+            "interpolate_bicubic",
+        );
+
+        // 14) GridSample (Bilinear+Zeros and Nearest+Border, wrt both input and grid)
+        let gsx = Tensor::deterministic_sin(&[1, 2, 4, 4], 1216.0, 0.7, Device::Cpu).unwrap();
+        let gsg = Tensor::from_f32(
+            &[-0.63, -0.41, 0.37, -0.52, -0.29, 0.48, 0.61, 0.27],
+            &[1, 2, 2, 2],
+            Device::Cpu,
+        )
+        .unwrap();
+        check_op_fwd_and_bwd(
+            &[&gsx, &gsg],
+            IrOp::GridSample {
+                input: 0,
+                grid: 1,
+                mode: 0,
+                padding_mode: 0,
+                align_corners: false,
+            },
+            |ins| {
+                ins[0]
+                    .grid_sample(
+                        &ins[1],
+                        GridSampleMode::Bilinear,
+                        GridSamplePaddingMode::Zeros,
+                        false,
+                    )
+                    .unwrap()
+            },
+            1e-5,
+            "grid_sample_bilinear",
+        );
+        check_op_fwd_and_bwd(
+            &[&gsx, &gsg],
+            IrOp::GridSample {
+                input: 0,
+                grid: 1,
+                mode: 1,
+                padding_mode: 1,
+                align_corners: true,
+            },
+            |ins| {
+                ins[0]
+                    .grid_sample(
+                        &ins[1],
+                        GridSampleMode::Nearest,
+                        GridSamplePaddingMode::Border,
+                        true,
+                    )
+                    .unwrap()
+            },
+            1e-5,
+            "grid_sample_nearest",
+        );
+
+        // 15) Addcmul (with broadcasting)
+        let ac_in = Tensor::deterministic_sin(&[2, 3], 1217.0, 0.8, Device::Cpu).unwrap();
+        let ac_t1 = Tensor::deterministic_sin(&[2, 1], 1218.0, 0.7, Device::Cpu).unwrap();
+        let ac_t2 = Tensor::deterministic_sin(&[1, 3], 1219.0, 0.6, Device::Cpu).unwrap();
+        check_op_fwd_and_bwd(
+            &[&ac_in, &ac_t1, &ac_t2],
+            IrOp::Addcmul {
+                input: 0,
+                tensor1: 1,
+                tensor2: 2,
+                value: 0.75,
+            },
+            |ins| ins[0].addcmul(&ins[1], &ins[2], 0.75).unwrap(),
+            1e-5,
+            "addcmul_bcast",
+        );
+    }
+
+    #[test]
+    fn addcmul_mixed_dtype_f16_f32_forward_and_backward() {
+        let inp_f16 = Tensor::from_f32(&[1.0, -2.0, 0.5, 3.0, -0.5, 2.0], &[2, 3], Device::Cpu)
+            .expect("inp")
+            .to_dtype(DType::F16)
+            .expect("inp_f16");
+        let t1_f32 = Tensor::from_f32(&[2.0, -1.5], &[2, 1], Device::Cpu).expect("t1");
+        let t2_f32 = Tensor::from_f32(&[0.5, 1.5, -2.0], &[1, 3], Device::Cpu).expect("t2");
+        let w_f32 = Tensor::from_f32(&[0.25, -0.5, 1.0, 0.75, -1.25, 0.5], &[2, 3], Device::Cpu)
+            .expect("weights");
+
+        // Eager reference in promoted F32.
+        let einp = inp_f16
+            .to_dtype(DType::F32)
+            .expect("cast inp")
+            .with_requires_grad(true);
+        let et1 = t1_f32.with_requires_grad(true);
+        let et2 = t2_f32.with_requires_grad(true);
+        let eloss = einp
+            .addcmul(&et1, &et2, 0.75)
+            .expect("eager addcmul")
+            .mul(&w_f32)
+            .expect("mul")
+            .sum_dims(&[], false)
+            .expect("sum");
+        eloss.backward().expect("eager bwd");
+
+        // AOT compiled training graph with F16 input + F32 tensor1 + F32 tensor2.
+        let mut gb = GraphBuilder::new();
+        let i0 = gb.input(inp_f16.shape().clone(), DType::F16);
+        let i1 = gb.input(t1_f32.shape().clone(), DType::F32);
+        let i2 = gb.input(t2_f32.shape().clone(), DType::F32);
+        let iw = gb.input(w_f32.shape().clone(), DType::F32);
+        let ac = gb.addcmul(i0, i1, i2, 0.75).expect("ir addcmul");
+        let prod = gb.binary(BinaryOp::Mul, ac, iw).expect("ir mul");
+        let loss_id = gb
+            .reduce(ReduceOp::Sum, prod, vec![], false)
+            .expect("ir sum");
+        let graph = gb.finish(loss_id).expect("finish");
+
+        let train = compile_training_graph(graph, vec![0, 1, 2]).expect("compile");
+        let (c_loss, c_grads, _) = train
+            .run_step(&[&inp_f16, &t1_f32, &t2_f32, &w_f32])
+            .expect("run_step");
+
+        assert_eq!(c_loss.dtype(), DType::F32);
+        assert_close(
+            "mixed_addcmul_loss",
+            &[c_loss.item_f32().expect("loss")],
+            &[eloss.item_f32().expect("eloss")],
+            1e-4,
+        );
+        let g0 = c_grads[0].as_ref().expect("g0");
+        let g1 = c_grads[1].as_ref().expect("g1");
+        let g2 = c_grads[2].as_ref().expect("g2");
+        assert_eq!(
+            g0.dtype(),
+            DType::F16,
+            "grad_input must be cast back to F16"
+        );
+        assert_eq!(g1.dtype(), DType::F32);
+        assert_eq!(g2.dtype(), DType::F32);
+
+        assert_close(
+            "mixed_addcmul_g0",
+            &g0.to_f32_vec().expect("g0 vec"),
+            &einp.grad().expect("einp grad").to_f32_vec().expect("want"),
+            1e-2,
+        );
+        assert_close(
+            "mixed_addcmul_g1",
+            &g1.to_f32_vec().expect("g1 vec"),
+            &et1.grad().expect("et1 grad").to_f32_vec().expect("want"),
+            1e-4,
+        );
+        assert_close(
+            "mixed_addcmul_g2",
+            &g2.to_f32_vec().expect("g2 vec"),
+            &et2.grad().expect("et2 grad").to_f32_vec().expect("want"),
+            1e-4,
+        );
+    }
+
+    #[test]
+    fn amax_amin_aot_backward_propagates_nan_on_nan_slices() {
+        // Row 0 contains NaN -> entire row gradient must be NaN (0.0 / 0.0), not 0.0.
+        // Row 1 is clean with a 2-way tie -> even split [0.0, 0.5, 0.5].
+        let x_max = Tensor::from_f32(&[f32::NAN, 1.0, 2.0, 3.0, 5.0, 5.0], &[2, 3], Device::Cpu)
+            .expect("x_max");
+        let mut gb_max = GraphBuilder::new();
+        let ix = gb_max.input(x_max.shape().clone(), DType::F32);
+        let am = gb_max.amax(ix, vec![1], false).expect("amax");
+        let loss_max = gb_max
+            .reduce(ReduceOp::Sum, am, vec![], false)
+            .expect("sum");
+        let train_max = compile_training_graph(gb_max.finish(loss_max).expect("finish"), vec![0])
+            .expect("compile amax");
+        let (_, grads_max, _) = train_max.run_step(&[&x_max]).expect("run amax");
+        let gx_max = grads_max[0]
+            .as_ref()
+            .expect("amax grad")
+            .to_f32_vec()
+            .expect("vec");
+        assert!(
+            gx_max[0].is_nan(),
+            "amax row 0[0] should be NaN: {gx_max:?}"
+        );
+        assert!(
+            gx_max[1].is_nan(),
+            "amax row 0[1] should be NaN: {gx_max:?}"
+        );
+        assert!(
+            gx_max[2].is_nan(),
+            "amax row 0[2] should be NaN: {gx_max:?}"
+        );
+        assert_close("amax_clean_row", &gx_max[3..6], &[0.0, 0.5, 0.5], 1e-6);
+
+        let x_min = Tensor::from_f32(&[f32::NAN, 1.0, 2.0, 3.0, 1.0, 1.0], &[2, 3], Device::Cpu)
+            .expect("x_min");
+        let mut gb_min = GraphBuilder::new();
+        let ix2 = gb_min.input(x_min.shape().clone(), DType::F32);
+        let an = gb_min.amin(ix2, vec![1], false).expect("amin");
+        let loss_min = gb_min
+            .reduce(ReduceOp::Sum, an, vec![], false)
+            .expect("sum");
+        let train_min = compile_training_graph(gb_min.finish(loss_min).expect("finish"), vec![0])
+            .expect("compile amin");
+        let (_, grads_min, _) = train_min.run_step(&[&x_min]).expect("run amin");
+        let gx_min = grads_min[0]
+            .as_ref()
+            .expect("amin grad")
+            .to_f32_vec()
+            .expect("vec");
+        assert!(
+            gx_min[0].is_nan(),
+            "amin row 0[0] should be NaN: {gx_min:?}"
+        );
+        assert!(
+            gx_min[1].is_nan(),
+            "amin row 0[1] should be NaN: {gx_min:?}"
+        );
+        assert!(
+            gx_min[2].is_nan(),
+            "amin row 0[2] should be NaN: {gx_min:?}"
+        );
+        assert_close("amin_clean_row", &gx_min[3..6], &[0.0, 0.5, 0.5], 1e-6);
+
+        // Global Amax over a NaN-contaminated tensor -> every gradient entry is NaN.
+        let x_glob = Tensor::from_f32(&[f32::NAN, 1.0, 2.0], &[3], Device::Cpu).expect("x_glob");
+        let mut gb_g = GraphBuilder::new();
+        let ig = gb_g.input(x_glob.shape().clone(), DType::F32);
+        let ag = gb_g.amax(ig, vec![], false).expect("global amax");
+        let train_g =
+            compile_training_graph(gb_g.finish(ag).expect("finish"), vec![0]).expect("compile g");
+        let (_, grads_g, _) = train_g.run_step(&[&x_glob]).expect("run g");
+        let gx_g = grads_g[0]
+            .as_ref()
+            .expect("global amax grad")
+            .to_f32_vec()
+            .expect("vec");
+        assert!(
+            gx_g.iter().all(|v| v.is_nan()),
+            "global amax on NaN input should produce all NaNs: {gx_g:?}"
+        );
+    }
+
+    #[test]
+    fn slice_backward_single_element_huge_step_avoids_dilation() {
+        let x = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0], &[5], Device::Cpu).expect("x");
+        let mut gb = GraphBuilder::new();
+        let ix = gb.input(x.shape().clone(), DType::F32);
+        // 1-element slice at index 2 with huge step (would OOM or overflow if dilated).
+        let sl = gb.slice(ix, 0, 2, 5, 1_000_000_000).expect("slice");
+        let loss = gb.reduce(ReduceOp::Sum, sl, vec![], false).expect("sum");
+        let train =
+            compile_training_graph(gb.finish(loss).expect("finish"), vec![0]).expect("compile");
+        let (out_loss, grads, _) = train.run_step(&[&x]).expect("run_step");
+        assert_close(
+            "slice_huge_step_loss",
+            &[out_loss.item_f32().expect("loss")],
+            &[3.0],
+            1e-6,
+        );
+        let gx = grads[0].as_ref().expect("grad").to_f32_vec().expect("vec");
+        assert_close(
+            "slice_huge_step_grad",
+            &gx,
+            &[0.0, 0.0, 1.0, 0.0, 0.0],
+            1e-6,
+        );
     }
 }

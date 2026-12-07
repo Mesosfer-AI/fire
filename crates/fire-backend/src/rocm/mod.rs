@@ -6,7 +6,9 @@
 pub mod driver;
 pub mod hiprtc;
 pub mod kernels;
+pub mod kernels_wave12;
 pub mod ops_dispatch;
+pub mod ops_dispatch_wave12;
 pub mod pool;
 
 pub use driver::{

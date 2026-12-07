@@ -1,18 +1,12 @@
 //! C-ABI Tensor lifecycle, metadata inspection, zero-copy views, transfer, and autograd entrypoints.
 
-use std::cell::RefCell;
-
-use fire_tensor::{is_grad_enabled, NoGradGuard, Tensor};
+use fire_tensor::{is_grad_enabled, Tensor};
 use fire_types::FireError;
 
 use crate::handles::{
     catch_handle, catch_i32, catch_i64, catch_status, decode_device, decode_dtype, encode_device,
     get_tensor, insert_tensor, read_slice, remove_tensor, replace_tensor, write_slice,
 };
-
-thread_local! {
-    static NO_GRAD_GUARD: RefCell<Option<NoGradGuard>> = const { RefCell::new(None) };
-}
 
 /// Creates a float32 tensor from host memory on the target device.
 ///
@@ -591,16 +585,7 @@ pub extern "C" fn fire_tensor_zero_grad(handle: u64) -> i32 {
 #[no_mangle]
 pub extern "C" fn fire_set_grad_enabled(enabled: i32) -> i32 {
     catch_status(|| {
-        NO_GRAD_GUARD.with(|slot| {
-            let mut guard = slot.borrow_mut();
-            if enabled == 0 {
-                if guard.is_none() {
-                    *guard = Some(NoGradGuard::new());
-                }
-            } else {
-                *guard = None;
-            }
-        });
+        fire_tensor::set_grad_enabled(enabled != 0);
         Ok(())
     })
 }

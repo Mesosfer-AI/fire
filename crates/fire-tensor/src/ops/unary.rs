@@ -159,6 +159,19 @@ impl GradNode for UnaryBackward {
                 | UnaryOp::Round
                 | UnaryOp::Trunc
                 | UnaryOp::Sign => Tensor::zeros_like(grad_output)?,
+                UnaryOp::Acosh => {
+                    let one = scalar_const_like(1.0, &inp)?;
+                    let zero = scalar_const_f64_like(0.0, &inp)?;
+                    grad_output.mul(&inp.sub(&one)?.mul(&inp.add(&one)?)?.add(&zero)?.rsqrt()?)?
+                }
+                UnaryOp::Asinh => {
+                    let one = scalar_const_like(1.0, &inp)?;
+                    grad_output.mul(&inp.square()?.add(&one)?.rsqrt()?)?
+                }
+                UnaryOp::Atanh => {
+                    let one = scalar_const_like(1.0, &inp)?;
+                    grad_output.div(&one.sub(&inp.square()?)?)?
+                }
             };
             return Ok(vec![Some(gx)]);
         }
@@ -227,7 +240,10 @@ impl GradNode for UnaryBackward {
             | UnaryOp::Erf
             | UnaryOp::Erfc
             | UnaryOp::Expm1
-            | UnaryOp::Log1p => {
+            | UnaryOp::Log1p
+            | UnaryOp::Acosh
+            | UnaryOp::Asinh
+            | UnaryOp::Atanh => {
                 let x = saved_ref(&saved)?;
                 let gx_buf = Tensor::with_two_views(grad_output, x, |vg, vx| {
                     fire_backend::run_unary_backward_hp(self.op, vg, vx)
@@ -518,7 +534,7 @@ fn saved_ref(saved: &Option<SavedTensor>) -> FireResult<&Tensor> {
 }
 
 impl Tensor {
-    fn unary_op(&self, op: UnaryOp, name: &str) -> FireResult<Self> {
+    pub(crate) fn unary_op(&self, op: UnaryOp, name: &str) -> FireResult<Self> {
         validate_float_dtype(name, self)?;
         let out_buf = self.with_view(|vx| fire_backend::run_unary(op, vx))?;
         let raw_out = Self::from_storage_buffer(out_buf, self.shape().clone(), self.dtype());
@@ -556,7 +572,10 @@ impl Tensor {
             | UnaryOp::Erf
             | UnaryOp::Erfc
             | UnaryOp::Expm1
-            | UnaryOp::Log1p => Some(SavedTensor::save(self)?),
+            | UnaryOp::Log1p
+            | UnaryOp::Acosh
+            | UnaryOp::Asinh
+            | UnaryOp::Atanh => Some(SavedTensor::save(self)?),
         };
         let node = UnaryBackward {
             op,
@@ -1084,6 +1103,77 @@ mod tests {
             .clone()
             .expect("d3");
         assert_close("pow_tensor.0^3.g3", &d3.to_f32_vec()?, &[6.0], 1e-4);
+        Ok(())
+    }
+
+    #[test]
+    fn acosh_create_graph_neg_one_pos_inf_and_precision() -> FireResult<()> {
+        let eps = 1e-12_f64;
+        let x = Tensor::from_f64(&[-1.0, 1.0, 1.0 + eps, 2.0], &[4], Device::Cpu)?
+            .with_requires_grad(true);
+        let y = x.acosh()?;
+        let ones = Tensor::ones(&[4], fire_types::DType::F64, Device::Cpu)?;
+        let g1 = grad_ext(
+            &[y],
+            std::slice::from_ref(&x),
+            Some(&[ones]),
+            false,
+            true,
+            false,
+        )?[0]
+            .clone()
+            .ok_or_else(|| FireError::BackendError("missing acosh g1".into()))?;
+        let vals = g1.to_f64_vec()?;
+        assert_eq!(
+            vals[0],
+            f64::INFINITY,
+            "acosh'(-1.0) under create_graph=true must be +inf"
+        );
+        assert_eq!(
+            vals[1],
+            f64::INFINITY,
+            "acosh'(1.0) under create_graph=true must be +inf"
+        );
+        let x_near = 1.0 + eps;
+        let dx = x_near - 1.0;
+        let expected_near_one = 1.0 / (dx * (x_near + 1.0)).sqrt();
+        assert!(
+            ((vals[2] - expected_near_one) / expected_near_one).abs() < 1e-14,
+            "acosh'(1 + 1e-12): got {}, expected {expected_near_one}",
+            vals[2]
+        );
+        let expected_two = 1.0 / 3.0_f64.sqrt();
+        assert!((vals[3] - expected_two).abs() < 1e-12);
+
+        // Second-order derivative at x = 2.0: d^2/dx^2 acosh(x) = -x / (x^2 - 1)^(3/2) = -2 / 3^(3/2).
+        let x2 = Tensor::from_f64(&[2.0], &[1], Device::Cpu)?.with_requires_grad(true);
+        let g1_2 = grad_ext(
+            &[x2.acosh()?.sum_dims(&[], false)?],
+            std::slice::from_ref(&x2),
+            None,
+            false,
+            true,
+            false,
+        )?[0]
+            .clone()
+            .ok_or_else(|| FireError::BackendError("missing acosh g1_2".into()))?;
+        let g2_2 = grad_ext(
+            &[g1_2.sum_dims(&[], false)?],
+            &[x2],
+            None,
+            false,
+            false,
+            false,
+        )?[0]
+            .clone()
+            .ok_or_else(|| FireError::BackendError("missing acosh g2_2".into()))?
+            .to_f64_vec()?;
+        let expected_d2 = -2.0 / 3.0_f64.powf(1.5);
+        assert!(
+            (g2_2[0] - expected_d2).abs() < 1e-11,
+            "acosh''(2.0): got {}, expected {expected_d2}",
+            g2_2[0]
+        );
         Ok(())
     }
 }

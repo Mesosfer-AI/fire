@@ -15,6 +15,8 @@ pub mod kernels_quant_adv;
 pub mod kernels_spatial;
 pub mod kernels_special;
 pub mod pool;
+pub mod surface_kernels;
+pub mod surface_ops;
 
 use std::mem::size_of;
 use std::ptr;

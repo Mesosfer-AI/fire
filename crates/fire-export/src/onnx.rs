@@ -79,7 +79,7 @@ pub fn export_onnx_bytes(program: &ExportedProgram, opset_version: i64) -> FireR
         )));
     }
 
-    let graph_bytes = encode_graph_proto(program)?;
+    let graph_bytes = encode_graph_proto(program, opset_version)?;
 
     let mut opset = ProtoWriter::new();
     // OperatorSetIdProto: 1=domain ("" for default ai.onnx), 2=version
@@ -412,6 +412,9 @@ fn direct_onnx_unary(op: UnaryOp) -> Option<&'static str> {
         UnaryOp::Ceil => Some("Ceil"),
         UnaryOp::Round => Some("Round"),
         UnaryOp::Sign => Some("Sign"),
+        UnaryOp::Acosh => Some("Acosh"),
+        UnaryOp::Asinh => Some("Asinh"),
+        UnaryOp::Atanh => Some("Atanh"),
         UnaryOp::Gelu
         | UnaryOp::Silu
         | UnaryOp::Rsqrt
@@ -434,10 +437,11 @@ fn binary_op_to_onnx(op: BinaryOp) -> &'static str {
     }
 }
 
-fn encode_graph_proto(program: &ExportedProgram) -> FireResult<Vec<u8>> {
+fn encode_graph_proto(program: &ExportedProgram, opset_version: i64) -> FireResult<Vec<u8>> {
     let graph = &program.graph;
     let num_user = program.user_input_specs.len();
     let outputs = graph.outputs();
+    let node_syms = crate::export_prog::propagate_program_sym_shapes(program)?;
 
     // Assign deterministic SSA tensor names across inputs, intermediates, and outputs.
     let mut val_names: Vec<String> = vec![String::new(); graph.nodes.len()];
@@ -1571,6 +1575,442 @@ fn encode_graph_proto(program: &ExportedProgram) -> FireResult<Vec<u8>> {
                     emitter.emit_node("ReduceMean", &mean_n, &[&elem], &[&out_name], &[kd]);
                 }
             }
+            IrOp::Permute { input, dims } => {
+                let perm: Vec<i64> = dims.iter().map(|&d| d as i64).collect();
+                let n = emitter.fresh_name("Transpose");
+                let perm_attr = encode_attr_ints("perm", &perm);
+                emitter.emit_node(
+                    "Transpose",
+                    &n,
+                    &[&val_names[*input]],
+                    &[&out_name],
+                    &[perm_attr],
+                );
+            }
+            IrOp::Slice {
+                input,
+                dim,
+                start,
+                end,
+                step,
+            } => {
+                if *step == 0 {
+                    return Err(FireError::InvalidArgument(
+                        "Cannot export Slice with step == 0 to ONNX".into(),
+                    ));
+                }
+                let start_i64 = (*start).min(i64::MAX as usize) as i64;
+                let end_i64 = (*end).min(i64::MAX as usize) as i64;
+                let dim_i64 = i64::try_from(*dim).map_err(|_| {
+                    FireError::InvalidArgument(format!("Slice dim {dim} exceeds i64::MAX"))
+                })?;
+                let step_i64 = i64::try_from(*step).map_err(|_| {
+                    FireError::InvalidArgument(format!("Slice step {step} exceeds i64::MAX"))
+                })?;
+                let starts_c = emitter.emit_i64_1d_const("slice_starts", &[start_i64]);
+                let ends_c = emitter.emit_i64_1d_const("slice_ends", &[end_i64]);
+                let axes_c = emitter.emit_i64_1d_const("slice_axes", &[dim_i64]);
+                let steps_c = emitter.emit_i64_1d_const("slice_steps", &[step_i64]);
+                let n = emitter.fresh_name("Slice");
+                emitter.emit_node(
+                    "Slice",
+                    &n,
+                    &[&val_names[*input], &starts_c, &ends_c, &axes_c, &steps_c],
+                    &[&out_name],
+                    &[],
+                );
+            }
+            IrOp::Select { input, dim, index } => {
+                let idx_c = emitter.emit_i64_scalar_const("select_idx", *index as i64);
+                let axis_attr = encode_attr_int("axis", *dim as i64);
+                let n = emitter.fresh_name("Gather");
+                emitter.emit_node(
+                    "Gather",
+                    &n,
+                    &[&val_names[*input], &idx_c],
+                    &[&out_name],
+                    &[axis_attr],
+                );
+            }
+            IrOp::Unsqueeze { input, dim } => {
+                let axes_c = emitter.emit_i64_1d_const("unsqueeze_axes", &[*dim as i64]);
+                let n = emitter.fresh_name("Unsqueeze");
+                emitter.emit_node(
+                    "Unsqueeze",
+                    &n,
+                    &[&val_names[*input], &axes_c],
+                    &[&out_name],
+                    &[],
+                );
+            }
+            IrOp::Squeeze { input, dim } => match dim {
+                None => {
+                    let n = emitter.fresh_name("Squeeze");
+                    emitter.emit_node("Squeeze", &n, &[&val_names[*input]], &[&out_name], &[]);
+                }
+                Some(d) => {
+                    let in_node = graph.node(*input).ok_or_else(|| {
+                        FireError::InvalidArgument(format!(
+                            "Squeeze references invalid ValueId {input}"
+                        ))
+                    })?;
+                    let dim_sym = node_syms.get(*input).and_then(|s| s.get(*d));
+                    let should_squeeze = match dim_sym {
+                        Some(SymDim::Symbolic(sym_name)) => {
+                            if in_node.shape.dims().get(*d).copied() == Some(1) {
+                                return Err(FireError::InvalidArgument(format!(
+                                    "Cannot export Squeeze(dim={d}) to ONNX on symbolic dimension '{sym_name}' with example size 1"
+                                )));
+                            }
+                            false
+                        }
+                        Some(SymDim::Static(n)) => *n == 1,
+                        None => in_node.shape.dims().get(*d).copied() == Some(1),
+                    };
+                    if should_squeeze {
+                        let d_i64 = i64::try_from(*d).map_err(|_| {
+                            FireError::InvalidArgument(format!("Squeeze dim {d} exceeds i64::MAX"))
+                        })?;
+                        let axes_c = emitter.emit_i64_1d_const("squeeze_axes", &[d_i64]);
+                        let n = emitter.fresh_name("Squeeze");
+                        emitter.emit_node(
+                            "Squeeze",
+                            &n,
+                            &[&val_names[*input], &axes_c],
+                            &[&out_name],
+                            &[],
+                        );
+                    } else {
+                        let n = emitter.fresh_name("Identity");
+                        emitter.emit_node("Identity", &n, &[&val_names[*input]], &[&out_name], &[]);
+                    }
+                }
+            },
+            IrOp::Cat { inputs, dim } => {
+                if inputs.is_empty() {
+                    return Err(FireError::InvalidArgument(
+                        "Cannot export empty Cat to ONNX".into(),
+                    ));
+                }
+                let mut inp_refs = Vec::with_capacity(inputs.len());
+                for &id in inputs {
+                    let name = val_names.get(id).ok_or_else(|| {
+                        FireError::InvalidArgument(format!("Cat references invalid ValueId {id}"))
+                    })?;
+                    inp_refs.push(name.as_str());
+                }
+                let axis_attr = encode_attr_int("axis", *dim as i64);
+                let n = emitter.fresh_name("Concat");
+                emitter.emit_node("Concat", &n, &inp_refs, &[&out_name], &[axis_attr]);
+            }
+            IrOp::Stack { inputs, dim } => {
+                if inputs.is_empty() {
+                    return Err(FireError::InvalidArgument(
+                        "Cannot export empty Stack to ONNX".into(),
+                    ));
+                }
+                let axes_c = emitter.emit_i64_1d_const("stack_axes", &[*dim as i64]);
+                let mut unsq_names = Vec::with_capacity(inputs.len());
+                for &id in inputs {
+                    let src_name = val_names.get(id).ok_or_else(|| {
+                        FireError::InvalidArgument(format!("Stack references invalid ValueId {id}"))
+                    })?;
+                    let unsq_out = emitter.fresh_name("stack_unsq");
+                    let unsq_n = emitter.fresh_name("Unsqueeze");
+                    emitter.emit_node(
+                        "Unsqueeze",
+                        &unsq_n,
+                        &[src_name.as_str(), &axes_c],
+                        &[&unsq_out],
+                        &[],
+                    );
+                    unsq_names.push(unsq_out);
+                }
+                let unsq_refs: Vec<&str> = unsq_names.iter().map(String::as_str).collect();
+                let axis_attr = encode_attr_int("axis", *dim as i64);
+                let concat_n = emitter.fresh_name("Concat");
+                emitter.emit_node("Concat", &concat_n, &unsq_refs, &[&out_name], &[axis_attr]);
+            }
+            IrOp::LogSoftmax { input, dim } => {
+                let n = emitter.fresh_name("LogSoftmax");
+                let axis_attr = encode_attr_int("axis", *dim as i64);
+                emitter.emit_node(
+                    "LogSoftmax",
+                    &n,
+                    &[&val_names[*input]],
+                    &[&out_name],
+                    &[axis_attr],
+                );
+            }
+            IrOp::LogSumExp {
+                input,
+                dims,
+                keepdim,
+            }
+            | IrOp::Amax {
+                input,
+                dims,
+                keepdim,
+            }
+            | IrOp::Amin {
+                input,
+                dims,
+                keepdim,
+            } => {
+                let op_type = match &node.op {
+                    IrOp::LogSumExp { .. } => "ReduceLogSumExp",
+                    IrOp::Amax { .. } => "ReduceMax",
+                    _ => "ReduceMin",
+                };
+                let keepdims_attr = encode_attr_int("keepdims", i64::from(*keepdim));
+                let n = emitter.fresh_name(op_type);
+                if !dims.is_empty() {
+                    let axes_i64: Vec<i64> = dims.iter().map(|&d| d as i64).collect();
+                    let axes_c = emitter.emit_i64_1d_const("reduce_axes", &axes_i64);
+                    emitter.emit_node(
+                        op_type,
+                        &n,
+                        &[&val_names[*input], &axes_c],
+                        &[&out_name],
+                        &[keepdims_attr],
+                    );
+                } else {
+                    emitter.emit_node(
+                        op_type,
+                        &n,
+                        &[&val_names[*input]],
+                        &[&out_name],
+                        &[keepdims_attr],
+                    );
+                }
+            }
+            IrOp::Conv3d {
+                input,
+                weight,
+                bias,
+                stride,
+                padding,
+                dilation,
+                groups,
+            } => {
+                let n = emitter.fresh_name("Conv");
+                let attrs = [
+                    encode_attr_ints(
+                        "strides",
+                        &[stride[0] as i64, stride[1] as i64, stride[2] as i64],
+                    ),
+                    encode_attr_ints(
+                        "pads",
+                        &[
+                            padding[0] as i64,
+                            padding[1] as i64,
+                            padding[2] as i64,
+                            padding[0] as i64,
+                            padding[1] as i64,
+                            padding[2] as i64,
+                        ],
+                    ),
+                    encode_attr_ints(
+                        "dilations",
+                        &[dilation[0] as i64, dilation[1] as i64, dilation[2] as i64],
+                    ),
+                    encode_attr_int("group", *groups as i64),
+                ];
+                if let Some(b_id) = bias {
+                    emitter.emit_node(
+                        "Conv",
+                        &n,
+                        &[&val_names[*input], &val_names[*weight], &val_names[*b_id]],
+                        &[&out_name],
+                        &attrs,
+                    );
+                } else {
+                    emitter.emit_node(
+                        "Conv",
+                        &n,
+                        &[&val_names[*input], &val_names[*weight]],
+                        &[&out_name],
+                        &attrs,
+                    );
+                }
+            }
+            IrOp::Interpolate {
+                input,
+                out_h,
+                out_w,
+                mode,
+                align_corners,
+            } => {
+                let mode_bytes: &[u8] = match *mode {
+                    0 => b"nearest",
+                    1 => b"linear",
+                    2 => b"cubic",
+                    other => {
+                        return Err(FireError::InvalidArgument(format!(
+                            "Unsupported Interpolate mode {other} for ONNX export"
+                        )));
+                    }
+                };
+                let coord_mode: &[u8] = if *mode == 0 {
+                    b"asymmetric"
+                } else if *align_corners {
+                    b"align_corners"
+                } else {
+                    b"half_pixel"
+                };
+                let mut attrs = vec![
+                    encode_attr_string("mode", mode_bytes),
+                    encode_attr_string("coordinate_transformation_mode", coord_mode),
+                ];
+                if *mode == 0 {
+                    attrs.push(encode_attr_string("nearest_mode", b"floor"));
+                }
+                let shape_val = emitter.fresh_name("interp_in_shape");
+                let shape_n = emitter.fresh_name("Shape");
+                emitter.emit_node("Shape", &shape_n, &[&val_names[*input]], &[&shape_val], &[]);
+                let starts_c = emitter.emit_i64_1d_const("interp_nc_starts", &[0]);
+                let ends_c = emitter.emit_i64_1d_const("interp_nc_ends", &[2]);
+                let axes_c = emitter.emit_i64_1d_const("interp_nc_axes", &[0]);
+                let nc_val = emitter.fresh_name("interp_nc");
+                let slice_n = emitter.fresh_name("Slice");
+                emitter.emit_node(
+                    "Slice",
+                    &slice_n,
+                    &[&shape_val, &starts_c, &ends_c, &axes_c],
+                    &[&nc_val],
+                    &[],
+                );
+                let hw_c = emitter.emit_i64_1d_const("interp_hw", &[*out_h as i64, *out_w as i64]);
+                let sizes_val = emitter.fresh_name("interp_sizes");
+                let concat_n = emitter.fresh_name("Concat");
+                let axis0 = encode_attr_int("axis", 0);
+                emitter.emit_node(
+                    "Concat",
+                    &concat_n,
+                    &[&nc_val, &hw_c],
+                    &[&sizes_val],
+                    &[axis0],
+                );
+                let resize_n = emitter.fresh_name("Resize");
+                emitter.emit_node(
+                    "Resize",
+                    &resize_n,
+                    &[&val_names[*input], "", "", &sizes_val],
+                    &[&out_name],
+                    &attrs,
+                );
+            }
+            IrOp::GridSample {
+                input,
+                grid,
+                mode,
+                padding_mode,
+                align_corners,
+            } => {
+                let in_node = graph.node(*input).ok_or_else(|| {
+                    FireError::InvalidArgument(format!(
+                        "GridSample references invalid ValueId {input}"
+                    ))
+                })?;
+                if in_node.shape.rank() == 5 && opset_version < 20 {
+                    return Err(FireError::UnknownOp(
+                        "ONNX opset < 20 GridSample only supports 4D inputs; export with opset_version >= 20 for 5D GridSample".into(),
+                    ));
+                }
+                let mode_bytes: &[u8] = if opset_version >= 20 {
+                    match *mode {
+                        0 => b"linear",
+                        1 => b"nearest",
+                        2 => b"cubic",
+                        other => {
+                            return Err(FireError::InvalidArgument(format!(
+                                "Unsupported GridSample mode {other} for ONNX export"
+                            )));
+                        }
+                    }
+                } else {
+                    match *mode {
+                        0 => b"bilinear",
+                        1 => b"nearest",
+                        2 => b"bicubic",
+                        other => {
+                            return Err(FireError::InvalidArgument(format!(
+                                "Unsupported GridSample mode {other} for ONNX export"
+                            )));
+                        }
+                    }
+                };
+                let pad_bytes: &[u8] = match *padding_mode {
+                    0 => b"zeros",
+                    1 => b"border",
+                    2 => b"reflection",
+                    other => {
+                        return Err(FireError::InvalidArgument(format!(
+                            "Unsupported GridSample padding_mode {other} for ONNX export"
+                        )));
+                    }
+                };
+                let attrs = [
+                    encode_attr_string("mode", mode_bytes),
+                    encode_attr_string("padding_mode", pad_bytes),
+                    encode_attr_int("align_corners", i64::from(*align_corners)),
+                ];
+                let n = emitter.fresh_name("GridSample");
+                emitter.emit_node(
+                    "GridSample",
+                    &n,
+                    &[&val_names[*input], &val_names[*grid]],
+                    &[&out_name],
+                    &attrs,
+                );
+            }
+            IrOp::Addcmul {
+                input,
+                tensor1,
+                tensor2,
+                value,
+            } => {
+                let mut cast_operand = |id: usize, prefix: &str| -> FireResult<String> {
+                    let op_node = graph.node(id).ok_or_else(|| {
+                        FireError::InvalidArgument(format!(
+                            "Addcmul references invalid ValueId {id}"
+                        ))
+                    })?;
+                    if op_node.dtype == node.dtype {
+                        Ok(val_names[id].clone())
+                    } else {
+                        let cast_out = emitter.fresh_name(prefix);
+                        let cast_n = emitter.fresh_name("Cast");
+                        let to_attr =
+                            encode_attr_int("to", i64::from(dtype_to_onnx_elem_type(node.dtype)));
+                        emitter.emit_node(
+                            "Cast",
+                            &cast_n,
+                            &[&val_names[id]],
+                            &[&cast_out],
+                            &[to_attr],
+                        );
+                        Ok(cast_out)
+                    }
+                };
+                let inp_name = cast_operand(*input, "addcmul_in_cast")?;
+                let t1_name = cast_operand(*tensor1, "addcmul_t1_cast")?;
+                let t2_name = cast_operand(*tensor2, "addcmul_t2_cast")?;
+                let prod = emitter.fresh_name("addcmul_prod");
+                let mul1_n = emitter.fresh_name("Mul");
+                emitter.emit_node("Mul", &mul1_n, &[&t1_name, &t2_name], &[&prod], &[]);
+                let rhs = if (*value - 1.0).abs() <= f64::EPSILON {
+                    prod
+                } else {
+                    let val_c = emitter.emit_scalar_const("addcmul_val", *value, node.dtype);
+                    let scaled = emitter.fresh_name("addcmul_scaled");
+                    let mul2_n = emitter.fresh_name("Mul");
+                    emitter.emit_node("Mul", &mul2_n, &[&prod, &val_c], &[&scaled], &[]);
+                    scaled
+                };
+                let add_n = emitter.fresh_name("Add");
+                emitter.emit_node("Add", &add_n, &[&inp_name, &rhs], &[&out_name], &[]);
+            }
         }
     }
 
@@ -2323,11 +2763,13 @@ mod tests {
         assert!(inspect_onnx_bytes(&[0xFF, 0xFF, 0xFF]).is_err()); // truncated varint
     }
 
+    #[derive(Debug)]
     struct ParsedNode {
         op_type: String,
         inputs: Vec<String>,
         outputs: Vec<String>,
         int_attrs: Vec<(String, i64)>,
+        string_attrs: Vec<(String, String)>,
         tensor_attr_dims: Option<(Vec<i64>, i32, Vec<u8>)>,
     }
 
@@ -2344,6 +2786,7 @@ mod tests {
                         let mut inputs = Vec::new();
                         let mut outputs = Vec::new();
                         let mut int_attrs = Vec::new();
+                        let mut string_attrs = Vec::new();
                         let mut tensor_attr_dims = None;
                         while let Some((nf, nv)) = nr.next_field().expect("node field") {
                             match nf {
@@ -2354,12 +2797,16 @@ mod tests {
                                     let mut ar = nv.as_submessage().expect("attr");
                                     let mut aname = String::new();
                                     let mut aval_i: Option<i64> = None;
+                                    let mut aval_s: Option<String> = None;
                                     let mut atensor: Option<(Vec<i64>, i32, Vec<u8>)> = None;
                                     while let Some((af, av)) = ar.next_field().expect("attr field")
                                     {
                                         match af {
                                             1 => aname = av.as_str().expect("aname").to_string(),
                                             3 => aval_i = Some(av.as_i64().expect("ai")),
+                                            4 => {
+                                                aval_s = Some(av.as_str().expect("as").to_string())
+                                            }
                                             5 => {
                                                 let mut tr = av.as_submessage().expect("tensor");
                                                 let mut dims = Vec::new();
@@ -2396,7 +2843,10 @@ mod tests {
                                         }
                                     }
                                     if let Some(v) = aval_i {
-                                        int_attrs.push((aname, v));
+                                        int_attrs.push((aname.clone(), v));
+                                    }
+                                    if let Some(s) = aval_s {
+                                        string_attrs.push((aname, s));
                                     }
                                     if let Some(t) = atensor {
                                         tensor_attr_dims = Some(t);
@@ -2410,6 +2860,7 @@ mod tests {
                             inputs,
                             outputs,
                             int_attrs,
+                            string_attrs,
                             tensor_attr_dims,
                         });
                     }
@@ -2746,5 +3197,240 @@ mod tests {
         let bytes_ok = export_onnx_bytes(&prog_ok, DEFAULT_ONNX_OPSET).expect("onnx ok");
         let sum_ok = inspect_onnx_bytes(&bytes_ok).expect("inspect ok");
         assert_eq!(sum_ok.op_types, vec!["AveragePool", "GlobalAveragePool"]);
+    }
+
+    #[test]
+    fn export_addcmul_mixed_dtype_emits_cast() {
+        let mut gb = GraphBuilder::new();
+        let inp = gb.input(Shape::new(&[2, 3]), DType::F16);
+        let t1 = gb.input(Shape::new(&[2, 1]), DType::F32);
+        let t2 = gb.input(Shape::new(&[1, 3]), DType::F32);
+        let out = gb.addcmul(inp, t1, t2, 0.75).expect("addcmul");
+        let graph = gb.finish(out).expect("finish");
+
+        let specs = vec![
+            TensorSpec {
+                name: "inp".into(),
+                shape: vec![SymDim::Static(2), SymDim::Static(3)],
+                dtype: DType::F16,
+            },
+            TensorSpec {
+                name: "t1".into(),
+                shape: vec![SymDim::Static(2), SymDim::Static(1)],
+                dtype: DType::F32,
+            },
+            TensorSpec {
+                name: "t2".into(),
+                shape: vec![SymDim::Static(1), SymDim::Static(3)],
+                dtype: DType::F32,
+            },
+        ];
+        let prog = export_program(graph, Vec::new(), specs, Vec::new()).expect("export");
+        let bytes = export_onnx_bytes(&prog, DEFAULT_ONNX_OPSET).expect("onnx");
+        let nodes = parse_onnx_nodes(&bytes);
+
+        let casts: Vec<&ParsedNode> = nodes.iter().filter(|n| n.op_type == "Cast").collect();
+        assert_eq!(
+            casts.len(),
+            1,
+            "expected exactly 1 Cast node for F16 operand, got {casts:?}"
+        );
+        assert_eq!(casts[0].inputs, vec!["inp".to_string()]);
+        assert!(casts[0].int_attrs.contains(&(
+            "to".to_string(),
+            i64::from(dtype_to_onnx_elem_type(DType::F32))
+        )));
+
+        let add = nodes.iter().find(|n| n.op_type == "Add").expect("Add node");
+        assert_eq!(
+            add.inputs.first(),
+            casts[0].outputs.first(),
+            "Add must consume cast output instead of raw F16 input"
+        );
+    }
+
+    #[test]
+    fn export_grid_sample_opset18_vs_opset20() {
+        // 5D GridSample: fails at opset 18, succeeds with mode="linear" at opset 20.
+        let mut gb5 = GraphBuilder::new();
+        let x5 = gb5.input(Shape::new(&[1, 2, 3, 3, 3]), DType::F32);
+        let g5 = gb5.input(Shape::new(&[1, 2, 2, 2, 3]), DType::F32);
+        let gs5 = gb5.grid_sample(x5, g5, 0, 0, false).expect("gs5");
+        let graph5 = gb5.finish(gs5).expect("finish5");
+        let prog5 = export_program(
+            graph5,
+            Vec::new(),
+            vec![
+                TensorSpec {
+                    name: "x".into(),
+                    shape: vec![
+                        SymDim::Static(1),
+                        SymDim::Static(2),
+                        SymDim::Static(3),
+                        SymDim::Static(3),
+                        SymDim::Static(3),
+                    ],
+                    dtype: DType::F32,
+                },
+                TensorSpec {
+                    name: "grid".into(),
+                    shape: vec![
+                        SymDim::Static(1),
+                        SymDim::Static(2),
+                        SymDim::Static(2),
+                        SymDim::Static(2),
+                        SymDim::Static(3),
+                    ],
+                    dtype: DType::F32,
+                },
+            ],
+            Vec::new(),
+        )
+        .expect("export5");
+
+        let err18 = export_onnx_bytes(&prog5, 18).expect_err("5D GridSample must fail at opset 18");
+        assert!(
+            matches!(err18, FireError::UnknownOp(_)),
+            "expected FireError::UnknownOp, got {err18:?}"
+        );
+
+        let bytes20 = export_onnx_bytes(&prog5, 20).expect("5D GridSample at opset 20");
+        let sum20 = inspect_onnx_bytes(&bytes20).expect("inspect20");
+        assert_eq!(sum20.opset_version, 20);
+        let nodes20 = parse_onnx_nodes(&bytes20);
+        let gs_node20 = nodes20
+            .iter()
+            .find(|n| n.op_type == "GridSample")
+            .expect("GridSample node at opset 20");
+        assert!(
+            gs_node20
+                .string_attrs
+                .contains(&("mode".to_string(), "linear".to_string())),
+            "opset 20 must emit mode='linear', got {:?}",
+            gs_node20.string_attrs
+        );
+
+        // 4D GridSample: opset 18 emits "bilinear"/"bicubic", opset 20 emits "linear"/"cubic".
+        let mut gb4 = GraphBuilder::new();
+        let x4 = gb4.input(Shape::new(&[1, 2, 4, 4]), DType::F32);
+        let g4 = gb4.input(Shape::new(&[1, 2, 2, 2]), DType::F32);
+        let gs4 = gb4.grid_sample(x4, g4, 0, 1, true).expect("gs4");
+        let graph4 = gb4.finish(gs4).expect("finish4");
+        let prog4 = export_program(
+            graph4,
+            Vec::new(),
+            vec![
+                TensorSpec {
+                    name: "x".into(),
+                    shape: vec![
+                        SymDim::Static(1),
+                        SymDim::Static(2),
+                        SymDim::Static(4),
+                        SymDim::Static(4),
+                    ],
+                    dtype: DType::F32,
+                },
+                TensorSpec {
+                    name: "grid".into(),
+                    shape: vec![
+                        SymDim::Static(1),
+                        SymDim::Static(2),
+                        SymDim::Static(2),
+                        SymDim::Static(2),
+                    ],
+                    dtype: DType::F32,
+                },
+            ],
+            Vec::new(),
+        )
+        .expect("export4");
+
+        let b4_18 = export_onnx_bytes(&prog4, 18).expect("4D opset 18");
+        let n4_18 = parse_onnx_nodes(&b4_18);
+        let gs4_18 = n4_18
+            .iter()
+            .find(|n| n.op_type == "GridSample")
+            .expect("gs4_18");
+        assert!(gs4_18
+            .string_attrs
+            .contains(&("mode".to_string(), "bilinear".to_string())));
+
+        let b4_20 = export_onnx_bytes(&prog4, 20).expect("4D opset 20");
+        let n4_20 = parse_onnx_nodes(&b4_20);
+        let gs4_20 = n4_20
+            .iter()
+            .find(|n| n.op_type == "GridSample")
+            .expect("gs4_20");
+        assert!(gs4_20
+            .string_attrs
+            .contains(&("mode".to_string(), "linear".to_string())));
+    }
+
+    #[test]
+    fn export_slice_clamps_usize_max_and_rejects_zero_step() {
+        let mut gb = GraphBuilder::new();
+        let x = gb.input(Shape::new(&[2, 6]), DType::F32);
+        let sl = gb.slice(x, 1, 1, usize::MAX, 2).expect("slice");
+        let graph = gb.finish(sl).expect("finish");
+        let prog = export_program(
+            graph,
+            Vec::new(),
+            vec![TensorSpec {
+                name: "x".into(),
+                shape: vec![SymDim::Static(2), SymDim::Static(6)],
+                dtype: DType::F32,
+            }],
+            Vec::new(),
+        )
+        .expect("export");
+        let bytes = export_onnx_bytes(&prog, DEFAULT_ONNX_OPSET).expect("onnx");
+        let nodes = parse_onnx_nodes(&bytes);
+        let slice_node = nodes
+            .iter()
+            .find(|n| n.op_type == "Slice")
+            .expect("Slice node");
+        let ends_c = nodes
+            .iter()
+            .find(|n| n.op_type == "Constant" && n.outputs.first() == slice_node.inputs.get(2))
+            .expect("slice ends constant");
+        let (_, _, raw) = ends_c.tensor_attr_dims.as_ref().expect("ends tensor");
+        assert_eq!(raw.as_slice(), &i64::MAX.to_le_bytes());
+
+        // Mutating step to 0 must be rejected cleanly with InvalidArgument.
+        let mut prog_bad = prog.clone();
+        prog_bad.graph.nodes[sl].op = IrOp::Slice {
+            input: x,
+            dim: 1,
+            start: 0,
+            end: 2,
+            step: 0,
+        };
+        assert!(matches!(
+            export_onnx_bytes(&prog_bad, DEFAULT_ONNX_OPSET),
+            Err(FireError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn export_squeeze_rejects_symbolic_dim_with_example_size_one() {
+        let mut gb = GraphBuilder::new();
+        let x = gb.input(Shape::new(&[1, 4]), DType::F32);
+        let sq = gb.squeeze(x, Some(0)).expect("squeeze");
+        let graph = gb.finish(sq).expect("finish");
+        let prog = export_program(
+            graph,
+            Vec::new(),
+            vec![TensorSpec {
+                name: "x".into(),
+                shape: vec![SymDim::Symbolic("B".into()), SymDim::Static(4)],
+                dtype: DType::F32,
+            }],
+            Vec::new(),
+        )
+        .expect("export");
+        assert!(matches!(
+            export_onnx_bytes(&prog, DEFAULT_ONNX_OPSET),
+            Err(FireError::InvalidArgument(_))
+        ));
     }
 }

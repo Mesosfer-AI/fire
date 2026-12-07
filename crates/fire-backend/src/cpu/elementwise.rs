@@ -156,6 +156,9 @@ pub fn apply_unary_f32(op: UnaryOp, x: f32) -> f32 {
                 0.0
             }
         }
+        UnaryOp::Acosh => x64.acosh() as f32,
+        UnaryOp::Asinh => x64.asinh() as f32,
+        UnaryOp::Atanh => x64.atanh() as f32,
     }
 }
 
@@ -233,6 +236,9 @@ pub fn apply_unary_f64(op: UnaryOp, x: f64) -> f64 {
                 0.0
             }
         }
+        UnaryOp::Acosh => x.acosh(),
+        UnaryOp::Asinh => x.asinh(),
+        UnaryOp::Atanh => x.atanh(),
     }
 }
 
@@ -857,6 +863,9 @@ pub fn run_unary_backward(
             | UnaryOp::Round
             | UnaryOp::Trunc
             | UnaryOp::Sign
+            | UnaryOp::Acosh
+            | UnaryOp::Asinh
+            | UnaryOp::Atanh
     ) {
         return Err(FireError::InvalidArgument(format!(
             "unary_backward does not support {op:?}"
@@ -956,7 +965,14 @@ pub fn run_unary_backward(
             UnaryOp::Expm1 => gv * xv.exp(),
             UnaryOp::Log1p => gv / (1.0 + xv),
             UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::Round | UnaryOp::Trunc | UnaryOp::Sign => 0.0,
-            _ => unreachable!("validated above"),
+            UnaryOp::Acosh => gv / ((xv - 1.0) * (xv + 1.0) + 0.0).sqrt(),
+            UnaryOp::Asinh => gv / (xv * xv + 1.0).sqrt(),
+            UnaryOp::Atanh => gv / (1.0 - xv * xv),
+            _ => {
+                return Err(FireError::InvalidArgument(format!(
+                    "unary_backward does not support {op:?}"
+                )));
+            }
         };
         write_f64_at(dst_bytes, x.dtype, flat, res)?;
     }

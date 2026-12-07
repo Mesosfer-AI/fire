@@ -15,8 +15,9 @@ pub mod tensor;
 mod tests;
 
 pub use autograd::{
-    grad, inference_mode, is_grad_enabled, is_inference_mode, no_grad, InferenceModeGuard,
-    NoGradGuard,
+    detect_anomaly, enable_grad, grad, inference_mode, is_anomaly_check_nan_enabled,
+    is_anomaly_enabled, is_grad_enabled, is_inference_mode, no_grad, set_detect_anomaly,
+    set_grad_enabled, AnomalyModeGuard, InferenceModeGuard, NoGradGuard, SetGradEnabledGuard,
 };
 pub use checkpoint::{checkpoint, checkpoint_multi};
 pub use fire_types::Generator;
@@ -24,6 +25,8 @@ pub use ops::amp::{
     autocast, autocast_dtype, is_autocast_enabled, AutocastGuard, GradScaler, GradScalerConfig,
 };
 pub use ops::gradcheck::{gradcheck, GradcheckConfig};
+pub use ops::gradgradcheck::{gradgradcheck, GradgradcheckConfig};
+pub use ops::surface_math_reduce::broadcast_shapes;
 pub use ops::CompareOp;
 pub use storage::Storage;
 pub use tensor::Tensor;

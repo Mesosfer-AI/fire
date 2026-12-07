@@ -657,6 +657,11 @@ pub fn run_nan_to_num(
             Ok(meta::empty_output(x.shape, x.dtype))
         }
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            if let Some(res) =
+                crate::dispatch_cuda_rocm_wave12::try_run_predicates_gpu(x, 5, nan, posinf, neginf)
+            {
+                return res;
+            }
             if !x.dtype.is_floating_point() {
                 return crate::materialize_contiguous(x);
             }

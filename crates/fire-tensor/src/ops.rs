@@ -15,6 +15,7 @@ pub mod dropin_stats_math;
 pub mod foreach;
 pub mod fp8_ops;
 pub mod gradcheck;
+pub mod gradgradcheck;
 mod indexing;
 mod linalg;
 pub mod linalg_complex;
@@ -31,6 +32,8 @@ mod sdpa;
 pub mod spatial_ext;
 pub mod special_fft_masked_dropin;
 pub mod special_windows;
+pub mod surface_algebra;
+pub mod surface_math_reduce;
 mod unary;
 
 pub use compare::CompareOp;

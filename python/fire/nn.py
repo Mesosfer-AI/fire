@@ -422,6 +422,12 @@ from .nn_layers import (  # noqa: E402
     BatchNorm2d, CausalSelfAttention, Conv1d, Conv2d, GPT, GPTConfig,
     GroupNorm, KVCache, RotaryEmbedding, TransformerBlock,
 )
+from . import nn_init as init  # noqa: E402
+from .nn_utils_ext import (  # noqa: E402
+    Buffer, LazyConvTranspose1d, LazyConvTranspose2d, LazyConvTranspose3d, LazyInstanceNorm1d,
+    LazyInstanceNorm2d, LazyInstanceNorm3d, Parameter, _install_nn_surface, nn_utils as utils,
+)
+_install_nn_surface(Module)
 
 def __getattr__(name: str) -> Any:
     if name in ("Float8Linear", "Float8LinearConfig", "convert_to_float8_training"):
@@ -436,4 +442,6 @@ __all__ = [
     "RMSNorm", "LayerNorm", "Embedding", "Dropout", "MLP",
     "Conv1d", "Conv2d", "BatchNorm2d", "GroupNorm", "RotaryEmbedding", "KVCache",
     "CausalSelfAttention", "TransformerBlock", "GPTConfig", "GPT",
+    "Parameter", "Buffer", "init", "utils", "LazyConvTranspose1d", "LazyConvTranspose2d",
+    "LazyConvTranspose3d", "LazyInstanceNorm1d", "LazyInstanceNorm2d", "LazyInstanceNorm3d",
 ]

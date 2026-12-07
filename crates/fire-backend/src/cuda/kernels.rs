@@ -54,6 +54,9 @@ pub const fn cuda_unary_op_code(op: UnaryOp) -> u32 {
         UnaryOp::Round => 26,
         UnaryOp::Trunc => 27,
         UnaryOp::Sign => 28,
+        UnaryOp::Acosh => 29,
+        UnaryOp::Asinh => 30,
+        UnaryOp::Atanh => 31,
     }
 }
 
@@ -233,7 +236,7 @@ pub(crate) use cuda_dtype_header_str;
 /// Self-contained IEEE-754 F32/F16/BF16/F8E4M3Fn/F8E5M2 conversion preamble for NVRTC.
 pub const CUDA_DTYPE_HEADER: &str = cuda_dtype_header_str!();
 
-/// CUDA C++ elementwise unary kernel (`fire_cuda_unary`) covering all 29 [`UnaryOp`] variants.
+/// CUDA C++ elementwise unary kernel (`fire_cuda_unary`) covering all 32 [`UnaryOp`] variants.
 pub const CUDA_UNARY_SRC: &str = concat!(
     cuda_dtype_header_str!(),
     r#"
@@ -279,6 +282,9 @@ extern "C" __global__ void fire_cuda_unary(
         case 26u: r = rintf(v); break;
         case 27u: r = truncf(v); break;
         case 28u: r = isnan(v) ? v : ((v > 0.0f) ? 1.0f : ((v < 0.0f) ? -1.0f : 0.0f)); break;
+        case 29u: r = acoshf(v); break;
+        case 30u: r = asinhf(v); break;
+        case 31u: r = atanhf(v); break;
         default:  r = v; break;
     }
     fire_store_elem(out, idx, dtype_code, r);
@@ -626,6 +632,9 @@ mod tests {
             UnaryOp::Round,
             UnaryOp::Trunc,
             UnaryOp::Sign,
+            UnaryOp::Acosh,
+            UnaryOp::Asinh,
+            UnaryOp::Atanh,
         ];
         let unary_codes: HashSet<u32> =
             all_unary.iter().map(|&op| cuda_unary_op_code(op)).collect();

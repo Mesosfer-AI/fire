@@ -667,6 +667,129 @@ fn remap_ir_op<F: FnMut(ValueId) -> ValueId>(op: &IrOp, mut map: F) -> IrOp {
             batchmean: *batchmean,
             log_target: *log_target,
         },
+        IrOp::Permute { input, dims } => IrOp::Permute {
+            input: map(*input),
+            dims: dims.clone(),
+        },
+        IrOp::Slice {
+            input,
+            dim,
+            start,
+            end,
+            step,
+        } => IrOp::Slice {
+            input: map(*input),
+            dim: *dim,
+            start: *start,
+            end: *end,
+            step: *step,
+        },
+        IrOp::Select { input, dim, index } => IrOp::Select {
+            input: map(*input),
+            dim: *dim,
+            index: *index,
+        },
+        IrOp::Unsqueeze { input, dim } => IrOp::Unsqueeze {
+            input: map(*input),
+            dim: *dim,
+        },
+        IrOp::Squeeze { input, dim } => IrOp::Squeeze {
+            input: map(*input),
+            dim: *dim,
+        },
+        IrOp::Cat { inputs, dim } => IrOp::Cat {
+            inputs: inputs.iter().map(|&id| map(id)).collect(),
+            dim: *dim,
+        },
+        IrOp::Stack { inputs, dim } => IrOp::Stack {
+            inputs: inputs.iter().map(|&id| map(id)).collect(),
+            dim: *dim,
+        },
+        IrOp::LogSoftmax { input, dim } => IrOp::LogSoftmax {
+            input: map(*input),
+            dim: *dim,
+        },
+        IrOp::LogSumExp {
+            input,
+            dims,
+            keepdim,
+        } => IrOp::LogSumExp {
+            input: map(*input),
+            dims: dims.clone(),
+            keepdim: *keepdim,
+        },
+        IrOp::Amax {
+            input,
+            dims,
+            keepdim,
+        } => IrOp::Amax {
+            input: map(*input),
+            dims: dims.clone(),
+            keepdim: *keepdim,
+        },
+        IrOp::Amin {
+            input,
+            dims,
+            keepdim,
+        } => IrOp::Amin {
+            input: map(*input),
+            dims: dims.clone(),
+            keepdim: *keepdim,
+        },
+        IrOp::Conv3d {
+            input,
+            weight,
+            bias,
+            stride,
+            padding,
+            dilation,
+            groups,
+        } => IrOp::Conv3d {
+            input: map(*input),
+            weight: map(*weight),
+            bias: bias.map(&mut map),
+            stride: *stride,
+            padding: *padding,
+            dilation: *dilation,
+            groups: *groups,
+        },
+        IrOp::Interpolate {
+            input,
+            out_h,
+            out_w,
+            mode,
+            align_corners,
+        } => IrOp::Interpolate {
+            input: map(*input),
+            out_h: *out_h,
+            out_w: *out_w,
+            mode: *mode,
+            align_corners: *align_corners,
+        },
+        IrOp::GridSample {
+            input,
+            grid,
+            mode,
+            padding_mode,
+            align_corners,
+        } => IrOp::GridSample {
+            input: map(*input),
+            grid: map(*grid),
+            mode: *mode,
+            padding_mode: *padding_mode,
+            align_corners: *align_corners,
+        },
+        IrOp::Addcmul {
+            input,
+            tensor1,
+            tensor2,
+            value,
+        } => IrOp::Addcmul {
+            input: map(*input),
+            tensor1: map(*tensor1),
+            tensor2: map(*tensor2),
+            value: *value,
+        },
     }
 }
 

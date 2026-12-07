@@ -1281,6 +1281,16 @@ pub fn dispatch_fft_1d(
             ))
         }
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            if fft_n == x.shape.dims()[dim] {
+                if let Some(res) = crate::dispatch_cuda_rocm_wave12::try_run_fft1d_gpu(
+                    x,
+                    dim,
+                    inverse,
+                    norm.scale(fft_n, inverse),
+                ) {
+                    return Ok((out_shape, out_dtype, res?));
+                }
+            }
             let out = run_discrete_gpu_host_fallback(dev, || {
                 let hx = host_copy_buffer(x)?;
                 run_fft_1d_core_cpu(

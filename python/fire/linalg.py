@@ -227,8 +227,12 @@ def kron(input: Tensor, other: Tensor) -> Tensor:
     return Tensor._from_handle(_ffi.get_lib().fire_kron(input.handle, other.handle))
 
 
-def cross(input: Tensor, other: Tensor, *, dim: int = -1) -> Tensor:
-    return Tensor._from_handle(_ffi.get_lib().fire_linalg_cross(input.handle, other.handle, _ffi.check_ssize_t(dim, "dim")))
+from .ops_algebra_surface import PolarResult, cross as _surface_cross, linalg_polar as polar
+
+
+def cross(input: Tensor, other: Tensor, dim: int = -1) -> Tensor:
+    """Computes the 3-element vector cross product along `dim` (`torch.linalg.cross`)."""
+    return _surface_cross(input, other, dim=dim)
 
 
 from .linalg_dropin import (
@@ -242,11 +246,11 @@ from .linalg_dropin import (
 __all__ = [
     "LinAlgError", "QRResult", "SVDResult", "LUFactorResult", "LUResult", "EighResult", "EigResult",
     "InvExResult", "SlogdetResult", "LstsqResult", "GeqrfResult", "LdlFactorResult",
-    "LdlFactorExResult", "CholeskyExResult", "LuFactorExResult", "SolveExResult",
+    "LdlFactorExResult", "CholeskyExResult", "LuFactorExResult", "SolveExResult", "PolarResult",
     "qr", "svd", "svdvals", "cholesky", "cholesky_ex", "cholesky_solve", "lu_factor", "lu_factor_ex",
     "lu", "lu_solve", "solve", "solve_ex", "solve_triangular", "inv", "inv_ex", "pinv",
     "eig", "eigvals", "eigh", "eigvalsh", "det", "slogdet", "matrix_norm", "norm", "cond", "lstsq",
-    "cross", "vector_norm", "kron", "matmul", "diagonal", "vander", "matrix_exp", "matrix_power",
+    "cross", "polar", "vector_norm", "kron", "matmul", "diagonal", "vander", "matrix_exp", "matrix_power",
     "matrix_rank", "multi_dot", "vecdot", "geqrf", "householder_product", "ormqr",
     "ldl_factor", "ldl_factor_ex", "ldl_solve", "tensorsolve", "tensorinv",
     "svd_lowrank", "pca_lowrank", "lobpcg",
