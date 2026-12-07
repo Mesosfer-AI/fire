@@ -1,0 +1,36 @@
+name: Bug Report
+description: Report a numerical mismatch against PyTorch, crash, GPU fallback, or build/test failure.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please provide a minimal, self-contained reproduction comparing Fire against PyTorch 2.x. Low-effort reports without a reproduction script may be closed.
+  - type: textarea
+    id: summary
+    attributes:
+      label: Problem Description
+      description: Concise description of expected PyTorch behavior vs actual Fire behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Standalone Reproduction
+      description: Paste a short runnable Python or Rust snippet demonstrating the bug.
+      render: python
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Commit hash, OS, Rust version (`rustc -V`), Python version, PyTorch version, and GPU/OpenCL/CUDA/ROCm driver.
+      placeholder: |
+        - Commit:
+        - OS:
+        - rustc:
+        - Python / PyTorch:
+        - Device / Driver:
+    validations:
+      required: true

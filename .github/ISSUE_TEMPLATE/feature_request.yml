@@ -1,0 +1,29 @@
+name: Feature / Operator Proposal
+description: Propose a focused PyTorch-parity operator, backend optimization, or design change before writing code.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Fire follows a strict, zero-bloat philosophy inspired by `nanochat`. Please justify why this addition belongs in core Fire before opening a PR.
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Concrete Motivation & Use Case
+      description: Which real model, training loop, or PyTorch 2.x workload requires this? Why can it not be composed from existing Fire primitives?
+    validations:
+      required: true
+  - type: textarea
+    id: design
+    attributes:
+      label: Minimal Design & Invariants
+      description: Proposed API, affected crates, zero-dependency compliance, and GPU (`cpu_fallback_ops == 0`) / autograd plan.
+    validations:
+      required: true
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Scope Acknowledgment
+      options:
+        - label: I have read CONTRIBUTING.md and confirm this proposal requires zero new external Cargo dependencies.
+          required: true

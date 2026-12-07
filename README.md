@@ -92,3 +92,21 @@ Benchmark methodology (cold/incremental build times, cold/warm graph and kernel 
 
 - **`.github/workflows/ci.yml`** (runs on `push`/`pull_request` to `main`): verifies `cargo fmt`, `cargo clippy -- -D warnings`, `cargo test`, Python parity tests, and 38-case `traffic_diff.py` baseline + concurrent `live-compare` on Ubuntu (including OpenCL ICD via `pocl`) and Windows MSVC.
 - **`.github/workflows/benchmark.yml`** (manual `workflow_dispatch`): runs on a 16 GB RAM `ubuntu-latest` runner with `g++`/`lld`/`ninja` to measure real `torch.compile(backend="inductor")` vs `fire.compile`, Linux OS peak RSS (`VmHWM`), and optional clean + 3x incremental **PyTorch C++ source build** vs **Fire Cargo release build**, publishing the report to GitHub Step Summary and uploading `report/banchmark pytorch vs fire/` as an artifact.
+
+## Contributing
+
+Fire follows a strict, minimal, zero-bloat engineering philosophy inspired by [nanochat](https://github.com/karpathy/nanochat): no giant configuration objects, no unnecessary abstractions, zero new external Cargo dependencies, `#![forbid(unsafe_code)]` outside sanctioned low-level crates, and mandatory PyTorch parity verification.
+
+- Direct pushes to `main` are blocked; all changes require a Pull Request reviewed and merged by `@PabloRaka`.
+- **AI / LLM Disclosure Policy:** When opening a PR, declare any parts with substantial LLM assistance and confirm you have personally read, understood, and verified every line. Unverified AI-generated submissions will be closed.
+- Read [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`SECURITY.md`](SECURITY.md) before submitting an Issue or Pull Request.
+
+## License
+
+Dual-licensed under either of:
+
+- **MIT License** ([`LICENSE`](LICENSE))
+- **Apache License, Version 2.0** ([`LICENSE-APACHE`](LICENSE-APACHE))
+
+at your option.
+
