@@ -841,6 +841,30 @@ pub(crate) fn exec_ir_op(
             let t2_c = cast_if_needed(t2, dt)?;
             ti_c.addcmul(&t1_c, &t2_c, *value)
         }
+        IrOp::GroupedMm { .. }
+        | IrOp::ScaledGroupedMm { .. }
+        | IrOp::RoPE { .. }
+        | IrOp::LinearCrossEntropy { .. }
+        | IrOp::FlexAttention { .. }
+        | IrOp::ConvTranspose1d { .. }
+        | IrOp::ConvTranspose2d { .. }
+        | IrOp::ConvTranspose3d { .. }
+        | IrOp::InstanceNorm { .. }
+        | IrOp::AdaptiveMaxPool2d { .. }
+        | IrOp::AffineGrid { .. }
+        | IrOp::Cdist { .. }
+        | IrOp::Kron { .. }
+        | IrOp::Unfold { .. }
+        | IrOp::Cumsum { .. }
+        | IrOp::Topk { .. }
+        | IrOp::ScatterAdd { .. }
+        | IrOp::Triu { .. }
+        | IrOp::Tril { .. }
+        | IrOp::MaskedFill { .. }
+        | IrOp::Roll { .. }
+        | IrOp::Flip { .. }
+        | IrOp::RepeatInterleave { .. }
+        | IrOp::Addcdiv { .. } => crate::executor_wave14::exec_wave14_op(op, env),
     }
 }
 

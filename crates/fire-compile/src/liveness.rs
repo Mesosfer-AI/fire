@@ -394,4 +394,37 @@ mod tests {
         assert!(plan.release_after_step[sp].contains(&indexed));
         assert!(plan.stats.planned_peak_bytes < plan.stats.unplanned_bytes);
     }
+
+    #[test]
+    fn liveness_tracks_wave14_transformer_and_spatial_lifetimes() {
+        let mut gb = GraphBuilder::new();
+        let x = gb.input(Shape::new(&[1, 2, 4, 4]), DType::F32);
+        let cos = gb.input(Shape::new(&[4, 2]), DType::F32);
+        let sin = gb.input(Shape::new(&[4, 2]), DType::F32);
+        let w_ct = gb.input(Shape::new(&[2, 2, 3, 3]), DType::F32);
+        let lm_w = gb.input(Shape::new(&[8, 16]), DType::F32);
+        let targets = gb.input(Shape::new(&[2]), DType::I32);
+
+        let r = gb.rope(x, cos, sin).unwrap();
+        let attn = gb.flex_attention(r, r, r, 1, 0.0, 0, false).unwrap();
+        let up = gb
+            .conv_transpose2d(attn, w_ct, None, [1, 1], [1, 1], [0, 0], [1, 1], 1)
+            .unwrap();
+        let norm = gb.instance_norm(up, None, None, 1e-5).unwrap();
+        let flat = gb.reshape(norm, vec![2, 16]).unwrap();
+        let loss = gb
+            .linear_cross_entropy(flat, lm_w, None, targets, None, 0.0)
+            .unwrap();
+        let graph = gb.finish(loss).unwrap();
+
+        let plan = plan_memory(&graph);
+        assert_eq!(plan.stats.num_ssa_intermediates, 6);
+        assert!(plan.release_after_step[attn].contains(&r));
+        assert!(plan.release_after_step[up].contains(&attn));
+        assert!(plan.release_after_step[norm].contains(&up));
+        assert!(plan.release_after_step[flat].contains(&norm));
+        assert!(plan.release_after_step[loss].contains(&flat));
+        assert!(plan.stats.num_allocated_slots < plan.stats.num_ssa_intermediates);
+        assert!(plan.stats.planned_peak_bytes < plan.stats.unplanned_bytes);
+    }
 }

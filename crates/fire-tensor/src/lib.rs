@@ -20,9 +20,14 @@ pub use autograd::{
     set_grad_enabled, AnomalyModeGuard, InferenceModeGuard, NoGradGuard, SetGradEnabledGuard,
 };
 pub use checkpoint::{checkpoint, checkpoint_multi};
-pub use fire_types::Generator;
+pub use fire_types::{Generator, MemoryFormat};
 pub use ops::amp::{
     autocast, autocast_dtype, is_autocast_enabled, AutocastGuard, GradScaler, GradScalerConfig,
+};
+pub use ops::flex_attn::{
+    binomial, conv_tbc, create_block_mask, create_mask, flex_attention, flex_attention_with_lse,
+    fractional_max_pool2d_with_indices, fractional_max_pool3d_with_indices, poisson, rrelu, rrelu_,
+    threshold, threshold_, FlexBlockMask, FlexScoreMod, FlexScoreModKind, SobolEngine,
 };
 pub use ops::gradcheck::{gradcheck, GradcheckConfig};
 pub use ops::gradgradcheck::{gradgradcheck, GradgradcheckConfig};
@@ -34,7 +39,7 @@ pub use ops::longtail_ops::{
 pub use ops::surface_math_reduce::broadcast_shapes;
 pub use ops::CompareOp;
 pub use storage::Storage;
-pub use tensor::Tensor;
+pub use tensor::{Tensor, UntypedStorageInfo};
 
 /// Records a host-CPU fallback in backend execution telemetry when an upper-layer op
 /// (`fire-tensor` or `fire-optim`) executes on host CPU for an accelerator tensor.

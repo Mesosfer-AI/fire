@@ -14,6 +14,8 @@ mod eval_hp;
 mod eval_med;
 #[path = "eval_surface.rs"]
 mod eval_surface;
+#[path = "eval_wave14.rs"]
+mod eval_wave14;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -864,6 +866,23 @@ fn run_op(op: &str, payload: &Value, device: Device) -> FireResult<(Value, f64)>
         | "surf_nn_autograd_ops"
         | "surf_dist_tails_ops"
         | "surf_compile_ops" => Ok((eval_surface::dispatch_surface_op(op, payload, device)?, 0.0)),
+        "w14_flex_attention"
+        | "w14_sobol"
+        | "w14_memory_format"
+        | "w14_storage_mut"
+        | "w14_conv_tbc"
+        | "w14_fractional_max_pool"
+        | "w14_rrelu_threshold"
+        | "w14_sparse_bsr"
+        | "w14_sparse_bsc"
+        | "w14_sampled_addmm"
+        | "w14_semi_structured_2_4"
+        | "w14_copy_ops"
+        | "w14_cross_aliases"
+        | "w14_compile_op"
+        | "w14_dist_collectives_pp" => {
+            Ok((eval_wave14::dispatch_wave14_op(op, payload, device)?, 0.0))
+        }
         other => match crate::eval_longtail::try_eval_longtail(other, payload, device) {
             Some(res) => Ok((res?, 0.0)),
             None => Err(FireError::UnknownOp(format!("Unknown op: {other}"))),

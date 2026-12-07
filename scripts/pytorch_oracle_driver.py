@@ -617,6 +617,7 @@ def _eval_compare_ops(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 import pytorch_oracle_longtail_ops
+import pytorch_oracle_wave14_ops
 from pytorch_oracle_adv_ops import build_adv_handlers
 from pytorch_oracle_comp_ops import build_comp_handlers
 from pytorch_oracle_dropin_ops import build_dropin_handlers
@@ -626,6 +627,9 @@ from pytorch_oracle_med_ops import build_med_handlers
 from pytorch_oracle_surface_ops import build_surface_handlers
 
 pytorch_oracle_longtail_ops.HANDLE_OPS = pytorch_oracle_longtail_ops.build_longtail_handlers(
+    make_tensor, canon_f32, canon_tensor, _validate_dim, ContractError
+)
+pytorch_oracle_wave14_ops.init_wave14(
     make_tensor, canon_f32, canon_tensor, _validate_dim, ContractError
 )
 
@@ -653,6 +657,7 @@ HANDLERS = {
     **build_dropin_handlers(make_tensor, canon_f32, canon_tensor, _validate_dim, ContractError),
     **build_surface_handlers(make_tensor, canon_f32, canon_tensor, _validate_dim, ContractError),
     **pytorch_oracle_longtail_ops.HANDLE_OPS,
+    **{k: pytorch_oracle_wave14_ops.eval_wave14_op for k in pytorch_oracle_wave14_ops.HANDLE_OPS},
 }
 
 
@@ -701,6 +706,9 @@ def dispatch_payload(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
                 "timestamp": utc_now(),
             },
         )
+
+
+eval_case = dispatch_payload
 
 
 class OracleHandler(http.server.BaseHTTPRequestHandler):

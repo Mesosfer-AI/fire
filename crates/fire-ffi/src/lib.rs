@@ -27,3 +27,5 @@ pub mod subsystems_api;
 pub mod surface_subsystems_api;
 pub mod surface_tensor_api;
 pub mod tensor_api;
+pub mod wave14_sys_compile_api;
+pub mod wave14_tensor_attn_api;

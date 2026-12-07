@@ -197,6 +197,17 @@ impl InProcTransport {
         sub: RankSubmission,
         extract: impl FnOnce(&mut CollectiveOutput) -> FireResult<T>,
     ) -> FireResult<T> {
+        self.execute_slot_inner(seq, rank, sub, None, extract)
+    }
+
+    fn execute_slot_inner<T>(
+        &self,
+        seq: u64,
+        rank: usize,
+        sub: RankSubmission,
+        monitored_timeout_ms: Option<u64>,
+        extract: impl FnOnce(&mut CollectiveOutput) -> FireResult<T>,
+    ) -> FireResult<T> {
         if rank >= self.world_size {
             return Err(FireError::OutOfBounds(format!(
                 "InProc rank {rank} out of bounds for world_size {}",
@@ -208,6 +219,12 @@ impl InProcTransport {
             .state
             .lock()
             .map_err(|_| FireError::BackendError("InProc slot mutex poisoned".into()))?;
+
+        // If a peer already aborted this slot (e.g. monitored_barrier timeout), fail immediately
+        // instead of blocking late arrivals until the default timeout expires.
+        if let Some(Err(err)) = &guard.outcome {
+            return Err(err.clone());
+        }
 
         if guard.inputs[rank].is_some() {
             return Err(FireError::InvalidArgument(format!(
@@ -230,26 +247,36 @@ impl InProcTransport {
             guard.outcome = Some(result);
             slot.cv.notify_all();
         } else {
-            let deadline = Instant::now() + INPROC_TIMEOUT;
+            let deadline = match monitored_timeout_ms {
+                Some(ms) => Instant::now().checked_add(Duration::from_millis(ms)),
+                None => Instant::now().checked_add(INPROC_TIMEOUT),
+            };
             while guard.outcome.is_none() {
-                let now = Instant::now();
-                if now >= deadline {
-                    return Err(FireError::IoError(format!(
-                        "InProc collective seq={seq} rank={rank} timed out after {}s waiting for peers",
-                        INPROC_TIMEOUT.as_secs()
-                    )));
-                }
-                let remaining = deadline.saturating_duration_since(now);
-                let (next_guard, wait_res) =
-                    slot.cv.wait_timeout(guard, remaining).map_err(|_| {
+                if let Some(d) = deadline {
+                    let now = Instant::now();
+                    if now >= d {
+                        if let Some(ms) = monitored_timeout_ms {
+                            let err = FireError::BackendError(format!(
+                                "monitored_barrier timed out on rank {rank} after {ms}ms"
+                            ));
+                            guard.outcome = Some(Err(err.clone()));
+                            slot.cv.notify_all();
+                            return Err(err);
+                        }
+                        return Err(FireError::IoError(format!(
+                            "InProc collective seq={seq} rank={rank} timed out after {}s waiting for peers",
+                            INPROC_TIMEOUT.as_secs()
+                        )));
+                    }
+                    let remaining = d.saturating_duration_since(now);
+                    let (next_guard, _) = slot.cv.wait_timeout(guard, remaining).map_err(|_| {
                         FireError::BackendError("InProc condvar wait mutex poisoned".into())
                     })?;
-                guard = next_guard;
-                if wait_res.timed_out() && guard.outcome.is_none() {
-                    return Err(FireError::IoError(format!(
-                        "InProc collective seq={seq} rank={rank} timed out after {}s waiting for peers",
-                        INPROC_TIMEOUT.as_secs()
-                    )));
+                    guard = next_guard;
+                } else {
+                    guard = slot.cv.wait(guard).map_err(|_| {
+                        FireError::BackendError("InProc condvar wait mutex poisoned".into())
+                    })?;
                 }
             }
         }
@@ -278,6 +305,30 @@ impl InProcTransport {
             CollectiveOutput::Empty => Ok(()),
             _ => Err(FireError::BackendError(
                 "Unexpected InProc barrier output".into(),
+            )),
+        })
+    }
+
+    pub(crate) fn monitored_barrier(
+        &self,
+        seq: u64,
+        rank: usize,
+        timeout_ms: u64,
+    ) -> FireResult<()> {
+        let sub = RankSubmission {
+            kind: CollectiveKind::Barrier,
+            dtype: DType::U8,
+            dims: Vec::new(),
+            reduce_op: None,
+            src_rank: None,
+            bytes: Vec::new(),
+            per_peer_chunks: Vec::new(),
+            expected_recv_dims: Vec::new(),
+        };
+        self.execute_slot_inner(seq, rank, sub, Some(timeout_ms), |out| match out {
+            CollectiveOutput::Empty => Ok(()),
+            _ => Err(FireError::BackendError(
+                "Unexpected InProc monitored_barrier output".into(),
             )),
         })
     }
@@ -543,14 +594,7 @@ impl InProcTransport {
         self.recv_tagged(dst, src, 0, expected_dtype, expected_dims)
     }
 
-    pub(crate) fn recv_tagged(
-        &self,
-        dst: usize,
-        src: usize,
-        tag: u32,
-        expected_dtype: DType,
-        expected_dims: &[usize],
-    ) -> FireResult<Vec<u8>> {
+    fn pop_p2p_message(&self, dst: usize, src: usize, tag: u32) -> FireResult<P2pMessage> {
         if dst >= self.world_size {
             return Err(FireError::OutOfBounds(format!(
                 "recv: dst rank {dst} out of bounds for world_size {}",
@@ -568,31 +612,43 @@ impl InProcTransport {
             .queue
             .lock()
             .map_err(|_| FireError::BackendError("InProc p2p channel mutex poisoned".into()))?;
-        let deadline = Instant::now() + INPROC_TIMEOUT;
+        let deadline = Instant::now().checked_add(INPROC_TIMEOUT);
         while queue.is_empty() {
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(FireError::IoError(format!(
-                    "InProc recv(src={src}, dst={dst}, tag={tag}) timed out after {}s",
-                    INPROC_TIMEOUT.as_secs()
-                )));
-            }
-            let remaining = deadline.saturating_duration_since(now);
-            let (next_q, wait_res) = ch
-                .cv
-                .wait_timeout(queue, remaining)
-                .map_err(|_| FireError::BackendError("InProc p2p condvar poisoned".into()))?;
-            queue = next_q;
-            if wait_res.timed_out() && queue.is_empty() {
-                return Err(FireError::IoError(format!(
-                    "InProc recv(src={src}, dst={dst}, tag={tag}) timed out after {}s",
-                    INPROC_TIMEOUT.as_secs()
-                )));
+            if let Some(d) = deadline {
+                let now = Instant::now();
+                if now >= d {
+                    return Err(FireError::IoError(format!(
+                        "InProc recv(src={src}, dst={dst}, tag={tag}) timed out after {}s",
+                        INPROC_TIMEOUT.as_secs()
+                    )));
+                }
+                let remaining = d.saturating_duration_since(now);
+                let (next_q, _) = ch
+                    .cv
+                    .wait_timeout(queue, remaining)
+                    .map_err(|_| FireError::BackendError("InProc p2p condvar poisoned".into()))?;
+                queue = next_q;
+            } else {
+                queue = ch
+                    .cv
+                    .wait(queue)
+                    .map_err(|_| FireError::BackendError("InProc p2p condvar poisoned".into()))?;
             }
         }
-        let msg = queue
+        queue
             .pop_front()
-            .ok_or_else(|| FireError::BackendError("InProc p2p queue unexpectedly empty".into()))?;
+            .ok_or_else(|| FireError::BackendError("InProc p2p queue unexpectedly empty".into()))
+    }
+
+    pub(crate) fn recv_tagged(
+        &self,
+        dst: usize,
+        src: usize,
+        tag: u32,
+        expected_dtype: DType,
+        expected_dims: &[usize],
+    ) -> FireResult<Vec<u8>> {
+        let msg = self.pop_p2p_message(dst, src, tag)?;
         if msg.dtype != expected_dtype {
             return Err(FireError::DTypeMismatch(format!(
                 "recv(src={src}): dtype mismatch (expected {expected_dtype}, received {})",
@@ -603,6 +659,24 @@ impl InProcTransport {
             return Err(FireError::ShapeMismatch(format!(
                 "recv(src={src}): shape mismatch (expected {expected_dims:?}, received {:?})",
                 msg.dims
+            )));
+        }
+        Ok(msg.bytes)
+    }
+
+    pub(crate) fn recv_varlen_u8(&self, dst: usize, src: usize) -> FireResult<Vec<u8>> {
+        let msg = self.pop_p2p_message(dst, src, 0)?;
+        if msg.dtype != DType::U8 {
+            return Err(FireError::DTypeMismatch(format!(
+                "recv_bytes(src={src}): expected U8 frame, received {}",
+                msg.dtype
+            )));
+        }
+        if msg.dims.len() != 1 || msg.dims[0] != msg.bytes.len() {
+            return Err(FireError::ShapeMismatch(format!(
+                "recv_bytes(src={src}): invalid U8 frame shape {:?} for {} bytes",
+                msg.dims,
+                msg.bytes.len()
             )));
         }
         Ok(msg.bytes)

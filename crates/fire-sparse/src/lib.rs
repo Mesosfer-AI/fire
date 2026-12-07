@@ -1,12 +1,18 @@
 #![forbid(unsafe_code)]
-//! Sparse (`COO`, `CSR`, differentiable `SpMM`) and jagged `NestedTensor` (including varlen SDPA).
+//! Sparse (`COO`, `CSR`, `CSC`, `BSR`, `BSC`, `2:4` semi-structured, differentiable `SpMM` / `SDDMM`)
+//! and jagged `NestedTensor` (including varlen SDPA).
 
+pub mod bsr_semi;
 pub mod coo;
 pub mod csc_ops;
 pub mod csr;
 pub mod nested;
 pub mod spmm;
 
+pub use bsr_semi::{
+    bsc_mm, bsr_addmm, bsr_mm, sampled_addmm, semi_structured_linear, semi_structured_mm,
+    SparseBscTensor, SparseBsrTensor, SparseSemiStructuredTensor,
+};
 pub use coo::SparseCooTensor;
 pub use csc_ops::{
     sparse_log_softmax, sparse_softmax, sparse_sum, spdiags, spsolve, spsolve_csc, SparseCscTensor,
@@ -20,9 +26,13 @@ pub use spmm::{sparse_addmm, sparse_mm_coo, sparse_mm_csr};
 
 use std::sync::Arc;
 
+use fire_backend::TensorView;
 use fire_tensor::custom_fn::apply_custom_function_multi;
-use fire_tensor::Tensor;
+use fire_tensor::{no_grad, Tensor};
 use fire_types::{DType, Device, FireError, FireResult, Shape};
+
+#[cfg(test)]
+pub(crate) static IGPU_STATS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[inline]
 pub(crate) fn checked_add_usize(a: usize, b: usize, ctx: &str) -> FireResult<usize> {
@@ -237,6 +247,119 @@ pub(crate) fn f32_vec_to_float_tensor(
             "Expected floating-point dtype, got {other}"
         ))),
     }
+}
+
+/// Deduplicates aliased backing storages (by cloning duplicates without autograd) and returns
+/// a deterministic lock-acquisition order sorted by storage ID.
+fn dedup_and_order<const N: usize>(
+    orig: [&Tensor; N],
+) -> FireResult<([Option<Tensor>; N], [usize; N])> {
+    let mut owned: [Option<Tensor>; N] = std::array::from_fn(|_| None);
+    let mut ids = [0u64; N];
+    for (i, &t) in orig.iter().enumerate() {
+        let sid = t.storage_id();
+        if ids[..i].contains(&sid) {
+            let cloned = no_grad(|| t.clone_tensor())?;
+            ids[i] = cloned.storage_id();
+            owned[i] = Some(cloned);
+        } else {
+            ids[i] = sid;
+        }
+    }
+    let mut order: [usize; N] = std::array::from_fn(|i| i);
+    order.sort_by_key(|&i| ids[i]);
+    Ok((owned, order))
+}
+
+/// Acquires three tensor views in canonical storage-ID lock order, cloning any aliased inputs.
+pub(crate) fn with_three_views<F, R>(a: &Tensor, b: &Tensor, c: &Tensor, f: F) -> FireResult<R>
+where
+    F: FnOnce(TensorView<'_>, TensorView<'_>, TensorView<'_>) -> FireResult<R>,
+{
+    let orig = [a, b, c];
+    let (owned, order) = dedup_and_order(orig)?;
+    let refs: [&Tensor; 3] = std::array::from_fn(|i| owned[i].as_ref().unwrap_or(orig[i]));
+    refs[order[0]].with_view(|v0| {
+        refs[order[1]].with_view(|v1| {
+            refs[order[2]].with_view(|v2| {
+                let ordered = [v0, v1, v2];
+                let mut by_idx = [v0; 3];
+                for (pos, &orig_idx) in order.iter().enumerate() {
+                    by_idx[orig_idx] = ordered[pos];
+                }
+                f(by_idx[0], by_idx[1], by_idx[2])
+            })
+        })
+    })
+}
+
+/// Acquires four tensor views in canonical storage-ID lock order, cloning any aliased inputs.
+pub(crate) fn with_four_views<F, R>(
+    a: &Tensor,
+    b: &Tensor,
+    c: &Tensor,
+    d: &Tensor,
+    f: F,
+) -> FireResult<R>
+where
+    F: FnOnce(TensorView<'_>, TensorView<'_>, TensorView<'_>, TensorView<'_>) -> FireResult<R>,
+{
+    let orig = [a, b, c, d];
+    let (owned, order) = dedup_and_order(orig)?;
+    let refs: [&Tensor; 4] = std::array::from_fn(|i| owned[i].as_ref().unwrap_or(orig[i]));
+    refs[order[0]].with_view(|v0| {
+        refs[order[1]].with_view(|v1| {
+            refs[order[2]].with_view(|v2| {
+                refs[order[3]].with_view(|v3| {
+                    let ordered = [v0, v1, v2, v3];
+                    let mut by_idx = [v0; 4];
+                    for (pos, &orig_idx) in order.iter().enumerate() {
+                        by_idx[orig_idx] = ordered[pos];
+                    }
+                    f(by_idx[0], by_idx[1], by_idx[2], by_idx[3])
+                })
+            })
+        })
+    })
+}
+
+/// Acquires five tensor views in canonical storage-ID lock order, cloning any aliased inputs.
+pub(crate) fn with_five_views<F, R>(
+    a: &Tensor,
+    b: &Tensor,
+    c: &Tensor,
+    d: &Tensor,
+    e: &Tensor,
+    f: F,
+) -> FireResult<R>
+where
+    F: FnOnce(
+        TensorView<'_>,
+        TensorView<'_>,
+        TensorView<'_>,
+        TensorView<'_>,
+        TensorView<'_>,
+    ) -> FireResult<R>,
+{
+    let orig = [a, b, c, d, e];
+    let (owned, order) = dedup_and_order(orig)?;
+    let refs: [&Tensor; 5] = std::array::from_fn(|i| owned[i].as_ref().unwrap_or(orig[i]));
+    refs[order[0]].with_view(|v0| {
+        refs[order[1]].with_view(|v1| {
+            refs[order[2]].with_view(|v2| {
+                refs[order[3]].with_view(|v3| {
+                    refs[order[4]].with_view(|v4| {
+                        let ordered = [v0, v1, v2, v3, v4];
+                        let mut by_idx = [v0; 5];
+                        for (pos, &orig_idx) in order.iter().enumerate() {
+                            by_idx[orig_idx] = ordered[pos];
+                        }
+                        f(by_idx[0], by_idx[1], by_idx[2], by_idx[3], by_idx[4])
+                    })
+                })
+            })
+        })
+    })
 }
 
 /// Attaches a zero-gradient autograd edge from `input` to `output_raw` (used for empty/zero-nnz

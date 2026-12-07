@@ -3,23 +3,33 @@
 //! and ZeRO-2 sharded `DistributedMuonAdamW` for Fire.
 
 pub mod collectives;
+pub mod collectives_ext;
 pub mod ddp;
 pub mod dtensor_tp;
 pub mod fsdp;
+pub mod fsdp2_offload;
 pub mod group;
 pub mod inproc;
 pub mod moe_subgroups;
 pub mod pipeline_ckpt;
 pub mod sharded_optim;
+pub mod store;
 pub mod tcp_ring;
+pub mod zero_bubble_pp;
 
 pub use collectives::{
     all_gather, all_gather_into_tensor, all_reduce, barrier, barrier_async, broadcast, recv,
     reduce_scatter_tensor, send,
 };
+pub use collectives_ext::{
+    all_gather_bytes, all_gather_coalesced, all_reduce_coalesced, broadcast_bytes, gather_bytes,
+    monitored_barrier, new_subgroups, recv_bytes, reduce, reduce_scatter_list, scatter_bytes,
+    send_bytes, split_group,
+};
 pub use ddp::DistributedDataParallel;
 pub use dtensor_tp::*;
 pub use fsdp::*;
+pub use fsdp2_offload::*;
 pub use group::{DistBackend, DistReduceOp, ProcessGroup, WorkHandle};
 pub use moe_subgroups::{
     all_to_all, all_to_all_async, all_to_all_single, all_to_all_single_async, batch_isend_irecv,
@@ -27,6 +37,10 @@ pub use moe_subgroups::{
 };
 pub use pipeline_ckpt::*;
 pub use sharded_optim::DistributedMuonAdamW;
+pub use store::{
+    DistStore, FileStore, InMemoryStore, PrefixStore, TCPStore, DEFAULT_STORE_TIMEOUT_MS,
+};
+pub use zero_bubble_pp::*;
 
 #[cfg(test)]
 mod tests {

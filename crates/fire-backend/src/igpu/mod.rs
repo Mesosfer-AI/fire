@@ -19,6 +19,8 @@ pub mod longtail_ops;
 pub mod pool;
 pub mod surface_kernels;
 pub mod surface_ops;
+pub mod wave14_kernels;
+pub mod wave14_ops;
 
 use std::mem::size_of;
 use std::ptr;

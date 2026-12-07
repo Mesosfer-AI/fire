@@ -6,12 +6,15 @@
 pub mod async_rt;
 pub mod driver;
 pub mod hiprtc;
+pub mod introspect_rccl;
 pub mod kernels;
 pub mod kernels_wave12;
 pub mod kernels_wave13;
+pub mod kernels_wave14;
 pub mod ops_dispatch;
 pub mod ops_dispatch_wave12;
 pub mod ops_dispatch_wave13;
+pub mod ops_dispatch_wave14;
 pub mod pool;
 pub mod rocsolver;
 
@@ -21,6 +24,22 @@ pub use driver::{
     LoadedHipDriver, LoadedHipblas, HIPBLAS_OP_C, HIPBLAS_OP_N, HIPBLAS_OP_T, HIP_SUCCESS,
 };
 pub use hiprtc::{HiprtcCompiler, HiprtcSymbols, HsacoCache, HsacoCacheHit};
+pub use introspect_rccl::{
+    install_mock_rocm_device_properties, install_mock_rocm_mem_info, loaded_rccl,
+    rccl_capabilities, rccl_check, rccl_is_available, rccl_library_candidates, rccl_version,
+    remove_mock_rocm_device_properties, remove_mock_rocm_mem_info, rocm_get_device_properties,
+    rocm_get_rng_state, rocm_get_rng_state_all, rocm_initial_seed, rocm_manual_seed,
+    rocm_manual_seed_all, rocm_mem_get_info, rocm_memory_stats, rocm_memory_summary,
+    rocm_reset_peak_memory_stats, rocm_set_rng_state, rocm_set_rng_state_all, roctx_current_depth,
+    roctx_is_available, roctx_library_candidates, roctx_mark, roctx_range_pop, roctx_range_push,
+    with_rocm_rng, LoadedRoctx, RcclCapabilities, RcclComm, RcclLib, RcclResult, RcclSymbols,
+    RcclUniqueId, RocmDeviceProperties, RocmIntrospectSymbols, RocmMemoryStats, RoctxSymbols,
+};
+pub use kernels_wave13::wave13_rocm_kernel_catalog;
+pub use kernels_wave14::{
+    wave14_rocm_kernel_catalog, RocmFlexScoreMod, RocmRreluThresholdMode, WAVE14_ROCM_KERNELS,
+};
+pub use ops_dispatch_wave14::FlexAttentionRocmParams;
 pub use pool::{RocmBuffer, RocmRuntimeHandle, RocmSlabPool};
 
 use std::collections::HashMap;
@@ -40,14 +59,15 @@ use crate::rocm::driver::{
 };
 
 /// Returns the complete ROCm standalone HIPRTC kernel catalog (`56` base/Wave 12 kernels
-/// + `12` Wave 13 kernels = `68` unique standalone kernels).
+/// + `12` Wave 13 kernels + `12` Wave 14 kernels = `80` unique standalone kernels).
 pub fn rocm_full_kernel_catalog() -> Vec<(&'static str, &'static str)> {
     let mut catalog = kernels::full_kernel_catalog().to_vec();
     catalog.extend(kernels_wave13::wave13_rocm_kernel_catalog());
+    catalog.extend(kernels_wave14::wave14_rocm_kernel_catalog());
     catalog
 }
 
-/// Returns the total number of unique standalone HIPRTC kernels in [`rocm_full_kernel_catalog`] (`68`).
+/// Returns the total number of unique standalone HIPRTC kernels in [`rocm_full_kernel_catalog`] (`80`).
 #[inline]
 pub fn rocm_kernel_catalog_count() -> usize {
     rocm_full_kernel_catalog().len()
@@ -2092,9 +2112,9 @@ mod tests {
     }
 
     #[test]
-    fn rocm_catalog_reaches_68_and_pinned_async_roundtrips() {
-        assert_eq!(rocm_kernel_catalog_count(), 68);
-        assert_eq!(rocm_full_kernel_catalog().len(), 68);
+    fn rocm_catalog_reaches_80_and_pinned_async_roundtrips() {
+        assert_eq!(rocm_kernel_catalog_count(), 80);
+        assert_eq!(rocm_full_kernel_catalog().len(), 80);
 
         let ctx = ops_dispatch::new_mock_rocm_context(914).expect("mock rocm ctx");
         let payload: Vec<u8> = (0u8..64u8).collect();

@@ -538,10 +538,19 @@ impl DTensor {
         let mut cur_placements = self.placements.clone();
 
         // Pass 1: Grow/reduce dimensions transitioning to `Replicate` or changing shard/partial
-        // axis so subsequent sharding passes observe the full axis length.
-        for (m, &dst) in target_placements.iter().enumerate() {
+        // axis in reverse mesh-dimension order (exact inverse of `0..ndim` scatter) so duplicate
+        // `Shard(dim)` placements across 2D+ meshes unshard identically.
+        for (m, &dst) in target_placements.iter().enumerate().rev() {
             let src = cur_placements[m];
-            if src == dst {
+            let must_unshard_inner = match src {
+                Placement::Shard(d) => (0..m).any(|mo| {
+                    cur_placements[mo] != target_placements[mo]
+                        && (cur_placements[mo] == Placement::Shard(d)
+                            || target_placements[mo] == Placement::Shard(d))
+                }),
+                _ => false,
+            };
+            if src == dst && !must_unshard_inner {
                 continue;
             }
             let pg = self.mesh.dim_group(m)?;

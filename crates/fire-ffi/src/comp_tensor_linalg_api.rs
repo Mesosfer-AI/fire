@@ -29,7 +29,7 @@ use fire_types::{FireError, FireResult};
 
 use crate::handles::{
     catch_cstring, catch_handle, catch_i32, catch_isize, catch_status, get_tensor, insert_tensor,
-    read_cstr, read_slice, remove_tensor, write_slice,
+    read_cstr, read_slice, remove_tensor, validate_out_ptr, write_out_scalar, write_out_slice,
 };
 
 // ---------------------------------------------------------------------------
@@ -48,13 +48,24 @@ fn resolve_tensors(handles: &[u64]) -> FireResult<Vec<Tensor>> {
     handles.iter().map(|&h| get_tensor(h)).collect()
 }
 
-/// Inserts `(first, second)` atomically, writing `second`'s handle into `out_second[0]`
-/// and returning `first`'s handle. Rolls back `first` if inserting `second` fails.
-fn insert_pair_with_out(first: Tensor, second: Tensor, out_second: &mut [u64]) -> FireResult<u64> {
+/// Inserts `(first, second)` atomically, writing `second`'s handle into `*out_second`
+/// without forming `&mut [u64]` over potentially uninitialized memory, and returning `first`'s
+/// handle. Rolls back `first` if inserting `second` fails.
+///
+/// # Safety
+/// `out_second` must have been validated via `validate_out_ptr(out_second, 1, ...)` and be
+/// writable for one `u64` (may point to uninitialized memory).
+unsafe fn insert_pair_with_out(
+    first: Tensor,
+    second: Tensor,
+    out_second: *mut u64,
+) -> FireResult<u64> {
     let h_first = insert_tensor(first)?;
     match insert_tensor(second) {
         Ok(h_second) => {
-            out_second[0] = h_second;
+            // SAFETY: Caller validated `out_second` is non-null, aligned, non-wrapping, and
+            // writable for one `u64`.
+            unsafe { write_out_scalar(out_second, h_second) };
             Ok(h_first)
         }
         Err(err) => {
@@ -64,34 +75,41 @@ fn insert_pair_with_out(first: Tensor, second: Tensor, out_second: &mut [u64]) -
     }
 }
 
-/// Inserts a slice of tensors atomically into `out_slots`, rolling back all inserted handles
-/// and zeroing `out_slots` if any insertion fails.
-fn insert_vec_into(tensors: Vec<Tensor>, out_slots: &mut [u64], op: &str) -> FireResult<usize> {
-    if tensors.len() > out_slots.len() {
+/// Inserts a vector of tensors atomically into `out_ptr[0..tensors.len()]` without forming
+/// `&mut [u64]` over potentially uninitialized memory, rolling back all inserted handles if any
+/// insertion fails.
+///
+/// # Safety
+/// `out_ptr` must have been validated via `validate_out_ptr(out_ptr, out_cap, ...)` and (when
+/// `out_cap > 0`) be writable for `out_cap` `u64` elements (may point to uninitialized memory).
+unsafe fn insert_vec_into(
+    tensors: Vec<Tensor>,
+    out_ptr: *mut u64,
+    out_cap: usize,
+    op: &str,
+) -> FireResult<usize> {
+    if tensors.len() > out_cap {
         return Err(FireError::InvalidArgument(format!(
-            "{op}: output buffer length ({}) is smaller than result count ({})",
-            out_slots.len(),
+            "{op}: output buffer length ({out_cap}) is smaller than result count ({})",
             tensors.len()
         )));
     }
     let mut inserted = Vec::with_capacity(tensors.len());
-    let res: FireResult<()> = (|| {
-        for (idx, t) in tensors.into_iter().enumerate() {
-            let h = insert_tensor(t)?;
-            inserted.push(h);
-            out_slots[idx] = h;
+    for t in tensors {
+        match insert_tensor(t) {
+            Ok(h) => inserted.push(h),
+            Err(err) => {
+                for h in inserted {
+                    let _ = remove_tensor(h);
+                }
+                return Err(err);
+            }
         }
-        Ok(())
-    })();
-    if let Err(err) = res {
-        for h in inserted {
-            let _ = remove_tensor(h);
-        }
-        for slot in out_slots.iter_mut() {
-            *slot = 0;
-        }
-        return Err(err);
     }
+    // SAFETY: Caller validated `out_ptr` is non-null, aligned, non-wrapping, and writable for
+    // `out_cap >= inserted.len()` elements of `u64`; `inserted` is a fresh local Vec so it cannot
+    // overlap `out_ptr`.
+    unsafe { write_out_slice(out_ptr, &inserted) };
     Ok(inserted.len())
 }
 
@@ -229,7 +247,7 @@ pub extern "C" fn fire_tensor_histc(input: u64, bins: usize, min: f64, max: f64)
 /// `has_range != 0` supplies `Some((rmin, rmax))`.
 ///
 /// # Safety
-/// `out_edges` must be non-null, aligned, and writable for one `u64`.
+/// `out_edges` must be non-null, aligned, and writable for one `u64` (may point to uninitialized memory).
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn fire_tensor_histogram(
@@ -244,8 +262,7 @@ pub unsafe extern "C" fn fire_tensor_histogram(
     out_edges: *mut u64,
 ) -> u64 {
     catch_handle(|| {
-        // SAFETY: Caller guarantees `out_edges` is writable for one `u64`; `write_slice` checks null/alignment.
-        let edges_slot = unsafe { write_slice(out_edges, 1, "out_edges")? };
+        validate_out_ptr(out_edges, 1, "out_edges")?;
         let tin = get_tensor(input)?;
         let edges_opt = get_opt_tensor(edges_handle)?;
         let weight_opt = get_opt_tensor(weight_handle)?;
@@ -255,7 +272,9 @@ pub unsafe extern "C" fn fire_tensor_histogram(
         };
         let range = (has_range != 0).then_some((rmin, rmax));
         let (hist_t, edges_t) = histogram(&tin, bins, range, weight_opt.as_ref(), density != 0)?;
-        insert_pair_with_out(hist_t, edges_t, edges_slot)
+        // SAFETY: `out_edges` was validated non-null, aligned, and non-wrapping above; caller
+        // guarantees writability for one `u64`.
+        unsafe { insert_pair_with_out(hist_t, edges_t, out_edges) }
     })
 }
 
@@ -279,8 +298,8 @@ pub extern "C" fn fire_tensor_isin(
 /// Returns `0` on success or `-1` on error.
 ///
 /// # Safety
-/// `handles` must be readable for `len` `u64`s, `out_handles` must be writable for `len` `u64`s,
-/// and the two regions must not overlap (when `len > 0`).
+/// `handles` must be readable for `len` `u64`s, `out_handles` must be writable for `len` `u64`s
+/// (may point to uninitialized memory), and the two regions must not overlap (when `len > 0`).
 #[no_mangle]
 pub unsafe extern "C" fn fire_tensor_meshgrid(
     handles: *const u64,
@@ -294,9 +313,7 @@ pub unsafe extern "C" fn fire_tensor_meshgrid(
             let hs = unsafe { read_slice(handles, len, "handles")? };
             resolve_tensors(hs)?
         };
-        // SAFETY: Caller guarantees `out_handles` is writable for `len` elements and non-overlapping with `handles`
-        // (and `hs` has already been dropped above); `write_slice` validates pointer.
-        let out_slots = unsafe { write_slice(out_handles, len, "out_handles")? };
+        validate_out_ptr(out_handles, len, "out_handles")?;
         let refs: Vec<&Tensor> = tensors.iter().collect();
         let indexing = if indexing_xy != 0 {
             MeshgridIndexing::Xy
@@ -304,7 +321,9 @@ pub unsafe extern "C" fn fire_tensor_meshgrid(
             MeshgridIndexing::Ij
         };
         let grids = meshgrid(&refs, indexing)?;
-        let _ = insert_vec_into(grids, out_slots, "fire_tensor_meshgrid")?;
+        // SAFETY: `out_handles` was validated for `len` `u64` elements above; caller guarantees
+        // writability for `len` elements (and `hs` has already been dropped above).
+        let _ = unsafe { insert_vec_into(grids, out_handles, len, "fire_tensor_meshgrid")? };
         Ok(())
     })
 }
@@ -357,7 +376,7 @@ pub extern "C" fn fire_tensor_vander(x: u64, has_n: c_int, n: usize, increasing:
 /// `values` handle and writing the `I64` `indices` handle into `*out_indices`.
 ///
 /// # Safety
-/// `out_indices` must be non-null, aligned, and writable for one `u64`.
+/// `out_indices` must be non-null, aligned, and writable for one `u64` (may point to uninitialized memory).
 #[no_mangle]
 pub unsafe extern "C" fn fire_tensor_cummax_cummin(
     x: u64,
@@ -366,15 +385,16 @@ pub unsafe extern "C" fn fire_tensor_cummax_cummin(
     out_indices: *mut u64,
 ) -> u64 {
     catch_handle(|| {
-        // SAFETY: Caller guarantees `out_indices` is writable for one `u64`; `write_slice` validates pointer.
-        let idx_slot = unsafe { write_slice(out_indices, 1, "out_indices")? };
+        validate_out_ptr(out_indices, 1, "out_indices")?;
         let tx = get_tensor(x)?;
         let (vals, idx) = if is_max != 0 {
             cummax(&tx, dim)?
         } else {
             cummin(&tx, dim)?
         };
-        insert_pair_with_out(vals, idx, idx_slot)
+        // SAFETY: `out_indices` was validated non-null, aligned, and non-wrapping above; caller
+        // guarantees writability for one `u64`.
+        unsafe { insert_pair_with_out(vals, idx, out_indices) }
     })
 }
 
@@ -446,15 +466,16 @@ pub extern "C" fn fire_tensor_comp_float_binary(a: u64, b: u64, op_code: u32) ->
 /// `mantissa` handle and writing the `exponent` handle into `*out_exp`.
 ///
 /// # Safety
-/// `out_exp` must be non-null, aligned, and writable for one `u64`.
+/// `out_exp` must be non-null, aligned, and writable for one `u64` (may point to uninitialized memory).
 #[no_mangle]
 pub unsafe extern "C" fn fire_tensor_frexp(x: u64, out_exp: *mut u64) -> u64 {
     catch_handle(|| {
-        // SAFETY: Caller guarantees `out_exp` is writable for one `u64`; `write_slice` validates pointer.
-        let exp_slot = unsafe { write_slice(out_exp, 1, "out_exp")? };
+        validate_out_ptr(out_exp, 1, "out_exp")?;
         let tx = get_tensor(x)?;
         let (mant, exp) = frexp(&tx)?;
-        insert_pair_with_out(mant, exp, exp_slot)
+        // SAFETY: `out_exp` was validated non-null, aligned, and non-wrapping above; caller
+        // guarantees writability for one `u64`.
+        unsafe { insert_pair_with_out(mant, exp, out_exp) }
     })
 }
 
@@ -563,7 +584,7 @@ pub unsafe extern "C" fn fire_tensor_layout_cat(
 /// and returning the number of split tensors (or `-1` on error).
 ///
 /// # Safety
-/// `out_handles` must be writable for `max_out` `u64`s (when `max_out > 0`).
+/// `out_handles` must be writable for `max_out` `u64`s (when `max_out > 0`; may point to uninitialized memory).
 #[no_mangle]
 pub unsafe extern "C" fn fire_tensor_split_sections(
     x: u64,
@@ -573,14 +594,16 @@ pub unsafe extern "C" fn fire_tensor_split_sections(
     max_out: usize,
 ) -> isize {
     catch_isize(|| {
-        // SAFETY: Caller guarantees `out_handles` is writable for `max_out` elements; `write_slice` validates pointer.
-        let out_slots = unsafe { write_slice(out_handles, max_out, "out_handles")? };
+        validate_out_ptr(out_handles, max_out, "out_handles")?;
         let tx = get_tensor(x)?;
         let parts = tensor_split(&tx, TensorSplitSpec::Sections(sections), dim)?;
         let n_out = isize::try_from(parts.len()).map_err(|_| {
             FireError::InvalidArgument("fire_tensor_split_sections: split count overflow".into())
         })?;
-        let _ = insert_vec_into(parts, out_slots, "fire_tensor_split_sections")?;
+        // SAFETY: `out_handles` was validated for `max_out` `u64` elements above; caller
+        // guarantees writability for `max_out` elements.
+        let _ =
+            unsafe { insert_vec_into(parts, out_handles, max_out, "fire_tensor_split_sections")? };
         Ok(n_out)
     })
 }
@@ -589,8 +612,8 @@ pub unsafe extern "C" fn fire_tensor_split_sections(
 /// `out_handles[0..max_out]` and returning the number of split tensors (or `-1` on error).
 ///
 /// # Safety
-/// `indices` must be readable for `n_idx` `isize`s, `out_handles` must be writable for `max_out` `u64`s,
-/// and the two regions must not overlap (when both lengths are non-zero).
+/// `indices` must be readable for `n_idx` `isize`s, `out_handles` must be writable for `max_out` `u64`s
+/// (may point to uninitialized memory), and the two regions must not overlap (when both lengths are non-zero).
 #[no_mangle]
 pub unsafe extern "C" fn fire_tensor_split_indices(
     x: u64,
@@ -606,15 +629,16 @@ pub unsafe extern "C" fn fire_tensor_split_indices(
             let idx_slice = unsafe { read_slice(indices, n_idx, "indices")? };
             idx_slice.to_vec()
         };
-        // SAFETY: Caller guarantees `out_handles` is writable for `max_out` elements and non-overlapping with `indices`
-        // (and `idx_slice` has already been dropped above); `write_slice` validates pointer.
-        let out_slots = unsafe { write_slice(out_handles, max_out, "out_handles")? };
+        validate_out_ptr(out_handles, max_out, "out_handles")?;
         let tx = get_tensor(x)?;
         let parts = tensor_split(&tx, TensorSplitSpec::Indices(&indices_vec), dim)?;
         let n_out = isize::try_from(parts.len()).map_err(|_| {
             FireError::InvalidArgument("fire_tensor_split_indices: split count overflow".into())
         })?;
-        let _ = insert_vec_into(parts, out_slots, "fire_tensor_split_indices")?;
+        // SAFETY: `out_handles` was validated for `max_out` `u64` elements above; caller
+        // guarantees writability for `max_out` elements (and `idx_slice` has already been dropped).
+        let _ =
+            unsafe { insert_vec_into(parts, out_handles, max_out, "fire_tensor_split_indices")? };
         Ok(n_out)
     })
 }
@@ -632,8 +656,8 @@ pub extern "C" fn fire_tensor_rot90(x: u64, k: i64, dim0: isize, dim1: isize) ->
 /// `out_handles[0..len]`. Returns `0` on success or `-1` on error.
 ///
 /// # Safety
-/// `handles` must be readable for `len` `u64`s, `out_handles` must be writable for `len` `u64`s,
-/// and the two regions must not overlap (when `len > 0`).
+/// `handles` must be readable for `len` `u64`s, `out_handles` must be writable for `len` `u64`s
+/// (may point to uninitialized memory), and the two regions must not overlap (when `len > 0`).
 #[no_mangle]
 pub unsafe extern "C" fn fire_tensor_broadcast_tensors(
     handles: *const u64,
@@ -646,12 +670,14 @@ pub unsafe extern "C" fn fire_tensor_broadcast_tensors(
             let hs = unsafe { read_slice(handles, len, "handles")? };
             resolve_tensors(hs)?
         };
-        // SAFETY: Caller guarantees `out_handles` is writable for `len` elements and non-overlapping with `handles`
-        // (and `hs` has already been dropped above); `write_slice` validates pointer.
-        let out_slots = unsafe { write_slice(out_handles, len, "out_handles")? };
+        validate_out_ptr(out_handles, len, "out_handles")?;
         let refs: Vec<&Tensor> = tensors.iter().collect();
         let expanded = broadcast_tensors(&refs)?;
-        let _ = insert_vec_into(expanded, out_slots, "fire_tensor_broadcast_tensors")?;
+        // SAFETY: `out_handles` was validated for `len` `u64` elements above; caller guarantees
+        // writability for `len` elements (and `hs` has already been dropped above).
+        let _ = unsafe {
+            insert_vec_into(expanded, out_handles, len, "fire_tensor_broadcast_tensors")?
+        };
         Ok(())
     })
 }
@@ -667,7 +693,7 @@ pub unsafe extern "C" fn fire_tensor_broadcast_tensors(
 /// when `out_vectors` is null, computes `eigvals` only.
 ///
 /// # Safety
-/// When non-null, `out_vectors` must be aligned and writable for one `u64`.
+/// When non-null, `out_vectors` must be aligned and writable for one `u64` (may point to uninitialized memory).
 #[no_mangle]
 pub unsafe extern "C" fn fire_linalg_eig(a: u64, out_vectors: *mut u64) -> u64 {
     catch_handle(|| {
@@ -675,10 +701,11 @@ pub unsafe extern "C" fn fire_linalg_eig(a: u64, out_vectors: *mut u64) -> u64 {
         if out_vectors.is_null() {
             insert_tensor(eigvals(&ta)?)
         } else {
-            // SAFETY: Non-null `out_vectors` guaranteed writable by caller; `write_slice` checks alignment.
-            let vec_slot = unsafe { write_slice(out_vectors, 1, "out_vectors")? };
+            validate_out_ptr(out_vectors, 1, "out_vectors")?;
             let (w, v) = eig(&ta)?;
-            insert_pair_with_out(w, v, vec_slot)
+            // SAFETY: Non-null `out_vectors` was validated aligned and non-wrapping above; caller
+            // guarantees writability for one `u64`.
+            unsafe { insert_pair_with_out(w, v, out_vectors) }
         }
     })
 }
@@ -687,15 +714,16 @@ pub unsafe extern "C" fn fire_linalg_eig(a: u64, out_vectors: *mut u64) -> u64 {
 /// returning the inverse handle and writing the `I32` `info` handle into `*out_info`.
 ///
 /// # Safety
-/// `out_info` must be non-null, aligned, and writable for one `u64`.
+/// `out_info` must be non-null, aligned, and writable for one `u64` (may point to uninitialized memory).
 #[no_mangle]
 pub unsafe extern "C" fn fire_linalg_inv_ex(a: u64, out_info: *mut u64) -> u64 {
     catch_handle(|| {
-        // SAFETY: Caller guarantees `out_info` is writable for one `u64`; `write_slice` validates pointer.
-        let info_slot = unsafe { write_slice(out_info, 1, "out_info")? };
+        validate_out_ptr(out_info, 1, "out_info")?;
         let ta = get_tensor(a)?;
         let (inv_t, info_t) = inv_ex(&ta)?;
-        insert_pair_with_out(inv_t, info_t, info_slot)
+        // SAFETY: `out_info` was validated non-null, aligned, and non-wrapping above; caller
+        // guarantees writability for one `u64`.
+        unsafe { insert_pair_with_out(inv_t, info_t, out_info) }
     })
 }
 
@@ -841,6 +869,7 @@ mod tests {
     use crate::handles::{fire_last_error, remove_tensor};
     use fire_types::{DType, Device};
     use std::ffi::{CStr, CString};
+    use std::mem::MaybeUninit;
     use std::ptr;
 
     fn make_f64(data: &[f64], shape: &[usize]) -> u64 {
@@ -1155,8 +1184,8 @@ mod tests {
         let cuda_list: Vec<String> = serde_json::from_str(&cuda_json).expect("cuda json");
         assert_eq!(
             cuda_list.len(),
-            68,
-            "expected 68 CUDA kernels matching full catalog, got {}",
+            80,
+            "expected 80 CUDA kernels matching full catalog, got {}",
             cuda_list.len()
         );
 
@@ -1164,8 +1193,8 @@ mod tests {
         let rocm_list: Vec<String> = serde_json::from_str(&rocm_json).expect("rocm json");
         assert_eq!(
             rocm_list.len(),
-            68,
-            "expected 68 ROCm kernels matching full catalog, got {}",
+            80,
+            "expected 80 ROCm kernels matching full catalog, got {}",
             rocm_list.len()
         );
 
@@ -1176,6 +1205,131 @@ mod tests {
             x, cm_h, idx_h, lcse, df, tr, ctr, fa, fb, mant_h, exp_h, re_h, ia, ib, bnot, p1, p2,
             m2, r90, b1, b2, b_out[0], b_out[1], mat, eig_w, eig_vecs, eig_w_only, inv_h, inv_info,
             mx, mm, amax_flat, amin_flat,
+        ] {
+            let _ = remove_tensor(h);
+        }
+    }
+
+    #[test]
+    fn test_uninit_output_pointers_across_all_nine_entrypoints() {
+        let h_in = make_f64(&[1.0, 2.0, 2.0, 3.0], &[4]);
+        let g1 = make_f64(&[1.0, 2.0], &[2]);
+        let g2 = make_f64(&[3.0, 4.0, 5.0], &[3]);
+        let g_in = [g1, g2];
+        let b1 = make_f64(&[1.0, 2.0], &[2, 1]);
+        let b2 = make_f64(&[3.0, 4.0, 5.0], &[1, 3]);
+        let b_in = [b1, b2];
+        let mat = make_f64(&[4.0, 1.0, 2.0, 3.0], &[2, 2]);
+        let split_idx = [1isize, 3];
+
+        let mut u_edges = MaybeUninit::<u64>::uninit();
+        // SAFETY: `u_edges` is an aligned writable uninitialized `u64` slot.
+        let hg =
+            unsafe { fire_tensor_histogram(h_in, 0, 3, 1, 0.0, 4.0, 0, 0, u_edges.as_mut_ptr()) };
+        assert_ne!(hg, 0);
+        // SAFETY: Initialized on success.
+        let h_edges = unsafe { u_edges.assume_init() };
+        assert_ne!(h_edges, 0);
+
+        let mut u_mesh = [MaybeUninit::<u64>::uninit(); 2];
+        assert_eq!(
+            // SAFETY: `g_in` is readable and `u_mesh` is writable for 2 uninitialized `u64`s.
+            unsafe { fire_tensor_meshgrid(g_in.as_ptr(), 2, 0, u_mesh.as_mut_ptr().cast::<u64>()) },
+            0
+        );
+        // SAFETY: Both slots initialized on success.
+        let (m0, m1) = unsafe { (u_mesh[0].assume_init(), u_mesh[1].assume_init()) };
+        assert_ne!(m0, 0);
+        assert_ne!(m1, 0);
+
+        let mut u_idx = MaybeUninit::<u64>::uninit();
+        // SAFETY: `u_idx` is an aligned writable uninitialized `u64` slot.
+        let cm = unsafe { fire_tensor_cummax_cummin(h_in, 0, 1, u_idx.as_mut_ptr()) };
+        assert_ne!(cm, 0);
+        // SAFETY: Initialized on success.
+        let cm_idx = unsafe { u_idx.assume_init() };
+        assert_ne!(cm_idx, 0);
+
+        let mut u_exp = MaybeUninit::<u64>::uninit();
+        // SAFETY: `u_exp` is an aligned writable uninitialized `u64` slot.
+        let mant = unsafe { fire_tensor_frexp(h_in, u_exp.as_mut_ptr()) };
+        assert_ne!(mant, 0);
+        // SAFETY: Initialized on success.
+        let exp = unsafe { u_exp.assume_init() };
+        assert_ne!(exp, 0);
+
+        let mut u_sp = [MaybeUninit::<u64>::uninit(); 3];
+        // SAFETY: `u_sp` is writable for 3 uninitialized `u64`s.
+        let n_sec =
+            unsafe { fire_tensor_split_sections(h_in, 2, 0, u_sp.as_mut_ptr().cast::<u64>(), 3) };
+        assert_eq!(n_sec, 2);
+        // SAFETY: First 2 slots initialized on success.
+        let (s0, s1) = unsafe { (u_sp[0].assume_init(), u_sp[1].assume_init()) };
+        assert_ne!(s0, 0);
+        assert_ne!(s1, 0);
+
+        // Buffer-too-small error preserves INVALID_ARGUMENT behavior without UB.
+        let mut u_small = [MaybeUninit::<u64>::uninit(); 1];
+        assert_eq!(
+            // SAFETY: `u_small` is writable for 1 `u64`; split requires 2 so returns -1.
+            unsafe {
+                fire_tensor_split_sections(h_in, 2, 0, u_small.as_mut_ptr().cast::<u64>(), 1)
+            },
+            -1
+        );
+
+        let mut u_spi = [MaybeUninit::<u64>::uninit(); 3];
+        // SAFETY: `split_idx` is readable for 2 `isize`s and `u_spi` is writable for 3 `u64`s.
+        let n_idx = unsafe {
+            fire_tensor_split_indices(
+                h_in,
+                split_idx.as_ptr(),
+                2,
+                0,
+                u_spi.as_mut_ptr().cast::<u64>(),
+                3,
+            )
+        };
+        assert_eq!(n_idx, 3);
+        // SAFETY: All 3 slots initialized on success.
+        let (si0, si1, si2) = unsafe {
+            (
+                u_spi[0].assume_init(),
+                u_spi[1].assume_init(),
+                u_spi[2].assume_init(),
+            )
+        };
+
+        let mut u_bc = [MaybeUninit::<u64>::uninit(); 2];
+        assert_eq!(
+            // SAFETY: `b_in` is readable and `u_bc` is writable for 2 uninitialized `u64`s.
+            unsafe {
+                fire_tensor_broadcast_tensors(b_in.as_ptr(), 2, u_bc.as_mut_ptr().cast::<u64>())
+            },
+            0
+        );
+        // SAFETY: Both slots initialized on success.
+        let (bc0, bc1) = unsafe { (u_bc[0].assume_init(), u_bc[1].assume_init()) };
+
+        let mut u_eig = MaybeUninit::<u64>::uninit();
+        // SAFETY: `u_eig` is an aligned writable uninitialized `u64` slot.
+        let ew = unsafe { fire_linalg_eig(mat, u_eig.as_mut_ptr()) };
+        assert_ne!(ew, 0);
+        // SAFETY: Initialized on success.
+        let ev = unsafe { u_eig.assume_init() };
+        assert_ne!(ev, 0);
+
+        let mut u_info = MaybeUninit::<u64>::uninit();
+        // SAFETY: `u_info` is an aligned writable uninitialized `u64` slot.
+        let inv = unsafe { fire_linalg_inv_ex(mat, u_info.as_mut_ptr()) };
+        assert_ne!(inv, 0);
+        // SAFETY: Initialized on success.
+        let info = unsafe { u_info.assume_init() };
+        assert_ne!(info, 0);
+
+        for h in [
+            h_in, g1, g2, b1, b2, mat, hg, h_edges, m0, m1, cm, cm_idx, mant, exp, s0, s1, si0,
+            si1, si2, bc0, bc1, ew, ev, inv, info,
         ] {
             let _ = remove_tensor(h);
         }

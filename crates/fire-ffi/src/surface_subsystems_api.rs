@@ -727,7 +727,7 @@ pub unsafe extern "C" fn fire_cuda_get_device_name(
     })
 }
 
-/// Returns the total number of standalone CUDA NVRTC kernels in `full_kernel_catalog()` (68).
+/// Returns the total number of standalone CUDA NVRTC kernels in `full_kernel_catalog()` (80).
 #[no_mangle]
 pub extern "C" fn fire_cuda_kernel_catalog_count() -> usize {
     catch_usize(|| cuda_full_kernel_catalog().len())
@@ -752,7 +752,7 @@ pub unsafe extern "C" fn fire_rocm_get_device_name(
     })
 }
 
-/// Returns the total number of standalone ROCm HIPRTC kernels in `full_kernel_catalog()` (68).
+/// Returns the total number of standalone ROCm HIPRTC kernels in `full_kernel_catalog()` (80).
 #[no_mangle]
 pub extern "C" fn fire_rocm_kernel_catalog_count() -> usize {
     catch_usize(|| rocm_full_kernel_catalog().len())
@@ -1317,8 +1317,8 @@ mod tests {
 
     #[test]
     fn runtime_device_and_catalog_c_abi() -> FireResult<()> {
-        assert_eq!(fire_cuda_kernel_catalog_count(), 68);
-        assert_eq!(fire_rocm_kernel_catalog_count(), 68);
+        assert_eq!(fire_cuda_kernel_catalog_count(), 80);
+        assert_eq!(fire_rocm_kernel_catalog_count(), 80);
         assert!(fire_igpu_device_count() <= 1);
 
         let mut buf = [0 as c_char; 128];

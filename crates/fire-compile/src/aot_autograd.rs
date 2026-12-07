@@ -27,6 +27,9 @@ use crate::ir::{
 };
 use crate::liveness::{plan_joint_intervals, JointInterval};
 
+#[path = "aot_wave14.rs"]
+mod aot_wave14;
+
 /// Compilation and joint forward+backward memory telemetry for [`CompiledTrainingGraph`].
 #[derive(Debug, Clone)]
 pub struct TrainingStepReport {
@@ -150,13 +153,19 @@ impl CompiledTrainingGraph {
                     val_needs_grad[*input] && node.dtype.is_floating_point()
                 }
                 _ => {
-                    let mut any_diff = false;
-                    node.for_each_operand(|dep| {
-                        if dep < fwd_n && val_needs_grad[dep] {
-                            any_diff = true;
-                        }
-                    });
-                    any_diff && node.dtype.is_floating_point()
+                    if let Some(wave14_need) =
+                        aot_wave14::wave14_val_needs_grad(node, &val_needs_grad)
+                    {
+                        wave14_need
+                    } else {
+                        let mut any_diff = false;
+                        node.for_each_operand(|dep| {
+                            if dep < fwd_n && val_needs_grad[dep] {
+                                any_diff = true;
+                            }
+                        });
+                        any_diff && node.dtype.is_floating_point()
+                    }
                 }
             };
         }
@@ -509,6 +518,17 @@ impl CompiledTrainingGraph {
                             DType::I32,
                         ));
                         Tensor::from_storage_buffer(val_buf, out_shape, tx.dtype())
+                    }
+                    other if self.save_aux[step_idx] => {
+                        if let Some((val, aux)) =
+                            aot_wave14::exec_wave14_fwd_with_aux(other, &fwd_env)?
+                        {
+                            aux_saved[step_idx] = Some(aux);
+                            val
+                        } else {
+                            let target_shape = (!dynamic).then_some(&node.shape);
+                            exec_ir_op(other, &fwd_env, target_shape, device)?
+                        }
                     }
                     other => {
                         let target_shape = (!dynamic).then_some(&node.shape);
@@ -2355,6 +2375,24 @@ impl CompiledTrainingGraph {
                 }
                 Ok(())
             }
+
+            _ => {
+                if self.execute_wave14_backward_step(
+                    fwd_id,
+                    grad_out,
+                    aux_saved,
+                    fwd_env,
+                    runtime_shapes,
+                    grad_env,
+                )? {
+                    Ok(())
+                } else {
+                    Err(FireError::BackendError(format!(
+                        "Unsupported IrOp in AOT backward: {:?}",
+                        node.op
+                    )))
+                }
+            }
         }
     }
 
@@ -2617,11 +2655,16 @@ fn required_saved_for_op(
             }
             (saved, false)
         }
+        other => aot_wave14::required_saved_for_wave14_op(node_id, other, val_needs_grad)
+            .unwrap_or_else(|| (Vec::new(), false)),
     }
 }
 
 /// Computes `(shape, dtype)` for an auxiliary forward buffer saved for backward.
 fn aux_buffer_spec(node: &crate::ir::IrNode) -> (Shape, DType) {
+    if let Some(spec) = aot_wave14::wave14_aux_buffer_spec(node) {
+        return spec;
+    }
     match &node.op {
         IrOp::Sdpa { .. } if node.shape.rank() == 4 => (
             Shape::new(&[

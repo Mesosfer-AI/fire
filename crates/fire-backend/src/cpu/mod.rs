@@ -19,6 +19,7 @@ pub mod scan_transform;
 pub mod spatial_ext;
 pub mod special_ops;
 pub mod surface_ops;
+pub mod wave14_ops;
 
 use std::sync::Arc;
 

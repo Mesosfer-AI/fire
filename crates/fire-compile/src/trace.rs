@@ -821,6 +821,344 @@ impl TracedTensor {
         self.check_compat(tensor2, "addcmul")?;
         self.record_op(|gb| gb.addcmul(self.id, tensor1.id, tensor2.id, value))
     }
+
+    /// Grouped matrix multiplication (`torch.nn.functional.grouped_mm`).
+    pub fn grouped_mm(
+        &self,
+        b: &TracedTensor,
+        offs: Option<&TracedTensor>,
+        bias: Option<&TracedTensor>,
+    ) -> FireResult<TracedTensor> {
+        self.check_compat(b, "grouped_mm")?;
+        let offs_id = match offs {
+            Some(o) => {
+                self.check_compat(o, "grouped_mm")?;
+                Some(o.id)
+            }
+            None => None,
+        };
+        let bias_id = match bias {
+            Some(bi) => {
+                self.check_compat(bi, "grouped_mm")?;
+                Some(bi.id)
+            }
+            None => None,
+        };
+        self.record_op(|gb| gb.grouped_mm(self.id, b.id, offs_id, bias_id))
+    }
+
+    /// Scaled grouped matrix multiplication (`torch._scaled_grouped_mm`).
+    pub fn scaled_grouped_mm(
+        &self,
+        b: &TracedTensor,
+        scale_a: &TracedTensor,
+        scale_b: &TracedTensor,
+        offs: Option<&TracedTensor>,
+        bias: Option<&TracedTensor>,
+    ) -> FireResult<TracedTensor> {
+        self.check_compat(b, "scaled_grouped_mm")?;
+        self.check_compat(scale_a, "scaled_grouped_mm")?;
+        self.check_compat(scale_b, "scaled_grouped_mm")?;
+        let offs_id = match offs {
+            Some(o) => {
+                self.check_compat(o, "scaled_grouped_mm")?;
+                Some(o.id)
+            }
+            None => None,
+        };
+        let bias_id = match bias {
+            Some(bi) => {
+                self.check_compat(bi, "scaled_grouped_mm")?;
+                Some(bi.id)
+            }
+            None => None,
+        };
+        self.record_op(|gb| {
+            gb.scaled_grouped_mm(self.id, b.id, scale_a.id, scale_b.id, offs_id, bias_id)
+        })
+    }
+
+    /// Rotary Positional Embedding (`RoPE`) rotating `self` with precomputed `cos` and `sin` tables.
+    pub fn rope(&self, cos: &TracedTensor, sin: &TracedTensor) -> FireResult<TracedTensor> {
+        self.check_compat(cos, "rope")?;
+        self.check_compat(sin, "rope")?;
+        self.record_op(|gb| gb.rope(self.id, cos.id, sin.id))
+    }
+
+    /// Chunked fused `Linear + CrossEntropy` over hidden states `self [N, D]`, projection
+    /// `weight [V, D]`, optional `bias [V]`, and class indices `targets [N]`.
+    pub fn linear_cross_entropy(
+        &self,
+        weight: &TracedTensor,
+        bias: Option<&TracedTensor>,
+        targets: &TracedTensor,
+        ignore_index: Option<i64>,
+        label_smoothing: f64,
+    ) -> FireResult<TracedTensor> {
+        self.check_compat(weight, "linear_cross_entropy")?;
+        self.check_compat(targets, "linear_cross_entropy")?;
+        let bias_id = match bias {
+            Some(bi) => {
+                self.check_compat(bi, "linear_cross_entropy")?;
+                Some(bi.id)
+            }
+            None => None,
+        };
+        self.record_op(|gb| {
+            gb.linear_cross_entropy(
+                self.id,
+                weight.id,
+                bias_id,
+                targets.id,
+                ignore_index,
+                label_smoothing,
+            )
+        })
+    }
+
+    /// Flexible attention (`score_mod_code`: `0=Noop`, `1=Causal`, `2=SlidingWindow`,
+    /// `3=Alibi`, `4=Softcap`, `5=SoftcapCausal`).
+    pub fn flex_attention(
+        &self,
+        k: &TracedTensor,
+        v: &TracedTensor,
+        score_mod_code: u8,
+        param: f64,
+        window: usize,
+        enable_gqa: bool,
+    ) -> FireResult<TracedTensor> {
+        self.check_compat(k, "flex_attention")?;
+        self.check_compat(v, "flex_attention")?;
+        self.record_op(|gb| {
+            gb.flex_attention(
+                self.id,
+                k.id,
+                v.id,
+                score_mod_code,
+                param,
+                window,
+                enable_gqa,
+            )
+        })
+    }
+
+    /// 1D transposed convolution over `[N, C_in, L]` matching `torch.nn.functional.conv_transpose1d`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv_transpose1d(
+        &self,
+        weight: &TracedTensor,
+        bias: Option<&TracedTensor>,
+        stride: usize,
+        padding: usize,
+        output_padding: usize,
+        dilation: usize,
+        groups: usize,
+    ) -> FireResult<TracedTensor> {
+        self.check_compat(weight, "conv_transpose1d")?;
+        let bias_id = match bias {
+            Some(b) => {
+                self.check_compat(b, "conv_transpose1d")?;
+                Some(b.id)
+            }
+            None => None,
+        };
+        self.record_op(|gb| {
+            gb.conv_transpose1d(
+                self.id,
+                weight.id,
+                bias_id,
+                stride,
+                padding,
+                output_padding,
+                dilation,
+                groups,
+            )
+        })
+    }
+
+    /// 2D transposed convolution over `[N, C_in, H, W]` matching `torch.nn.functional.conv_transpose2d`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv_transpose2d(
+        &self,
+        weight: &TracedTensor,
+        bias: Option<&TracedTensor>,
+        stride: [usize; 2],
+        padding: [usize; 2],
+        output_padding: [usize; 2],
+        dilation: [usize; 2],
+        groups: usize,
+    ) -> FireResult<TracedTensor> {
+        self.check_compat(weight, "conv_transpose2d")?;
+        let bias_id = match bias {
+            Some(b) => {
+                self.check_compat(b, "conv_transpose2d")?;
+                Some(b.id)
+            }
+            None => None,
+        };
+        self.record_op(|gb| {
+            gb.conv_transpose2d(
+                self.id,
+                weight.id,
+                bias_id,
+                stride,
+                padding,
+                output_padding,
+                dilation,
+                groups,
+            )
+        })
+    }
+
+    /// 3D transposed convolution over `[N, C_in, D, H, W]` matching `torch.nn.functional.conv_transpose3d`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv_transpose3d(
+        &self,
+        weight: &TracedTensor,
+        bias: Option<&TracedTensor>,
+        stride: [usize; 3],
+        padding: [usize; 3],
+        output_padding: [usize; 3],
+        dilation: [usize; 3],
+        groups: usize,
+    ) -> FireResult<TracedTensor> {
+        self.check_compat(weight, "conv_transpose3d")?;
+        let bias_id = match bias {
+            Some(b) => {
+                self.check_compat(b, "conv_transpose3d")?;
+                Some(b.id)
+            }
+            None => None,
+        };
+        self.record_op(|gb| {
+            gb.conv_transpose3d(
+                self.id,
+                weight.id,
+                bias_id,
+                stride,
+                padding,
+                output_padding,
+                dilation,
+                groups,
+            )
+        })
+    }
+
+    /// Instance normalization over 3D `[N, C, L]`, 4D `[N, C, H, W]`, or 5D `[N, C, D, H, W]`.
+    pub fn instance_norm(
+        &self,
+        weight: Option<&TracedTensor>,
+        bias: Option<&TracedTensor>,
+        eps: f32,
+    ) -> FireResult<TracedTensor> {
+        let w_id = match weight {
+            Some(w) => {
+                self.check_compat(w, "instance_norm")?;
+                Some(w.id)
+            }
+            None => None,
+        };
+        let b_id = match bias {
+            Some(b) => {
+                self.check_compat(b, "instance_norm")?;
+                Some(b.id)
+            }
+            None => None,
+        };
+        self.record_op(|gb| gb.instance_norm(self.id, w_id, b_id, eps))
+    }
+
+    /// 2D adaptive max pooling to fixed spatial `output_size = [H_out, W_out]`.
+    pub fn adaptive_max_pool2d(&self, output_size: [usize; 2]) -> FireResult<TracedTensor> {
+        self.record_op(|gb| gb.adaptive_max_pool2d(self.id, output_size))
+    }
+
+    /// Generates a 2D or 3D sampling grid from affine matrices `self` and target `size`.
+    pub fn affine_grid(&self, size: &[usize], align_corners: bool) -> FireResult<TracedTensor> {
+        self.record_op(|gb| gb.affine_grid(self.id, size.to_vec(), align_corners))
+    }
+
+    /// Batched pairwise p-norm distances between `self [..., P, M]` and `other [..., R, M]`.
+    pub fn cdist(&self, other: &TracedTensor, p: f64) -> FireResult<TracedTensor> {
+        self.check_compat(other, "cdist")?;
+        self.record_op(|gb| gb.cdist(self.id, other.id, p))
+    }
+
+    /// N-D Kronecker product `kron(self, other)`.
+    pub fn kron(&self, other: &TracedTensor) -> FireResult<TracedTensor> {
+        self.check_compat(other, "kron")?;
+        self.record_op(|gb| gb.kron(self.id, other.id))
+    }
+
+    /// Sliding-window view along `dim` with window `size` and stride `step` (`Tensor::unfold`).
+    pub fn unfold(&self, dim: usize, size: usize, step: usize) -> FireResult<TracedTensor> {
+        self.record_op(|gb| gb.unfold(self.id, dim, size, step))
+    }
+
+    /// Cumulative sum along `dim` (`Tensor::cumsum`).
+    pub fn cumsum(&self, dim: usize) -> FireResult<TracedTensor> {
+        self.record_op(|gb| gb.cumsum(self.id, dim))
+    }
+
+    /// Top-`k` values along `dim` (`largest = true` for largest, `false` for smallest).
+    pub fn topk(&self, k: usize, dim: usize, largest: bool) -> FireResult<TracedTensor> {
+        self.record_op(|gb| gb.topk(self.id, k, dim, largest))
+    }
+
+    /// Out-of-place scatter-add accumulating `src` into `self` along `dim` via `index`.
+    pub fn scatter_add(
+        &self,
+        dim: usize,
+        index: &TracedTensor,
+        src: &TracedTensor,
+    ) -> FireResult<TracedTensor> {
+        self.check_compat(index, "scatter_add")?;
+        self.check_compat(src, "scatter_add")?;
+        self.record_op(|gb| gb.scatter_add(self.id, dim, index.id, src.id))
+    }
+
+    /// Upper triangular part of the last two dimensions above `diagonal`.
+    pub fn triu(&self, diagonal: isize) -> FireResult<TracedTensor> {
+        self.record_op(|gb| gb.triu(self.id, diagonal))
+    }
+
+    /// Lower triangular part of the last two dimensions below `diagonal`.
+    pub fn tril(&self, diagonal: isize) -> FireResult<TracedTensor> {
+        self.record_op(|gb| gb.tril(self.id, diagonal))
+    }
+
+    /// Replaces elements where boolean `mask` is `true` with `value`.
+    pub fn masked_fill(&self, mask: &TracedTensor, value: f64) -> FireResult<TracedTensor> {
+        self.check_compat(mask, "masked_fill")?;
+        self.record_op(|gb| gb.masked_fill(self.id, mask.id, value))
+    }
+
+    /// Circularly shifts elements along `dims` (pass empty `dims` with 1 shift for flat roll).
+    pub fn roll(&self, shifts: &[isize], dims: &[usize]) -> FireResult<TracedTensor> {
+        self.record_op(|gb| gb.roll(self.id, shifts.to_vec(), dims.to_vec()))
+    }
+
+    /// Reverses element order along each unique dimension in `dims`.
+    pub fn flip(&self, dims: &[usize]) -> FireResult<TracedTensor> {
+        self.record_op(|gb| gb.flip(self.id, dims.to_vec()))
+    }
+
+    /// Repeats each slice along `dim` `repeats` times.
+    pub fn repeat_interleave(&self, repeats: usize, dim: usize) -> FireResult<TracedTensor> {
+        self.record_op(|gb| gb.repeat_interleave(self.id, repeats, dim))
+    }
+
+    /// Fused divide-add `self + value * tensor1 / tensor2` (`Tensor::addcdiv`).
+    pub fn addcdiv(
+        &self,
+        tensor1: &TracedTensor,
+        tensor2: &TracedTensor,
+        value: f64,
+    ) -> FireResult<TracedTensor> {
+        self.check_compat(tensor1, "addcdiv")?;
+        self.check_compat(tensor2, "addcdiv")?;
+        self.record_op(|gb| gb.addcdiv(self.id, tensor1.id, tensor2.id, value))
+    }
 }
 
 /// Traces a Rust closure `f` using `example_inputs` (shapes, dtypes, and devices) into a

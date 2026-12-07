@@ -6,7 +6,10 @@ mod inplace;
 mod inplace_longtail;
 mod inplace_surface;
 mod shape_ops;
+mod storage_mut;
 mod views;
+
+pub use storage_mut::UntypedStorageInfo;
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -675,6 +678,24 @@ impl Tensor {
         strides: Strides,
         new_grad_fn: Option<Arc<dyn GradNode>>,
     ) -> FireResult<()> {
+        self.apply_inplace_view_metadata_with_offset(
+            shape,
+            strides,
+            self.inner.storage_offset,
+            new_grad_fn,
+        )
+    }
+
+    /// Updates `self`'s shape, strides, and `storage_offset` in place for view mutators
+    /// (`squeeze_`..`swapdims_`, `as_strided_`) while preserving view/inference/retain_grad
+    /// metadata and bumping the shared storage version.
+    pub(crate) fn apply_inplace_view_metadata_with_offset(
+        &mut self,
+        shape: Shape,
+        strides: Strides,
+        storage_offset: usize,
+        new_grad_fn: Option<Arc<dyn GradNode>>,
+    ) -> FireResult<()> {
         let (inner, leaf_grad_owner) = if crate::autograd::is_grad_enabled() && self.requires_grad()
         {
             let grad_fn = new_grad_fn.ok_or_else(|| {
@@ -696,7 +717,7 @@ impl Tensor {
                 storage: self.inner.storage.clone(),
                 shape,
                 strides,
-                storage_offset: self.inner.storage_offset,
+                storage_offset,
                 is_view: self.inner.is_view,
                 view_base_is_leaf_req_grad: self.inner.view_base_is_leaf_req_grad,
                 is_inference: self.inner.is_inference,
@@ -741,7 +762,7 @@ impl Tensor {
                 storage: self.inner.storage.clone(),
                 shape,
                 strides,
-                storage_offset: self.inner.storage_offset,
+                storage_offset,
                 is_view: self.inner.is_view,
                 view_base_is_leaf_req_grad: self.inner.view_base_is_leaf_req_grad,
                 is_inference: self.inner.is_inference,
@@ -764,6 +785,67 @@ impl Tensor {
         Ok(())
     }
 
+    /// Rebinds `self`'s storage and layout metadata in place (used by `resize_` and `set_storage_`),
+    /// preserving `dtype`, `requires_grad`, `retains_grad`, `is_inference`, and leaf `.grad`
+    /// ownership invariants. Caller is responsible for bumping storage version(s).
+    pub(crate) fn apply_inplace_storage_and_layout(
+        &mut self,
+        storage: Storage,
+        shape: Shape,
+        strides: Strides,
+        storage_offset: usize,
+        is_view: bool,
+        view_base_is_leaf_req_grad: bool,
+    ) {
+        let retains = self.inner.retains_grad.load(Ordering::Acquire);
+        let (id, had_hooks) = if Arc::strong_count(&self.inner) == 1 {
+            (
+                self.inner.id,
+                self.inner.has_hooks.swap(false, Ordering::AcqRel),
+            )
+        } else {
+            (next_tensor_id(), false)
+        };
+        let create_owner = self.inner.requires_grad
+            && (self.leaf_grad_owner.is_some()
+                || self.inner.grad_owner_alive.load(Ordering::Acquire));
+        let existing_grad = if create_owner {
+            self.grad().map(|g| {
+                if g.id() <= id {
+                    g.strip_grad_owner()
+                } else {
+                    g
+                }
+            })
+        } else if !self.inner.requires_grad {
+            self.grad().map(|g| g.detach())
+        } else {
+            None
+        };
+        let inner = Arc::new(TensorInner {
+            id,
+            storage,
+            shape,
+            strides,
+            storage_offset,
+            is_view,
+            view_base_is_leaf_req_grad,
+            is_inference: self.inner.is_inference,
+            dtype: self.inner.dtype,
+            requires_grad: self.inner.requires_grad,
+            retains_grad: AtomicBool::new(retains),
+            has_hooks: AtomicBool::new(had_hooks),
+            grad_owner_alive: AtomicBool::new(create_owner),
+            grad: Mutex::new(existing_grad),
+            grad_fn: self.inner.grad_fn.clone(),
+        });
+        let leaf_grad_owner = make_grad_owner(&inner, create_owner);
+        *self = Self {
+            inner,
+            leaf_grad_owner,
+        };
+    }
+
     pub(crate) fn from_buffer_with_grad(
         buf: StorageBuffer,
         shape: Shape,
@@ -771,13 +853,24 @@ impl Tensor {
         grad_fn: Option<Arc<dyn GradNode>>,
     ) -> Self {
         let strides = Strides::contiguous(&shape);
+        Self::from_buffer_with_layout_and_grad(buf, shape, strides, 0, dtype, grad_fn)
+    }
+
+    pub(crate) fn from_buffer_with_layout_and_grad(
+        buf: StorageBuffer,
+        shape: Shape,
+        strides: Strides,
+        storage_offset: usize,
+        dtype: DType,
+        grad_fn: Option<Arc<dyn GradNode>>,
+    ) -> Self {
         let requires_grad = grad_fn.is_some();
         let inner = Arc::new(TensorInner {
             id: next_tensor_id(),
             storage: Storage::from_buffer(buf),
             shape,
             strides,
-            storage_offset: 0,
+            storage_offset,
             is_view: false,
             view_base_is_leaf_req_grad: false,
             is_inference: crate::autograd::is_inference_mode(),

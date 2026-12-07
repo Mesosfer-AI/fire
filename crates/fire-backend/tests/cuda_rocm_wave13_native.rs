@@ -306,11 +306,11 @@ fn assert_valid_kernel_entry(backend: &str, entry: &str, src: &str) {
 }
 
 // ============================================================================
-// 1. Standalone 68-Kernel CUDA & ROCm Catalog Audit
+// 1. Standalone 80-Kernel CUDA & ROCm Catalog Audit
 // ============================================================================
 
 #[test]
-fn wave13_cuda_and_rocm_full_kernel_catalogs_have_68_unique_valid_standalone_kernels() {
+fn wave13_cuda_and_rocm_full_kernel_catalogs_have_80_unique_valid_standalone_kernels() {
     let cuda_w13 = cuda::wave13_cuda_kernel_catalog();
     assert_eq!(
         cuda_w13.len(),
@@ -319,11 +319,11 @@ fn wave13_cuda_and_rocm_full_kernel_catalogs_have_68_unique_valid_standalone_ker
     );
 
     let cuda_cat = cuda::cuda_full_kernel_catalog();
-    assert_eq!(cuda_cat.len(), 68, "CUDA full catalog must have 68 kernels");
+    assert_eq!(cuda_cat.len(), 80, "CUDA full catalog must have 80 kernels");
     assert_eq!(
         cuda::cuda_kernel_catalog_count(),
-        68,
-        "cuda_kernel_catalog_count() must return 68"
+        80,
+        "cuda_kernel_catalog_count() must return 80"
     );
 
     let mut cuda_seen = HashSet::new();
@@ -334,7 +334,7 @@ fn wave13_cuda_and_rocm_full_kernel_catalogs_have_68_unique_valid_standalone_ker
         );
         assert_valid_kernel_entry("CUDA", entry, src);
     }
-    assert_eq!(cuda_seen.len(), 68);
+    assert_eq!(cuda_seen.len(), 80);
 
     let rocm_w13 = rocm::kernels_wave13::wave13_rocm_kernel_catalog();
     assert_eq!(
@@ -344,11 +344,11 @@ fn wave13_cuda_and_rocm_full_kernel_catalogs_have_68_unique_valid_standalone_ker
     );
 
     let rocm_cat = rocm::rocm_full_kernel_catalog();
-    assert_eq!(rocm_cat.len(), 68, "ROCm full catalog must have 68 kernels");
+    assert_eq!(rocm_cat.len(), 80, "ROCm full catalog must have 80 kernels");
     assert_eq!(
         rocm::rocm_kernel_catalog_count(),
-        68,
-        "rocm_kernel_catalog_count() must return 68"
+        80,
+        "rocm_kernel_catalog_count() must return 80"
     );
 
     let mut rocm_seen = HashSet::new();
@@ -359,7 +359,7 @@ fn wave13_cuda_and_rocm_full_kernel_catalogs_have_68_unique_valid_standalone_ker
         );
         assert_valid_kernel_entry("ROCm", entry, src);
     }
-    assert_eq!(rocm_seen.len(), 68);
+    assert_eq!(rocm_seen.len(), 80);
 }
 
 // ============================================================================

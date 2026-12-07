@@ -2354,10 +2354,10 @@ mod tests {
     }
 
     #[test]
-    fn cuda_full_kernel_catalog_reaches_68_unique_standalone_kernels() {
+    fn cuda_full_kernel_catalog_reaches_80_unique_standalone_kernels() {
         let full = cuda_full_kernel_catalog();
-        assert_eq!(full.len(), 68);
-        assert_eq!(cuda_kernel_catalog_count(), 68);
+        assert_eq!(full.len(), 80);
+        assert_eq!(cuda_kernel_catalog_count(), 80);
 
         let mut seen = HashSet::new();
         for &(entry, src) in &full {
@@ -2367,6 +2367,6 @@ mod tests {
             );
             assert_valid_entry_signature(entry, src);
         }
-        assert_eq!(seen.len(), 68);
+        assert_eq!(seen.len(), 80);
     }
 }

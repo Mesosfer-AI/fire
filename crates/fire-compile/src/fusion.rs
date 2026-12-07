@@ -413,384 +413,8 @@ fn fuse_pointwise_chains(graph: IrGraph) -> (IrGraph, usize) {
     (optimized, emitter.fused_groups)
 }
 
-fn remap_ir_op<F: FnMut(ValueId) -> ValueId>(op: &IrOp, mut map: F) -> IrOp {
-    match op {
-        IrOp::Input(slot) => IrOp::Input(*slot),
-        IrOp::Unary { op, x } => IrOp::Unary {
-            op: *op,
-            x: map(*x),
-        },
-        IrOp::Binary { op, a, b } => IrOp::Binary {
-            op: *op,
-            a: map(*a),
-            b: map(*b),
-        },
-        IrOp::FusedChain { steps, inputs } => IrOp::FusedChain {
-            steps: steps.clone(),
-            inputs: inputs.iter().map(|&id| map(id)).collect(),
-        },
-        IrOp::Matmul { a, b } => IrOp::Matmul {
-            a: map(*a),
-            b: map(*b),
-        },
-        IrOp::MatmulEpilogue {
-            lhs,
-            rhs,
-            bias,
-            activation,
-        } => IrOp::MatmulEpilogue {
-            lhs: map(*lhs),
-            rhs: map(*rhs),
-            bias: bias.map(&mut map),
-            activation: *activation,
-        },
-        IrOp::RmsNorm { x, weight, eps } => IrOp::RmsNorm {
-            x: map(*x),
-            weight: map(*weight),
-            eps: *eps,
-        },
-        IrOp::LayerNorm {
-            input,
-            weight,
-            bias,
-            eps,
-        } => IrOp::LayerNorm {
-            input: map(*input),
-            weight: map(*weight),
-            bias: map(*bias),
-            eps: *eps,
-        },
-        IrOp::Softmax { x, dim } => IrOp::Softmax {
-            x: map(*x),
-            dim: *dim,
-        },
-        IrOp::Reshape {
-            input,
-            target_shape,
-        } => IrOp::Reshape {
-            input: map(*input),
-            target_shape: target_shape.clone(),
-        },
-        IrOp::Transpose { input, dim0, dim1 } => IrOp::Transpose {
-            input: map(*input),
-            dim0: *dim0,
-            dim1: *dim1,
-        },
-        IrOp::Reduce {
-            op,
-            input,
-            dims,
-            keepdim,
-        } => IrOp::Reduce {
-            op: *op,
-            input: map(*input),
-            dims: dims.clone(),
-            keepdim: *keepdim,
-        },
-        IrOp::Embedding { weight, indices } => IrOp::Embedding {
-            weight: map(*weight),
-            indices: map(*indices),
-        },
-        IrOp::Sdpa {
-            q,
-            k,
-            v,
-            is_causal,
-            enable_gqa,
-        } => IrOp::Sdpa {
-            q: map(*q),
-            k: map(*k),
-            v: map(*v),
-            is_causal: *is_causal,
-            enable_gqa: *enable_gqa,
-        },
-        IrOp::CrossEntropy { logits, targets } => IrOp::CrossEntropy {
-            logits: map(*logits),
-            targets: map(*targets),
-        },
-        IrOp::Conv1d {
-            input,
-            weight,
-            bias,
-            stride,
-            padding,
-            dilation,
-            groups,
-        } => IrOp::Conv1d {
-            input: map(*input),
-            weight: map(*weight),
-            bias: bias.map(&mut map),
-            stride: *stride,
-            padding: *padding,
-            dilation: *dilation,
-            groups: *groups,
-        },
-        IrOp::Conv2d {
-            input,
-            weight,
-            bias,
-            stride,
-            padding,
-            dilation,
-            groups,
-        } => IrOp::Conv2d {
-            input: map(*input),
-            weight: map(*weight),
-            bias: bias.map(&mut map),
-            stride: *stride,
-            padding: *padding,
-            dilation: *dilation,
-            groups: *groups,
-        },
-        IrOp::MaxPool2d {
-            input,
-            kernel_size,
-            stride,
-            padding,
-        } => IrOp::MaxPool2d {
-            input: map(*input),
-            kernel_size: *kernel_size,
-            stride: *stride,
-            padding: *padding,
-        },
-        IrOp::AvgPool2d {
-            input,
-            kernel_size,
-            stride,
-            padding,
-        } => IrOp::AvgPool2d {
-            input: map(*input),
-            kernel_size: *kernel_size,
-            stride: *stride,
-            padding: *padding,
-        },
-        IrOp::AdaptiveAvgPool2d { input, output_size } => IrOp::AdaptiveAvgPool2d {
-            input: map(*input),
-            output_size: *output_size,
-        },
-        IrOp::BatchNorm2d {
-            input,
-            weight,
-            bias,
-            running_mean,
-            running_var,
-            training,
-            momentum,
-            eps,
-        } => IrOp::BatchNorm2d {
-            input: map(*input),
-            weight: weight.map(&mut map),
-            bias: bias.map(&mut map),
-            running_mean: running_mean.map(&mut map),
-            running_var: running_var.map(&mut map),
-            training: *training,
-            momentum: *momentum,
-            eps: *eps,
-        },
-        IrOp::GroupNorm {
-            input,
-            weight,
-            bias,
-            num_groups,
-            eps,
-        } => IrOp::GroupNorm {
-            input: map(*input),
-            weight: weight.map(&mut map),
-            bias: bias.map(&mut map),
-            num_groups: *num_groups,
-            eps: *eps,
-        },
-        IrOp::Pad {
-            input,
-            pad,
-            mode,
-            value,
-        } => IrOp::Pad {
-            input: map(*input),
-            pad: pad.clone(),
-            mode: *mode,
-            value: *value,
-        },
-        IrOp::Clamp { input, min, max } => IrOp::Clamp {
-            input: map(*input),
-            min: *min,
-            max: *max,
-        },
-        IrOp::Where { condition, x, y } => IrOp::Where {
-            condition: map(*condition),
-            x: map(*x),
-            y: map(*y),
-        },
-        IrOp::Gather { input, dim, index } => IrOp::Gather {
-            input: map(*input),
-            dim: *dim,
-            index: map(*index),
-        },
-        IrOp::IndexSelect { input, dim, index } => IrOp::IndexSelect {
-            input: map(*input),
-            dim: *dim,
-            index: map(*index),
-        },
-        IrOp::LeakyRelu { x, negative_slope } => IrOp::LeakyRelu {
-            x: map(*x),
-            negative_slope: *negative_slope,
-        },
-        IrOp::Elu { x, alpha } => IrOp::Elu {
-            x: map(*x),
-            alpha: *alpha,
-        },
-        IrOp::Selu { x } => IrOp::Selu { x: map(*x) },
-        IrOp::Mish { x } => IrOp::Mish { x: map(*x) },
-        IrOp::Hardswish { x } => IrOp::Hardswish { x: map(*x) },
-        IrOp::Hardsigmoid { x } => IrOp::Hardsigmoid { x: map(*x) },
-        IrOp::Softplus { x, beta, threshold } => IrOp::Softplus {
-            x: map(*x),
-            beta: *beta,
-            threshold: *threshold,
-        },
-        IrOp::MseLoss { input, target } => IrOp::MseLoss {
-            input: map(*input),
-            target: map(*target),
-        },
-        IrOp::BceWithLogitsLoss { input, target } => IrOp::BceWithLogitsLoss {
-            input: map(*input),
-            target: map(*target),
-        },
-        IrOp::KlDivLoss {
-            input,
-            target,
-            batchmean,
-            log_target,
-        } => IrOp::KlDivLoss {
-            input: map(*input),
-            target: map(*target),
-            batchmean: *batchmean,
-            log_target: *log_target,
-        },
-        IrOp::Permute { input, dims } => IrOp::Permute {
-            input: map(*input),
-            dims: dims.clone(),
-        },
-        IrOp::Slice {
-            input,
-            dim,
-            start,
-            end,
-            step,
-        } => IrOp::Slice {
-            input: map(*input),
-            dim: *dim,
-            start: *start,
-            end: *end,
-            step: *step,
-        },
-        IrOp::Select { input, dim, index } => IrOp::Select {
-            input: map(*input),
-            dim: *dim,
-            index: *index,
-        },
-        IrOp::Unsqueeze { input, dim } => IrOp::Unsqueeze {
-            input: map(*input),
-            dim: *dim,
-        },
-        IrOp::Squeeze { input, dim } => IrOp::Squeeze {
-            input: map(*input),
-            dim: *dim,
-        },
-        IrOp::Cat { inputs, dim } => IrOp::Cat {
-            inputs: inputs.iter().map(|&id| map(id)).collect(),
-            dim: *dim,
-        },
-        IrOp::Stack { inputs, dim } => IrOp::Stack {
-            inputs: inputs.iter().map(|&id| map(id)).collect(),
-            dim: *dim,
-        },
-        IrOp::LogSoftmax { input, dim } => IrOp::LogSoftmax {
-            input: map(*input),
-            dim: *dim,
-        },
-        IrOp::LogSumExp {
-            input,
-            dims,
-            keepdim,
-        } => IrOp::LogSumExp {
-            input: map(*input),
-            dims: dims.clone(),
-            keepdim: *keepdim,
-        },
-        IrOp::Amax {
-            input,
-            dims,
-            keepdim,
-        } => IrOp::Amax {
-            input: map(*input),
-            dims: dims.clone(),
-            keepdim: *keepdim,
-        },
-        IrOp::Amin {
-            input,
-            dims,
-            keepdim,
-        } => IrOp::Amin {
-            input: map(*input),
-            dims: dims.clone(),
-            keepdim: *keepdim,
-        },
-        IrOp::Conv3d {
-            input,
-            weight,
-            bias,
-            stride,
-            padding,
-            dilation,
-            groups,
-        } => IrOp::Conv3d {
-            input: map(*input),
-            weight: map(*weight),
-            bias: bias.map(&mut map),
-            stride: *stride,
-            padding: *padding,
-            dilation: *dilation,
-            groups: *groups,
-        },
-        IrOp::Interpolate {
-            input,
-            out_h,
-            out_w,
-            mode,
-            align_corners,
-        } => IrOp::Interpolate {
-            input: map(*input),
-            out_h: *out_h,
-            out_w: *out_w,
-            mode: *mode,
-            align_corners: *align_corners,
-        },
-        IrOp::GridSample {
-            input,
-            grid,
-            mode,
-            padding_mode,
-            align_corners,
-        } => IrOp::GridSample {
-            input: map(*input),
-            grid: map(*grid),
-            mode: *mode,
-            padding_mode: *padding_mode,
-            align_corners: *align_corners,
-        },
-        IrOp::Addcmul {
-            input,
-            tensor1,
-            tensor2,
-            value,
-        } => IrOp::Addcmul {
-            input: map(*input),
-            tensor1: map(*tensor1),
-            tensor2: map(*tensor2),
-            value: *value,
-        },
-    }
+fn remap_ir_op<F: FnMut(ValueId) -> ValueId>(op: &IrOp, map: F) -> IrOp {
+    op.remap_operands(map)
 }
 
 #[inline]
@@ -896,5 +520,46 @@ impl FusionEmitter {
             return new_id;
         }
         orig_id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::GraphBuilder;
+    use crate::ir_wave14::FLEX_SCORE_MOD_CAUSAL;
+    use fire_backend::UnaryOp;
+
+    #[test]
+    fn fusion_remaps_wave14_ops_around_fused_pointwise_chain() {
+        let mut gb = GraphBuilder::new();
+        let x = gb.input(Shape::new(&[1, 2, 4, 4]), DType::F32);
+        let cos = gb.input(Shape::new(&[4, 2]), DType::F32);
+        let sin = gb.input(Shape::new(&[4, 2]), DType::F32);
+        let s1 = gb.unary(UnaryOp::Relu, x);
+        let s2 = gb.unary(UnaryOp::Silu, s1);
+        let r = gb.rope(s2, cos, sin).unwrap();
+        let attn = gb
+            .flex_attention(r, r, r, FLEX_SCORE_MOD_CAUSAL, 0.0, 0, false)
+            .unwrap();
+        let out = gb.triu(attn, 0).unwrap();
+        let graph = gb.finish(out).unwrap();
+
+        let (opt, fused) = optimize_graph(graph);
+        assert_eq!(fused, 1, "expected Relu->Silu chain to fuse before RoPE");
+        assert!(opt
+            .nodes
+            .iter()
+            .any(|n| matches!(n.op, IrOp::FusedChain { .. })));
+        assert!(opt.nodes.iter().any(|n| matches!(n.op, IrOp::RoPE { .. })));
+        assert!(opt
+            .nodes
+            .iter()
+            .any(|n| matches!(n.op, IrOp::FlexAttention { .. })));
+        assert!(opt.nodes.iter().any(|n| matches!(n.op, IrOp::Triu { .. })));
+        // Every node operand must remain strictly topological after remapping.
+        for node in &opt.nodes {
+            node.for_each_operand(|dep| assert!(dep < node.id));
+        }
     }
 }

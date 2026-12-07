@@ -62,16 +62,22 @@ pub struct Storage {
 impl Storage {
     /// Wraps a backend `StorageBuffer` into a new writable versioned `Storage` with version `0`.
     pub fn from_buffer(buf: StorageBuffer) -> Self {
-        Self::from_buffer_with_readonly(buf, false)
+        Self::from_buffer_inner(buf, false, 0)
+    }
+
+    /// Wraps a backend `StorageBuffer` into a new writable versioned `Storage` initialized to
+    /// `version` in O(1) time.
+    pub fn from_buffer_with_version(buf: StorageBuffer, version: usize) -> Self {
+        Self::from_buffer_inner(buf, false, version)
     }
 
     /// Wraps a backend `StorageBuffer` into a read-only versioned `Storage` that rejects all
     /// in-place writes.
     pub fn from_buffer_read_only(buf: StorageBuffer) -> Self {
-        Self::from_buffer_with_readonly(buf, true)
+        Self::from_buffer_inner(buf, true, 0)
     }
 
-    fn from_buffer_with_readonly(buf: StorageBuffer, read_only: bool) -> Self {
+    fn from_buffer_inner(buf: StorageBuffer, read_only: bool, version: usize) -> Self {
         let device = buf.device();
         let pinned = buf.is_pinned();
         let byte_len = buf.byte_len();
@@ -79,7 +85,7 @@ impl Storage {
         Self {
             inner: Arc::new(StorageInner {
                 id,
-                version: AtomicUsize::new(0),
+                version: AtomicUsize::new(version),
                 device: AtomicU64::new(encode_device(device)),
                 pinned: AtomicBool::new(pinned),
                 byte_len,
@@ -87,6 +93,12 @@ impl Storage {
                 buf: RwLock::new(buf),
             }),
         }
+    }
+
+    /// Returns `true` if more than one `Storage` handle currently shares this allocation.
+    #[inline]
+    pub fn is_shared(&self) -> bool {
+        Arc::strong_count(&self.inner) > 1
     }
 
     /// Returns `true` if this storage resides in page-locked (pinned) CPU host memory.

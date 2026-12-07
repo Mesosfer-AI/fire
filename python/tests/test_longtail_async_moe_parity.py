@@ -1639,8 +1639,8 @@ class FireLongtailAsyncMoeParityTest(unittest.TestCase):
                     g.replay()
 
         # 4. 68-kernel CUDA/ROCm catalogs & cuSOLVER/rocSOLVER availability probes
-        self.assertEqual(fcuda.kernel_catalog_count(), 68)
-        self.assertEqual(frocm.kernel_catalog_count(), 68)
+        self.assertEqual(fcuda.kernel_catalog_count(), 80)
+        self.assertEqual(frocm.kernel_catalog_count(), 80)
         self.assertIsInstance(fcuda.cusolver_available(), bool)
         self.assertIsInstance(frocm.rocsolver_available(), bool)
 

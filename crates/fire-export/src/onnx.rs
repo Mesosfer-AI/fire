@@ -16,6 +16,9 @@ use fire_types::{DType, FireError, FireResult};
 use crate::export_prog::{ExportedProgram, TensorSpec};
 use crate::proto_wire::{ProtoField, ProtoReader, ProtoWriter};
 
+#[path = "onnx_wave14.rs"]
+mod onnx_wave14;
+
 /// ONNX IR version emitted in `ModelProto.ir_version`.
 pub const ONNX_IR_VERSION: i64 = 9;
 
@@ -83,14 +86,14 @@ pub fn export_onnx_bytes(program: &ExportedProgram, opset_version: i64) -> FireR
         )));
     }
 
-    let graph_bytes = encode_graph_proto(program, opset_version)?;
+    let (graph_bytes, uses_fire_domain) = encode_graph_proto(program, opset_version)?;
 
     let mut opset = ProtoWriter::new();
     // OperatorSetIdProto: 1=domain ("" for default ai.onnx), 2=version
     opset.write_string_field(1, "");
     opset.write_int64_field(2, opset_version);
 
-    let mut model = ProtoWriter::with_capacity(graph_bytes.len().saturating_add(128));
+    let mut model = ProtoWriter::with_capacity(graph_bytes.len().saturating_add(160));
     // ModelProto:
     // 1=ir_version, 2=producer_name, 3=producer_version, 7=graph, 8=opset_import
     model.write_int64_field(1, ONNX_IR_VERSION);
@@ -98,6 +101,12 @@ pub fn export_onnx_bytes(program: &ExportedProgram, opset_version: i64) -> FireR
     model.write_string_field(3, PRODUCER_VERSION);
     model.write_message_field(7, &graph_bytes);
     model.write_message_field(8, &opset);
+    if uses_fire_domain {
+        let mut fire_opset = ProtoWriter::new();
+        fire_opset.write_string_field(1, onnx_wave14::FIRE_ONNX_DOMAIN);
+        fire_opset.write_int64_field(2, onnx_wave14::FIRE_ONNX_DOMAIN_VERSION);
+        model.write_message_field(8, &fire_opset);
+    }
     Ok(model.into_bytes())
 }
 
@@ -175,6 +184,7 @@ pub fn inspect_onnx_bytes(bytes: &[u8]) -> FireResult<OnnxModelSummary> {
 struct OnnxEmitter {
     nodes: Vec<Vec<u8>>,
     next_tmp: usize,
+    uses_fire_domain: bool,
 }
 
 impl OnnxEmitter {
@@ -182,6 +192,7 @@ impl OnnxEmitter {
         Self {
             nodes: Vec::new(),
             next_tmp: 0,
+            uses_fire_domain: false,
         }
     }
 
@@ -199,6 +210,21 @@ impl OnnxEmitter {
         outputs: &[&str],
         attrs: &[ProtoWriter],
     ) {
+        self.emit_domain_node("", op_type, name, inputs, outputs, attrs);
+    }
+
+    fn emit_domain_node(
+        &mut self,
+        domain: &str,
+        op_type: &str,
+        name: &str,
+        inputs: &[&str],
+        outputs: &[&str],
+        attrs: &[ProtoWriter],
+    ) {
+        if domain == onnx_wave14::FIRE_ONNX_DOMAIN {
+            self.uses_fire_domain = true;
+        }
         let mut w = ProtoWriter::new();
         for inp in inputs {
             w.write_string_field(1, inp);
@@ -210,6 +236,9 @@ impl OnnxEmitter {
         w.write_string_field(4, op_type);
         for attr in attrs {
             w.write_message_field(5, attr);
+        }
+        if !domain.is_empty() {
+            w.write_string_field(7, domain);
         }
         self.nodes.push(w.into_bytes());
     }
@@ -257,6 +286,14 @@ impl OnnxEmitter {
                 dtype_to_onnx_elem_type(DType::BF16),
                 DType::f32_to_bf16_bits(val_f32).to_le_bytes().to_vec(),
             ),
+            DType::F8E4M3Fn => (
+                dtype_to_onnx_elem_type(DType::F8E4M3Fn),
+                vec![DType::f32_to_f8e4m3fn_bits(val_f32)],
+            ),
+            DType::F8E5M2 => (
+                dtype_to_onnx_elem_type(DType::F8E5M2),
+                vec![DType::f32_to_f8e5m2_bits(val_f32)],
+            ),
             _ => (
                 dtype_to_onnx_elem_type(DType::F32),
                 val_f32.to_le_bytes().to_vec(),
@@ -282,6 +319,14 @@ impl OnnxEmitter {
             DType::BF16 => (
                 dtype_to_onnx_elem_type(DType::BF16),
                 DType::f32_to_bf16_bits(value).to_le_bytes().to_vec(),
+            ),
+            DType::F8E4M3Fn => (
+                dtype_to_onnx_elem_type(DType::F8E4M3Fn),
+                vec![DType::f32_to_f8e4m3fn_bits(value)],
+            ),
+            DType::F8E5M2 => (
+                dtype_to_onnx_elem_type(DType::F8E5M2),
+                vec![DType::f32_to_f8e5m2_bits(value)],
             ),
             _ => (
                 dtype_to_onnx_elem_type(DType::F32),
@@ -441,7 +486,10 @@ fn binary_op_to_onnx(op: BinaryOp) -> &'static str {
     }
 }
 
-fn encode_graph_proto(program: &ExportedProgram, opset_version: i64) -> FireResult<Vec<u8>> {
+fn encode_graph_proto(
+    program: &ExportedProgram,
+    opset_version: i64,
+) -> FireResult<(Vec<u8>, bool)> {
     let graph = &program.graph;
     let num_user = program.user_input_specs.len();
     let outputs = graph.outputs();
@@ -2015,6 +2063,22 @@ fn encode_graph_proto(program: &ExportedProgram, opset_version: i64) -> FireResu
                 let add_n = emitter.fresh_name("Add");
                 emitter.emit_node("Add", &add_n, &[&inp_name, &rhs], &[&out_name], &[]);
             }
+            _ => {
+                if !onnx_wave14::emit_wave14_op(
+                    &mut emitter,
+                    graph,
+                    node,
+                    &val_names,
+                    &node_syms,
+                    &out_name,
+                    opset_version,
+                )? {
+                    return Err(FireError::UnknownOp(format!(
+                        "Unsupported IR op for ONNX export: {:?}",
+                        node.op
+                    )));
+                }
+            }
         }
     }
 
@@ -2049,7 +2113,7 @@ fn encode_graph_proto(program: &ExportedProgram, opset_version: i64) -> FireResu
         let vi = encode_value_info_proto(spec);
         gw.write_message_field(12, &vi);
     }
-    Ok(gw.into_bytes())
+    Ok((gw.into_bytes(), emitter.uses_fire_domain))
 }
 
 fn lower_fused_chain(
@@ -2345,6 +2409,9 @@ fn inspect_node_proto(mut reader: ProtoReader<'_>) -> FireResult<String> {
             }
             4 => op_type = field.as_str()?.to_string(),
             5 => validate_attribute_proto(field.as_submessage()?)?,
+            7 => {
+                let _ = field.as_str()?;
+            }
             _ => {}
         }
     }

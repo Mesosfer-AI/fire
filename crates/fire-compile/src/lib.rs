@@ -4,8 +4,10 @@
 
 pub mod aot_autograd;
 pub mod executor;
+pub mod executor_wave14;
 pub mod fusion;
 pub mod ir;
+pub mod ir_wave14;
 pub mod liveness;
 pub mod trace;
 

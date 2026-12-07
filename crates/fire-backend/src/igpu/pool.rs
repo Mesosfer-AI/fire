@@ -509,6 +509,12 @@ impl IgpuBuffer {
         }
     }
 
+    /// Returns the raw OpenCL `cl_mem` handle address as a `usize`, or `0` when empty.
+    #[inline]
+    pub fn raw_handle(&self) -> usize {
+        self.mem.map_or(0, |m| m as usize)
+    }
+
     #[inline]
     pub(crate) fn raw_mem(&self) -> Option<ClMem> {
         self.mem

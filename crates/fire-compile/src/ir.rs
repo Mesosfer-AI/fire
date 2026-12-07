@@ -298,6 +298,156 @@ pub enum IrOp {
         tensor2: ValueId,
         value: f64,
     },
+    /// Grouped matrix multiplication (`torch.nn.functional.grouped_mm`) for batched 3D×3D and ragged layouts.
+    GroupedMm {
+        a: ValueId,
+        b: ValueId,
+        offs: Option<ValueId>,
+        bias: Option<ValueId>,
+    },
+    /// Scaled grouped matrix multiplication (`torch._scaled_grouped_mm`) supporting FP8 and standard float inputs.
+    ScaledGroupedMm {
+        a: ValueId,
+        b: ValueId,
+        scale_a: ValueId,
+        scale_b: ValueId,
+        offs: Option<ValueId>,
+        bias: Option<ValueId>,
+    },
+    /// Rotary Positional Embedding (`RoPE`) rotating `x` with precomputed `cos` and `sin` tables.
+    RoPE {
+        x: ValueId,
+        cos: ValueId,
+        sin: ValueId,
+    },
+    /// Memory-saving chunked `Linear + CrossEntropy` over `hidden [N, D]`, `weight [V, D]`, optional `bias [V]`, and `targets [N]`.
+    LinearCrossEntropy {
+        hidden: ValueId,
+        weight: ValueId,
+        bias: Option<ValueId>,
+        targets: ValueId,
+        ignore_index: Option<i64>,
+        label_smoothing: f64,
+    },
+    /// Flexible attention (`score_mod_code`: 0=Noop, 1=Causal, 2=SlidingWindow, 3=Alibi, 4=Softcap, 5=SoftcapCausal).
+    FlexAttention {
+        q: ValueId,
+        k: ValueId,
+        v: ValueId,
+        score_mod_code: u8,
+        param: f64,
+        window: usize,
+        enable_gqa: bool,
+    },
+    /// 1-D transposed convolution over `[N, C_in, L]` with weight `[C_in, C_out / groups, K]` and optional bias `[C_out]`.
+    ConvTranspose1d {
+        input: ValueId,
+        weight: ValueId,
+        bias: Option<ValueId>,
+        stride: usize,
+        padding: usize,
+        output_padding: usize,
+        dilation: usize,
+        groups: usize,
+    },
+    /// 2-D transposed convolution over `[N, C_in, H, W]` with weight `[C_in, C_out / groups, KH, KW]` and optional bias `[C_out]`.
+    ConvTranspose2d {
+        input: ValueId,
+        weight: ValueId,
+        bias: Option<ValueId>,
+        stride: [usize; 2],
+        padding: [usize; 2],
+        output_padding: [usize; 2],
+        dilation: [usize; 2],
+        groups: usize,
+    },
+    /// 3-D transposed convolution over `[N, C_in, D, H, W]` with weight `[C_in, C_out / groups, KD, KH, KW]` and optional bias `[C_out]`.
+    ConvTranspose3d {
+        input: ValueId,
+        weight: ValueId,
+        bias: Option<ValueId>,
+        stride: [usize; 3],
+        padding: [usize; 3],
+        output_padding: [usize; 3],
+        dilation: [usize; 3],
+        groups: usize,
+    },
+    /// Instance normalization over 3-D `[N, C, L]`, 4-D `[N, C, H, W]`, or 5-D `[N, C, D, H, W]` inputs.
+    InstanceNorm {
+        input: ValueId,
+        weight: Option<ValueId>,
+        bias: Option<ValueId>,
+        eps: f32,
+    },
+    /// 2-D adaptive max pooling to fixed spatial `output_size = [H_out, W_out]`.
+    AdaptiveMaxPool2d {
+        input: ValueId,
+        output_size: [usize; 2],
+    },
+    /// Generates a 2-D or 3-D sampling grid from affine transform matrices `theta` and target `size`.
+    AffineGrid {
+        theta: ValueId,
+        size: Vec<usize>,
+        align_corners: bool,
+    },
+    /// Batched pairwise p-norm distances between `x1 [..., P, M]` and `x2 [..., R, M]`.
+    Cdist { x1: ValueId, x2: ValueId, p: f64 },
+    /// N-D Kronecker product `kron(a, b)`.
+    Kron { a: ValueId, b: ValueId },
+    /// Sliding-window view along `dim` with window `size` and stride `step` (`Tensor::unfold`).
+    Unfold {
+        input: ValueId,
+        dim: usize,
+        size: usize,
+        step: usize,
+    },
+    /// Cumulative sum along `dim` (`Tensor::cumsum`).
+    Cumsum { input: ValueId, dim: usize },
+    /// Top-`k` values along `dim` (`largest = true` for largest, `false` for smallest).
+    Topk {
+        input: ValueId,
+        k: usize,
+        dim: usize,
+        largest: bool,
+    },
+    /// Out-of-place scatter-add accumulating `src` into `input` along `dim` using `index`.
+    ScatterAdd {
+        input: ValueId,
+        dim: usize,
+        index: ValueId,
+        src: ValueId,
+    },
+    /// Upper triangular part of the last two dimensions above `diagonal`.
+    Triu { input: ValueId, diagonal: isize },
+    /// Lower triangular part of the last two dimensions below `diagonal`.
+    Tril { input: ValueId, diagonal: isize },
+    /// Replaces elements of `input` where boolean `mask` is `true` with `value`.
+    MaskedFill {
+        input: ValueId,
+        mask: ValueId,
+        value: f64,
+    },
+    /// Circularly shifts elements along `dims` (or flattened tensor when `dims` is empty).
+    Roll {
+        input: ValueId,
+        shifts: Vec<isize>,
+        dims: Vec<usize>,
+    },
+    /// Reverses element order along each axis in `dims`.
+    Flip { input: ValueId, dims: Vec<usize> },
+    /// Repeats each slice along `dim` `repeats` times.
+    RepeatInterleave {
+        input: ValueId,
+        repeats: usize,
+        dim: usize,
+    },
+    /// Fused multiply-divide-add `input + value * tensor1 / tensor2` (`Tensor::addcdiv`).
+    Addcdiv {
+        input: ValueId,
+        tensor1: ValueId,
+        tensor2: ValueId,
+        value: f64,
+    },
 }
 
 impl IrOp {
@@ -320,6 +470,7 @@ impl IrOp {
             | IrOp::MaxPool2d { input, .. }
             | IrOp::AvgPool2d { input, .. }
             | IrOp::AdaptiveAvgPool2d { input, .. }
+            | IrOp::AdaptiveMaxPool2d { input, .. }
             | IrOp::Pad { input, .. }
             | IrOp::Clamp { input, .. }
             | IrOp::Permute { input, .. }
@@ -331,10 +482,75 @@ impl IrOp {
             | IrOp::LogSumExp { input, .. }
             | IrOp::Amax { input, .. }
             | IrOp::Amin { input, .. }
-            | IrOp::Interpolate { input, .. } => f(*input),
-            IrOp::Binary { a, b, .. } | IrOp::Matmul { a, b } => {
+            | IrOp::Interpolate { input, .. }
+            | IrOp::Unfold { input, .. }
+            | IrOp::Cumsum { input, .. }
+            | IrOp::Topk { input, .. }
+            | IrOp::Triu { input, .. }
+            | IrOp::Tril { input, .. }
+            | IrOp::Roll { input, .. }
+            | IrOp::Flip { input, .. }
+            | IrOp::RepeatInterleave { input, .. } => f(*input),
+            IrOp::AffineGrid { theta, .. } => f(*theta),
+            IrOp::Binary { a, b, .. } | IrOp::Matmul { a, b } | IrOp::Kron { a, b } => {
                 f(*a);
                 f(*b);
+            }
+            IrOp::Cdist { x1, x2, .. } => {
+                f(*x1);
+                f(*x2);
+            }
+            IrOp::MaskedFill { input, mask, .. } => {
+                f(*input);
+                f(*mask);
+            }
+            IrOp::GroupedMm { a, b, offs, bias } => {
+                f(*a);
+                f(*b);
+                if let Some(o) = offs {
+                    f(*o);
+                }
+                if let Some(bi) = bias {
+                    f(*bi);
+                }
+            }
+            IrOp::ScaledGroupedMm {
+                a,
+                b,
+                scale_a,
+                scale_b,
+                offs,
+                bias,
+            } => {
+                f(*a);
+                f(*b);
+                f(*scale_a);
+                f(*scale_b);
+                if let Some(o) = offs {
+                    f(*o);
+                }
+                if let Some(bi) = bias {
+                    f(*bi);
+                }
+            }
+            IrOp::RoPE { x, cos, sin } => {
+                f(*x);
+                f(*cos);
+                f(*sin);
+            }
+            IrOp::LinearCrossEntropy {
+                hidden,
+                weight,
+                bias,
+                targets,
+                ..
+            } => {
+                f(*hidden);
+                f(*weight);
+                if let Some(bi) = bias {
+                    f(*bi);
+                }
+                f(*targets);
             }
             IrOp::MatmulEpilogue { lhs, rhs, bias, .. } => {
                 f(*lhs);
@@ -361,7 +577,7 @@ impl IrOp {
                 f(*weight);
                 f(*indices);
             }
-            IrOp::Sdpa { q, k, v, .. } => {
+            IrOp::Sdpa { q, k, v, .. } | IrOp::FlexAttention { q, k, v, .. } => {
                 f(*q);
                 f(*k);
                 f(*v);
@@ -383,6 +599,24 @@ impl IrOp {
                 ..
             }
             | IrOp::Conv3d {
+                input,
+                weight,
+                bias,
+                ..
+            }
+            | IrOp::ConvTranspose1d {
+                input,
+                weight,
+                bias,
+                ..
+            }
+            | IrOp::ConvTranspose2d {
+                input,
+                weight,
+                bias,
+                ..
+            }
+            | IrOp::ConvTranspose3d {
                 input,
                 weight,
                 bias,
@@ -421,6 +655,12 @@ impl IrOp {
                 weight,
                 bias,
                 ..
+            }
+            | IrOp::InstanceNorm {
+                input,
+                weight,
+                bias,
+                ..
             } => {
                 f(*input);
                 if let Some(w) = weight {
@@ -439,6 +679,13 @@ impl IrOp {
                 f(*input);
                 f(*index);
             }
+            IrOp::ScatterAdd {
+                input, index, src, ..
+            } => {
+                f(*input);
+                f(*index);
+                f(*src);
+            }
             IrOp::MseLoss { input, target }
             | IrOp::BceWithLogitsLoss { input, target }
             | IrOp::KlDivLoss { input, target, .. } => {
@@ -450,6 +697,12 @@ impl IrOp {
                 f(*grid);
             }
             IrOp::Addcmul {
+                input,
+                tensor1,
+                tensor2,
+                ..
+            }
+            | IrOp::Addcdiv {
                 input,
                 tensor1,
                 tensor2,
@@ -466,6 +719,618 @@ impl IrOp {
                     f(inp);
                 }
             }
+        }
+    }
+
+    /// Returns a cloned [`IrOp`] with every operand [`ValueId`] rewritten by `map`.
+    pub fn remap_operands<F: FnMut(ValueId) -> ValueId>(&self, mut map: F) -> IrOp {
+        match self {
+            IrOp::Input(slot) => IrOp::Input(*slot),
+            IrOp::Unary { op, x } => IrOp::Unary {
+                op: *op,
+                x: map(*x),
+            },
+            IrOp::Binary { op, a, b } => IrOp::Binary {
+                op: *op,
+                a: map(*a),
+                b: map(*b),
+            },
+            IrOp::FusedChain { steps, inputs } => IrOp::FusedChain {
+                steps: steps.clone(),
+                inputs: inputs.iter().map(|&id| map(id)).collect(),
+            },
+            IrOp::Matmul { a, b } => IrOp::Matmul {
+                a: map(*a),
+                b: map(*b),
+            },
+            IrOp::MatmulEpilogue {
+                lhs,
+                rhs,
+                bias,
+                activation,
+            } => IrOp::MatmulEpilogue {
+                lhs: map(*lhs),
+                rhs: map(*rhs),
+                bias: bias.map(&mut map),
+                activation: *activation,
+            },
+            IrOp::RmsNorm { x, weight, eps } => IrOp::RmsNorm {
+                x: map(*x),
+                weight: map(*weight),
+                eps: *eps,
+            },
+            IrOp::LayerNorm {
+                input,
+                weight,
+                bias,
+                eps,
+            } => IrOp::LayerNorm {
+                input: map(*input),
+                weight: map(*weight),
+                bias: map(*bias),
+                eps: *eps,
+            },
+            IrOp::Softmax { x, dim } => IrOp::Softmax {
+                x: map(*x),
+                dim: *dim,
+            },
+            IrOp::Reshape {
+                input,
+                target_shape,
+            } => IrOp::Reshape {
+                input: map(*input),
+                target_shape: target_shape.clone(),
+            },
+            IrOp::Transpose { input, dim0, dim1 } => IrOp::Transpose {
+                input: map(*input),
+                dim0: *dim0,
+                dim1: *dim1,
+            },
+            IrOp::Reduce {
+                op,
+                input,
+                dims,
+                keepdim,
+            } => IrOp::Reduce {
+                op: *op,
+                input: map(*input),
+                dims: dims.clone(),
+                keepdim: *keepdim,
+            },
+            IrOp::Embedding { weight, indices } => IrOp::Embedding {
+                weight: map(*weight),
+                indices: map(*indices),
+            },
+            IrOp::Sdpa {
+                q,
+                k,
+                v,
+                is_causal,
+                enable_gqa,
+            } => IrOp::Sdpa {
+                q: map(*q),
+                k: map(*k),
+                v: map(*v),
+                is_causal: *is_causal,
+                enable_gqa: *enable_gqa,
+            },
+            IrOp::CrossEntropy { logits, targets } => IrOp::CrossEntropy {
+                logits: map(*logits),
+                targets: map(*targets),
+            },
+            IrOp::Conv1d {
+                input,
+                weight,
+                bias,
+                stride,
+                padding,
+                dilation,
+                groups,
+            } => IrOp::Conv1d {
+                input: map(*input),
+                weight: map(*weight),
+                bias: bias.map(&mut map),
+                stride: *stride,
+                padding: *padding,
+                dilation: *dilation,
+                groups: *groups,
+            },
+            IrOp::Conv2d {
+                input,
+                weight,
+                bias,
+                stride,
+                padding,
+                dilation,
+                groups,
+            } => IrOp::Conv2d {
+                input: map(*input),
+                weight: map(*weight),
+                bias: bias.map(&mut map),
+                stride: *stride,
+                padding: *padding,
+                dilation: *dilation,
+                groups: *groups,
+            },
+            IrOp::MaxPool2d {
+                input,
+                kernel_size,
+                stride,
+                padding,
+            } => IrOp::MaxPool2d {
+                input: map(*input),
+                kernel_size: *kernel_size,
+                stride: *stride,
+                padding: *padding,
+            },
+            IrOp::AvgPool2d {
+                input,
+                kernel_size,
+                stride,
+                padding,
+            } => IrOp::AvgPool2d {
+                input: map(*input),
+                kernel_size: *kernel_size,
+                stride: *stride,
+                padding: *padding,
+            },
+            IrOp::AdaptiveAvgPool2d { input, output_size } => IrOp::AdaptiveAvgPool2d {
+                input: map(*input),
+                output_size: *output_size,
+            },
+            IrOp::BatchNorm2d {
+                input,
+                weight,
+                bias,
+                running_mean,
+                running_var,
+                training,
+                momentum,
+                eps,
+            } => IrOp::BatchNorm2d {
+                input: map(*input),
+                weight: weight.map(&mut map),
+                bias: bias.map(&mut map),
+                running_mean: running_mean.map(&mut map),
+                running_var: running_var.map(&mut map),
+                training: *training,
+                momentum: *momentum,
+                eps: *eps,
+            },
+            IrOp::GroupNorm {
+                input,
+                weight,
+                bias,
+                num_groups,
+                eps,
+            } => IrOp::GroupNorm {
+                input: map(*input),
+                weight: weight.map(&mut map),
+                bias: bias.map(&mut map),
+                num_groups: *num_groups,
+                eps: *eps,
+            },
+            IrOp::Pad {
+                input,
+                pad,
+                mode,
+                value,
+            } => IrOp::Pad {
+                input: map(*input),
+                pad: pad.clone(),
+                mode: *mode,
+                value: *value,
+            },
+            IrOp::Clamp { input, min, max } => IrOp::Clamp {
+                input: map(*input),
+                min: *min,
+                max: *max,
+            },
+            IrOp::Where { condition, x, y } => IrOp::Where {
+                condition: map(*condition),
+                x: map(*x),
+                y: map(*y),
+            },
+            IrOp::Gather { input, dim, index } => IrOp::Gather {
+                input: map(*input),
+                dim: *dim,
+                index: map(*index),
+            },
+            IrOp::IndexSelect { input, dim, index } => IrOp::IndexSelect {
+                input: map(*input),
+                dim: *dim,
+                index: map(*index),
+            },
+            IrOp::LeakyRelu { x, negative_slope } => IrOp::LeakyRelu {
+                x: map(*x),
+                negative_slope: *negative_slope,
+            },
+            IrOp::Elu { x, alpha } => IrOp::Elu {
+                x: map(*x),
+                alpha: *alpha,
+            },
+            IrOp::Selu { x } => IrOp::Selu { x: map(*x) },
+            IrOp::Mish { x } => IrOp::Mish { x: map(*x) },
+            IrOp::Hardswish { x } => IrOp::Hardswish { x: map(*x) },
+            IrOp::Hardsigmoid { x } => IrOp::Hardsigmoid { x: map(*x) },
+            IrOp::Softplus { x, beta, threshold } => IrOp::Softplus {
+                x: map(*x),
+                beta: *beta,
+                threshold: *threshold,
+            },
+            IrOp::MseLoss { input, target } => IrOp::MseLoss {
+                input: map(*input),
+                target: map(*target),
+            },
+            IrOp::BceWithLogitsLoss { input, target } => IrOp::BceWithLogitsLoss {
+                input: map(*input),
+                target: map(*target),
+            },
+            IrOp::KlDivLoss {
+                input,
+                target,
+                batchmean,
+                log_target,
+            } => IrOp::KlDivLoss {
+                input: map(*input),
+                target: map(*target),
+                batchmean: *batchmean,
+                log_target: *log_target,
+            },
+            IrOp::Permute { input, dims } => IrOp::Permute {
+                input: map(*input),
+                dims: dims.clone(),
+            },
+            IrOp::Slice {
+                input,
+                dim,
+                start,
+                end,
+                step,
+            } => IrOp::Slice {
+                input: map(*input),
+                dim: *dim,
+                start: *start,
+                end: *end,
+                step: *step,
+            },
+            IrOp::Select { input, dim, index } => IrOp::Select {
+                input: map(*input),
+                dim: *dim,
+                index: *index,
+            },
+            IrOp::Unsqueeze { input, dim } => IrOp::Unsqueeze {
+                input: map(*input),
+                dim: *dim,
+            },
+            IrOp::Squeeze { input, dim } => IrOp::Squeeze {
+                input: map(*input),
+                dim: *dim,
+            },
+            IrOp::Cat { inputs, dim } => IrOp::Cat {
+                inputs: inputs.iter().map(|&id| map(id)).collect(),
+                dim: *dim,
+            },
+            IrOp::Stack { inputs, dim } => IrOp::Stack {
+                inputs: inputs.iter().map(|&id| map(id)).collect(),
+                dim: *dim,
+            },
+            IrOp::LogSoftmax { input, dim } => IrOp::LogSoftmax {
+                input: map(*input),
+                dim: *dim,
+            },
+            IrOp::LogSumExp {
+                input,
+                dims,
+                keepdim,
+            } => IrOp::LogSumExp {
+                input: map(*input),
+                dims: dims.clone(),
+                keepdim: *keepdim,
+            },
+            IrOp::Amax {
+                input,
+                dims,
+                keepdim,
+            } => IrOp::Amax {
+                input: map(*input),
+                dims: dims.clone(),
+                keepdim: *keepdim,
+            },
+            IrOp::Amin {
+                input,
+                dims,
+                keepdim,
+            } => IrOp::Amin {
+                input: map(*input),
+                dims: dims.clone(),
+                keepdim: *keepdim,
+            },
+            IrOp::Conv3d {
+                input,
+                weight,
+                bias,
+                stride,
+                padding,
+                dilation,
+                groups,
+            } => IrOp::Conv3d {
+                input: map(*input),
+                weight: map(*weight),
+                bias: bias.map(&mut map),
+                stride: *stride,
+                padding: *padding,
+                dilation: *dilation,
+                groups: *groups,
+            },
+            IrOp::Interpolate {
+                input,
+                out_h,
+                out_w,
+                mode,
+                align_corners,
+            } => IrOp::Interpolate {
+                input: map(*input),
+                out_h: *out_h,
+                out_w: *out_w,
+                mode: *mode,
+                align_corners: *align_corners,
+            },
+            IrOp::GridSample {
+                input,
+                grid,
+                mode,
+                padding_mode,
+                align_corners,
+            } => IrOp::GridSample {
+                input: map(*input),
+                grid: map(*grid),
+                mode: *mode,
+                padding_mode: *padding_mode,
+                align_corners: *align_corners,
+            },
+            IrOp::Addcmul {
+                input,
+                tensor1,
+                tensor2,
+                value,
+            } => IrOp::Addcmul {
+                input: map(*input),
+                tensor1: map(*tensor1),
+                tensor2: map(*tensor2),
+                value: *value,
+            },
+            IrOp::GroupedMm { a, b, offs, bias } => IrOp::GroupedMm {
+                a: map(*a),
+                b: map(*b),
+                offs: offs.map(&mut map),
+                bias: bias.map(&mut map),
+            },
+            IrOp::ScaledGroupedMm {
+                a,
+                b,
+                scale_a,
+                scale_b,
+                offs,
+                bias,
+            } => IrOp::ScaledGroupedMm {
+                a: map(*a),
+                b: map(*b),
+                scale_a: map(*scale_a),
+                scale_b: map(*scale_b),
+                offs: offs.map(&mut map),
+                bias: bias.map(&mut map),
+            },
+            IrOp::RoPE { x, cos, sin } => IrOp::RoPE {
+                x: map(*x),
+                cos: map(*cos),
+                sin: map(*sin),
+            },
+            IrOp::LinearCrossEntropy {
+                hidden,
+                weight,
+                bias,
+                targets,
+                ignore_index,
+                label_smoothing,
+            } => IrOp::LinearCrossEntropy {
+                hidden: map(*hidden),
+                weight: map(*weight),
+                bias: bias.map(&mut map),
+                targets: map(*targets),
+                ignore_index: *ignore_index,
+                label_smoothing: *label_smoothing,
+            },
+            IrOp::FlexAttention {
+                q,
+                k,
+                v,
+                score_mod_code,
+                param,
+                window,
+                enable_gqa,
+            } => IrOp::FlexAttention {
+                q: map(*q),
+                k: map(*k),
+                v: map(*v),
+                score_mod_code: *score_mod_code,
+                param: *param,
+                window: *window,
+                enable_gqa: *enable_gqa,
+            },
+            IrOp::ConvTranspose1d {
+                input,
+                weight,
+                bias,
+                stride,
+                padding,
+                output_padding,
+                dilation,
+                groups,
+            } => IrOp::ConvTranspose1d {
+                input: map(*input),
+                weight: map(*weight),
+                bias: bias.map(&mut map),
+                stride: *stride,
+                padding: *padding,
+                output_padding: *output_padding,
+                dilation: *dilation,
+                groups: *groups,
+            },
+            IrOp::ConvTranspose2d {
+                input,
+                weight,
+                bias,
+                stride,
+                padding,
+                output_padding,
+                dilation,
+                groups,
+            } => IrOp::ConvTranspose2d {
+                input: map(*input),
+                weight: map(*weight),
+                bias: bias.map(&mut map),
+                stride: *stride,
+                padding: *padding,
+                output_padding: *output_padding,
+                dilation: *dilation,
+                groups: *groups,
+            },
+            IrOp::ConvTranspose3d {
+                input,
+                weight,
+                bias,
+                stride,
+                padding,
+                output_padding,
+                dilation,
+                groups,
+            } => IrOp::ConvTranspose3d {
+                input: map(*input),
+                weight: map(*weight),
+                bias: bias.map(&mut map),
+                stride: *stride,
+                padding: *padding,
+                output_padding: *output_padding,
+                dilation: *dilation,
+                groups: *groups,
+            },
+            IrOp::InstanceNorm {
+                input,
+                weight,
+                bias,
+                eps,
+            } => IrOp::InstanceNorm {
+                input: map(*input),
+                weight: weight.map(&mut map),
+                bias: bias.map(&mut map),
+                eps: *eps,
+            },
+            IrOp::AdaptiveMaxPool2d { input, output_size } => IrOp::AdaptiveMaxPool2d {
+                input: map(*input),
+                output_size: *output_size,
+            },
+            IrOp::AffineGrid {
+                theta,
+                size,
+                align_corners,
+            } => IrOp::AffineGrid {
+                theta: map(*theta),
+                size: size.clone(),
+                align_corners: *align_corners,
+            },
+            IrOp::Cdist { x1, x2, p } => IrOp::Cdist {
+                x1: map(*x1),
+                x2: map(*x2),
+                p: *p,
+            },
+            IrOp::Kron { a, b } => IrOp::Kron {
+                a: map(*a),
+                b: map(*b),
+            },
+            IrOp::Unfold {
+                input,
+                dim,
+                size,
+                step,
+            } => IrOp::Unfold {
+                input: map(*input),
+                dim: *dim,
+                size: *size,
+                step: *step,
+            },
+            IrOp::Cumsum { input, dim } => IrOp::Cumsum {
+                input: map(*input),
+                dim: *dim,
+            },
+            IrOp::Topk {
+                input,
+                k,
+                dim,
+                largest,
+            } => IrOp::Topk {
+                input: map(*input),
+                k: *k,
+                dim: *dim,
+                largest: *largest,
+            },
+            IrOp::ScatterAdd {
+                input,
+                dim,
+                index,
+                src,
+            } => IrOp::ScatterAdd {
+                input: map(*input),
+                dim: *dim,
+                index: map(*index),
+                src: map(*src),
+            },
+            IrOp::Triu { input, diagonal } => IrOp::Triu {
+                input: map(*input),
+                diagonal: *diagonal,
+            },
+            IrOp::Tril { input, diagonal } => IrOp::Tril {
+                input: map(*input),
+                diagonal: *diagonal,
+            },
+            IrOp::MaskedFill { input, mask, value } => IrOp::MaskedFill {
+                input: map(*input),
+                mask: map(*mask),
+                value: *value,
+            },
+            IrOp::Roll {
+                input,
+                shifts,
+                dims,
+            } => IrOp::Roll {
+                input: map(*input),
+                shifts: shifts.clone(),
+                dims: dims.clone(),
+            },
+            IrOp::Flip { input, dims } => IrOp::Flip {
+                input: map(*input),
+                dims: dims.clone(),
+            },
+            IrOp::RepeatInterleave {
+                input,
+                repeats,
+                dim,
+            } => IrOp::RepeatInterleave {
+                input: map(*input),
+                repeats: *repeats,
+                dim: *dim,
+            },
+            IrOp::Addcdiv {
+                input,
+                tensor1,
+                tensor2,
+                value,
+            } => IrOp::Addcdiv {
+                input: map(*input),
+                tensor1: map(*tensor1),
+                tensor2: map(*tensor2),
+                value: *value,
+            },
         }
     }
 
@@ -2210,13 +3075,24 @@ impl GraphBuilder {
         })
     }
 
-    fn require_node(&self, id: ValueId) -> FireResult<&IrNode> {
+    pub(crate) fn require_node(&self, id: ValueId) -> FireResult<&IrNode> {
         self.nodes.get(id).ok_or_else(|| {
             FireError::InvalidArgument(format!(
                 "Referenced ValueId {id} out of bounds (nodes={})",
                 self.nodes.len()
             ))
         })
+    }
+
+    pub(crate) fn push_node(&mut self, op: IrOp, shape: Shape, dtype: DType) -> ValueId {
+        let id = self.nodes.len();
+        self.nodes.push(IrNode {
+            id,
+            op,
+            shape,
+            dtype,
+        });
+        id
     }
 }
 
@@ -2449,12 +3325,12 @@ pub(crate) fn infer_cross_entropy_shape(logits: &Shape, targets: &Shape) -> Fire
 #[inline]
 pub(crate) fn norm_acc_dtype(x_dtype: DType) -> DType {
     match x_dtype {
-        DType::F16 | DType::BF16 => DType::F32,
+        DType::F16 | DType::BF16 | DType::F8E4M3Fn | DType::F8E5M2 => DType::F32,
         other => other,
     }
 }
 
-fn validate_norm_param_node(
+pub(crate) fn validate_norm_param_node(
     op: &str,
     label: &str,
     node: &IrNode,

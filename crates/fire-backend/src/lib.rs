@@ -9,12 +9,14 @@ pub mod dispatch_comp_tensor;
 pub mod dispatch_cuda_rocm;
 pub mod dispatch_cuda_rocm_wave12;
 pub mod dispatch_cuda_rocm_wave13;
+pub mod dispatch_cuda_rocm_wave14;
 pub mod dispatch_dropin;
 mod dispatch_ext;
 mod dispatch_hp;
 pub mod dispatch_longtail;
 pub mod dispatch_med;
 pub mod dispatch_surface;
+pub mod dispatch_wave14;
 pub mod igpu;
 pub mod meta;
 pub mod rocm;
@@ -29,6 +31,7 @@ pub use dispatch_hp::*;
 pub use dispatch_longtail::*;
 pub use dispatch_med::*;
 pub use dispatch_surface::*;
+pub use dispatch_wave14::*;
 
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -73,11 +76,27 @@ use fire_types::{DType, Device, FireError, FireResult, Shape, Strides};
 pub use cuda::async_rt::{
     current_cuda_stream, set_current_cuda_stream, CudaEvent, CudaGraph, CudaStream,
 };
+pub use cuda::introspect_nccl::{
+    cuda_get_device_properties, cuda_get_rng_state, cuda_get_rng_state_all, cuda_initial_seed,
+    cuda_manual_seed, cuda_manual_seed_all, cuda_mem_get_info, cuda_memory_stats,
+    cuda_memory_summary, cuda_reset_peak_memory_stats, cuda_set_rng_state, cuda_set_rng_state_all,
+    nccl_capabilities, nccl_is_available, nccl_version, nvtx_current_depth, nvtx_is_available,
+    nvtx_mark, nvtx_range_pop, nvtx_range_push, CudaDeviceProperties, CudaMemoryStats,
+    NcclCapabilities,
+};
 pub use fire_alloc::MemoryStatsSnapshot;
 pub use igpu::pool::IgpuBuffer;
 pub use igpu::IgpuContext;
 pub use rocm::async_rt::{
     current_rocm_stream, set_current_rocm_stream, HipGraph, RocmEvent, RocmStream,
+};
+pub use rocm::introspect_rccl::{
+    rccl_capabilities, rccl_is_available, rccl_version, rocm_get_device_properties,
+    rocm_get_rng_state, rocm_get_rng_state_all, rocm_initial_seed, rocm_manual_seed,
+    rocm_manual_seed_all, rocm_mem_get_info, rocm_memory_stats, rocm_memory_summary,
+    rocm_reset_peak_memory_stats, rocm_set_rng_state, rocm_set_rng_state_all, roctx_current_depth,
+    roctx_is_available, roctx_mark, roctx_range_pop, roctx_range_push, RcclCapabilities,
+    RocmDeviceProperties, RocmMemoryStats,
 };
 pub use rocm::{RocmBuffer, RocmContext};
 

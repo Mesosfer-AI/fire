@@ -5,26 +5,44 @@
 pub mod async_rt;
 pub mod cusolver;
 pub mod driver;
+pub mod introspect_nccl;
 pub mod kernels;
 pub mod kernels_wave10;
 pub mod kernels_wave12;
 pub mod kernels_wave13;
+pub mod kernels_wave14;
 pub mod nvrtc;
 pub mod ops_dispatch;
 pub mod ops_dispatch_wave12;
 pub mod ops_dispatch_wave13;
+pub mod ops_dispatch_wave14;
 pub mod pool;
 
 pub use driver::{
     CublasSymbols, CudaRuntimeSymbols, LoadedCublas, LoadedCudaDriver, CUBLAS_OP_N, CUBLAS_OP_T,
+};
+pub use introspect_nccl::{
+    cuda_get_device_properties, cuda_get_rng_state, cuda_get_rng_state_all, cuda_initial_seed,
+    cuda_manual_seed, cuda_manual_seed_all, cuda_mem_get_info, cuda_memory_stats,
+    cuda_memory_summary, cuda_reset_peak_memory_stats, cuda_set_rng_state, cuda_set_rng_state_all,
+    install_mock_device_properties, install_mock_mem_info, loaded_nccl, nccl_capabilities,
+    nccl_check, nccl_is_available, nccl_library_candidates, nccl_version, nvtx_current_depth,
+    nvtx_is_available, nvtx_library_candidates, nvtx_mark, nvtx_range_pop, nvtx_range_push,
+    remove_mock_device_properties, remove_mock_mem_info, with_cuda_rng, CudaDeviceProperties,
+    CudaIntrospectSymbols, CudaMemoryStats, LoadedNvtx, NcclCapabilities, NcclComm, NcclLib,
+    NcclResult, NcclSymbols, NcclUniqueId, NvtxSymbols,
 };
 pub use kernels_wave10::{
     cuda_int_dtype_code, cuda_kernel_names, extended_kernel_catalog, full_kernel_catalog,
     CudaBitwiseOp, CudaMaskedReduceOp, CudaReduceOp, CudaSpecialBinaryOp, CudaSpecialUnaryOp,
 };
 pub use kernels_wave13::wave13_cuda_kernel_catalog;
+pub use kernels_wave14::{
+    wave14_cuda_kernel_catalog, CudaFlexScoreMod, CudaRreluThresholdMode, WAVE14_CUDA_KERNELS,
+};
 pub use nvrtc::{NvrtcCompiler, NvrtcSymbols, PtxCache, PtxCacheHit};
 pub use ops_dispatch::{cuda_context_for_ordinal, existing_cuda_context, existing_cuda_contexts};
+pub use ops_dispatch_wave14::FlexAttentionCudaParams;
 pub use pool::{CudaBuffer, CudaSlabPool};
 
 use std::collections::HashMap;
@@ -45,15 +63,16 @@ use crate::cuda::driver::{
 };
 use crate::cuda::pool::CudaRuntimeHandle;
 
-/// Returns the complete catalog of all 68 standalone NVRTC CUDA C++ `(entry_symbol, source)`
-/// kernels across core (`7`), extended (`31`), Wave 12 (`18`), and Wave 13 (`12`).
+/// Returns the complete catalog of all 80 standalone NVRTC CUDA C++ `(entry_symbol, source)`
+/// kernels across core (`7`), extended (`31`), Wave 12 (`18`), Wave 13 (`12`), and Wave 14 (`12`).
 pub fn cuda_full_kernel_catalog() -> Vec<(&'static str, &'static str)> {
     let mut catalog = kernels_wave10::full_kernel_catalog();
     catalog.extend(kernels_wave13::wave13_cuda_kernel_catalog());
+    catalog.extend(kernels_wave14::wave14_cuda_kernel_catalog());
     catalog
 }
 
-/// Returns the total number of unique standalone NVRTC kernels in [`cuda_full_kernel_catalog`] (`68`).
+/// Returns the total number of unique standalone NVRTC kernels in [`cuda_full_kernel_catalog`] (`80`).
 #[inline]
 pub fn cuda_kernel_catalog_count() -> usize {
     cuda_full_kernel_catalog().len()
@@ -2033,9 +2052,9 @@ mod tests {
     }
 
     #[test]
-    fn wave13_catalog_reaches_68_and_pinned_async_transfers_roundtrip() {
-        assert_eq!(cuda_kernel_catalog_count(), 68);
-        assert_eq!(cuda_full_kernel_catalog().len(), 68);
+    fn wave14_catalog_reaches_80_and_pinned_async_transfers_roundtrip() {
+        assert_eq!(cuda_kernel_catalog_count(), 80);
+        assert_eq!(cuda_full_kernel_catalog().len(), 80);
 
         let ctx = ops_dispatch::new_mock_cuda_context(0).expect("mock cuda ctx");
         let payload: Vec<u8> = (0u8..64u8).collect();

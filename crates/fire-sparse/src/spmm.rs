@@ -3,16 +3,15 @@
 use std::sync::Arc;
 
 use fire_backend::cpu::spatial_ext::run_csr_spmm_dispatch;
-use fire_backend::TensorView;
 use fire_tensor::custom_fn::apply_custom_function_multi;
-use fire_tensor::{is_grad_enabled, no_grad, record_host_fallback, Tensor};
+use fire_tensor::{is_grad_enabled, record_host_fallback, Tensor};
 use fire_types::{DType, Device, FireError, FireResult, Shape};
 
 use crate::coo::SparseCooTensor;
 use crate::csr::SparseCsrTensor;
 use crate::{
     checked_mul_usize, indices_from_usize, preferred_index_dtype, read_indices_le,
-    scalar_tensor_like, validate_same_device, validate_same_dtype,
+    scalar_tensor_like, validate_same_device, validate_same_dtype, with_four_views,
 };
 
 fn validate_spmm_operands(
@@ -57,47 +56,6 @@ fn validate_spmm_operands(
     }
     let out_shape = Shape::try_new(&[m, n])?;
     Ok((m, k, n, out_shape))
-}
-
-fn with_four_views<F, R>(a: &Tensor, b: &Tensor, c: &Tensor, d: &Tensor, f: F) -> FireResult<R>
-where
-    F: FnOnce(TensorView<'_>, TensorView<'_>, TensorView<'_>, TensorView<'_>) -> FireResult<R>,
-{
-    let orig = [a, b, c, d];
-    let mut owned: [Option<Tensor>; 4] = [None, None, None, None];
-    let mut seen_ids = [0u64; 4];
-    for (i, &t) in orig.iter().enumerate() {
-        let sid = t.storage_id();
-        if seen_ids[..i].contains(&sid) {
-            let cloned = no_grad(|| t.clone_tensor())?;
-            seen_ids[i] = cloned.storage_id();
-            owned[i] = Some(cloned);
-        } else {
-            seen_ids[i] = sid;
-        }
-    }
-    let refs: [&Tensor; 4] = [
-        owned[0].as_ref().unwrap_or(a),
-        owned[1].as_ref().unwrap_or(b),
-        owned[2].as_ref().unwrap_or(c),
-        owned[3].as_ref().unwrap_or(d),
-    ];
-    let mut order = [0usize, 1, 2, 3];
-    order.sort_by_key(|&i| refs[i].storage_id());
-    refs[order[0]].with_view(|v0| {
-        refs[order[1]].with_view(|v1| {
-            refs[order[2]].with_view(|v2| {
-                refs[order[3]].with_view(|v3| {
-                    let ordered = [v0, v1, v2, v3];
-                    let mut by_idx = [v0; 4];
-                    for (pos, &orig_idx) in order.iter().enumerate() {
-                        by_idx[orig_idx] = ordered[pos];
-                    }
-                    f(by_idx[0], by_idx[1], by_idx[2], by_idx[3])
-                })
-            })
-        })
-    })
 }
 
 fn spmm_csr_forward_raw(
@@ -684,6 +642,9 @@ mod tests {
 
     #[test]
     fn spmm_csr_igpu_native_parity_when_available() -> FireResult<()> {
+        let _guard = crate::IGPU_STATS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if !fire_backend::igpu_is_available() {
             return Ok(());
         }

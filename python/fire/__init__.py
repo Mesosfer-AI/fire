@@ -411,3 +411,6 @@ for _mod in (serialization_state, ops_stats_scatter, ops_math_surface, ops_algeb
     for _name in _mod.__all__:
         if _name not in __all__:
             __all__.append(_name)
+
+from . import _wave14_attach as _w14_attach
+_w14_attach.attach_all_wave14(_this_mod, Tensor)

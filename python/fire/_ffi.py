@@ -306,6 +306,7 @@ def _configure_signatures(lib: CDLL) -> CDLL:
         fn.argtypes = argtypes
         fn.restype = restype
     from . import _ffi_adv, _ffi_comp, _ffi_dropin, _ffi_hp, _ffi_med, _ffi_surface
+    from . import _ffi_wave14_attn, _ffi_wave14_sys
 
     _ffi_hp.configure_hp_signatures(lib)
     _ffi_med.configure_med_signatures(lib)
@@ -313,6 +314,8 @@ def _configure_signatures(lib: CDLL) -> CDLL:
     _ffi_comp.configure_comp_signatures(lib)
     _ffi_dropin.configure_dropin_signatures(lib)
     _ffi_surface._configure_surface_ffi(lib)
+    _ffi_wave14_attn.configure_wave14_attn(lib)
+    _ffi_wave14_sys.configure_wave14_sys(lib)
     return lib
 
 

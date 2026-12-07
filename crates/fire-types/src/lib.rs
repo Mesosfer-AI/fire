@@ -5,6 +5,7 @@ pub mod device;
 pub mod dtype;
 pub mod error;
 pub mod finfo;
+pub mod memory_format;
 pub mod rng;
 pub mod runtime_state;
 pub mod shape;
@@ -14,6 +15,10 @@ pub use device::{Device, ExecutedBackend};
 pub use dtype::DType;
 pub use error::{FireError, FireResult};
 pub use finfo::{finfo, iinfo, FInfo, IInfo};
+pub use memory_format::{
+    compute_strides_for_memory_format, is_channels_last_strides_2d, is_channels_last_strides_3d,
+    is_contiguous_for_format, suggest_memory_format, MemoryFormat,
+};
 pub use rng::Generator;
 pub use runtime_state::{
     get_default_device, get_default_dtype, get_float32_matmul_precision, get_num_threads,
