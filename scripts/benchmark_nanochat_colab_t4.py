@@ -2,7 +2,8 @@
 """Reproducible NanoChat PyTorch vs. Fire benchmark & 8-family operator micro-profiler for NVIDIA CUDA GPUs.
 
 Implements the benchmarking protocol in `fire/.AGENTS.md`:
-- Explicit GPU synchronization (`torch.cuda.synchronize()` / `fire.synchronize("cuda")`) at every timing boundary.
+- End-to-end training timing with synchronization only around the complete step.
+- A separate, synchronized phase breakdown for forward, backward, AdamW, and Muon.
 - Isolated fresh child OS processes for unbiased peak CPU RAM (`VmHWM`) and peak discrete GPU VRAM
   (separating active tensor VRAM from allocator reserved-pool VRAM).
 - Numerical parity verification on shared exported initial weights (`--task parity`).
@@ -17,11 +18,9 @@ Usage (on Google Colab T4 or any Linux NVIDIA CUDA host with `/content/fire` and
 from __future__ import annotations
 
 import argparse
-import collections
 import json
 import os
 from pathlib import Path
-import resource
 import statistics
 import sys
 import time
@@ -38,7 +37,9 @@ def get_peak_cpu_mib() -> tuple[float, float]:
                 vm_hwm = int(ln.split()[1]) / 1024.0
             elif ln.startswith("VmPeak:"):
                 vm_peak = int(ln.split()[1]) / 1024.0
-    if vm_hwm == 0.0:
+    if vm_hwm == 0.0 and sys.platform == "linux":
+        import resource
+
         vm_hwm = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
     return round(vm_hwm, 3), round(vm_peak or vm_hwm, 3)
 
@@ -104,6 +105,9 @@ def make_nanochat_config(scale: str) -> tuple[Any, int, int]:
 
 def run_train_step_benchmark(framework: str, scale: str, dtype: str, compile_enabled: bool, warmup: int, steps: int, nanochat_dir: str, fire_python_dir: str) -> dict[str, Any]:
     """Measure isolated single-process training step phases, RAM, and discrete GPU VRAM."""
+    if warmup < 0 or steps < 1:
+        raise ValueError("warmup must be nonnegative and steps must be positive")
+    compile_enabled = framework == "pytorch" and compile_enabled
     os.environ["NANOCHAT_DTYPE"] = dtype
     if nanochat_dir not in sys.path:
         sys.path.insert(0, nanochat_dir)
@@ -127,75 +131,35 @@ def run_train_step_benchmark(framework: str, scale: str, dtype: str, compile_ena
     model = GPT(cfg)
     model.init_weights()
     model.to("cuda")
-    run_model = mod.compile(model) if (framework == "pytorch" and compile_enabled) else model
+    run_model = mod.compile(model) if compile_enabled else model
     opt = model.setup_optimizer()
 
     idx = mod.randint(0, cfg.vocab_size, (bsz, seq_len), device="cuda", dtype=mod.int64)
     tgt = mod.randint(0, cfg.vocab_size, (bsz, seq_len), device="cuda", dtype=mod.int64)
 
-    for _ in range(warmup):
+    def train_step() -> None:
         loss = run_model(idx, targets=tgt)
         loss.backward()
         opt.step()
         opt.zero_grad(set_to_none=True)
+
+    for _ in range(warmup):
+        train_step()
     sync()
 
     step_ms: list[float] = []
-    fwd_ms: list[float] = []
-    bwd_ms: list[float] = []
-    adamw_ms: list[float] = []
-    muon_ms: list[float] = []
-    phase_stats: dict[str, Any] = {}
-
+    step_stats: dict[str, Any] = {}
     for i in range(steps):
-        if framework == "fire":
+        collect_stats = framework == "fire" and i == steps - 1
+        if collect_stats:
             mod.reset_execution_stats()
-            st0 = mod.execution_stats()
+        start = time.perf_counter()
+        train_step()
         sync()
-        ts = time.perf_counter()
-        loss = run_model(idx, targets=tgt)
-        sync()
-        tf = time.perf_counter()
-        st_f = mod.execution_stats() if framework == "fire" else None
-        loss.backward()
-        sync()
-        tb = time.perf_counter()
-        st_b = mod.execution_stats() if framework == "fire" else None
-
-        with mod.no_grad():
-            ta0 = time.perf_counter()
-            gathers: list[dict[str, Any]] = []
-            for grp in opt.param_groups:
-                if grp["kind"] == "adamw":
-                    info = opt._reduce_adamw(grp, 1)
-                    opt._compute_adamw(grp, info, gathers, 0, 1)
-            sync()
-            ta1 = time.perf_counter()
-            st_a = mod.execution_stats() if framework == "fire" else None
-            for grp in opt.param_groups:
-                if grp["kind"] == "muon":
-                    info = opt._reduce_muon(grp, 1)
-                    opt._compute_muon(grp, info, gathers, 0)
-            opt._finish_gathers(gathers)
-            opt.zero_grad(set_to_none=True)
-            sync()
-            tm1 = time.perf_counter()
-            st_m = mod.execution_stats() if framework == "fire" else None
-
-        step_ms.append((tm1 - ts) * 1000.0)
-        fwd_ms.append((tf - ts) * 1000.0)
-        bwd_ms.append((tb - tf) * 1000.0)
-        adamw_ms.append((ta1 - ta0) * 1000.0)
-        muon_ms.append((tm1 - ta1) * 1000.0)
-        if framework == "fire" and i == steps - 1 and st_f and st_b and st_a and st_m:
-            delta = lambda a, b: {k: b[k] - a[k] for k in ("cuda_ops", "cpu_ops", "cpu_fallback_ops")}
-            phase_stats = {
-                "forward_loss": delta(st0, st_f),
-                "backward": delta(st_f, st_b),
-                "optimizer_adamw": delta(st_b, st_a),
-                "optimizer_muon": delta(st_a, st_m),
-                "total_step": delta(st0, st_m),
-            }
+        step_ms.append((time.perf_counter() - start) * 1000.0)
+        if collect_stats:
+            counts = mod.execution_stats()
+            step_stats = {key: counts[key] for key in ("cuda_ops", "cpu_ops", "cpu_fallback_ops")}
 
     med = statistics.median(step_ms)
     vm_hwm, vm_peak = get_peak_cpu_mib()
@@ -213,13 +177,77 @@ def run_train_step_benchmark(framework: str, scale: str, dtype: str, compile_ena
             "reserved_pooled_mib": round(mod.cuda.max_memory_reserved() / (1024 * 1024), 3),
         }
 
+    # Synchronization exposes individual phase costs. Keep it out of step_median_ms.
+    fwd_ms: list[float] = []
+    bwd_ms: list[float] = []
+    adamw_ms: list[float] = []
+    muon_ms: list[float] = []
+    phase_stats: dict[str, Any] = {}
+
+    for i in range(steps):
+        collect_stats = framework == "fire" and i == steps - 1
+        if collect_stats:
+            mod.reset_execution_stats()
+            st0 = mod.execution_stats()
+        sync()
+        start = time.perf_counter()
+        loss = run_model(idx, targets=tgt)
+        sync()
+        fwd_ms.append((time.perf_counter() - start) * 1000.0)
+        if collect_stats:
+            st_f = mod.execution_stats()
+        start = time.perf_counter()
+        loss.backward()
+        sync()
+        bwd_ms.append((time.perf_counter() - start) * 1000.0)
+        if collect_stats:
+            st_b = mod.execution_stats()
+
+        with mod.no_grad():
+            start = time.perf_counter()
+            gathers: list[dict[str, Any]] = []
+            for grp in opt.param_groups:
+                if grp["kind"] == "adamw":
+                    info = opt._reduce_adamw(grp, 1)
+                    opt._compute_adamw(grp, info, gathers, 0, 1)
+            sync()
+            adamw_ms.append((time.perf_counter() - start) * 1000.0)
+            if collect_stats:
+                st_a = mod.execution_stats()
+            start = time.perf_counter()
+            for grp in opt.param_groups:
+                if grp["kind"] == "muon":
+                    info = opt._reduce_muon(grp, 1)
+                    opt._compute_muon(grp, info, gathers, 0)
+            opt._finish_gathers(gathers)
+            opt.zero_grad(set_to_none=True)
+            sync()
+            muon_ms.append((time.perf_counter() - start) * 1000.0)
+            if collect_stats:
+                st_m = mod.execution_stats()
+
+        if collect_stats:
+            delta = lambda a, b: {k: b[k] - a[k] for k in ("cuda_ops", "cpu_ops", "cpu_fallback_ops")}
+            phase_stats = {
+                "forward_loss": delta(st0, st_f),
+                "backward": delta(st_f, st_b),
+                "optimizer_adamw": delta(st_b, st_a),
+                "optimizer_muon": delta(st_a, st_m),
+                "total_step": delta(st0, st_m),
+            }
+
     return {
         "framework": framework,
         "scale": scale,
         "dtype": dtype,
         "compile": compile_enabled,
         "tokens_per_step": bsz * seq_len,
+        "warmup_steps": warmup,
+        "timed_steps": steps,
+        "step_timing": "end_to_end_opt_step",
         "step_median_ms": round(med, 3),
+        "step_samples_ms": [round(elapsed, 3) for elapsed in step_ms],
+        "step_execution_stats": step_stats,
         "tok_per_s": round((bsz * seq_len) / (med / 1000.0), 2),
         "phases_median_ms": {
             "forward_loss": round(statistics.median(fwd_ms), 3),

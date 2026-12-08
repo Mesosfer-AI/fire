@@ -24,7 +24,6 @@ POLAR_COEFFS = (
 )
 BASELINE = {
     "d6_f32_step_ms": 71765.442, "d6_f16_step_ms": 62809.38, "d12_f32_fwd_ms": 209994.071,
-    "pt_d6_f32_ms": 78.34, "pt_d6_f16_ms": 64.345, "pt_d12_f32_ms": 1130.945, "pt_d12_f16_ms": 803.609,
     "1_embedding_d6_f32": 30.899, "2_rmsnorm_d6_f32": 50.495, "3a_linear_3d_d6_f32": 1238.528,
     "3b_matmul_2d_contig_d6_f32": 1100.923, "3c_matmul_2d_d12_f16": 27.246, "3d_lm_head_d6_f32": 3984.438,
     "4a_rope_nanochat_d6_f32": 73.751, "5a_sdpa_causal_d6_f32": 1800.861, "5b_sdpa_sliding_window_d6_f32": 1019.818,
@@ -323,11 +322,11 @@ def print_summary(results: dict[str, Any]) -> None:
     print("\n" + "=" * 86 + "\n  FIRE CUDA ZERO-FALLBACK OPTIMIZATION — TESLA T4 BEFORE vs. AFTER vs. PYTORCH\n" + "=" * 86, flush=True)
     tr = results.get("training_t4", {})
     rows = [
-        ("d6 F32 Train Step (ms)", BASELINE["d6_f32_step_ms"], tr.get("fire_d6_float32", {}).get("step_median_ms"), tr.get("pytorch_d6_float32_eager", {}).get("step_median_ms", BASELINE["pt_d6_f32_ms"])),
-        ("d6 F16 Train Step (ms)", BASELINE["d6_f16_step_ms"], tr.get("fire_d6_float16", {}).get("step_median_ms"), tr.get("pytorch_d6_float16_eager", {}).get("step_median_ms", BASELINE["pt_d6_f16_ms"])),
+        ("d6 F32 Train Step (ms)", BASELINE["d6_f32_step_ms"], tr.get("fire_d6_float32", {}).get("step_median_ms"), tr.get("pytorch_d6_float32_eager", {}).get("step_median_ms")),
+        ("d6 F16 Train Step (ms)", BASELINE["d6_f16_step_ms"], tr.get("fire_d6_float16", {}).get("step_median_ms"), tr.get("pytorch_d6_float16_eager", {}).get("step_median_ms")),
         ("d12 F32 Fwd+Loss (ms)", BASELINE["d12_f32_fwd_ms"], tr.get("fire_d12_float32", {}).get("phases_median_ms", {}).get("forward_loss"), tr.get("pytorch_d12_float32_eager", {}).get("phases_median_ms", {}).get("forward_loss")),
-        ("d12 F32 Train Step (ms)", None, tr.get("fire_d12_float32", {}).get("step_median_ms"), tr.get("pytorch_d12_float32_eager", {}).get("step_median_ms", BASELINE["pt_d12_f32_ms"])),
-        ("d12 F16 Train Step (ms)", None, tr.get("fire_d12_float16", {}).get("step_median_ms"), tr.get("pytorch_d12_float16_eager", {}).get("step_median_ms", BASELINE["pt_d12_f16_ms"])),
+        ("d12 F32 Train Step (ms)", None, tr.get("fire_d12_float32", {}).get("step_median_ms"), tr.get("pytorch_d12_float32_eager", {}).get("step_median_ms")),
+        ("d12 F16 Train Step (ms)", None, tr.get("fire_d12_float16", {}).get("step_median_ms"), tr.get("pytorch_d12_float16_eager", {}).get("step_median_ms")),
     ]
     print(f"{'Metric':34s} | {'Before':>10s} | {'After':>10s} | {'Speedup':>9s} | {'PyTorch':>9s} | {'vs PT':>7s}\n" + "-" * 86, flush=True)
     for lbl, bef, aft, pt in rows:
@@ -337,9 +336,25 @@ def print_summary(results: dict[str, Any]) -> None:
         sp = f"{bef / aft:8.1f}x" if (isinstance(bef, (int, float)) and isinstance(aft, (int, float)) and aft > 0) else f"{'—':>9s}"
         vp = f"{aft / pt:6.2f}x" if (isinstance(aft, (int, float)) and isinstance(pt, (int, float)) and pt > 0) else f"{'—':>7s}"
         print(f"{lbl:34s} | {b_s} | {a_s} | {sp} | {p_s} | {vp}", flush=True)
-    for k in ("fire_d6_float32", "fire_d6_float16", "fire_d12_float32", "fire_d12_float16"):
-        tot = tr.get(k, {}).get("phase_execution_stats", {}).get("total_step")
-        if tot: print(f"  {k:18s} ops -> cuda={tot['cuda_ops']}, fallback={tot['cpu_fallback_ops']}, cpu={tot['cpu_ops']}", flush=True)
+    print("Train Step uses opt.step() with one sync per step. Historical Before steps used phase syncs.", flush=True)
+    print("\nTraining phases (separate synchronized samples, median ms)", flush=True)
+    print(f"{'Workload':<9} | {'Phase':<16} | {'Fire':>9} | {'PyTorch':>9} | {'Fire - PT':>9} | {'Fallbacks':>9}", flush=True)
+    for scale in ("d12", "d6"):
+        for dtype, short in (("float16", "F16"), ("float32", "F32")):
+            fire = tr.get(f"fire_{scale}_{dtype}", {})
+            pt = tr.get(f"pytorch_{scale}_{dtype}_eager", {})
+            counts = fire.get("phase_execution_stats", {})
+            for phase in ("forward_loss", "backward", "optimizer_adamw", "optimizer_muon"):
+                fr_ms = fire.get("phases_median_ms", {}).get(phase)
+                pt_ms = pt.get("phases_median_ms", {}).get(phase)
+                fr_text = f"{fr_ms:.2f}" if fr_ms is not None else "—"
+                pt_text = f"{pt_ms:.2f}" if pt_ms is not None else "—"
+                delta = f"{fr_ms - pt_ms:+.2f}" if fr_ms is not None and pt_ms is not None else "—"
+                fallback = counts.get(phase, {}).get("cpu_fallback_ops", "—")
+                print(f"{scale + ' ' + short:<9} | {phase.removeprefix('optimizer_'):<16} | {fr_text:>9} | {pt_text:>9} | {delta:>9} | {fallback:>9}", flush=True)
+            step_stats = fire.get("step_execution_stats", {})
+            if step_stats:
+                print(f"  Fire step ops -> cuda={step_stats['cuda_ops']}, fallback={step_stats['cpu_fallback_ops']}, cpu={step_stats['cpu_ops']}", flush=True)
     mf, mp = results.get("micro_profiler_t4", {}).get("fire", {}), results.get("micro_profiler_t4", {}).get("pytorch", {})
     print("\nMicro-Profiler Highlights (ms, Fire Before -> After vs PyTorch):", flush=True)
     for k in ("3a_linear_3d_d6_f32", "3b_matmul_2d_contig_d6_f32", "3c_matmul_2d_d12_f16", "3d_lm_head_d6_f32", "5a_sdpa_causal_d6_f32", "6_mlp_relu_sq_d6_f32", "7a_softcap_ce_d6_f32", "8a_muon_polar_noncontig_6x384x1536_f32", "8c_adamw_4096x384_f32"):
@@ -437,7 +452,7 @@ def orchestrate(patch_after: bool = False) -> None:
     }
     kv_infer = {f"{fw}_d6_{dt}": wk("kv_infer", f"Suite B KVCache {fw} d6 {dt}", ("--framework", fw, "--dtype", dt), 240) for fw in ("fire", "pytorch") for dt in ("float32", "float16")}
     native_opt = wk("native_opt", "Suite B Native Rust fire.optim d6 f32", tmo=240)
-    d6_fb = training.get("fire_d6_float32", {}).get("phase_execution_stats", {}).get("total_step", {}).get("cpu_fallback_ops", 0)
+    d6_fb = training.get("fire_d6_float32", {}).get("step_execution_stats", {}).get("cpu_fallback_ops", 0)
     fb_diag = wk("fallback_diag", f"Fallback Diagnostic (residual fb={d6_fb})", tmo=180) if (isinstance(d6_fb, int) and d6_fb > 0) else None
     micro = {"fire": wk("micro_fire", "Suite C Micro-Profiler Fire (8 families)", tmo=360), "pytorch": wk("micro_pt", "Suite C Micro-Profiler PyTorch (8 families)", tmo=240)}
 
