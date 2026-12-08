@@ -4,16 +4,19 @@
 use fire_types::{DType, Device, FireError, FireResult, Shape, Strides};
 
 use crate::dispatch_cuda_rocm::{
-    run_cuda_or_rocm_matmul, run_cuda_or_rocm_rms_norm_opt, run_discrete_gpu_host_fallback,
+    ensure_discrete_gpu_ready, is_discrete_gpu_native_float, run_cuda_addmm, run_cuda_cat,
+    run_cuda_lp_norm, run_cuda_matmul_nd, run_cuda_or_rocm_matmul, run_cuda_or_rocm_rms_norm_opt,
+    run_cuda_outer, run_cuda_reduce_dims, run_discrete_gpu_host_fallback,
     run_discrete_gpu_host_fallback_pair, run_discrete_gpu_host_fallback_scalar,
     run_discrete_gpu_host_fallback_shaped, run_discrete_gpu_host_fallback_shaped_pair,
     run_discrete_gpu_host_fallback_triple, run_discrete_gpu_host_fallback_with,
     upload_to_discrete_gpu,
 };
+use crate::dispatch_wave14::FlexScoreModKind;
 use crate::{
     cpu, cuda, ensure_same_device, host_copy_buffer, meta, rebind_view, record_cpu_op,
-    record_fallback_op, record_igpu_op, record_meta_op, require_igpu, ReduceOp, StorageBuffer,
-    TensorView, UnaryOp,
+    record_cuda_op, record_fallback_op, record_igpu_op, record_meta_op, require_igpu, ReduceOp,
+    StorageBuffer, TensorView, UnaryOp,
 };
 
 /// 1D convolution hyperparameters matching `torch.nn.functional.conv1d`.
@@ -115,6 +118,27 @@ pub(crate) fn is_igpu_native_float(dtype: DType) -> bool {
     matches!(dtype, DType::F32 | DType::F16 | DType::BF16)
 }
 
+#[inline]
+fn sdpa_opts_to_flex_args(opts: SdpaOpts, head_dim: usize) -> FireResult<Option<(u8, f32, i32)>> {
+    let score_mod = match (opts.is_causal, opts.window_size) {
+        (false, None) => FlexScoreModKind::Noop,
+        (true, None) => FlexScoreModKind::Causal,
+        (true, Some(_)) => FlexScoreModKind::SlidingWindow,
+        (false, Some(_)) => return Ok(None),
+    };
+    let window = opts
+        .window_size
+        .map(|w| {
+            i32::try_from(w).map_err(|_| {
+                FireError::InvalidArgument(format!("sdpa_ext window_size ({w}) overflows i32"))
+            })
+        })
+        .transpose()?
+        .unwrap_or(0);
+    let scale = opts.scale.unwrap_or(1.0f32 / (head_dim as f32).sqrt());
+    Ok(Some((score_mod.as_code(), scale, window)))
+}
+
 /// Dispatches elementwise `clamp(x, min, max)`.
 pub fn run_clamp(
     x: TensorView<'_>,
@@ -150,6 +174,12 @@ pub fn run_clamp(
         Device::Meta => {
             record_meta_op();
             Ok(meta::empty_output(x.shape, x.dtype))
+        }
+        Device::Cuda(ord) if is_discrete_gpu_native_float(x.dtype) => {
+            let ctx = cuda::cuda_context_for_ordinal(ord)?;
+            let out = ctx.run_clamp(x, min, max)?;
+            record_cuda_op(ord);
+            Ok(StorageBuffer::Cuda(out))
         }
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback(dev, || {
             let hx = host_copy_buffer(x)?;
@@ -206,6 +236,9 @@ pub fn run_reduce_dims(
             }
             record_meta_op();
             Ok((shape.clone(), meta::empty_output(&shape, x.dtype)))
+        }
+        Device::Cuda(ord) if is_discrete_gpu_native_float(x.dtype) || x.dtype == DType::I16 => {
+            run_cuda_reduce_dims(ord, op, x, dims, keepdim)
         }
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
             run_discrete_gpu_host_fallback_shaped(dev, || {
@@ -485,6 +518,15 @@ pub fn run_lp_norm(
             record_meta_op();
             Ok((shape.clone(), meta::empty_output(&shape, x.dtype)))
         }
+        Device::Cuda(dev_ord)
+            if is_discrete_gpu_native_float(x.dtype)
+                && (ord == 2.0
+                    || ord == 1.0
+                    || ord == f64::INFINITY
+                    || ord == f64::NEG_INFINITY) =>
+        {
+            run_cuda_lp_norm(dev_ord, x, ord, dims, keepdim)
+        }
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
             run_discrete_gpu_host_fallback_shaped(dev, || {
                 let hx = host_copy_buffer(x)?;
@@ -535,6 +577,7 @@ pub fn run_matmul_nd(a: TensorView<'_>, b: TensorView<'_>) -> FireResult<(Shape,
             record_meta_op();
             Ok((shape.clone(), meta::empty_output(&shape, a.dtype)))
         }
+        Device::Cuda(ord) if is_discrete_gpu_native_float(a.dtype) => run_cuda_matmul_nd(ord, a, b),
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
             if (a.shape.rank() == 2 && b.shape.rank() == 2)
                 || (a.shape.rank() == 3
@@ -611,6 +654,9 @@ pub fn run_addmm(
             record_meta_op();
             Ok((shape.clone(), meta::empty_output(&shape, mat1.dtype)))
         }
+        Device::Cuda(ord) if is_discrete_gpu_native_float(mat1.dtype) => {
+            run_cuda_addmm(ord, bias, mat1, mat2, beta, alpha)
+        }
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
             run_discrete_gpu_host_fallback_shaped(dev, || {
                 let h0 = host_copy_buffer(bias)?;
@@ -675,6 +721,7 @@ pub fn run_outer(a: TensorView<'_>, b: TensorView<'_>) -> FireResult<(Shape, Sto
             record_meta_op();
             Ok((shape.clone(), meta::empty_output(&shape, a.dtype)))
         }
+        Device::Cuda(ord) if is_discrete_gpu_native_float(a.dtype) => run_cuda_outer(ord, a, b),
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
             run_discrete_gpu_host_fallback_shaped(dev, || {
                 let ha = host_copy_buffer(a)?;
@@ -1270,6 +1317,9 @@ pub fn run_pad(x: TensorView<'_>, pad: &[isize], value: f64) -> FireResult<(Shap
             record_meta_op();
             Ok((shape.clone(), meta::empty_output(&shape, x.dtype)))
         }
+        Device::Cuda(ord) if x.shape.rank() <= 8 => {
+            crate::dispatch_cuda_rocm::run_cuda_pad(ord, x, pad, value)
+        }
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
             run_discrete_gpu_host_fallback_shaped(dev, || {
                 let hx = host_copy_buffer(x)?;
@@ -1395,6 +1445,12 @@ pub fn run_rms_norm_backward(
             record_meta_op();
             let gw = weight.map(|w| meta::empty_output(w.shape, w.dtype));
             Ok((meta::empty_output(x.shape, x.dtype), gw))
+        }
+        Device::Cuda(ord) if is_discrete_gpu_native_float(x.dtype) => {
+            let ctx = cuda::cuda_context_for_ordinal(ord)?;
+            let (gx, gw) = ctx.run_rms_norm_backward(grad_out, x, weight, eps)?;
+            record_cuda_op(ord);
+            Ok((StorageBuffer::Cuda(gx), gw.map(StorageBuffer::Cuda)))
         }
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback_with(
             dev,
@@ -1553,6 +1609,15 @@ pub fn run_embedding_backward(
                 grad_out.dtype,
             ))
         }
+        Device::Cuda(ord)
+            if is_discrete_gpu_native_float(grad_out.dtype)
+                && matches!(indices.dtype, DType::I32 | DType::I64) =>
+        {
+            let ctx = cuda::cuda_context_for_ordinal(ord)?;
+            let out = ctx.run_embedding_backward(grad_out, indices, vocab_size, embed_dim)?;
+            record_cuda_op(ord);
+            Ok(StorageBuffer::Cuda(out))
+        }
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback(dev, || {
             let hg = host_copy_buffer(grad_out)?;
             let hi = host_copy_buffer(indices)?;
@@ -1610,6 +1675,15 @@ pub fn run_cross_entropy_ext(
             };
             record_meta_op();
             Ok((shape.clone(), meta::empty_output(&shape, logits.dtype)))
+        }
+        Device::Cuda(ord)
+            if is_discrete_gpu_native_float(logits.dtype)
+                && matches!(targets.dtype, DType::I32 | DType::I64) =>
+        {
+            let ctx = cuda::cuda_context_for_ordinal(ord)?;
+            let (shape, out) = ctx.run_cross_entropy_ext(logits, targets, opts)?;
+            record_cuda_op(ord);
+            Ok((shape, StorageBuffer::Cuda(out)))
         }
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
             run_discrete_gpu_host_fallback_shaped(dev, || {
@@ -1702,6 +1776,21 @@ pub fn run_cross_entropy_ext_backward_scaled(
             record_meta_op();
             Ok(meta::empty_output(logits.shape, logits.dtype))
         }
+        Device::Cuda(ord)
+            if is_discrete_gpu_native_float(logits.dtype)
+                && matches!(targets.dtype, DType::I32 | DType::I64) =>
+        {
+            let ctx = cuda::cuda_context_for_ordinal(ord)?;
+            let out = ctx.run_cross_entropy_ext_backward_scaled(
+                grad_out,
+                logits,
+                targets,
+                opts,
+                scale as f32,
+            )?;
+            record_cuda_op(ord);
+            Ok(StorageBuffer::Cuda(out))
+        }
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback(dev, || {
             let hg = host_copy_buffer(grad_out)?;
             let hl = host_copy_buffer(logits)?;
@@ -1770,6 +1859,26 @@ pub fn run_sdpa_ext(
             ))
         }
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            if is_discrete_gpu_native_float(q.dtype) {
+                ensure_discrete_gpu_ready(dev)?;
+                let (_b, _hq, _hk, _tq, _tk, d, _dv) =
+                    cpu::fused::validate_sdpa_ext(&q, &k, &v, opts)?;
+                if let Some((score_mod_code, scale, window)) = sdpa_opts_to_flex_args(opts, d)? {
+                    return crate::dispatch_cuda_rocm_wave14::cuda_rocm_flex_attention_fwd(
+                        q,
+                        k,
+                        v,
+                        None,
+                        None,
+                        None,
+                        None,
+                        score_mod_code,
+                        scale,
+                        0.0,
+                        window,
+                    );
+                }
+            }
             run_discrete_gpu_host_fallback_pair(dev, || {
                 let hq = host_copy_buffer(q)?;
                 let hk = host_copy_buffer(k)?;
@@ -1867,6 +1976,32 @@ pub fn run_sdpa_ext_backward(
             ))
         }
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            if is_discrete_gpu_native_float(q.dtype) {
+                ensure_discrete_gpu_ready(dev)?;
+                let (_b, _hq, _hk, _tq, _tk, d, _dv) = cpu::fused::validate_sdpa_ext_backward(
+                    &grad_out, &q, &k, &v, &out, &lse, opts,
+                )?;
+                if let Some((score_mod_code, scale, window)) = sdpa_opts_to_flex_args(opts, d)? {
+                    let (dq, dk, dv, _dbias) =
+                        crate::dispatch_cuda_rocm_wave14::cuda_rocm_flex_attention_bwd(
+                            grad_out,
+                            q,
+                            k,
+                            v,
+                            out,
+                            lse,
+                            None,
+                            None,
+                            None,
+                            None,
+                            score_mod_code,
+                            scale,
+                            0.0,
+                            window,
+                        )?;
+                    return Ok((dq, dk, dv));
+                }
+            }
             run_discrete_gpu_host_fallback_triple(dev, || {
                 let hgo = host_copy_buffer(grad_out)?;
                 let hq = host_copy_buffer(q)?;
@@ -1949,6 +2084,7 @@ pub fn run_cat(views: &[TensorView<'_>], dim: usize) -> FireResult<(Shape, Stora
             record_meta_op();
             Ok((shape.clone(), meta::empty_output(&shape, first.dtype)))
         }
+        Device::Cuda(ord) if first.shape.rank() <= 8 => run_cuda_cat(ord, views, dim),
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
             run_discrete_gpu_host_fallback_shaped(dev, || {
                 let host_bufs: Vec<StorageBuffer> = views
@@ -2041,12 +2177,16 @@ pub fn run_count_valid_targets(targets: TensorView<'_>, ignore_index: i64) -> Fi
             record_meta_op();
             Ok(targets.numel())
         }
-        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
-            run_discrete_gpu_host_fallback_scalar(dev, || {
-                let ht = host_copy_buffer(targets)?;
-                cpu::fused::run_count_valid_targets(rebind_view(targets, &ht), ignore_index)
-            })
+        Device::Cuda(ord) => {
+            let ctx = cuda::cuda_context_for_ordinal(ord)?;
+            let cnt = ctx.run_count_valid_targets(targets, ignore_index)?;
+            record_cuda_op(ord);
+            Ok(cnt)
         }
+        dev @ Device::Rocm(_) => run_discrete_gpu_host_fallback_scalar(dev, || {
+            let ht = host_copy_buffer(targets)?;
+            cpu::fused::run_count_valid_targets(rebind_view(targets, &ht), ignore_index)
+        }),
     }
 }
 
@@ -2105,6 +2245,12 @@ pub fn run_clamp_backward(
         Device::Meta => {
             record_meta_op();
             Ok(meta::empty_output(x.shape, x.dtype))
+        }
+        Device::Cuda(ord) if is_discrete_gpu_native_float(x.dtype) => {
+            let ctx = cuda::cuda_context_for_ordinal(ord)?;
+            let out = ctx.run_clamp_backward(grad_out, x, min, max)?;
+            record_cuda_op(ord);
+            Ok(StorageBuffer::Cuda(out))
         }
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback(dev, || {
             let hg = host_copy_buffer(grad_out)?;
@@ -2172,6 +2318,12 @@ pub fn run_unary_backward(
         Device::Meta => {
             record_meta_op();
             Ok(meta::empty_output(x.shape, x.dtype))
+        }
+        Device::Cuda(ord) if is_discrete_gpu_native_float(x.dtype) => {
+            let ctx = cuda::cuda_context_for_ordinal(ord)?;
+            let out = ctx.run_unary_backward(op, grad_out, x)?;
+            record_cuda_op(ord);
+            Ok(StorageBuffer::Cuda(out))
         }
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback(dev, || {
             let hg = host_copy_buffer(grad_out)?;

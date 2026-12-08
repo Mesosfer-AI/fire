@@ -126,6 +126,24 @@ pub const CUBLAS_OP_T: CublasOperation = 1;
 /// cuBLAS conjugate-transposed matrix operation (`CUBLAS_OP_C`).
 pub const CUBLAS_OP_C: CublasOperation = 2;
 
+/// CUDA data type constant for IEEE-754 single-precision float (`CUDA_R_32F`).
+pub const CUDA_R_32F: c_int = 0;
+
+/// CUDA data type constant for IEEE-754 half-precision float (`CUDA_R_16F`).
+pub const CUDA_R_16F: c_int = 2;
+
+/// CUDA data type constant for bfloat16 (`CUDA_R_16BF`).
+pub const CUDA_R_16BF: c_int = 14;
+
+/// cuBLAS FP32 accumulation compute type (`CUBLAS_COMPUTE_32F`).
+pub const CUBLAS_COMPUTE_32F: c_int = 68;
+
+/// cuBLAS default GEMM algorithm selector (`CUBLAS_GEMM_DEFAULT`).
+pub const CUBLAS_GEMM_DEFAULT: c_int = -1;
+
+/// cuBLAS default Tensor Core GEMM algorithm selector (`CUBLAS_GEMM_DEFAULT_TENSOR_OP`).
+pub const CUBLAS_GEMM_DEFAULT_TENSOR_OP: c_int = 99;
+
 // --- CUDA Driver API discovery function pointer signatures ---
 
 pub type FnCuInit = unsafe extern "system" fn(flags: c_uint) -> CuResult;
@@ -271,6 +289,72 @@ pub type FnCublasSgemm = unsafe extern "system" fn(
     beta: *const f32,
     c: *mut f32,
     ldc: c_int,
+) -> CublasStatus;
+pub type CublasSgemmStridedBatchedFn = unsafe extern "system" fn(
+    handle: CublasHandle,
+    transa: c_int,
+    transb: c_int,
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    alpha: *const f32,
+    a: *const f32,
+    lda: c_int,
+    stride_a: i64,
+    b: *const f32,
+    ldb: c_int,
+    stride_b: i64,
+    beta: *const f32,
+    c: *mut f32,
+    ldc: c_int,
+    stride_c: i64,
+    batch_count: c_int,
+) -> CublasStatus;
+pub type CublasGemmExFn = unsafe extern "system" fn(
+    handle: CublasHandle,
+    transa: c_int,
+    transb: c_int,
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    alpha: *const c_void,
+    a: *const c_void,
+    a_type: c_int,
+    lda: c_int,
+    b: *const c_void,
+    b_type: c_int,
+    ldb: c_int,
+    beta: *const c_void,
+    c: *mut c_void,
+    c_type: c_int,
+    ldc: c_int,
+    compute_type: c_int,
+    algo: c_int,
+) -> CublasStatus;
+pub type CublasGemmStridedBatchedExFn = unsafe extern "system" fn(
+    handle: CublasHandle,
+    transa: c_int,
+    transb: c_int,
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    alpha: *const c_void,
+    a: *const c_void,
+    a_type: c_int,
+    lda: c_int,
+    stride_a: i64,
+    b: *const c_void,
+    b_type: c_int,
+    ldb: c_int,
+    stride_b: i64,
+    beta: *const c_void,
+    c: *mut c_void,
+    c_type: c_int,
+    ldc: c_int,
+    stride_c: i64,
+    batch_count: c_int,
+    compute_type: c_int,
+    algo: c_int,
 ) -> CublasStatus;
 
 /// Version-dispatched `cuDeviceTotalMem_v2` / `cuDeviceTotalMem` entry point.
@@ -434,19 +518,32 @@ impl fmt::Debug for LoadedCudaDriver {
 }
 
 /// Optional cuBLAS function pointer table (`cublasCreate_v2`, `cublasDestroy_v2`,
-/// optional `cublasSetStream_v2`, `cublasSgemm_v2`).
+/// optional `cublasSetStream_v2`, `cublasSgemm_v2`, and optional strided-batched / Tensor Core
+/// `GemmEx` entry points).
 #[derive(Clone, Copy)]
 pub struct CublasSymbols {
     pub cublas_create: FnCublasCreate,
     pub cublas_destroy: FnCublasDestroy,
     pub cublas_set_stream: Option<FnCublasSetStream>,
     pub cublas_sgemm: FnCublasSgemm,
+    pub cublas_sgemm_strided_batched: Option<CublasSgemmStridedBatchedFn>,
+    pub cublas_gemm_ex: Option<CublasGemmExFn>,
+    pub cublas_gemm_strided_batched_ex: Option<CublasGemmStridedBatchedExFn>,
 }
 
 impl fmt::Debug for CublasSymbols {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CublasSymbols")
             .field("has_set_stream", &self.cublas_set_stream.is_some())
+            .field(
+                "has_sgemm_strided_batched",
+                &self.cublas_sgemm_strided_batched.is_some(),
+            )
+            .field("has_gemm_ex", &self.cublas_gemm_ex.is_some())
+            .field(
+                "has_gemm_strided_batched_ex",
+                &self.cublas_gemm_strided_batched_ex.is_some(),
+            )
             .finish()
     }
 }
@@ -1291,12 +1388,26 @@ impl LoadedCublas {
         let cublas_destroy = load_sym_opt!(lib, b"cublasDestroy_v2\0", FnCublasDestroy)?;
         let cublas_set_stream = load_sym_opt!(lib, b"cublasSetStream_v2\0", FnCublasSetStream);
         let cublas_sgemm = load_sym_opt!(lib, b"cublasSgemm_v2\0", FnCublasSgemm)?;
+        let cublas_sgemm_strided_batched = load_sym_opt!(
+            lib,
+            b"cublasSgemmStridedBatched\0",
+            CublasSgemmStridedBatchedFn
+        );
+        let cublas_gemm_ex = load_sym_opt!(lib, b"cublasGemmEx\0", CublasGemmExFn);
+        let cublas_gemm_strided_batched_ex = load_sym_opt!(
+            lib,
+            b"cublasGemmStridedBatchedEx\0",
+            CublasGemmStridedBatchedExFn
+        );
         Some(Self {
             symbols: CublasSymbols {
                 cublas_create,
                 cublas_destroy,
                 cublas_set_stream,
                 cublas_sgemm,
+                cublas_sgemm_strided_batched,
+                cublas_gemm_ex,
+                cublas_gemm_strided_batched_ex,
             },
             _lib: Some(lib),
         })
@@ -1451,6 +1562,9 @@ mod tests {
             cublas_destroy: mock_cublas_destroy,
             cublas_set_stream: Some(mock_cublas_set_stream),
             cublas_sgemm: mock_cublas_sgemm,
+            cublas_sgemm_strided_batched: None,
+            cublas_gemm_ex: None,
+            cublas_gemm_strided_batched_ex: None,
         });
 
         let mut handle: CublasHandle = std::ptr::null_mut();

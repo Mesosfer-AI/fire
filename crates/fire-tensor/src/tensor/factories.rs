@@ -466,6 +466,24 @@ impl Tensor {
             let buf = StorageBuffer::alloc_zeroed(Device::Meta, byte_len)?;
             return Ok(Self::from_storage_buffer(buf, shape_obj, dtype));
         }
+        if matches!(device, Device::Cuda(_)) {
+            if numel == 0 || pat[..width].iter().all(|&b| b == 0) {
+                let buf = StorageBuffer::alloc_zeroed(device, byte_len)?;
+                return Ok(Self::from_storage_buffer(buf, shape_obj, dtype));
+            }
+            if numel == 1 {
+                let buf = StorageBuffer::from_bytes(device, &pat[..width])?;
+                return Ok(Self::from_storage_buffer(buf, shape_obj, dtype));
+            }
+            if shape_obj.rank() <= 8 {
+                let mut buf = StorageBuffer::alloc_zeroed(device, byte_len)?;
+                let strides = Strides::contiguous(&shape_obj);
+                fire_backend::run_fill_pattern_strided_cuda(
+                    &mut buf, &shape_obj, &strides, 0, pat, width,
+                )?;
+                return Ok(Self::from_storage_buffer(buf, shape_obj, dtype));
+            }
+        }
         let mut bytes = Vec::with_capacity(byte_len);
         if width == 1 {
             bytes.resize(numel, pat[0]);

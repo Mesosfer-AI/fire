@@ -1,8 +1,41 @@
 //! Rotary Positional Embeddings (`RotaryEmbedding`, `apply_rotary_emb`) and preallocated
 //! multi-layer autoregressive key-value cache (`KVCache`).
 
+use fire_tensor::custom_fn::apply_custom_function;
 use fire_tensor::{no_grad, Tensor};
 use fire_types::{DType, Device, FireError, FireResult};
+
+/// Fused zero-fallback CUDA half-split RoPE forward with analytical (and higher-order) autograd.
+fn apply_rotary_emb_cuda_fwd(x: &Tensor, theta: f32, offset: usize) -> FireResult<Tensor> {
+    let out_buf = x.with_view(|vx| fire_backend::run_apply_rope_cuda(vx, theta, offset))?;
+    let raw_out = Tensor::from_storage_buffer(out_buf, x.shape().clone(), x.dtype());
+    apply_custom_function(
+        std::slice::from_ref(x),
+        raw_out,
+        &[],
+        move |_saved, grad_out| {
+            let dx = apply_rotary_emb_cuda_bwd(grad_out, theta, offset)?;
+            Ok(vec![Some(dx)])
+        },
+    )
+}
+
+/// Fused zero-fallback CUDA half-split RoPE backward (inverse rotation), differentiable for
+/// `create_graph = true` via the orthogonal adjoint `apply_rotary_emb_cuda_fwd`.
+fn apply_rotary_emb_cuda_bwd(grad_out: &Tensor, theta: f32, offset: usize) -> FireResult<Tensor> {
+    let dx_buf =
+        grad_out.with_view(|vg| fire_backend::run_apply_rope_backward_cuda(vg, theta, offset))?;
+    let raw_dx = Tensor::from_storage_buffer(dx_buf, grad_out.shape().clone(), grad_out.dtype());
+    apply_custom_function(
+        std::slice::from_ref(grad_out),
+        raw_dx,
+        &[],
+        move |_saved, grad_dx| {
+            let d_grad_out = apply_rotary_emb_cuda_fwd(grad_dx, theta, offset)?;
+            Ok(vec![Some(d_grad_out)])
+        },
+    )
+}
 
 /// Validates RoPE parameters and computes `[seq_len, head_dim / 2]` `(cos, sin)` tables
 /// in `F32` on `device` for positions `start_pos .. start_pos + seq_len`.
@@ -110,6 +143,12 @@ pub fn apply_rotary_emb(x: &Tensor, theta: f32, offset: usize) -> FireResult<Ten
             "apply_rotary_emb position overflow: offset={offset}, seq_len={t_len}"
         ))
     })?;
+
+    if matches!(x.device(), Device::Cuda(_))
+        && matches!(x.dtype(), DType::F32 | DType::F16 | DType::BF16)
+    {
+        return apply_rotary_emb_cuda_fwd(x, theta, offset);
+    }
 
     let (cos_2d, sin_2d) =
         no_grad(|| compute_cos_sin_tables(head_dim, offset, t_len, theta, x.device()))?;
@@ -249,6 +288,12 @@ impl RotaryEmbedding {
                 "RotaryEmbedding::apply position overflow: offset={offset}, seq_len={t_len}"
             ))
         })?;
+
+        if matches!(x.device(), Device::Cuda(_))
+            && matches!(x.dtype(), DType::F32 | DType::F16 | DType::BF16)
+        {
+            return apply_rotary_emb_cuda_fwd(x, self.theta, offset);
+        }
 
         let (cos_2d, sin_2d) = if end <= self.max_seq_len {
             no_grad(|| -> FireResult<(Tensor, Tensor)> {

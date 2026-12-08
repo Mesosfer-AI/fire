@@ -16,7 +16,7 @@
 //!    native ops), bumps `storage_version()` exactly once, and returns `FireResult<Self>` for
 //!    PyTorch-style method chaining.
 
-use fire_backend::UnaryOp;
+use fire_backend::{BinaryOp, StorageBuffer, UnaryOp};
 use fire_types::{with_default_generator, DType, Device, FireError, FireResult, Generator, Shape};
 
 use crate::autograd::{is_grad_enabled, is_inference_mode, no_grad};
@@ -309,6 +309,102 @@ impl Tensor {
         Ok(())
     }
 
+    fn cuda_int_binary(&self, other: &Tensor, op: BinaryOp, ord: usize) -> FireResult<Self> {
+        let ctx = fire_backend::cuda::cuda_context_for_ordinal(ord)?;
+        let out_buf = Tensor::with_two_views(self, other, |va, vb| {
+            ctx.run_binary_broadcast(op, va, vb, self.shape())
+        })?;
+        Ok(Tensor::from_storage_buffer(
+            StorageBuffer::Cuda(out_buf),
+            self.shape().clone(),
+            self.dtype(),
+        ))
+    }
+
+    fn cuda_int_unary_inplace(&self, op: UnaryOp, ord: usize) -> FireResult<Self> {
+        self.ensure_no_internal_overlap()?;
+        if self.numel() == 0 {
+            self.storage().bump_version();
+            return Ok(self.clone());
+        }
+        let ctx = fire_backend::cuda::cuda_context_for_ordinal(ord)?;
+        let src = if self.is_dense_packed() {
+            self.clone()
+        } else {
+            no_grad(|| self.contiguous())?
+        };
+        let byte_len = checked_byte_len(src.numel(), src.dtype())?;
+        let mut out_buf = ctx.alloc_zeroed(byte_len)?;
+        src.storage().with_buffer(|sb| match sb {
+            StorageBuffer::Cuda(cb) => {
+                ctx.launch_unary(
+                    cb,
+                    &mut out_buf,
+                    src.storage_offset(),
+                    src.numel(),
+                    op,
+                    src.dtype(),
+                )?;
+                Ok(())
+            }
+            other => Err(FireError::DeviceMismatch(format!(
+                "cuda_int_unary_inplace expected Cuda storage, got {}",
+                other.device()
+            ))),
+        })?;
+        let out = Tensor::from_storage_buffer(
+            StorageBuffer::Cuda(out_buf),
+            self.shape().clone(),
+            self.dtype(),
+        );
+        self.copy_(&out)?;
+        Ok(self.clone())
+    }
+
+    fn cuda_int_scalar_binary_inplace(
+        &self,
+        scalar: i64,
+        op: BinaryOp,
+        ord: usize,
+    ) -> FireResult<Self> {
+        self.ensure_no_internal_overlap()?;
+        if self.numel() == 0 {
+            self.storage().bump_version();
+            return Ok(self.clone());
+        }
+        let scalar_shape: &[usize] = if self.rank() == 0 { &[] } else { &[1] };
+        let s_t = Tensor::full_i64(scalar_shape, scalar, self.dtype(), self.device())?;
+        let out = no_grad(|| self.cuda_int_binary(&s_t, op, ord))?;
+        self.copy_(&out)?;
+        Ok(self.clone())
+    }
+
+    fn cuda_int_scaled_binary_inplace(
+        &self,
+        other: &Tensor,
+        alpha: i64,
+        op: BinaryOp,
+        ord: usize,
+    ) -> FireResult<Self> {
+        self.ensure_no_internal_overlap()?;
+        if self.numel() == 0 {
+            self.storage().bump_version();
+            return Ok(self.clone());
+        }
+        let out = no_grad(|| -> FireResult<Tensor> {
+            let rhs = if alpha == 1 {
+                other.clone()
+            } else {
+                let scalar_shape: &[usize] = if other.rank() == 0 { &[] } else { &[1] };
+                let a_t = Tensor::full_i64(scalar_shape, alpha, self.dtype(), self.device())?;
+                other.cuda_int_binary(&a_t, BinaryOp::Mul, ord)?
+            };
+            self.cuda_int_binary(&rhs, op, ord)
+        })?;
+        self.copy_(&out)?;
+        Ok(self.clone())
+    }
+
     fn int_unary_inplace(&self, op: &str, f: impl Fn(i64) -> i64) -> FireResult<Self> {
         self.ensure_no_internal_overlap()?;
         if self.device() == Device::Meta || self.numel() == 0 {
@@ -400,6 +496,11 @@ impl Tensor {
 
         if self.dtype().is_integer() {
             let a = validate_int_scalar_f64("add_", alpha, self.dtype())?;
+            if let Device::Cuda(ord) = self.device() {
+                if self.rank() <= 8 {
+                    return self.cuda_int_scaled_binary_inplace(other, a, BinaryOp::Add, ord);
+                }
+            }
             return self
                 .int_binary_inplace(other, "add_", |x, y| x.wrapping_add(a.wrapping_mul(y)));
         }
@@ -422,6 +523,11 @@ impl Tensor {
         self.ensure_surface_inplace_allowed("add_")?;
         if self.dtype().is_integer() {
             let s = validate_int_scalar_f64("add_", val, self.dtype())?;
+            if let Device::Cuda(ord) = self.device() {
+                if self.rank() <= 8 {
+                    return self.cuda_int_scalar_binary_inplace(s, BinaryOp::Add, ord);
+                }
+            }
             return self.int_unary_inplace("add_", |x| x.wrapping_add(s));
         }
         let out = no_grad(|| {
@@ -441,6 +547,11 @@ impl Tensor {
 
         if self.dtype().is_integer() {
             let a = validate_int_scalar_f64("sub_", alpha, self.dtype())?;
+            if let Device::Cuda(ord) = self.device() {
+                if self.rank() <= 8 {
+                    return self.cuda_int_scaled_binary_inplace(other, a, BinaryOp::Sub, ord);
+                }
+            }
             return self
                 .int_binary_inplace(other, "sub_", |x, y| x.wrapping_sub(a.wrapping_mul(y)));
         }
@@ -463,6 +574,11 @@ impl Tensor {
         self.ensure_surface_inplace_allowed("sub_")?;
         if self.dtype().is_integer() {
             let s = validate_int_scalar_f64("sub_", val, self.dtype())?;
+            if let Device::Cuda(ord) = self.device() {
+                if self.rank() <= 8 {
+                    return self.cuda_int_scalar_binary_inplace(s, BinaryOp::Sub, ord);
+                }
+            }
             return self.int_unary_inplace("sub_", |x| x.wrapping_sub(s));
         }
         let out = no_grad(|| {
@@ -481,6 +597,11 @@ impl Tensor {
         check_inplace_broadcast_shape("mul_", self.shape(), other.shape())?;
 
         if self.dtype().is_integer() {
+            if let Device::Cuda(ord) = self.device() {
+                if self.rank() <= 8 {
+                    return self.cuda_int_scaled_binary_inplace(other, 1, BinaryOp::Mul, ord);
+                }
+            }
             return self.int_binary_inplace(other, "mul_", i64::wrapping_mul);
         }
 
@@ -494,6 +615,11 @@ impl Tensor {
         self.ensure_surface_inplace_allowed("mul_")?;
         if self.dtype().is_integer() {
             let s = validate_int_scalar_f64("mul_", val, self.dtype())?;
+            if let Device::Cuda(ord) = self.device() {
+                if self.rank() <= 8 {
+                    return self.cuda_int_scalar_binary_inplace(s, BinaryOp::Mul, ord);
+                }
+            }
             return self.int_unary_inplace("mul_", |x| x.wrapping_mul(s));
         }
         let out = no_grad(|| {
@@ -581,6 +707,32 @@ impl Tensor {
             let (dtype_min, dtype_max) = int_dtype_bounds(self.dtype(), op)?;
             let lo = min.map(|v| clamp_int_lower_bound(v, dtype_min, dtype_max));
             let hi = max.map(|v| clamp_int_upper_bound(v, dtype_min, dtype_max));
+            if let Device::Cuda(ord) = self.device() {
+                if self.rank() <= 8 && self.dtype() != DType::U64 {
+                    self.ensure_no_internal_overlap()?;
+                    if self.numel() == 0 {
+                        self.storage().bump_version();
+                        return Ok(self.clone());
+                    }
+                    let out = no_grad(|| -> FireResult<Tensor> {
+                        let scalar_shape: &[usize] = if self.rank() == 0 { &[] } else { &[1] };
+                        let mut cur = self.clone();
+                        if let Some(l) = lo {
+                            let l_t =
+                                Tensor::full_i64(scalar_shape, l, self.dtype(), self.device())?;
+                            cur = cur.cuda_int_binary(&l_t, BinaryOp::Maximum, ord)?;
+                        }
+                        if let Some(h) = hi {
+                            let h_t =
+                                Tensor::full_i64(scalar_shape, h, self.dtype(), self.device())?;
+                            cur = cur.cuda_int_binary(&h_t, BinaryOp::Minimum, ord)?;
+                        }
+                        Ok(cur)
+                    })?;
+                    self.copy_(&out)?;
+                    return Ok(self.clone());
+                }
+            }
             return self.int_unary_inplace(op, |mut v| {
                 if let Some(l) = lo {
                     v = v.max(l);
@@ -620,6 +772,9 @@ impl Tensor {
     pub fn abs_(&self) -> FireResult<Self> {
         self.ensure_surface_inplace_allowed("abs_")?;
         if self.dtype().is_integer() {
+            if let Device::Cuda(ord) = self.device() {
+                return self.cuda_int_unary_inplace(UnaryOp::Abs, ord);
+            }
             return self.int_unary_inplace("abs_", i64::wrapping_abs);
         }
         let out = no_grad(|| self.unary_op(UnaryOp::Abs, "abs_"))?;
@@ -631,6 +786,9 @@ impl Tensor {
     pub fn neg_(&self) -> FireResult<Self> {
         self.ensure_surface_inplace_allowed("neg_")?;
         if self.dtype().is_integer() {
+            if let Device::Cuda(ord) = self.device() {
+                return self.cuda_int_unary_inplace(UnaryOp::Neg, ord);
+            }
             return self.int_unary_inplace("neg_", i64::wrapping_neg);
         }
         let out = no_grad(|| self.neg())?;
@@ -796,6 +954,9 @@ impl Tensor {
     pub fn sign_(&self) -> FireResult<Self> {
         self.ensure_surface_inplace_allowed("sign_")?;
         if self.dtype().is_integer() {
+            if let Device::Cuda(ord) = self.device() {
+                return self.cuda_int_unary_inplace(UnaryOp::Sign, ord);
+            }
             return self.int_unary_inplace("sign_", i64::signum);
         }
         let out = no_grad(|| self.unary_op(UnaryOp::Sign, "sign_"))?;

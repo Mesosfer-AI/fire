@@ -414,3 +414,5 @@ for _mod in (serialization_state, ops_stats_scatter, ops_math_surface, ops_algeb
 
 from . import _wave14_attach as _w14_attach
 _w14_attach.attach_all_wave14(_this_mod, Tensor)
+from . import _dropin_nanochat as _dropin_nc
+_dropin_nc.attach_nanochat_dropin(_this_mod, Tensor)

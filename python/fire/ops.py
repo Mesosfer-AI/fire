@@ -239,7 +239,7 @@ def cross_entropy(
 def fused_linear_cross_entropy(
     x: Tensor,
     weight: Tensor,
-    targets: Tensor,
+    targets: Tensor | None = None,
     bias: Tensor | None = None,
     *,
     ignore_index: int = -100,
@@ -247,6 +247,12 @@ def fused_linear_cross_entropy(
     label_smoothing: float = 0.0,
     chunk_size: int = 4,
 ) -> Tensor:
+    if isinstance(bias, Tensor) and (
+        targets is None or (isinstance(targets, Tensor) and str(targets.dtype) not in _ffi.INT_DTYPES and str(bias.dtype) in _ffi.INT_DTYPES)
+    ):
+        targets, bias = bias, targets
+    if not isinstance(targets, Tensor):
+        raise _ffi.FireError("fused_linear_cross_entropy requires a Tensor for targets", code="INVALID_ARGUMENT")
     if chunk_size < 1:
         raise _ffi.FireError("chunk_size must be >= 1", code="INVALID_ARGUMENT")
     bh = 0 if bias is None else bias.handle

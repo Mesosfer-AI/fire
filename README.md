@@ -1,6 +1,11 @@
 # Fire
 
-**Fire** is a fast-compiling, memory-efficient deep learning framework written in Rust with a PyTorch-compatible Python SDK and native OpenCL 3.0 iGPU support.
+![Status: Experimental](https://img.shields.io/badge/status-experimental-orange)
+
+> [!WARNING]
+> **Experimental:** Fire is an experimental research deep learning framework under active development and optimization. APIs, operator coverage, and GPU backend kernels (CUDA, ROCm, OpenCL 3.0 iGPU) are evolving rapidly and may change without notice. Not recommended for production workloads yet.
+
+**Fire** is a fast-compiling, memory-efficient deep learning framework written in Rust with a PyTorch-compatible Python SDK and native CPU, CUDA, ROCm, and OpenCL 3.0 iGPU backends.
 
 ## Architecture
 
@@ -90,7 +95,7 @@ Benchmark methodology (cold/incremental build times, cold/warm graph and kernel 
 
 ## GitHub Actions CI & Cloud Benchmark
 
-- **`.github/workflows/ci.yml`** (runs on `push`/`pull_request` to `main`): verifies `cargo fmt`, `cargo clippy -- -D warnings`, `cargo test`, Python parity tests, and 38-case `traffic_diff.py` baseline + concurrent `live-compare` on Ubuntu (including OpenCL ICD via `pocl`) and Windows MSVC.
+- **`.github/workflows/ci.yml`** (manual `workflow_dispatch`): verifies `cargo fmt`, `cargo clippy -- -D warnings`, `cargo test`, Python parity tests, and 38-case `traffic_diff.py` baseline + concurrent `live-compare` on Ubuntu (including OpenCL ICD via `pocl`) and Windows MSVC.
 - **`.github/workflows/benchmark.yml`** (manual `workflow_dispatch`): runs on a 16 GB RAM `ubuntu-latest` runner with `g++`/`lld`/`ninja` to measure real `torch.compile(backend="inductor")` vs `fire.compile`, Linux OS peak RSS (`VmHWM`), and optional clean + 3x incremental **PyTorch C++ source build** vs **Fire Cargo release build**, publishing the report to GitHub Step Summary and uploading `report/banchmark pytorch vs fire/` as an artifact.
 
 ## Contributing

@@ -5101,13 +5101,15 @@ mod mock_cuda_runtime {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
 
-    use fire_types::FireResult;
+    use fire_types::{DType, FireResult};
 
     use super::mock_math;
     use crate::cuda::driver::{
         CuContext, CuDevice, CuDevicePtr, CuFunction, CuModule, CuResult, CuStream, CublasHandle,
         CublasOperation, CublasStatus, CublasSymbols, CudaRuntimeSymbols, LoadedCublas,
-        LoadedCudaDriver, TotalMemFn, CUBLAS_OP_N, CUBLAS_STATUS_SUCCESS, CUDA_SUCCESS,
+        LoadedCudaDriver, TotalMemFn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT,
+        CUBLAS_GEMM_DEFAULT_TENSOR_OP, CUBLAS_OP_N, CUBLAS_OP_T, CUBLAS_STATUS_SUCCESS,
+        CUDA_R_16BF, CUDA_R_16F, CUDA_R_32F, CUDA_SUCCESS,
     };
     use crate::cuda::nvrtc::{
         NvrtcCompiler, NvrtcProgram, NvrtcResult, NvrtcSymbols, NVRTC_SUCCESS,
@@ -6804,7 +6806,18 @@ mod mock_cuda_runtime {
                     }
                 }
             }
-            _ => {}
+            _ => {
+                // SAFETY: `params` is a valid CUDA launch parameter array for the kernel named
+                // by `kernel_name`, and `clone_vram`/`write_vram` access the mock VRAM map safely.
+                let _ = unsafe {
+                    crate::cuda::ops_dispatch_nanochat::try_eval_mock_nanochat_kernel(
+                        kernel_name,
+                        params,
+                        clone_vram,
+                        write_vram,
+                    )
+                };
+            }
         }
     }
 
@@ -6973,6 +6986,235 @@ mod mock_cuda_runtime {
         }
     }
 
+    fn read_vram_at(ptr: CuDevicePtr) -> Option<Vec<u8>> {
+        if ptr == 0 {
+            return None;
+        }
+        let table = vram_table().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(buf) = table.get(&ptr) {
+            return Some(buf.clone());
+        }
+        for (&base, buf) in table.iter() {
+            if ptr >= base {
+                let off = usize::try_from(ptr - base).ok()?;
+                if off < buf.len() {
+                    return Some(buf[off..].to_vec());
+                }
+            }
+        }
+        None
+    }
+
+    fn write_vram_at(ptr: CuDevicePtr, data: &[u8]) -> bool {
+        if ptr == 0 {
+            return false;
+        }
+        if data.is_empty() {
+            return true;
+        }
+        let mut table = vram_table().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(buf) = table.get_mut(&ptr) {
+            let n = data.len().min(buf.len());
+            buf[..n].copy_from_slice(&data[..n]);
+            return true;
+        }
+        for (&base, buf) in table.iter_mut() {
+            if ptr >= base {
+                if let Ok(off) = usize::try_from(ptr - base) {
+                    if off < buf.len() {
+                        let n = data.len().min(buf.len() - off);
+                        buf[off..off + n].copy_from_slice(&data[..n]);
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn cublas_load_elem(buf: &[u8], idx: usize, dt: c_int) -> Option<f32> {
+        match dt {
+            CUDA_R_32F => {
+                let off = idx.checked_mul(4)?;
+                let bytes: [u8; 4] = buf.get(off..off + 4)?.try_into().ok()?;
+                Some(f32::from_le_bytes(bytes))
+            }
+            CUDA_R_16F => {
+                let off = idx.checked_mul(2)?;
+                let bytes: [u8; 2] = buf.get(off..off + 2)?.try_into().ok()?;
+                Some(DType::f16_bits_to_f32(u16::from_le_bytes(bytes)))
+            }
+            CUDA_R_16BF => {
+                let off = idx.checked_mul(2)?;
+                let bytes: [u8; 2] = buf.get(off..off + 2)?.try_into().ok()?;
+                Some(DType::bf16_bits_to_f32(u16::from_le_bytes(bytes)))
+            }
+            _ => None,
+        }
+    }
+
+    fn cublas_store_elem(buf: &mut [u8], idx: usize, dt: c_int, val: f32) -> bool {
+        match dt {
+            CUDA_R_32F => {
+                let Some(off) = idx.checked_mul(4) else {
+                    return false;
+                };
+                let Some(dst) = buf.get_mut(off..off + 4) else {
+                    return false;
+                };
+                dst.copy_from_slice(&val.to_le_bytes());
+                true
+            }
+            CUDA_R_16F => {
+                let Some(off) = idx.checked_mul(2) else {
+                    return false;
+                };
+                let Some(dst) = buf.get_mut(off..off + 2) else {
+                    return false;
+                };
+                dst.copy_from_slice(&DType::f32_to_f16_bits(val).to_le_bytes());
+                true
+            }
+            CUDA_R_16BF => {
+                let Some(off) = idx.checked_mul(2) else {
+                    return false;
+                };
+                let Some(dst) = buf.get_mut(off..off + 2) else {
+                    return false;
+                };
+                dst.copy_from_slice(&DType::f32_to_bf16_bits(val).to_le_bytes());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_mock_cublas_gemm_cm(
+        handle: CublasHandle,
+        transa: c_int,
+        transb: c_int,
+        m_cm: c_int,
+        n_cm: c_int,
+        k_cm: c_int,
+        alpha: f32,
+        a_ptr: CuDevicePtr,
+        a_type: c_int,
+        lda: c_int,
+        stride_a: i64,
+        b_ptr: CuDevicePtr,
+        b_type: c_int,
+        ldb: c_int,
+        stride_b: i64,
+        beta: f32,
+        c_ptr: CuDevicePtr,
+        c_type: c_int,
+        ldc: c_int,
+        stride_c: i64,
+        batch_count: c_int,
+        compute_type: c_int,
+        algo: c_int,
+    ) -> CublasStatus {
+        if handle.is_null()
+            || a_ptr == 0
+            || b_ptr == 0
+            || c_ptr == 0
+            || m_cm <= 0
+            || n_cm <= 0
+            || k_cm <= 0
+            || batch_count <= 0
+            || stride_a < 0
+            || stride_b < 0
+            || stride_c < 0
+            || (transa != CUBLAS_OP_N && transa != CUBLAS_OP_T)
+            || (transb != CUBLAS_OP_N && transb != CUBLAS_OP_T)
+        {
+            return 7;
+        }
+        let min_lda = if transa == CUBLAS_OP_N { m_cm } else { k_cm };
+        let min_ldb = if transb == CUBLAS_OP_N { k_cm } else { n_cm };
+        if lda < min_lda || ldb < min_ldb || ldc < m_cm {
+            return 7;
+        }
+        if compute_type != CUBLAS_COMPUTE_32F && compute_type != CUDA_R_32F {
+            return 15;
+        }
+        if algo != CUBLAS_GEMM_DEFAULT && algo != CUBLAS_GEMM_DEFAULT_TENSOR_OP {
+            return 15;
+        }
+        for dt in [a_type, b_type, c_type] {
+            if dt != CUDA_R_32F && dt != CUDA_R_16F && dt != CUDA_R_16BF {
+                return 15;
+            }
+        }
+        let (Ok(sa_u), Ok(sb_u), Ok(sc_u)) = (
+            usize::try_from(stride_a),
+            usize::try_from(stride_b),
+            usize::try_from(stride_c),
+        ) else {
+            return 7;
+        };
+        let (Some(a_buf), Some(b_buf), Some(mut c_buf)) = (
+            read_vram_at(a_ptr),
+            read_vram_at(b_ptr),
+            read_vram_at(c_ptr),
+        ) else {
+            return 1;
+        };
+
+        let m_u = m_cm as usize;
+        let n_u = n_cm as usize;
+        let k_u = k_cm as usize;
+        let lda_u = lda as usize;
+        let ldb_u = ldb as usize;
+        let ldc_u = ldc as usize;
+        let batch_u = batch_count as usize;
+
+        let ok = (|| -> Option<()> {
+            for bi in 0..batch_u {
+                let a_base = bi.checked_mul(sa_u)?;
+                let b_base = bi.checked_mul(sb_u)?;
+                let c_base = bi.checked_mul(sc_u)?;
+                for col in 0..n_u {
+                    for row in 0..m_u {
+                        let mut acc = 0.0f32;
+                        for p in 0..k_u {
+                            let a_rel = if transa == CUBLAS_OP_N {
+                                p.checked_mul(lda_u)?.checked_add(row)?
+                            } else {
+                                row.checked_mul(lda_u)?.checked_add(p)?
+                            };
+                            let b_rel = if transb == CUBLAS_OP_N {
+                                col.checked_mul(ldb_u)?.checked_add(p)?
+                            } else {
+                                p.checked_mul(ldb_u)?.checked_add(col)?
+                            };
+                            let av = cublas_load_elem(&a_buf, a_base.checked_add(a_rel)?, a_type)?;
+                            let bv = cublas_load_elem(&b_buf, b_base.checked_add(b_rel)?, b_type)?;
+                            acc += av * bv;
+                        }
+                        let c_rel = col.checked_mul(ldc_u)?.checked_add(row)?;
+                        let c_idx = c_base.checked_add(c_rel)?;
+                        let out_val = if beta == 0.0 {
+                            alpha * acc
+                        } else {
+                            alpha * acc + beta * cublas_load_elem(&c_buf, c_idx, c_type)?
+                        };
+                        if !cublas_store_elem(&mut c_buf, c_idx, c_type, out_val) {
+                            return None;
+                        }
+                    }
+                }
+            }
+            Some(())
+        })();
+        if ok.is_none() || !write_vram_at(c_ptr, &c_buf) {
+            return 7;
+        }
+        LAUNCH_COUNT.fetch_add(1, Ordering::Relaxed);
+        CUBLAS_STATUS_SUCCESS
+    }
+
     unsafe extern "system" fn mock_cublas_sgemm(
         handle: CublasHandle,
         transa: CublasOperation,
@@ -6989,51 +7231,204 @@ mod mock_cuda_runtime {
         c_cm: *mut f32,
         ldc: c_int,
     ) -> CublasStatus {
-        if handle.is_null()
-            || alpha.is_null()
-            || beta.is_null()
-            || a_cm.is_null()
-            || b_cm.is_null()
-            || c_cm.is_null()
-            || m_cm <= 0
-            || n_cm <= 0
-            || k_cm <= 0
-            || lda <= 0
-            || ldb <= 0
-            || ldc <= 0
-            || transa != CUBLAS_OP_N
-            || transb != CUBLAS_OP_N
-        {
-            return 4;
+        if alpha.is_null() || beta.is_null() {
+            return 7;
         }
-        LAUNCH_COUNT.fetch_add(1, Ordering::Relaxed);
         // SAFETY: `alpha` and `beta` were checked non-null.
         let (alpha_v, beta_v) = unsafe { (*alpha, *beta) };
-        let b_row_ptr = a_cm as usize as u64;
-        let a_row_ptr = b_cm as usize as u64;
-        let c_row_ptr = c_cm as usize as u64;
-        let (Some(a_row), Some(b_row), Some(mut c_row)) = (
-            clone_vram(a_row_ptr),
-            clone_vram(b_row_ptr),
-            clone_vram(c_row_ptr),
-        ) else {
-            return 1;
-        };
-        mock_math::eval_sgemm_row_major(
-            &a_row,
-            &b_row,
-            &mut c_row,
-            n_cm as usize,
-            m_cm as usize,
-            k_cm as usize,
-            lda as usize,
-            ldb as usize,
-            ldc as usize,
+        eval_mock_cublas_gemm_cm(
+            handle,
+            transa,
+            transb,
+            m_cm,
+            n_cm,
+            k_cm,
             alpha_v,
+            a_cm as usize as u64,
+            CUDA_R_32F,
+            lda,
+            0,
+            b_cm as usize as u64,
+            CUDA_R_32F,
+            ldb,
+            0,
             beta_v,
-        );
-        write_vram(c_row_ptr, &c_row);
-        CUBLAS_STATUS_SUCCESS
+            c_cm as usize as u64,
+            CUDA_R_32F,
+            ldc,
+            0,
+            1,
+            CUBLAS_COMPUTE_32F,
+            CUBLAS_GEMM_DEFAULT,
+        )
+    }
+
+    unsafe extern "system" fn mock_cublas_sgemm_strided_batched(
+        handle: CublasHandle,
+        transa: c_int,
+        transb: c_int,
+        m_cm: c_int,
+        n_cm: c_int,
+        k_cm: c_int,
+        alpha: *const f32,
+        a_cm: *const f32,
+        lda: c_int,
+        stride_a: i64,
+        b_cm: *const f32,
+        ldb: c_int,
+        stride_b: i64,
+        beta: *const f32,
+        c_cm: *mut f32,
+        ldc: c_int,
+        stride_c: i64,
+        batch_count: c_int,
+    ) -> CublasStatus {
+        if alpha.is_null() || beta.is_null() {
+            return 7;
+        }
+        // SAFETY: `alpha` and `beta` were checked non-null.
+        let (alpha_v, beta_v) = unsafe { (*alpha, *beta) };
+        eval_mock_cublas_gemm_cm(
+            handle,
+            transa,
+            transb,
+            m_cm,
+            n_cm,
+            k_cm,
+            alpha_v,
+            a_cm as usize as u64,
+            CUDA_R_32F,
+            lda,
+            stride_a,
+            b_cm as usize as u64,
+            CUDA_R_32F,
+            ldb,
+            stride_b,
+            beta_v,
+            c_cm as usize as u64,
+            CUDA_R_32F,
+            ldc,
+            stride_c,
+            batch_count,
+            CUBLAS_COMPUTE_32F,
+            CUBLAS_GEMM_DEFAULT,
+        )
+    }
+
+    unsafe extern "system" fn mock_cublas_gemm_ex(
+        handle: CublasHandle,
+        transa: c_int,
+        transb: c_int,
+        m_cm: c_int,
+        n_cm: c_int,
+        k_cm: c_int,
+        alpha: *const c_void,
+        a_cm: *const c_void,
+        a_type: c_int,
+        lda: c_int,
+        b_cm: *const c_void,
+        b_type: c_int,
+        ldb: c_int,
+        beta: *const c_void,
+        c_cm: *mut c_void,
+        c_type: c_int,
+        ldc: c_int,
+        compute_type: c_int,
+        algo: c_int,
+    ) -> CublasStatus {
+        if alpha.is_null() || beta.is_null() {
+            return 7;
+        }
+        if compute_type != CUBLAS_COMPUTE_32F && compute_type != CUDA_R_32F {
+            return 15;
+        }
+        // SAFETY: `alpha` and `beta` are non-null `f32` scale pointers for FP32 compute types.
+        let (alpha_v, beta_v) = unsafe { (*(alpha.cast::<f32>()), *(beta.cast::<f32>())) };
+        eval_mock_cublas_gemm_cm(
+            handle,
+            transa,
+            transb,
+            m_cm,
+            n_cm,
+            k_cm,
+            alpha_v,
+            a_cm as usize as u64,
+            a_type,
+            lda,
+            0,
+            b_cm as usize as u64,
+            b_type,
+            ldb,
+            0,
+            beta_v,
+            c_cm as usize as u64,
+            c_type,
+            ldc,
+            0,
+            1,
+            compute_type,
+            algo,
+        )
+    }
+
+    unsafe extern "system" fn mock_cublas_gemm_strided_batched_ex(
+        handle: CublasHandle,
+        transa: c_int,
+        transb: c_int,
+        m_cm: c_int,
+        n_cm: c_int,
+        k_cm: c_int,
+        alpha: *const c_void,
+        a_cm: *const c_void,
+        a_type: c_int,
+        lda: c_int,
+        stride_a: i64,
+        b_cm: *const c_void,
+        b_type: c_int,
+        ldb: c_int,
+        stride_b: i64,
+        beta: *const c_void,
+        c_cm: *mut c_void,
+        c_type: c_int,
+        ldc: c_int,
+        stride_c: i64,
+        batch_count: c_int,
+        compute_type: c_int,
+        algo: c_int,
+    ) -> CublasStatus {
+        if alpha.is_null() || beta.is_null() {
+            return 7;
+        }
+        if compute_type != CUBLAS_COMPUTE_32F && compute_type != CUDA_R_32F {
+            return 15;
+        }
+        // SAFETY: `alpha` and `beta` are non-null `f32` scale pointers for FP32 compute types.
+        let (alpha_v, beta_v) = unsafe { (*(alpha.cast::<f32>()), *(beta.cast::<f32>())) };
+        eval_mock_cublas_gemm_cm(
+            handle,
+            transa,
+            transb,
+            m_cm,
+            n_cm,
+            k_cm,
+            alpha_v,
+            a_cm as usize as u64,
+            a_type,
+            lda,
+            stride_a,
+            b_cm as usize as u64,
+            b_type,
+            ldb,
+            stride_b,
+            beta_v,
+            c_cm as usize as u64,
+            c_type,
+            ldc,
+            stride_c,
+            batch_count,
+            compute_type,
+            algo,
+        )
     }
 
     pub(super) fn new_mock_cuda_context(ordinal: usize) -> FireResult<Arc<CudaContext>> {
@@ -7076,6 +7471,9 @@ mod mock_cuda_runtime {
             cublas_destroy: mock_cublas_destroy,
             cublas_set_stream: Some(mock_cublas_set_stream),
             cublas_sgemm: mock_cublas_sgemm,
+            cublas_sgemm_strided_batched: Some(mock_cublas_sgemm_strided_batched),
+            cublas_gemm_ex: Some(mock_cublas_gemm_ex),
+            cublas_gemm_strided_batched_ex: Some(mock_cublas_gemm_strided_batched_ex),
         });
         let cache_dir = std::env::temp_dir().join(format!(
             "fire_mock_cuda_cache_{}_{ordinal}",

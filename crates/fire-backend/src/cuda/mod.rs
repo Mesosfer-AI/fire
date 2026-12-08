@@ -7,19 +7,23 @@ pub mod cusolver;
 pub mod driver;
 pub mod introspect_nccl;
 pub mod kernels;
+pub mod kernels_nanochat;
 pub mod kernels_wave10;
 pub mod kernels_wave12;
 pub mod kernels_wave13;
 pub mod kernels_wave14;
 pub mod nvrtc;
 pub mod ops_dispatch;
+pub mod ops_dispatch_nanochat;
 pub mod ops_dispatch_wave12;
 pub mod ops_dispatch_wave13;
 pub mod ops_dispatch_wave14;
 pub mod pool;
 
 pub use driver::{
-    CublasSymbols, CudaRuntimeSymbols, LoadedCublas, LoadedCudaDriver, CUBLAS_OP_N, CUBLAS_OP_T,
+    CublasGemmExFn, CublasGemmStridedBatchedExFn, CublasSgemmStridedBatchedFn, CublasSymbols,
+    CudaRuntimeSymbols, LoadedCublas, LoadedCudaDriver, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT,
+    CUBLAS_GEMM_DEFAULT_TENSOR_OP, CUBLAS_OP_N, CUBLAS_OP_T, CUDA_R_16BF, CUDA_R_16F, CUDA_R_32F,
 };
 pub use introspect_nccl::{
     cuda_get_device_properties, cuda_get_rng_state, cuda_get_rng_state_all, cuda_initial_seed,
@@ -52,15 +56,16 @@ use std::ptr;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use fire_alloc::MemoryStatsSnapshot;
-use fire_types::{FireError, FireResult};
+use fire_types::{DType, FireError, FireResult};
 use libloading::Library;
 
 use crate::cuda::driver::{
     cu_check, cublas_check, driver_library_candidates, CuContext, CuDevice, CuFunction, CuModule,
-    CuStream, CublasHandle, FnCuDeviceGet, FnCuDeviceGetCount, FnCuDeviceGetName,
+    CuStream, CublasHandle, CublasStatus, FnCuDeviceGet, FnCuDeviceGetCount, FnCuDeviceGetName,
     FnCuDeviceTotalMemV1, FnCuDeviceTotalMemV2, FnCuDriverGetVersion, FnCuInit, TotalMemFn,
-    CUDA_SUCCESS, CU_CTX_SCHED_AUTO, CU_STREAM_DEFAULT,
+    CUBLAS_STATUS_SUCCESS, CUDA_SUCCESS, CU_CTX_SCHED_AUTO, CU_STREAM_DEFAULT,
 };
+use crate::cuda::kernels_wave13::{cuda_wave13_dtype17_code, CUDA_WAVE13_RENORM_LP_SRC};
 use crate::cuda::pool::CudaRuntimeHandle;
 
 /// Returns the complete catalog of all 80 standalone NVRTC CUDA C++ `(entry_symbol, source)`
@@ -384,6 +389,123 @@ impl Drop for CublasState {
             self.handle = ptr::null_mut();
         }
     }
+}
+
+/// Row-major (optionally batched and/or transposed) GEMM descriptor for
+/// [`CudaContext::cublas_gemm_row_major`]:
+/// `C[b] = alpha * opA(A[b]) @ opB(B[b]) + beta * C[b]` for `b in 0..batch_count`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CublasGemmParams {
+    pub batch_count: usize,
+    pub m: usize,
+    pub n: usize,
+    pub k: usize,
+    pub a_offset: usize,
+    pub b_offset: usize,
+    pub c_offset: usize,
+    pub trans_a: bool,
+    pub trans_b: bool,
+    /// Row-major leading dimension of `A`: `>= k` if `!trans_a`, `>= m` if `trans_a`.
+    pub lda: usize,
+    /// Row-major leading dimension of `B`: `>= n` if `!trans_b`, `>= k` if `trans_b`.
+    pub ldb: usize,
+    /// Row-major leading dimension of `C`: `>= n`.
+    pub ldc: usize,
+    /// Batch stride of `A` in elements (`0` broadcasts a single matrix across all batches).
+    pub stride_a: i64,
+    /// Batch stride of `B` in elements (`0` broadcasts a single matrix across all batches).
+    pub stride_b: i64,
+    /// Batch stride of `C` in elements (must be `>= m * ldc` when `batch_count > 1`).
+    pub stride_c: i64,
+    pub alpha: f32,
+    pub beta: f32,
+    /// Matrix element dtype (`DType::F32`, `DType::F16`, or `DType::BF16`).
+    pub dtype: DType,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn checked_batched_matrix_span(
+    batch_count: usize,
+    rows: usize,
+    cols: usize,
+    ld: usize,
+    offset: usize,
+    stride: i64,
+    elem_bytes: usize,
+    buf_len: usize,
+    label: &str,
+) -> FireResult<usize> {
+    let stride_u = usize::try_from(stride).map_err(|_| {
+        FireError::InvalidArgument(format!(
+            "cublas_gemm_row_major invalid negative or out-of-range stride_{label}={stride}"
+        ))
+    })?;
+    if batch_count == 0 || rows == 0 || cols == 0 {
+        return Ok(0);
+    }
+    if ld < cols {
+        return Err(FireError::InvalidArgument(format!(
+            "cublas_gemm_row_major leading dimension for {label} too small: ld={ld} < cols={cols}"
+        )));
+    }
+    let single_span = (rows - 1)
+        .checked_mul(ld)
+        .and_then(|v| v.checked_add(cols))
+        .ok_or_else(|| {
+            FireError::InvalidArgument(format!(
+                "cublas_gemm_row_major {label} matrix span overflows usize ({rows}x{cols}, ld={ld})"
+            ))
+        })?;
+    let batch_span = (batch_count - 1)
+        .checked_mul(stride_u)
+        .and_then(|v| v.checked_add(single_span))
+        .ok_or_else(|| {
+            FireError::InvalidArgument(format!(
+                "cublas_gemm_row_major {label} batched span overflows usize (batch={batch_count}, stride={stride})"
+            ))
+        })?;
+    let end_elem = offset.checked_add(batch_span).ok_or_else(|| {
+        FireError::InvalidArgument(format!(
+            "cublas_gemm_row_major {label} end element overflows usize (offset={offset}, span={batch_span})"
+        ))
+    })?;
+    let req_bytes = end_elem.checked_mul(elem_bytes).ok_or_else(|| {
+        FireError::InvalidArgument(format!(
+            "cublas_gemm_row_major {label} byte size overflows usize ({end_elem} * {elem_bytes})"
+        ))
+    })?;
+    if buf_len < req_bytes {
+        return Err(FireError::ShapeMismatch(format!(
+            "cublas_gemm_row_major buffer {label} too small: got {buf_len} bytes, need {req_bytes} bytes"
+        )));
+    }
+    Ok(batch_span)
+}
+
+fn checked_device_ptr_at(
+    base: u64,
+    elem_offset: usize,
+    elem_bytes: usize,
+    label: &str,
+) -> FireResult<u64> {
+    if base == 0 {
+        return Err(FireError::InvalidArgument(format!(
+            "cublas_gemm_row_major received null device pointer for {label}"
+        )));
+    }
+    let byte_off = elem_offset
+        .checked_mul(elem_bytes)
+        .and_then(|b| u64::try_from(b).ok())
+        .ok_or_else(|| {
+            FireError::InvalidArgument(format!(
+                "cublas_gemm_row_major byte offset overflows u64 for {label}"
+            ))
+        })?;
+    base.checked_add(byte_off).ok_or_else(|| {
+        FireError::InvalidArgument(format!(
+            "cublas_gemm_row_major device pointer overflows u64 for {label}"
+        ))
+    })
 }
 
 /// Thread-safe CUDA device execution context owning the shared [`CudaRuntimeHandle`],
@@ -894,18 +1016,165 @@ impl CudaContext {
         Ok(tier)
     }
 
-    /// Computes row-major `C [m, n] = alpha * (A [m, k] @ B [k, n]) + beta * C` via `cublasSgemm_v2`.
+    fn cast_buffer_slice_into_ptr(
+        &self,
+        src: &CudaBuffer,
+        mut dst_ptr: u64,
+        src_offset_elems: usize,
+        count_elems: usize,
+        src_dtype: DType,
+        dst_dtype: DType,
+    ) -> FireResult<()> {
+        if count_elems == 0 {
+            return Ok(());
+        }
+        let mut src_ptr = src.device_ptr();
+        let mut meta_ptr = 0u64;
+        let mut src_off = u64::try_from(src_offset_elems).map_err(|_| {
+            FireError::InvalidArgument("cast_buffer_slice_into_ptr offset overflows u64".into())
+        })?;
+        let mut n_u64 = u64::try_from(count_elems).map_err(|_| {
+            FireError::InvalidArgument("cast_buffer_slice_into_ptr count overflows u64".into())
+        })?;
+        let mut rank_u32 = 1u32;
+        let mut contig_i32 = 1i32;
+        let mut src_dt = cuda_wave13_dtype17_code(src_dtype);
+        let mut dst_dt = cuda_wave13_dtype17_code(dst_dtype);
+        let grid_x = count_elems.div_ceil(256).clamp(1, 65_535) as u32;
+        let mut args: [*mut c_void; 9] = [
+            (&mut src_ptr as *mut u64).cast(),
+            (&mut dst_ptr as *mut u64).cast(),
+            (&mut meta_ptr as *mut u64).cast(),
+            (&mut src_off as *mut u64).cast(),
+            (&mut n_u64 as *mut u64).cast(),
+            (&mut rank_u32 as *mut u32).cast(),
+            (&mut contig_i32 as *mut i32).cast(),
+            (&mut src_dt as *mut i32).cast(),
+            (&mut dst_dt as *mut i32).cast(),
+        ];
+        // SAFETY: `src_ptr` and `dst_ptr` are validated live device addresses in `self.pool`,
+        // `is_contig == 1` never dereferences `meta_ptr`, and `args` matches `cast_17dtype_kernel`.
+        unsafe {
+            self.launch_cached_kernel(
+                "cast_17dtype_kernel",
+                CUDA_WAVE13_RENORM_LP_SRC,
+                &[],
+                [grid_x, 1, 1],
+                [256, 1, 1],
+                0,
+                &mut args,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn cast_buffer_slice_on_device(
+        &self,
+        src: &CudaBuffer,
+        src_offset_elems: usize,
+        count_elems: usize,
+        src_dtype: DType,
+        dst_dtype: DType,
+    ) -> FireResult<CudaBuffer> {
+        let out_bytes = count_elems
+            .checked_mul(dst_dtype.byte_size())
+            .ok_or_else(|| {
+                FireError::InvalidArgument(
+                    "cublas_gemm_row_major cast buffer size overflows usize".into(),
+                )
+            })?;
+        let out = self.pool.alloc_zeroed(out_bytes)?;
+        self.cast_buffer_slice_into_ptr(
+            src,
+            out.device_ptr(),
+            src_offset_elems,
+            count_elems,
+            src_dtype,
+            dst_dtype,
+        )?;
+        Ok(out)
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub fn cublas_sgemm_row_major(
+    fn cublas_gemm_f16_bf16_device_fallback(
         &self,
         a: &CudaBuffer,
         b: &CudaBuffer,
         c: &mut CudaBuffer,
-        m: usize,
-        n: usize,
-        k: usize,
-        alpha: f32,
-        beta: f32,
+        p: CublasGemmParams,
+        a_span: usize,
+        b_span: usize,
+        c_span: usize,
+    ) -> FireResult<()> {
+        let a_f32 = self.cast_buffer_slice_on_device(a, p.a_offset, a_span, p.dtype, DType::F32)?;
+        let b_f32 = self.cast_buffer_slice_on_device(b, p.b_offset, b_span, p.dtype, DType::F32)?;
+
+        if p.c_offset == 0 || self.handle.driver.is_live_library() {
+            let c_dense_span = p.ldc == p.n
+                && (p.batch_count == 1
+                    || usize::try_from(p.stride_c).ok() == p.m.checked_mul(p.ldc));
+            let mut c_f32 = if p.beta == 0.0 && c_dense_span {
+                let bytes = c_span.checked_mul(4).ok_or_else(|| {
+                    FireError::InvalidArgument(
+                        "cublas_gemm_row_major fallback C size overflows usize".into(),
+                    )
+                })?;
+                self.pool.alloc_zeroed(bytes)?
+            } else {
+                self.cast_buffer_slice_on_device(c, p.c_offset, c_span, p.dtype, DType::F32)?
+            };
+            self.cublas_gemm_row_major(
+                &a_f32,
+                &b_f32,
+                &mut c_f32,
+                CublasGemmParams {
+                    a_offset: 0,
+                    b_offset: 0,
+                    c_offset: 0,
+                    dtype: DType::F32,
+                    ..p
+                },
+            )?;
+            let dst_c_ptr =
+                checked_device_ptr_at(c.device_ptr(), p.c_offset, p.dtype.byte_size(), "C")?;
+            self.cast_buffer_slice_into_ptr(&c_f32, dst_c_ptr, 0, c_span, DType::F32, p.dtype)
+        } else {
+            // Mock drivers address VRAM allocations by base pointer in `cast_17dtype_kernel`;
+            // cast `0..c_offset+c_span` to preserve prefix elements without touching host memory.
+            let c_end = p.c_offset.checked_add(c_span).ok_or_else(|| {
+                FireError::InvalidArgument(
+                    "cublas_gemm_row_major fallback C end overflows usize".into(),
+                )
+            })?;
+            let mut c_f32 = self.cast_buffer_slice_on_device(c, 0, c_end, p.dtype, DType::F32)?;
+            self.cublas_gemm_row_major(
+                &a_f32,
+                &b_f32,
+                &mut c_f32,
+                CublasGemmParams {
+                    a_offset: 0,
+                    b_offset: 0,
+                    c_offset: p.c_offset,
+                    dtype: DType::F32,
+                    ..p
+                },
+            )?;
+            self.cast_buffer_slice_into_ptr(&c_f32, c.device_ptr(), 0, c_end, DType::F32, p.dtype)
+        }
+    }
+
+    /// Computes row-major (optionally batched and/or transposed) GEMM via cuBLAS:
+    /// `C[b] = alpha * opA(A[b]) @ opB(B[b]) + beta * C[b]` for `b in 0..p.batch_count`.
+    ///
+    /// Supports `DType::F32`, `DType::F16`, and `DType::BF16`. When `GemmEx` /
+    /// `GemmStridedBatchedEx` is unavailable or rejects a half/bfloat16 compute mode (e.g., `BF16`
+    /// on `sm_75`), transparently falls back on-device via `cast_17dtype_kernel` + `F32` cuBLAS.
+    pub fn cublas_gemm_row_major(
+        &self,
+        a: &CudaBuffer,
+        b: &CudaBuffer,
+        c: &mut CudaBuffer,
+        p: CublasGemmParams,
     ) -> FireResult<()> {
         let Some(cublas_mutex) = &self.cublas else {
             return Err(FireError::BackendUnavailable(
@@ -918,88 +1187,208 @@ impl CudaContext {
             || !c.belongs_to_pool(&self.pool)
         {
             return Err(FireError::DeviceMismatch(format!(
-                "cublas_sgemm_row_major requires all buffers to belong to cuda:{}'s pool/context",
+                "cublas_gemm_row_major requires all buffers to belong to cuda:{}'s pool/context",
                 self.ordinal
             )));
         }
 
-        let a_bytes = m
-            .checked_mul(k)
-            .and_then(|elems| elems.checked_mul(std::mem::size_of::<f32>()))
-            .ok_or_else(|| {
-                FireError::InvalidArgument(format!("cuBLAS A byte size overflows usize ({m}x{k})"))
-            })?;
-        let b_bytes = k
-            .checked_mul(n)
-            .and_then(|elems| elems.checked_mul(std::mem::size_of::<f32>()))
-            .ok_or_else(|| {
-                FireError::InvalidArgument(format!("cuBLAS B byte size overflows usize ({k}x{n})"))
-            })?;
-        let c_bytes = m
-            .checked_mul(n)
-            .and_then(|elems| elems.checked_mul(std::mem::size_of::<f32>()))
-            .ok_or_else(|| {
-                FireError::InvalidArgument(format!("cuBLAS C byte size overflows usize ({m}x{n})"))
-            })?;
+        let cuda_dtype = match p.dtype {
+            DType::F32 => CUDA_R_32F,
+            DType::F16 => CUDA_R_16F,
+            DType::BF16 => CUDA_R_16BF,
+            other => {
+                return Err(FireError::DTypeMismatch(format!(
+                    "cublas_gemm_row_major supports F32, F16, and BF16; got {other}"
+                )));
+            }
+        };
+        let elem_bytes = p.dtype.byte_size();
 
-        if a.len() < a_bytes {
-            return Err(FireError::ShapeMismatch(format!(
-                "cublas_sgemm_row_major buffer A too small: got {} bytes, need {} bytes for [{m}, {k}]",
-                a.len(),
-                a_bytes
-            )));
-        }
-        if b.len() < b_bytes {
-            return Err(FireError::ShapeMismatch(format!(
-                "cublas_sgemm_row_major buffer B too small: got {} bytes, need {} bytes for [{k}, {n}]",
-                b.len(),
-                b_bytes
-            )));
-        }
-        if c.len() < c_bytes {
-            return Err(FireError::ShapeMismatch(format!(
-                "cublas_sgemm_row_major buffer C too small: got {} bytes, need {} bytes for [{m}, {n}]",
-                c.len(),
-                c_bytes
+        if p.stride_a < 0 || p.stride_b < 0 || p.stride_c < 0 {
+            return Err(FireError::InvalidArgument(format!(
+                "cublas_gemm_row_major requires non-negative batch strides, got stride_a={}, stride_b={}, stride_c={}",
+                p.stride_a, p.stride_b, p.stride_c
             )));
         }
 
-        if m == 0 || n == 0 {
+        if p.batch_count == 0 || p.m == 0 || p.n == 0 {
             return Ok(());
         }
 
-        if k == 0 {
+        if p.batch_count > 1 {
+            let min_stride_c = p.m.checked_mul(p.ldc).ok_or_else(|| {
+                FireError::InvalidArgument(format!(
+                    "cublas_gemm_row_major m * ldc overflows usize ({} * {})",
+                    p.m, p.ldc
+                ))
+            })?;
+            let stride_c_u = usize::try_from(p.stride_c).map_err(|_| {
+                FireError::InvalidArgument(format!(
+                    "cublas_gemm_row_major stride_c={} overflows usize",
+                    p.stride_c
+                ))
+            })?;
+            if stride_c_u < min_stride_c {
+                return Err(FireError::InvalidArgument(format!(
+                    "cublas_gemm_row_major stride_c ({stride_c_u}) must be >= m * ldc ({min_stride_c}) when batch_count > 1"
+                )));
+            }
+        }
+
+        let (a_rows, a_cols) = if p.trans_a { (p.k, p.m) } else { (p.m, p.k) };
+        let (b_rows, b_cols) = if p.trans_b { (p.n, p.k) } else { (p.k, p.n) };
+
+        let a_span = checked_batched_matrix_span(
+            p.batch_count,
+            a_rows,
+            a_cols,
+            p.lda,
+            p.a_offset,
+            p.stride_a,
+            elem_bytes,
+            a.len(),
+            "A",
+        )?;
+        let b_span = checked_batched_matrix_span(
+            p.batch_count,
+            b_rows,
+            b_cols,
+            p.ldb,
+            p.b_offset,
+            p.stride_b,
+            elem_bytes,
+            b.len(),
+            "B",
+        )?;
+        let c_span = checked_batched_matrix_span(
+            p.batch_count,
+            p.m,
+            p.n,
+            p.ldc,
+            p.c_offset,
+            p.stride_c,
+            elem_bytes,
+            c.len(),
+            "C",
+        )?;
+
+        if p.k == 0 {
             if c.device_ptr() == 0 {
                 return Err(FireError::InvalidArgument(
-                    "cublas_sgemm_row_major received null device pointer for C".into(),
+                    "cublas_gemm_row_major received null device pointer for C".into(),
                 ));
             }
-            if beta == 0.0 {
-                return self.pool.memset_zero(c.device_ptr(), c_bytes);
-            }
-            if beta == 1.0 {
+            if p.beta == 1.0 {
                 return self.synchronize();
             }
-            let mut bytes = self.pool.read_dtoh(c.device_ptr(), c_bytes)?;
-            for chunk in bytes.as_chunks_mut::<4>().0 {
-                let v = f32::from_le_bytes(*chunk);
-                *chunk = (v * beta).to_le_bytes();
+            let c_dense_from_zero = p.c_offset == 0
+                && p.ldc == p.n
+                && (p.batch_count == 1 || usize::try_from(p.stride_c).ok() == p.m.checked_mul(p.n));
+            if p.beta == 0.0 && c_dense_from_zero {
+                let c_bytes = c_span.checked_mul(elem_bytes).ok_or_else(|| {
+                    FireError::InvalidArgument("cublas_gemm_row_major C bytes overflow".into())
+                })?;
+                return self.pool.memset_zero(c.device_ptr(), c_bytes);
+            }
+            let c_end_bytes = p
+                .c_offset
+                .checked_add(c_span)
+                .and_then(|elems| elems.checked_mul(elem_bytes))
+                .ok_or_else(|| {
+                    FireError::InvalidArgument("cublas_gemm_row_major C end bytes overflow".into())
+                })?;
+            let stride_c_u = usize::try_from(p.stride_c).map_err(|_| {
+                FireError::InvalidArgument("cublas_gemm_row_major stride_c overflows usize".into())
+            })?;
+            let mut bytes = self.pool.read_dtoh(c.device_ptr(), c_end_bytes)?;
+            for bi in 0..p.batch_count {
+                let batch_base = p.c_offset + bi * stride_c_u;
+                for r in 0..p.m {
+                    let row_base = batch_base + r * p.ldc;
+                    for col in 0..p.n {
+                        let byte_off = (row_base + col) * elem_bytes;
+                        match p.dtype {
+                            DType::F32 => {
+                                let dst = &mut bytes[byte_off..byte_off + 4];
+                                let out_v = if p.beta == 0.0 {
+                                    0.0f32
+                                } else {
+                                    let arr: [u8; 4] = [dst[0], dst[1], dst[2], dst[3]];
+                                    f32::from_le_bytes(arr) * p.beta
+                                };
+                                dst.copy_from_slice(&out_v.to_le_bytes());
+                            }
+                            DType::F16 => {
+                                let dst = &mut bytes[byte_off..byte_off + 2];
+                                let bits = if p.beta == 0.0 {
+                                    0u16
+                                } else {
+                                    let v = DType::f16_bits_to_f32(u16::from_le_bytes([
+                                        dst[0], dst[1],
+                                    ]));
+                                    DType::f32_to_f16_bits(v * p.beta)
+                                };
+                                dst.copy_from_slice(&bits.to_le_bytes());
+                            }
+                            DType::BF16 => {
+                                let dst = &mut bytes[byte_off..byte_off + 2];
+                                let bits = if p.beta == 0.0 {
+                                    0u16
+                                } else {
+                                    let v = DType::bf16_bits_to_f32(u16::from_le_bytes([
+                                        dst[0], dst[1],
+                                    ]));
+                                    DType::f32_to_bf16_bits(v * p.beta)
+                                };
+                                dst.copy_from_slice(&bits.to_le_bytes());
+                            }
+                            _ => unreachable!("dtype validated above"),
+                        }
+                    }
+                }
             }
             return self.pool.write_htod(c.device_ptr(), &bytes);
         }
 
-        if a.device_ptr() == 0 || b.device_ptr() == 0 || c.device_ptr() == 0 {
-            return Err(FireError::InvalidArgument(
-                "cublas_sgemm_row_major received null device pointer for non-empty matrix".into(),
-            ));
-        }
+        let a_ptr = checked_device_ptr_at(a.device_ptr(), p.a_offset, elem_bytes, "A")?;
+        let b_ptr = checked_device_ptr_at(b.device_ptr(), p.b_offset, elem_bytes, "B")?;
+        let c_ptr = checked_device_ptr_at(c.device_ptr(), p.c_offset, elem_bytes, "C")?;
 
-        let m_i = c_int::try_from(m)
+        let m_i = c_int::try_from(p.m)
             .map_err(|_| FireError::InvalidArgument("cuBLAS m overflows c_int".into()))?;
-        let n_i = c_int::try_from(n)
+        let n_i = c_int::try_from(p.n)
             .map_err(|_| FireError::InvalidArgument("cuBLAS n overflows c_int".into()))?;
-        let k_i = c_int::try_from(k)
+        let k_i = c_int::try_from(p.k)
             .map_err(|_| FireError::InvalidArgument("cuBLAS k overflows c_int".into()))?;
+        let lda_i = c_int::try_from(p.lda.max(1))
+            .map_err(|_| FireError::InvalidArgument("cuBLAS lda overflows c_int".into()))?;
+        let ldb_i = c_int::try_from(p.ldb.max(1))
+            .map_err(|_| FireError::InvalidArgument("cuBLAS ldb overflows c_int".into()))?;
+        let ldc_i = c_int::try_from(p.ldc.max(1))
+            .map_err(|_| FireError::InvalidArgument("cuBLAS ldc overflows c_int".into()))?;
+        let batch_i = c_int::try_from(p.batch_count)
+            .map_err(|_| FireError::InvalidArgument("cuBLAS batch_count overflows c_int".into()))?;
+
+        // Row-major `C[M, N] = alpha * opA(A)[M, K] @ opB(B)[K, N] + beta * C[M, N]` equals
+        // column-major `C_col[N, M] = alpha * op_first(B_col) @ op_second(A_col) + beta * C_col`.
+        let op_first = if p.trans_b { CUBLAS_OP_T } else { CUBLAS_OP_N };
+        let op_second = if p.trans_a { CUBLAS_OP_T } else { CUBLAS_OP_N };
+        let m_col = n_i;
+        let n_col = m_i;
+        let k_col = k_i;
+        let ld_first = ldb_i;
+        let stride_first = p.stride_b;
+        let ld_second = lda_i;
+        let stride_second = p.stride_a;
+        let ldc_col = ldc_i;
+        let stride_c = p.stride_c;
+
+        const EX_ATTEMPTS: [(c_int, c_int); 4] = [
+            (CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+            (CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+            (CUDA_R_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+            (CUDA_R_32F, CUBLAS_GEMM_DEFAULT),
+        ];
 
         // Lock order: `stream` -> `cublas`, synchronizing stream/context so cuBLAS is strictly
         // ordered against driver transfers and custom kernels.
@@ -1029,32 +1418,378 @@ impl CudaContext {
             cu_check(pre_sync, "cuStreamSynchronize")?;
         }
 
-        // Row-major `C = A @ B` equals column-major `C^T = B^T @ A^T` -> pass `(B, A)` with `(n, m, k)`.
-        // SAFETY: Valid cuBLAS handle on bound context; device addresses come from validated live
-        // `CudaBuffer`s belonging to `self.pool` with checked byte capacities.
-        let status = unsafe {
-            (state.lib.symbols.cublas_sgemm)(
-                state.handle,
-                CUBLAS_OP_N,
-                CUBLAS_OP_N,
-                n_i,
-                m_i,
-                k_i,
-                &alpha,
-                b.device_ptr() as *const f32,
-                n_i,
-                a.device_ptr() as *const f32,
-                k_i,
-                &beta,
-                c.device_ptr() as *mut f32,
-                n_i,
-            )
-        };
-        cublas_check(status, "cublasSgemm_v2")?;
+        let syms = state.lib.symbols;
+        let mut need_f32_fallback: Option<Option<CublasStatus>> = None;
+
+        if p.dtype == DType::F32 {
+            if p.batch_count == 1 {
+                // SAFETY: Valid cuBLAS handle on bound context; device pointers and bounds checked.
+                let status = unsafe {
+                    (syms.cublas_sgemm)(
+                        state.handle,
+                        op_first,
+                        op_second,
+                        m_col,
+                        n_col,
+                        k_col,
+                        &p.alpha,
+                        b_ptr as *const f32,
+                        ld_first,
+                        a_ptr as *const f32,
+                        ld_second,
+                        &p.beta,
+                        c_ptr as *mut f32,
+                        ldc_col,
+                    )
+                };
+                cublas_check(status, "cublasSgemm_v2")?;
+            } else if let Some(sgemm_sb) = syms.cublas_sgemm_strided_batched {
+                // SAFETY: Valid cuBLAS handle on bound context; all batched bounds validated above.
+                let status = unsafe {
+                    sgemm_sb(
+                        state.handle,
+                        op_first,
+                        op_second,
+                        m_col,
+                        n_col,
+                        k_col,
+                        &p.alpha,
+                        b_ptr as *const f32,
+                        ld_first,
+                        stride_first,
+                        a_ptr as *const f32,
+                        ld_second,
+                        stride_second,
+                        &p.beta,
+                        c_ptr as *mut f32,
+                        ldc_col,
+                        stride_c,
+                        batch_i,
+                    )
+                };
+                cublas_check(status, "cublasSgemmStridedBatched")?;
+            } else {
+                let mut ex_done = false;
+                if let Some(gemm_sb_ex) = syms.cublas_gemm_strided_batched_ex {
+                    for (compute_type, algo) in [
+                        (CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+                        (CUDA_R_32F, CUBLAS_GEMM_DEFAULT),
+                    ] {
+                        // SAFETY: Valid cuBLAS handle; FP32 scale pointers match FP32 compute type.
+                        let status = unsafe {
+                            gemm_sb_ex(
+                                state.handle,
+                                op_first,
+                                op_second,
+                                m_col,
+                                n_col,
+                                k_col,
+                                (&p.alpha as *const f32).cast::<c_void>(),
+                                b_ptr as *const c_void,
+                                CUDA_R_32F,
+                                ld_first,
+                                stride_first,
+                                a_ptr as *const c_void,
+                                CUDA_R_32F,
+                                ld_second,
+                                stride_second,
+                                (&p.beta as *const f32).cast::<c_void>(),
+                                c_ptr as *mut c_void,
+                                CUDA_R_32F,
+                                ldc_col,
+                                stride_c,
+                                batch_i,
+                                compute_type,
+                                algo,
+                            )
+                        };
+                        if status == CUBLAS_STATUS_SUCCESS {
+                            ex_done = true;
+                            break;
+                        }
+                    }
+                }
+                if !ex_done {
+                    let stride_a_u = usize::try_from(p.stride_a).map_err(|_| {
+                        FireError::InvalidArgument("cuBLAS stride_a overflows usize".into())
+                    })?;
+                    let stride_b_u = usize::try_from(p.stride_b).map_err(|_| {
+                        FireError::InvalidArgument("cuBLAS stride_b overflows usize".into())
+                    })?;
+                    let stride_c_u = usize::try_from(p.stride_c).map_err(|_| {
+                        FireError::InvalidArgument("cuBLAS stride_c overflows usize".into())
+                    })?;
+                    for bi in 0..p.batch_count {
+                        let a_bi = checked_device_ptr_at(
+                            a.device_ptr(),
+                            p.a_offset + bi * stride_a_u,
+                            elem_bytes,
+                            "A",
+                        )?;
+                        let b_bi = checked_device_ptr_at(
+                            b.device_ptr(),
+                            p.b_offset + bi * stride_b_u,
+                            elem_bytes,
+                            "B",
+                        )?;
+                        let c_bi = checked_device_ptr_at(
+                            c.device_ptr(),
+                            p.c_offset + bi * stride_c_u,
+                            elem_bytes,
+                            "C",
+                        )?;
+                        // SAFETY: Valid cuBLAS handle and validated per-batch device addresses.
+                        let status = unsafe {
+                            (syms.cublas_sgemm)(
+                                state.handle,
+                                op_first,
+                                op_second,
+                                m_col,
+                                n_col,
+                                k_col,
+                                &p.alpha,
+                                b_bi as *const f32,
+                                ld_first,
+                                a_bi as *const f32,
+                                ld_second,
+                                &p.beta,
+                                c_bi as *mut f32,
+                                ldc_col,
+                            )
+                        };
+                        cublas_check(status, "cublasSgemm_v2")?;
+                    }
+                }
+            }
+        } else {
+            let mut succeeded = false;
+            let mut last_status: Option<CublasStatus> = None;
+            let alpha_ptr = (&p.alpha as *const f32).cast::<c_void>();
+            let beta_ptr = (&p.beta as *const f32).cast::<c_void>();
+
+            if p.batch_count == 1 {
+                if let Some(gemm_ex) = syms.cublas_gemm_ex {
+                    for (compute_type, algo) in EX_ATTEMPTS {
+                        // SAFETY: Valid cuBLAS handle; FP32 scale pointers match FP32 compute type.
+                        let status = unsafe {
+                            gemm_ex(
+                                state.handle,
+                                op_first,
+                                op_second,
+                                m_col,
+                                n_col,
+                                k_col,
+                                alpha_ptr,
+                                b_ptr as *const c_void,
+                                cuda_dtype,
+                                ld_first,
+                                a_ptr as *const c_void,
+                                cuda_dtype,
+                                ld_second,
+                                beta_ptr,
+                                c_ptr as *mut c_void,
+                                cuda_dtype,
+                                ldc_col,
+                                compute_type,
+                                algo,
+                            )
+                        };
+                        if status == CUBLAS_STATUS_SUCCESS {
+                            succeeded = true;
+                            break;
+                        }
+                        last_status = Some(status);
+                    }
+                } else if let Some(gemm_sb_ex) = syms.cublas_gemm_strided_batched_ex {
+                    for (compute_type, algo) in EX_ATTEMPTS {
+                        // SAFETY: Valid cuBLAS handle; FP32 scale pointers match FP32 compute type.
+                        let status = unsafe {
+                            gemm_sb_ex(
+                                state.handle,
+                                op_first,
+                                op_second,
+                                m_col,
+                                n_col,
+                                k_col,
+                                alpha_ptr,
+                                b_ptr as *const c_void,
+                                cuda_dtype,
+                                ld_first,
+                                0,
+                                a_ptr as *const c_void,
+                                cuda_dtype,
+                                ld_second,
+                                0,
+                                beta_ptr,
+                                c_ptr as *mut c_void,
+                                cuda_dtype,
+                                ldc_col,
+                                0,
+                                1,
+                                compute_type,
+                                algo,
+                            )
+                        };
+                        if status == CUBLAS_STATUS_SUCCESS {
+                            succeeded = true;
+                            break;
+                        }
+                        last_status = Some(status);
+                    }
+                }
+            } else if let Some(gemm_sb_ex) = syms.cublas_gemm_strided_batched_ex {
+                for (compute_type, algo) in EX_ATTEMPTS {
+                    // SAFETY: Valid cuBLAS handle; all batched bounds and FP32 scales validated.
+                    let status = unsafe {
+                        gemm_sb_ex(
+                            state.handle,
+                            op_first,
+                            op_second,
+                            m_col,
+                            n_col,
+                            k_col,
+                            alpha_ptr,
+                            b_ptr as *const c_void,
+                            cuda_dtype,
+                            ld_first,
+                            stride_first,
+                            a_ptr as *const c_void,
+                            cuda_dtype,
+                            ld_second,
+                            stride_second,
+                            beta_ptr,
+                            c_ptr as *mut c_void,
+                            cuda_dtype,
+                            ldc_col,
+                            stride_c,
+                            batch_i,
+                            compute_type,
+                            algo,
+                        )
+                    };
+                    if status == CUBLAS_STATUS_SUCCESS {
+                        succeeded = true;
+                        break;
+                    }
+                    last_status = Some(status);
+                }
+            } else if let Some(gemm_ex) = syms.cublas_gemm_ex {
+                let mut winning_mode: Option<(c_int, c_int)> = None;
+                for (compute_type, algo) in EX_ATTEMPTS {
+                    // SAFETY: Valid cuBLAS handle and validated batch-0 pointers.
+                    let status = unsafe {
+                        gemm_ex(
+                            state.handle,
+                            op_first,
+                            op_second,
+                            m_col,
+                            n_col,
+                            k_col,
+                            alpha_ptr,
+                            b_ptr as *const c_void,
+                            cuda_dtype,
+                            ld_first,
+                            a_ptr as *const c_void,
+                            cuda_dtype,
+                            ld_second,
+                            beta_ptr,
+                            c_ptr as *mut c_void,
+                            cuda_dtype,
+                            ldc_col,
+                            compute_type,
+                            algo,
+                        )
+                    };
+                    if status == CUBLAS_STATUS_SUCCESS {
+                        winning_mode = Some((compute_type, algo));
+                        break;
+                    }
+                    last_status = Some(status);
+                }
+                if let Some((compute_type, algo)) = winning_mode {
+                    let stride_a_u = usize::try_from(p.stride_a).map_err(|_| {
+                        FireError::InvalidArgument("cuBLAS stride_a overflows usize".into())
+                    })?;
+                    let stride_b_u = usize::try_from(p.stride_b).map_err(|_| {
+                        FireError::InvalidArgument("cuBLAS stride_b overflows usize".into())
+                    })?;
+                    let stride_c_u = usize::try_from(p.stride_c).map_err(|_| {
+                        FireError::InvalidArgument("cuBLAS stride_c overflows usize".into())
+                    })?;
+                    for bi in 1..p.batch_count {
+                        let a_bi = checked_device_ptr_at(
+                            a.device_ptr(),
+                            p.a_offset + bi * stride_a_u,
+                            elem_bytes,
+                            "A",
+                        )?;
+                        let b_bi = checked_device_ptr_at(
+                            b.device_ptr(),
+                            p.b_offset + bi * stride_b_u,
+                            elem_bytes,
+                            "B",
+                        )?;
+                        let c_bi = checked_device_ptr_at(
+                            c.device_ptr(),
+                            p.c_offset + bi * stride_c_u,
+                            elem_bytes,
+                            "C",
+                        )?;
+                        // SAFETY: Valid cuBLAS handle and validated per-batch device addresses.
+                        let status = unsafe {
+                            gemm_ex(
+                                state.handle,
+                                op_first,
+                                op_second,
+                                m_col,
+                                n_col,
+                                k_col,
+                                alpha_ptr,
+                                b_bi as *const c_void,
+                                cuda_dtype,
+                                ld_first,
+                                a_bi as *const c_void,
+                                cuda_dtype,
+                                ld_second,
+                                beta_ptr,
+                                c_bi as *mut c_void,
+                                cuda_dtype,
+                                ldc_col,
+                                compute_type,
+                                algo,
+                            )
+                        };
+                        cublas_check(status, "cublasGemmEx")?;
+                    }
+                    succeeded = true;
+                }
+            }
+
+            if !succeeded {
+                need_f32_fallback = Some(last_status);
+            }
+        }
+
+        if let Some(last_status) = need_f32_fallback {
+            // Release cuBLAS and stream locks BEFORE launching on-device cast + F32 GEMM fallback.
+            drop(state);
+            drop(stream_guard);
+            if self.nvrtc.is_some() {
+                return self
+                    .cublas_gemm_f16_bf16_device_fallback(a, b, c, p, a_span, b_span, c_span);
+            }
+            if let Some(st) = last_status {
+                return cublas_check(st, "cublasGemmEx");
+            }
+            return Err(FireError::BackendUnavailable(
+                "cuBLAS GemmEx symbol is not available and NVRTC is unavailable for on-device F32 fallback"
+                    .into(),
+            ));
+        }
 
         if is_capturing {
             Ok(())
-        } else if state.lib.symbols.cublas_set_stream.is_some() {
+        } else if syms.cublas_set_stream.is_some() {
             // SAFETY: Synchronize the bound stream before releasing locks.
             let post_sync =
                 unsafe { (self.handle.driver.symbols.cu_stream_synchronize)(launch_stream) };
@@ -1064,6 +1799,46 @@ impl CudaContext {
             let post_sync = unsafe { (self.handle.driver.symbols.cu_ctx_synchronize)() };
             cu_check(post_sync, "cuCtxSynchronize")
         }
+    }
+
+    /// Computes row-major `C [m, n] = alpha * (A [m, k] @ B [k, n]) + beta * C` via `cublasSgemm_v2`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cublas_sgemm_row_major(
+        &self,
+        a: &CudaBuffer,
+        b: &CudaBuffer,
+        c: &mut CudaBuffer,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        beta: f32,
+    ) -> FireResult<()> {
+        self.cublas_gemm_row_major(
+            a,
+            b,
+            c,
+            CublasGemmParams {
+                batch_count: 1,
+                m,
+                n,
+                k,
+                a_offset: 0,
+                b_offset: 0,
+                c_offset: 0,
+                trans_a: false,
+                trans_b: false,
+                lda: k,
+                ldb: n,
+                ldc: n,
+                stride_a: 0,
+                stride_b: 0,
+                stride_c: 0,
+                alpha,
+                beta,
+                dtype: DType::F32,
+            },
+        )
     }
 }
 
@@ -1859,12 +2634,18 @@ mod tests {
             cublas_destroy: mock_destroy,
             cublas_set_stream: Some(mock_set_stream),
             cublas_sgemm: mock_sgemm,
+            cublas_sgemm_strided_batched: None,
+            cublas_gemm_ex: None,
+            cublas_gemm_strided_batched_ex: None,
         });
         let cublas_no_stream = LoadedCublas::from_symbols(CublasSymbols {
             cublas_create: mock_create,
             cublas_destroy: mock_destroy,
             cublas_set_stream: None,
             cublas_sgemm: mock_sgemm,
+            cublas_sgemm_strided_batched: None,
+            cublas_gemm_ex: None,
+            cublas_gemm_strided_batched_ex: None,
         });
 
         let ctx_a =
@@ -2174,6 +2955,9 @@ mod tests {
             cublas_destroy: mock_cublas_destroy_ok,
             cublas_set_stream: Some(record_cublas_stream),
             cublas_sgemm: mock_cublas_sgemm_ok,
+            cublas_sgemm_strided_batched: None,
+            cublas_gemm_ex: None,
+            cublas_gemm_strided_batched_ex: None,
         });
         let cache_dir =
             std::env::temp_dir().join(format!("fire_cuda_tls_stream_test_{}", std::process::id()));
@@ -2257,5 +3041,628 @@ mod tests {
 
         let _ = async_rt::set_current_cuda_stream(prev_tls);
         let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    fn encode_elems(vals: &[f32], dtype: DType) -> Vec<u8> {
+        let mut out = Vec::with_capacity(vals.len() * dtype.byte_size());
+        for &v in vals {
+            match dtype {
+                DType::F32 => out.extend_from_slice(&v.to_le_bytes()),
+                DType::F16 => out.extend_from_slice(&DType::f32_to_f16_bits(v).to_le_bytes()),
+                DType::BF16 => out.extend_from_slice(&DType::f32_to_bf16_bits(v).to_le_bytes()),
+                other => panic!("unsupported test dtype {other}"),
+            }
+        }
+        out
+    }
+
+    fn decode_elems(bytes: &[u8], dtype: DType) -> Vec<f32> {
+        match dtype {
+            DType::F32 => bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect(),
+            DType::F16 => bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| DType::f16_bits_to_f32(u16::from_le_bytes(*c)))
+                .collect(),
+            DType::BF16 => bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| DType::bf16_bits_to_f32(u16::from_le_bytes(*c)))
+                .collect(),
+            other => panic!("unsupported test dtype {other}"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ref_gemm_row_major(a: &[f32], b: &[f32], c_init: &[f32], p: CublasGemmParams) -> Vec<f32> {
+        let mut out = c_init.to_vec();
+        let sa = p.stride_a as usize;
+        let sb = p.stride_b as usize;
+        let sc = p.stride_c as usize;
+        for bi in 0..p.batch_count {
+            for r in 0..p.m {
+                for col in 0..p.n {
+                    let mut acc = 0.0f32;
+                    for kk in 0..p.k {
+                        let av = if p.trans_a {
+                            a[p.a_offset + bi * sa + kk * p.lda + r]
+                        } else {
+                            a[p.a_offset + bi * sa + r * p.lda + kk]
+                        };
+                        let bv = if p.trans_b {
+                            b[p.b_offset + bi * sb + col * p.ldb + kk]
+                        } else {
+                            b[p.b_offset + bi * sb + kk * p.ldb + col]
+                        };
+                        acc += av * bv;
+                    }
+                    let c_idx = p.c_offset + bi * sc + r * p.ldc + col;
+                    let val = if p.beta == 0.0 {
+                        p.alpha * acc
+                    } else {
+                        p.alpha * acc + p.beta * out[c_idx]
+                    };
+                    out[c_idx] = match p.dtype {
+                        DType::F32 => val,
+                        DType::F16 => DType::f16_bits_to_f32(DType::f32_to_f16_bits(val)),
+                        DType::BF16 => DType::bf16_bits_to_f32(DType::f32_to_bf16_bits(val)),
+                        other => panic!("unsupported test dtype {other}"),
+                    };
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn cublas_gemm_row_major_f32_2d_all_transposes_offsets_and_beta() {
+        let ctx = ops_dispatch::new_mock_cuda_context(0).expect("mock cuda ctx");
+        let m = 3;
+        let n = 4;
+        let k = 2;
+
+        for (trans_a, trans_b) in [(false, false), (false, true), (true, false), (true, true)] {
+            let lda = if trans_a { m + 1 } else { k + 1 };
+            let ldb = if trans_b { k + 2 } else { n + 1 };
+            let ldc = n + 2;
+            let a_offset = 3;
+            let b_offset = 2;
+            let c_offset = 4;
+
+            let a_rows = if trans_a { k } else { m };
+            let b_rows = if trans_b { n } else { k };
+            let a_host: Vec<f32> = (0..(a_offset + a_rows * lda + 2))
+                .map(|i| ((i as f32) * 0.5) - 3.25)
+                .collect();
+            let b_host: Vec<f32> = (0..(b_offset + b_rows * ldb + 3))
+                .map(|i| ((i as f32) * 0.25) - 1.5)
+                .collect();
+            let c_init: Vec<f32> = (0..(c_offset + m * ldc + 2))
+                .map(|i| 100.0 + (i as f32) * 0.5)
+                .collect();
+
+            let params = CublasGemmParams {
+                batch_count: 1,
+                m,
+                n,
+                k,
+                a_offset,
+                b_offset,
+                c_offset,
+                trans_a,
+                trans_b,
+                lda,
+                ldb,
+                ldc,
+                stride_a: 0,
+                stride_b: 0,
+                stride_c: 0,
+                alpha: 1.5,
+                beta: -0.5,
+                dtype: DType::F32,
+            };
+
+            let a_buf = ctx
+                .alloc_from_bytes(&encode_elems(&a_host, DType::F32))
+                .expect("a");
+            let b_buf = ctx
+                .alloc_from_bytes(&encode_elems(&b_host, DType::F32))
+                .expect("b");
+            let mut c_buf = ctx
+                .alloc_from_bytes(&encode_elems(&c_init, DType::F32))
+                .expect("c");
+
+            ctx.cublas_gemm_row_major(&a_buf, &b_buf, &mut c_buf, params)
+                .expect("f32 2d gemm");
+
+            let got = decode_elems(&c_buf.read_to_host_bytes().expect("d2h"), DType::F32);
+            let expected = ref_gemm_row_major(&a_host, &b_host, &c_init, params);
+            assert_eq!(got.len(), expected.len());
+            for (idx, (&g, &e)) in got.iter().zip(expected.iter()).enumerate() {
+                assert!(
+                    (g - e).abs() < 1e-4,
+                    "F32 ({trans_a}, {trans_b}) mismatch at {idx}: got {g}, expected {e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cublas_gemm_row_major_f32_3d_strided_batched_and_broadcast_b() {
+        let ctx = ops_dispatch::new_mock_cuda_context(0).expect("mock cuda ctx");
+        let batch_count = 3;
+        let m = 2;
+        let n = 3;
+        let k = 4;
+
+        // 1) Broadcast B (stride_b = 0) with trans_b = true and non-zero offsets.
+        let a_offset = 2;
+        let b_offset = 1;
+        let c_offset = 3;
+        let stride_a = (m * k + 2) as i64;
+        let stride_c = (m * n + 1) as i64;
+        let a_host: Vec<f32> = (0..(a_offset + batch_count * (stride_a as usize)))
+            .map(|i| ((i % 9) as f32) * 0.5 - 2.0)
+            .collect();
+        let b_host: Vec<f32> = (0..(b_offset + n * k + 2))
+            .map(|i| ((i % 7) as f32) * 0.25 - 0.75)
+            .collect();
+        let c_init: Vec<f32> = (0..(c_offset + batch_count * (stride_c as usize)))
+            .map(|i| 10.0 + (i as f32) * 0.25)
+            .collect();
+
+        let params = CublasGemmParams {
+            batch_count,
+            m,
+            n,
+            k,
+            a_offset,
+            b_offset,
+            c_offset,
+            trans_a: false,
+            trans_b: true,
+            lda: k,
+            ldb: k,
+            ldc: n,
+            stride_a,
+            stride_b: 0,
+            stride_c,
+            alpha: 2.0,
+            beta: 0.5,
+            dtype: DType::F32,
+        };
+
+        let a_buf = ctx
+            .alloc_from_bytes(&encode_elems(&a_host, DType::F32))
+            .expect("a");
+        let b_buf = ctx
+            .alloc_from_bytes(&encode_elems(&b_host, DType::F32))
+            .expect("b");
+        let mut c_buf = ctx
+            .alloc_from_bytes(&encode_elems(&c_init, DType::F32))
+            .expect("c");
+
+        ctx.cublas_gemm_row_major(&a_buf, &b_buf, &mut c_buf, params)
+            .expect("f32 3d broadcast b gemm");
+        let got = decode_elems(&c_buf.read_to_host_bytes().expect("d2h"), DType::F32);
+        let expected = ref_gemm_row_major(&a_host, &b_host, &c_init, params);
+        for (idx, (&g, &e)) in got.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (g - e).abs() < 1e-4,
+                "F32 3D broadcast B mismatch at {idx}: got {g}, expected {e}"
+            );
+        }
+
+        // 2) Non-zero stride_b with trans_a = true, trans_b = true, beta = 0.0.
+        let stride_a_t = (k * m) as i64;
+        let stride_b_t = (n * k) as i64;
+        let stride_c_t = (m * n) as i64;
+        let a_t_host: Vec<f32> = (0..(batch_count * k * m))
+            .map(|i| ((i % 5) as f32) - 1.5)
+            .collect();
+        let b_t_host: Vec<f32> = (0..(batch_count * n * k))
+            .map(|i| ((i % 6) as f32) * 0.5 - 1.0)
+            .collect();
+        let c_t_init = vec![99.0f32; batch_count * m * n];
+        let params_t = CublasGemmParams {
+            batch_count,
+            m,
+            n,
+            k,
+            a_offset: 0,
+            b_offset: 0,
+            c_offset: 0,
+            trans_a: true,
+            trans_b: true,
+            lda: m,
+            ldb: k,
+            ldc: n,
+            stride_a: stride_a_t,
+            stride_b: stride_b_t,
+            stride_c: stride_c_t,
+            alpha: 1.0,
+            beta: 0.0,
+            dtype: DType::F32,
+        };
+        let a_t_buf = ctx
+            .alloc_from_bytes(&encode_elems(&a_t_host, DType::F32))
+            .expect("a_t");
+        let b_t_buf = ctx
+            .alloc_from_bytes(&encode_elems(&b_t_host, DType::F32))
+            .expect("b_t");
+        let mut c_t_buf = ctx
+            .alloc_from_bytes(&encode_elems(&c_t_init, DType::F32))
+            .expect("c_t");
+        ctx.cublas_gemm_row_major(&a_t_buf, &b_t_buf, &mut c_t_buf, params_t)
+            .expect("f32 3d TT gemm");
+        let got_t = decode_elems(&c_t_buf.read_to_host_bytes().expect("d2h"), DType::F32);
+        let expected_t = ref_gemm_row_major(&a_t_host, &b_t_host, &c_t_init, params_t);
+        for (idx, (&g, &e)) in got_t.iter().zip(expected_t.iter()).enumerate() {
+            assert!(
+                (g - e).abs() < 1e-4,
+                "F32 3D TT mismatch at {idx}: got {g}, expected {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn cublas_gemm_row_major_f16_and_bf16_2d_and_3d_nt_and_tn() {
+        let ctx = ops_dispatch::new_mock_cuda_context(0).expect("mock cuda ctx");
+
+        for dtype in [DType::F16, DType::BF16] {
+            for &(batch_count, trans_a, trans_b, stride_b_zero) in &[
+                (1usize, false, true, false),
+                (1usize, true, false, false),
+                (3usize, false, true, true),
+                (3usize, true, false, false),
+            ] {
+                let m = 2;
+                let n = 3;
+                let k = 4;
+                let a_offset = 2;
+                let b_offset = 1;
+                let c_offset = 2;
+                let lda = if trans_a { m } else { k };
+                let ldb = if trans_b { k } else { n };
+                let ldc = n;
+                let stride_a = if batch_count > 1 { (m * k) as i64 } else { 0 };
+                let stride_b = if batch_count > 1 && !stride_b_zero {
+                    (k * n) as i64
+                } else {
+                    0
+                };
+                let stride_c = if batch_count > 1 { (m * n) as i64 } else { 0 };
+
+                let a_raw: Vec<f32> = (0..(a_offset + batch_count * m * k))
+                    .map(|i| ((i % 7) as f32) * 0.5 - 1.5)
+                    .collect();
+                let b_batches = if stride_b == 0 { 1 } else { batch_count };
+                let b_raw: Vec<f32> = (0..(b_offset + b_batches * k * n))
+                    .map(|i| ((i % 5) as f32) * 0.5 - 1.0)
+                    .collect();
+                let c_raw: Vec<f32> = (0..(c_offset + batch_count * m * n))
+                    .map(|i| ((i % 4) as f32) * 0.25 + 0.5)
+                    .collect();
+
+                // Quantize inputs to target dtype so reference matches exact stored operands.
+                let a_bytes = encode_elems(&a_raw, dtype);
+                let b_bytes = encode_elems(&b_raw, dtype);
+                let c_bytes = encode_elems(&c_raw, dtype);
+                let a_q = decode_elems(&a_bytes, dtype);
+                let b_q = decode_elems(&b_bytes, dtype);
+                let c_q = decode_elems(&c_bytes, dtype);
+
+                let params = CublasGemmParams {
+                    batch_count,
+                    m,
+                    n,
+                    k,
+                    a_offset,
+                    b_offset,
+                    c_offset,
+                    trans_a,
+                    trans_b,
+                    lda,
+                    ldb,
+                    ldc,
+                    stride_a,
+                    stride_b,
+                    stride_c,
+                    alpha: 1.0,
+                    beta: 0.5,
+                    dtype,
+                };
+
+                let a_buf = ctx.alloc_from_bytes(&a_bytes).expect("a");
+                let b_buf = ctx.alloc_from_bytes(&b_bytes).expect("b");
+                let mut c_buf = ctx.alloc_from_bytes(&c_bytes).expect("c");
+
+                ctx.cublas_gemm_row_major(&a_buf, &b_buf, &mut c_buf, params)
+                    .expect("half/bf16 gemm_ex");
+
+                let got = decode_elems(&c_buf.read_to_host_bytes().expect("d2h"), dtype);
+                let expected = ref_gemm_row_major(&a_q, &b_q, &c_q, params);
+                let tol = if dtype == DType::BF16 { 0.05 } else { 0.01 };
+                for (idx, (&g, &e)) in got.iter().zip(expected.iter()).enumerate() {
+                    assert!(
+                        (g - e).abs() <= tol,
+                        "{dtype} batch={batch_count} ({trans_a},{trans_b}) mismatch at {idx}: got {g}, expected {e}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cublas_gemm_row_major_bf16_falls_back_on_device_when_gemm_ex_unsupported() {
+        // Clone the real-math mock context's driver & NVRTC, but replace `cublas_gemm_ex` and
+        // `cublas_gemm_strided_batched_ex` with stubs returning `CUBLAS_STATUS_NOT_SUPPORTED (15)`
+        // to simulate `sm_75` (Tesla T4) lacking BF16 Tensor Cores.
+        static EX_FAIL_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "system" fn fail_gemm_ex(
+            _h: CublasHandle,
+            _ta: c_int,
+            _tb: c_int,
+            _m: c_int,
+            _n: c_int,
+            _k: c_int,
+            _alpha: *const c_void,
+            _a: *const c_void,
+            _at: c_int,
+            _lda: c_int,
+            _b: *const c_void,
+            _bt: c_int,
+            _ldb: c_int,
+            _beta: *const c_void,
+            _c: *mut c_void,
+            _ct: c_int,
+            _ldc: c_int,
+            _compute: c_int,
+            _algo: c_int,
+        ) -> CublasStatus {
+            EX_FAIL_CALLS.fetch_add(1, Ordering::Relaxed);
+            15
+        }
+
+        let base_ctx = ops_dispatch::new_mock_cuda_context(0).expect("base mock ctx");
+        let base_syms = base_ctx
+            .cublas
+            .as_ref()
+            .expect("cublas present")
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lib
+            .symbols;
+        let fallback_cublas = LoadedCublas::from_symbols(CublasSymbols {
+            cublas_gemm_ex: Some(fail_gemm_ex),
+            cublas_gemm_strided_batched_ex: None,
+            ..base_syms
+        });
+        let nvrtc = NvrtcCompiler::from_symbols(NvrtcSymbols {
+            nvrtc_create_program: ctx_mock_nvrtc_create,
+            nvrtc_compile_program: ctx_mock_nvrtc_compile,
+            nvrtc_get_ptx_size: ctx_mock_nvrtc_ptx_size,
+            nvrtc_get_ptx: ctx_mock_nvrtc_ptx,
+            nvrtc_get_program_log_size: ctx_mock_nvrtc_log_size,
+            nvrtc_get_program_log: ctx_mock_nvrtc_log,
+            nvrtc_destroy_program: ctx_mock_nvrtc_destroy,
+        });
+        let ctx = CudaContext::from_parts(
+            0,
+            Arc::clone(&base_ctx.handle.driver),
+            Some(nvrtc),
+            Some(fallback_cublas),
+            None,
+        )
+        .expect("fallback ctx");
+
+        let m = 2;
+        let n = 3;
+        let k = 4;
+        let a_raw: Vec<f32> = (0..(2 + m * k)).map(|i| (i as f32) * 0.5 - 2.0).collect();
+        let b_raw: Vec<f32> = (0..(1 + n * k)).map(|i| (i as f32) * 0.25 - 1.0).collect();
+        let c_raw: Vec<f32> = (0..(2 + m * n)).map(|i| 5.0 + (i as f32) * 0.5).collect();
+
+        let a_bytes = encode_elems(&a_raw, DType::BF16);
+        let b_bytes = encode_elems(&b_raw, DType::BF16);
+        let c_bytes = encode_elems(&c_raw, DType::BF16);
+        let a_q = decode_elems(&a_bytes, DType::BF16);
+        let b_q = decode_elems(&b_bytes, DType::BF16);
+        let c_q = decode_elems(&c_bytes, DType::BF16);
+
+        let params = CublasGemmParams {
+            batch_count: 1,
+            m,
+            n,
+            k,
+            a_offset: 2,
+            b_offset: 1,
+            c_offset: 2,
+            trans_a: false,
+            trans_b: true,
+            lda: k,
+            ldb: k,
+            ldc: n,
+            stride_a: 0,
+            stride_b: 0,
+            stride_c: 0,
+            alpha: 1.0,
+            beta: 0.5,
+            dtype: DType::BF16,
+        };
+
+        let a_buf = ctx.alloc_from_bytes(&a_bytes).expect("a");
+        let b_buf = ctx.alloc_from_bytes(&b_bytes).expect("b");
+        let mut c_buf = ctx.alloc_from_bytes(&c_bytes).expect("c");
+
+        let before = EX_FAIL_CALLS.load(Ordering::Relaxed);
+        ctx.cublas_gemm_row_major(&a_buf, &b_buf, &mut c_buf, params)
+            .expect("on-device BF16->F32 fallback must succeed");
+        assert_eq!(
+            EX_FAIL_CALLS.load(Ordering::Relaxed),
+            before + 4,
+            "must try all 4 GemmEx compute/algo combinations before falling back on-device"
+        );
+
+        let got = decode_elems(&c_buf.read_to_host_bytes().expect("d2h"), DType::BF16);
+        let expected = ref_gemm_row_major(&a_q, &b_q, &c_q, params);
+        for (idx, (&g, &e)) in got.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (g - e).abs() <= 0.05,
+                "BF16 on-device fallback mismatch at {idx}: got {g}, expected {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn cublas_gemm_row_major_validation_and_k_zero_half_edge_cases() {
+        let ctx = ops_dispatch::new_mock_cuda_context(0).expect("mock cuda ctx");
+        let a = ctx.alloc_zeroed(64).expect("a");
+        let b = ctx.alloc_zeroed(64).expect("b");
+        let mut c = ctx.alloc_zeroed(64).expect("c");
+
+        let base = CublasGemmParams {
+            batch_count: 2,
+            m: 2,
+            n: 2,
+            k: 2,
+            a_offset: 0,
+            b_offset: 0,
+            c_offset: 0,
+            trans_a: false,
+            trans_b: false,
+            lda: 2,
+            ldb: 2,
+            ldc: 2,
+            stride_a: 4,
+            stride_b: 4,
+            stride_c: 4,
+            alpha: 1.0,
+            beta: 0.0,
+            dtype: DType::F32,
+        };
+
+        // Negative strides rejected with InvalidArgument.
+        assert!(matches!(
+            ctx.cublas_gemm_row_major(
+                &a,
+                &b,
+                &mut c,
+                CublasGemmParams {
+                    stride_a: -1,
+                    ..base
+                }
+            ),
+            Err(FireError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            ctx.cublas_gemm_row_major(
+                &a,
+                &b,
+                &mut c,
+                CublasGemmParams {
+                    stride_b: -1,
+                    ..base
+                }
+            ),
+            Err(FireError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            ctx.cublas_gemm_row_major(
+                &a,
+                &b,
+                &mut c,
+                CublasGemmParams {
+                    stride_c: -1,
+                    ..base
+                }
+            ),
+            Err(FireError::InvalidArgument(_))
+        ));
+        // Overlapping output batch stride rejected with InvalidArgument.
+        assert!(matches!(
+            ctx.cublas_gemm_row_major(
+                &a,
+                &b,
+                &mut c,
+                CublasGemmParams {
+                    stride_c: 3,
+                    ..base
+                }
+            ),
+            Err(FireError::InvalidArgument(_))
+        ));
+        // Undersized leading dim rejected with InvalidArgument.
+        assert!(matches!(
+            ctx.cublas_gemm_row_major(&a, &b, &mut c, CublasGemmParams { lda: 1, ..base }),
+            Err(FireError::InvalidArgument(_))
+        ));
+        // Unsupported dtype rejected with DTypeMismatch.
+        assert!(matches!(
+            ctx.cublas_gemm_row_major(
+                &a,
+                &b,
+                &mut c,
+                CublasGemmParams {
+                    dtype: DType::I32,
+                    ..base
+                }
+            ),
+            Err(FireError::DTypeMismatch(_))
+        ));
+        // batch_count == 0 returns Ok(()) cleanly.
+        ctx.cublas_gemm_row_major(
+            &a,
+            &b,
+            &mut c,
+            CublasGemmParams {
+                batch_count: 0,
+                ..base
+            },
+        )
+        .expect("batch_count == 0");
+
+        // k == 0 for F16 with non-zero c_offset preserves prefix elements and scales target slice.
+        let c_vals = [9.0f32, 1.0, -2.0, 3.0, 4.0];
+        let mut c_f16 = ctx
+            .alloc_from_bytes(&encode_elems(&c_vals, DType::F16))
+            .expect("c_f16");
+        let empty = ctx.alloc_zeroed(0).expect("empty");
+        ctx.cublas_gemm_row_major(
+            &empty,
+            &empty,
+            &mut c_f16,
+            CublasGemmParams {
+                batch_count: 1,
+                m: 2,
+                n: 2,
+                k: 0,
+                a_offset: 0,
+                b_offset: 0,
+                c_offset: 1,
+                trans_a: false,
+                trans_b: false,
+                lda: 0,
+                ldb: 2,
+                ldc: 2,
+                stride_a: 0,
+                stride_b: 0,
+                stride_c: 0,
+                alpha: 1.0,
+                beta: 2.0,
+                dtype: DType::F16,
+            },
+        )
+        .expect("k == 0 f16 scale");
+        let got = decode_elems(&c_f16.read_to_host_bytes().expect("d2h"), DType::F16);
+        assert_eq!(got, vec![9.0, 2.0, -4.0, 6.0, 8.0]);
     }
 }

@@ -7,14 +7,14 @@ use fire_types::{DType, Device, FireError, FireResult, Shape};
 
 use crate::cuda::kernels_wave10::CudaSpecialBinaryOp;
 use crate::dispatch_cuda_rocm::{
-    run_discrete_gpu_host_fallback, run_discrete_gpu_host_fallback_pair,
-    try_cuda_or_rocm_special_binary,
+    is_discrete_gpu_native_float, run_discrete_gpu_host_fallback,
+    run_discrete_gpu_host_fallback_pair, try_cuda_or_rocm_special_binary,
 };
 use crate::rocm::ops_dispatch::RocmSpecialBinaryOp;
 use crate::{
-    cpu, cpu_pool, ensure_same_device, host_copy_buffer, meta, rebind_view, record_cpu_op,
-    record_fallback_op, record_igpu_op, record_meta_op, require_igpu, StorageBuffer, TensorView,
-    UnaryOp,
+    cpu, cpu_pool, cuda, ensure_same_device, host_copy_buffer, meta, rebind_view, record_cpu_op,
+    record_cuda_op, record_fallback_op, record_igpu_op, record_meta_op, require_igpu,
+    StorageBuffer, TensorView, UnaryOp,
 };
 
 pub use crate::rocm::{
@@ -540,6 +540,12 @@ pub fn run_lerp_scalar(
             record_meta_op();
             Ok(meta::empty_output(&out_shape, start.dtype))
         }
+        Device::Cuda(ord) if is_discrete_gpu_native_float(start.dtype) && out_shape.rank() <= 8 => {
+            let ctx = cuda::cuda_context_for_ordinal(ord)?;
+            let out = ctx.run_lerp_scalar(start, end, weight as f32)?;
+            record_cuda_op(ord);
+            Ok(StorageBuffer::Cuda(out))
+        }
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback(dev, || {
             let hs = host_copy_buffer(start)?;
             let he = host_copy_buffer(end)?;
@@ -602,6 +608,12 @@ pub fn run_lerp_tensor(
             let _ = weight.strides.expand(weight.shape, &out_shape)?;
             record_meta_op();
             Ok(meta::empty_output(&out_shape, start.dtype))
+        }
+        Device::Cuda(ord) if is_discrete_gpu_native_float(start.dtype) && out_shape.rank() <= 8 => {
+            let ctx = cuda::cuda_context_for_ordinal(ord)?;
+            let out = ctx.run_lerp_tensor(start, end, weight)?;
+            record_cuda_op(ord);
+            Ok(StorageBuffer::Cuda(out))
         }
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback(dev, || {
             let hs = host_copy_buffer(start)?;
@@ -728,6 +740,12 @@ pub fn run_unary_backward_hp(
         Device::Meta => {
             record_meta_op();
             Ok(meta::empty_output(saved.shape, saved.dtype))
+        }
+        Device::Cuda(ord) if is_discrete_gpu_native_float(saved.dtype) => {
+            let ctx = cuda::cuda_context_for_ordinal(ord)?;
+            let out = ctx.run_unary_backward(op, grad_out, saved)?;
+            record_cuda_op(ord);
+            Ok(StorageBuffer::Cuda(out))
         }
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback(dev, || {
             let hg = host_copy_buffer(grad_out)?;

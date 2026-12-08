@@ -1649,6 +1649,174 @@ pub fn run_fused_pointwise(
     }
 }
 
+/// Fills a strided view in-place on `Device::Cuda(_)` across all 17 dtypes with zero host fallback.
+pub fn run_fill_strided_cuda(
+    dst: &mut StorageBuffer,
+    shape: &Shape,
+    strides: &Strides,
+    offset: usize,
+    dtype: DType,
+    val: f64,
+) -> FireResult<()> {
+    match dst {
+        StorageBuffer::Cuda(d) => {
+            let ord = d.ordinal();
+            let ctx = cuda::cuda_context_for_ordinal(ord)?;
+            ctx.run_fill_strided(d, shape, strides, offset, dtype, val)?;
+            record_cuda_op(ord);
+            Ok(())
+        }
+        other => Err(FireError::DeviceMismatch(format!(
+            "run_fill_strided_cuda requires Cuda buffer, got {}",
+            other.device()
+        ))),
+    }
+}
+
+/// Fills a strided view in-place on `Device::Cuda(_)` with a raw byte pattern (`elem_bytes` in
+/// `1, 2, 4, 8, 16`) with zero host fallback.
+pub fn run_fill_pattern_strided_cuda(
+    dst: &mut StorageBuffer,
+    shape: &Shape,
+    strides: &Strides,
+    offset: usize,
+    pat: [u8; 16],
+    elem_bytes: usize,
+) -> FireResult<()> {
+    match dst {
+        StorageBuffer::Cuda(d) => {
+            let ord = d.ordinal();
+            let ctx = cuda::cuda_context_for_ordinal(ord)?;
+            ctx.launch_fill_strided(d, shape, strides, offset, elem_bytes, pat)?;
+            record_cuda_op(ord);
+            Ok(())
+        }
+        other => Err(FireError::DeviceMismatch(format!(
+            "run_fill_pattern_strided_cuda requires Cuda buffer, got {}",
+            other.device()
+        ))),
+    }
+}
+
+/// Copies dense contiguous bytes from `src` into a strided destination view on `Device::Cuda(_)`
+/// across all 17 dtypes with zero host fallback.
+pub fn run_copy_into_strided_cuda(
+    dst: &mut StorageBuffer,
+    dst_shape: &Shape,
+    dst_strides: &Strides,
+    dst_offset: usize,
+    dtype: DType,
+    src: &StorageBuffer,
+) -> FireResult<()> {
+    ensure_same_device(dst.device(), src.device(), "run_copy_into_strided_cuda")?;
+    match (dst, src) {
+        (StorageBuffer::Cuda(d), StorageBuffer::Cuda(s)) => {
+            let ord = d.ordinal();
+            let ctx = cuda::cuda_context_for_ordinal(ord)?;
+            ctx.launch_copy_into_strided(
+                d,
+                dst_shape,
+                dst_strides,
+                dst_offset,
+                dtype.byte_size(),
+                s,
+                0,
+            )?;
+            record_cuda_op(ord);
+            Ok(())
+        }
+        (d, s) => Err(FireError::DeviceMismatch(format!(
+            "run_copy_into_strided_cuda requires Cuda buffers, got {} and {}",
+            d.device(),
+            s.device()
+        ))),
+    }
+}
+
+/// Executes in-place strided `dst[i] = dst[i] + alpha * rhs[i]` accumulating in `f32`
+/// (`F32`/`F16`/`BF16`) natively on `Device::Cuda(_)` with zero host fallback.
+#[allow(clippy::too_many_arguments)]
+pub fn run_axpy_strided_cuda(
+    dst: &mut StorageBuffer,
+    shape: &Shape,
+    strides: &Strides,
+    offset: usize,
+    dtype: DType,
+    rhs: TensorView<'_>,
+    alpha: f32,
+) -> FireResult<()> {
+    ensure_same_device(dst.device(), rhs.device(), "run_axpy_strided_cuda")?;
+    match dst {
+        StorageBuffer::Cuda(d) => {
+            let ord = d.ordinal();
+            let ctx = cuda::cuda_context_for_ordinal(ord)?;
+            ctx.launch_axpy_strided(d, shape, strides, offset, dtype, rhs, alpha)?;
+            record_cuda_op(ord);
+            Ok(())
+        }
+        other => Err(FireError::DeviceMismatch(format!(
+            "run_axpy_strided_cuda requires Cuda buffer, got {}",
+            other.device()
+        ))),
+    }
+}
+
+/// Runs half-split Rotary Positional Embedding (RoPE) forward on 4D `[B, H, T, D]` tensors
+/// (`F32`/`F16`/`BF16`) natively on `Device::Cuda(_)` with zero host fallback.
+pub fn run_apply_rope_cuda(
+    x: TensorView<'_>,
+    theta: f32,
+    offset: usize,
+) -> FireResult<StorageBuffer> {
+    match x.device() {
+        Device::Cuda(ord) => {
+            let ctx = cuda::cuda_context_for_ordinal(ord)?;
+            let out = ctx.run_apply_rope(x, theta, offset)?;
+            record_cuda_op(ord);
+            Ok(StorageBuffer::Cuda(out))
+        }
+        other => Err(FireError::DeviceMismatch(format!(
+            "run_apply_rope_cuda requires Cuda input, got {other}"
+        ))),
+    }
+}
+
+/// Runs half-split Rotary Positional Embedding (RoPE) backward on 4D `[B, H, T, D]` tensors
+/// (`F32`/`F16`/`BF16`) natively on `Device::Cuda(_)` with zero host fallback.
+pub fn run_apply_rope_backward_cuda(
+    grad_out: TensorView<'_>,
+    theta: f32,
+    offset: usize,
+) -> FireResult<StorageBuffer> {
+    match grad_out.device() {
+        Device::Cuda(ord) => {
+            let ctx = cuda::cuda_context_for_ordinal(ord)?;
+            let out = ctx.run_apply_rope_backward(grad_out, theta, offset)?;
+            record_cuda_op(ord);
+            Ok(StorageBuffer::Cuda(out))
+        }
+        other => Err(FireError::DeviceMismatch(format!(
+            "run_apply_rope_backward_cuda requires Cuda input, got {other}"
+        ))),
+    }
+}
+
+/// Runs broadcast elementwise `pow(a, b)` (`F32`/`F16`/`BF16`) natively on `Device::Cuda(_)`
+/// with zero host fallback.
+pub fn run_pow_cuda(
+    a: TensorView<'_>,
+    b: TensorView<'_>,
+    out_shape: &Shape,
+) -> FireResult<StorageBuffer> {
+    ensure_same_device(a.device(), b.device(), "run_pow_cuda")?;
+    match a.device() {
+        Device::Cuda(ord) => dispatch_cuda_rocm::run_cuda_pow(ord, a, b, out_shape),
+        other => Err(FireError::DeviceMismatch(format!(
+            "run_pow_cuda requires Cuda inputs, got {other}"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

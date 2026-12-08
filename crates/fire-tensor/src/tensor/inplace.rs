@@ -52,45 +52,51 @@ impl Tensor {
         }
 
         // Native zero-fallback on-device strided AXPY (with f32 accumulation for F16/BF16).
-        if self.device() == Device::Igpu
+        if matches!(self.device(), Device::Igpu | Device::Cuda(_))
             && matches!(self.dtype(), DType::F32 | DType::F16 | DType::BF16)
             && self.rank() <= 8
+            && !self.has_internal_overlap()
         {
             let rhs = if self.storage_id() == aligned_other.storage_id() {
                 crate::autograd::no_grad(|| aligned_other.clone_tensor())?
             } else {
                 aligned_other
             };
+            let is_cuda = matches!(self.device(), Device::Cuda(_));
+            let run_axpy = |dst_buf: &mut fire_backend::StorageBuffer,
+                            vrhs: fire_backend::TensorView<'_>| {
+                if is_cuda {
+                    fire_backend::run_axpy_strided_cuda(
+                        dst_buf,
+                        self.shape(),
+                        self.strides(),
+                        self.storage_offset(),
+                        self.dtype(),
+                        vrhs,
+                        alpha,
+                    )
+                } else {
+                    fire_backend::run_axpy_strided_igpu(
+                        dst_buf,
+                        self.shape(),
+                        self.strides(),
+                        self.storage_offset(),
+                        self.dtype(),
+                        vrhs,
+                        alpha,
+                    )
+                }
+            };
             let rhs_id = rhs.storage_id();
             let dst_id = self.storage_id();
             if rhs_id < dst_id {
                 rhs.with_view(|vrhs| {
-                    self.storage().with_buffer_mut(|dst_buf| {
-                        fire_backend::run_axpy_strided_igpu(
-                            dst_buf,
-                            self.shape(),
-                            self.strides(),
-                            self.storage_offset(),
-                            self.dtype(),
-                            vrhs,
-                            alpha,
-                        )
-                    })
+                    self.storage()
+                        .with_buffer_mut(|dst_buf| run_axpy(dst_buf, vrhs))
                 })?;
             } else {
-                self.storage().with_buffer_mut(|dst_buf| {
-                    rhs.with_view(|vrhs| {
-                        fire_backend::run_axpy_strided_igpu(
-                            dst_buf,
-                            self.shape(),
-                            self.strides(),
-                            self.storage_offset(),
-                            self.dtype(),
-                            vrhs,
-                            alpha,
-                        )
-                    })
-                })?;
+                self.storage()
+                    .with_buffer_mut(|dst_buf| rhs.with_view(|vrhs| run_axpy(dst_buf, vrhs)))?;
             }
             self.storage().bump_version();
             return Ok(());
@@ -223,6 +229,20 @@ impl Tensor {
             self.storage().bump_version();
             return Ok(());
         }
+        if matches!(self.device(), Device::Cuda(_)) && self.rank() <= 8 {
+            self.storage().with_buffer_mut(|dst_buf| {
+                fire_backend::run_fill_pattern_strided_cuda(
+                    dst_buf,
+                    self.shape(),
+                    self.strides(),
+                    self.storage_offset(),
+                    pat,
+                    width,
+                )
+            })?;
+            self.storage().bump_version();
+            return Ok(());
+        }
         let dtype = self.dtype();
         let pat_slice = &pat[..width];
         crate::record_host_fallback(self.device());
@@ -268,6 +288,20 @@ impl Tensor {
     pub fn fill_(&self, val: f64) -> FireResult<()> {
         self.storage().ensure_writable()?;
         if self.device() == Device::Meta || self.numel() == 0 {
+            self.storage().bump_version();
+            return Ok(());
+        }
+        if matches!(self.device(), Device::Cuda(_)) && self.rank() <= 8 {
+            self.storage().with_buffer_mut(|dst_buf| {
+                fire_backend::run_fill_strided_cuda(
+                    dst_buf,
+                    self.shape(),
+                    self.strides(),
+                    self.storage_offset(),
+                    self.dtype(),
+                    val,
+                )
+            })?;
             self.storage().bump_version();
             return Ok(());
         }
@@ -336,6 +370,16 @@ impl Tensor {
             return Ok(());
         }
 
+        // On CUDA, perform same-device cross-dtype casts natively on device before D2D copy.
+        let aligned_src = if matches!(self.device(), Device::Cuda(_))
+            && self.device() == aligned_src.device()
+            && self.dtype() != aligned_src.dtype()
+        {
+            crate::autograd::no_grad(|| aligned_src.to_dtype(self.dtype()))?
+        } else {
+            aligned_src
+        };
+
         // Zero-host-fallback device-to-device copy when on the same device & dtype.
         if self.device() == aligned_src.device() && self.dtype() == aligned_src.dtype() {
             if self.is_dense_packed() {
@@ -366,7 +410,7 @@ impl Tensor {
                     self.storage().bump_version();
                     return Ok(());
                 }
-            } else if self.device() == Device::Igpu && self.rank() <= 8 {
+            } else if matches!(self.device(), Device::Igpu | Device::Cuda(_)) && self.rank() <= 8 {
                 let src_dense = if aligned_src.is_dense_packed()
                     && self.storage_id() != aligned_src.storage_id()
                 {
@@ -374,33 +418,42 @@ impl Tensor {
                 } else {
                     crate::autograd::no_grad(|| aligned_src.clone_tensor())?
                 };
+                let is_cuda = matches!(self.device(), Device::Cuda(_));
+                let run_copy_strided =
+                    |dst_buf: &mut fire_backend::StorageBuffer,
+                     src_buf: &fire_backend::StorageBuffer| {
+                        if is_cuda {
+                            fire_backend::run_copy_into_strided_cuda(
+                                dst_buf,
+                                self.shape(),
+                                self.strides(),
+                                self.storage_offset(),
+                                self.dtype(),
+                                src_buf,
+                            )
+                        } else {
+                            fire_backend::run_copy_into_strided_igpu(
+                                dst_buf,
+                                self.shape(),
+                                self.strides(),
+                                self.storage_offset(),
+                                self.dtype(),
+                                src_buf,
+                            )
+                        }
+                    };
                 let src_id = src_dense.storage_id();
                 let dst_id = self.storage_id();
                 if src_id < dst_id {
                     src_dense.storage().with_buffer(|src_buf| {
-                        self.storage().with_buffer_mut(|dst_buf| {
-                            fire_backend::run_copy_into_strided_igpu(
-                                dst_buf,
-                                self.shape(),
-                                self.strides(),
-                                self.storage_offset(),
-                                self.dtype(),
-                                src_buf,
-                            )
-                        })
+                        self.storage()
+                            .with_buffer_mut(|dst_buf| run_copy_strided(dst_buf, src_buf))
                     })?;
                 } else {
                     self.storage().with_buffer_mut(|dst_buf| {
-                        src_dense.storage().with_buffer(|src_buf| {
-                            fire_backend::run_copy_into_strided_igpu(
-                                dst_buf,
-                                self.shape(),
-                                self.strides(),
-                                self.storage_offset(),
-                                self.dtype(),
-                                src_buf,
-                            )
-                        })
+                        src_dense
+                            .storage()
+                            .with_buffer(|src_buf| run_copy_strided(dst_buf, src_buf))
                     })?;
                 }
                 self.storage().bump_version();
