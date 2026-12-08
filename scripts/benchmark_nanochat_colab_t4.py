@@ -44,160 +44,26 @@ def get_peak_cpu_mib() -> tuple[float, float]:
 
 
 def install_fire_torch_compat(fire_python_dir: str, compile_mode: str = "eager") -> Any:
-    """Install the 9 documented Python drop-in shims so unmodified `karpathy/nanochat` runs on Fire."""
+    """Bind unmodified `karpathy/nanochat` onto Fire's native drop-in SDK via `sys.modules['torch']`."""
     if fire_python_dir not in sys.path:
         sys.path.insert(0, fire_python_dir)
     import fire
-    from fire import _tensor_inplace
 
     if getattr(fire, "_nanochat_compat_installed", False):
         return fire
 
-    fire.Tensor.__hash__ = object.__hash__  # type: ignore[assignment]
+    if compile_mode == "eager":
+        orig_compile = fire.compile
 
-    for fn_name in ("zeros", "ones", "empty", "randn", "rand"):
-        orig = getattr(fire, fn_name)
+        class _EagerCompileProxy:
+            def __call__(self, fn: Any = None, *a: Any, **kw: Any) -> Any:
+                return (lambda f: f) if fn is None else fn
 
-        def _make_vararg(f: Any) -> Any:
-            def _wrapped(*size: Any, **kw: Any) -> Any:
-                sh = tuple(int(x) for x in size[0]) if (len(size) == 1 and isinstance(size[0], (tuple, list))) else tuple(int(x) for x in size)
-                return f(sh, **kw)
-            return _wrapped
+            def __getattr__(self, k: str) -> Any:
+                return getattr(orig_compile, k)
 
-        setattr(fire, fn_name, _make_vararg(orig))
-
-    def _md_getattr(self: Any, name: str) -> Any:
-        mods = self.__dict__.get("_modules_map") or {}
-        if name in mods:
-            return mods[name]
-        raise AttributeError(name)
-
-    fire.nn.ModuleDict.__getattr__ = _md_getattr  # type: ignore[attr-defined]
-
-    orig_rms = fire.ops.rms_norm
-
-    def _compat_rms(x: Any, normalized_shape_or_weight: Any = None, weight: Any = None, eps: float | None = 1e-6) -> Any:
-        w = weight if isinstance(normalized_shape_or_weight, (tuple, list)) else normalized_shape_or_weight
-        return orig_rms(x, w, eps=1e-6 if eps is None else float(eps))
-
-    fire.nn.functional.rms_norm = _compat_rms  # type: ignore[assignment]
-
-    orig_sdpa = fire.ops.scaled_dot_product_attention
-
-    def _compat_sdpa(q: Any, k: Any, v: Any, attn_mask: Any = None, dropout_p: float = 0.0, is_causal: bool = False, scale: float | None = None, enable_gqa: bool = False) -> Any:
-        if attn_mask is None:
-            return orig_sdpa(q, k, v, is_causal=is_causal, enable_gqa=enable_gqa, scale=scale)
-        scale_val = (q.shape[-1] ** -0.5) if scale is None else float(scale)
-        if enable_gqa and q.shape[1] != k.shape[1]:
-            rep = q.shape[1] // k.shape[1]
-            k = k.repeat_interleave(rep, dim=1)
-            v = v.repeat_interleave(rep, dim=1)
-        scores = (q @ k.transpose(-2, -1)) * scale_val
-        if attn_mask.dtype == "bool":
-            scores = scores.masked_fill(fire.logical_not(attn_mask), float("-inf"))
-        else:
-            scores = scores + attn_mask.to(scores.dtype)
-        return fire.ops.softmax(scores, dim=-1) @ v
-
-    fire.nn.functional.scaled_dot_product_attention = _compat_sdpa  # type: ignore[assignment]
-
-    orig_compile = fire.compile
-
-    class _CompileProxy:
-        def __call__(self, fn: Any = None, **kw: Any) -> Any:
-            if compile_mode == "compile":
-                kw2 = {k: v for k, v in kw.items() if k != "dynamic"}
-                return orig_compile(fn, **kw2) if fn is not None else (lambda f: orig_compile(f, **kw2))
-            return (lambda f: f) if fn is None else fn
-
-        def __getattr__(self, k: str) -> Any:
-            return getattr(orig_compile, k)
-
-    fire._orig_compile_mod = orig_compile  # type: ignore[attr-defined]
-    fire.compile = _CompileProxy()  # type: ignore[assignment]
-
-    if not hasattr(fire.optim, "Optimizer"):
-        class _BaseOptimizer:
-            def __init__(self, params: Any, defaults: dict[str, Any]) -> None:
-                self.defaults = dict(defaults)
-                self.state: dict[Any, dict[str, Any]] = collections.defaultdict(dict)
-                self.param_groups: list[dict[str, Any]] = []
-                plist = list(params)
-                if plist and isinstance(plist[0], dict):
-                    for g in plist:
-                        grp = dict(defaults)
-                        grp.update(g)
-                        grp["params"] = list(grp["params"])
-                        self.param_groups.append(grp)
-                else:
-                    grp = dict(defaults)
-                    grp["params"] = plist
-                    self.param_groups.append(grp)
-
-            def zero_grad(self, set_to_none: bool = True) -> None:
-                for g in self.param_groups:
-                    for p in g["params"]:
-                        if set_to_none:
-                            p.grad = None
-                        elif p.grad is not None:
-                            p.grad.zero_()
-
-        fire.optim.Optimizer = _BaseOptimizer  # type: ignore[attr-defined]
-
-    orig_chk = _tensor_inplace._check_scalar
-    _tensor_inplace._check_scalar = lambda val, name: float(val.item()) if (isinstance(val, fire.Tensor) and val.ndim == 0) else orig_chk(val, name)  # type: ignore[assignment]
-
-    int_dtypes = ("i64", "i32", "i16", "i8", "u8", "u16", "u32", "u64")
-
-    def _wrap_bin(op_name: str, orig_fn: Any) -> Any:
-        def _m(self: Any, other: Any, *args: Any, **kw: Any) -> Any:
-            if op_name in ("__add__", "__radd__", "__sub__", "__rsub__", "__mul__", "__rmul__"):
-                if self.dtype in int_dtypes and ((isinstance(other, fire.Tensor) and other.dtype in int_dtypes) or isinstance(other, (int, float))):
-                    dst = self.dtype
-                    o_f = other.to(fire.float32) if isinstance(other, fire.Tensor) else float(other)
-                    return orig_fn(self.to(fire.float32), o_f, *args, **kw).to(dst)
-            if isinstance(other, fire.Tensor) and self.ndim == 0 and self.device != other.device:
-                sval = float(self.item())
-                if op_name == "__mul__":
-                    return other * sval
-                if op_name == "__add__":
-                    return other + sval
-                if op_name == "__sub__":
-                    return sval - other
-                if op_name == "__truediv__":
-                    return sval / other
-                self = self.to(device=other.device, dtype=other.dtype)
-            if isinstance(other, fire.Tensor):
-                if other.ndim == 0 and other.device != self.device:
-                    other = float(other.item())
-                elif other.dtype == "bool" and self.dtype != "bool":
-                    other = other.to(self.dtype)
-                elif self.dtype == "bool" and other.dtype != "bool":
-                    self = self.to(other.dtype)
-                elif self.dtype != other.dtype and self.dtype in ("f32", "f16", "bf16") and other.dtype in ("f32", "f16", "bf16"):
-                    if self.ndim == 0 and other.ndim > 0:
-                        self = self.to(other.dtype)
-                    elif other.ndim == 0 and self.ndim > 0:
-                        other = other.to(self.dtype)
-                    else:
-                        if self.dtype != "f32":
-                            self = self.to(fire.float32)
-                        if other.dtype != "f32":
-                            other = other.to(fire.float32)
-            if args and isinstance(args[0], fire.Tensor) and args[0].ndim == 0:
-                args = (float(args[0].item()),) + args[1:]
-            if "weight" in kw and isinstance(kw["weight"], fire.Tensor) and kw["weight"].ndim == 0:
-                kw["weight"] = float(kw["weight"].item())
-            return orig_fn(self, other, *args, **kw)
-
-        return _m
-
-    for op_name in ("__add__", "__radd__", "__sub__", "__rsub__", "__mul__", "__rmul__", "__truediv__", "__rtruediv__", "add_", "sub_", "mul_", "div_", "lerp_"):
-        if hasattr(fire.Tensor, op_name):
-            setattr(fire.Tensor, op_name, _wrap_bin(op_name, getattr(fire.Tensor, op_name)))
-
-    orig_and = getattr(fire.Tensor, "__and__", None)
-    fire.Tensor.__and__ = lambda self, other: fire.logical_and(self, other) if (self.dtype == "bool" and isinstance(other, fire.Tensor) and other.dtype == "bool") else orig_and(self, other)  # type: ignore[assignment]
+        fire._orig_compile_mod = orig_compile  # type: ignore[attr-defined]
+        fire.compile = _EagerCompileProxy()  # type: ignore[assignment]
 
     if not hasattr(fire.cuda, "get_device_capability"):
         fire.cuda.get_device_capability = lambda dev=0: (7, 5)  # type: ignore[attr-defined]
