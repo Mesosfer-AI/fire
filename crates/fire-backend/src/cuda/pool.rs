@@ -700,6 +700,47 @@ impl CudaBuffer {
         }
         self.pool.copy_dtod(self.ptr, src.ptr, self.byte_len)
     }
+
+    /// Whether the copy can be queued asynchronously on the current default stream.
+    pub(crate) fn can_copy_async_on_default_stream(&self) -> bool {
+        let handle = &self.pool.handle;
+        if handle.driver.async_symbols.cu_memcpy_dtod_async.is_none() {
+            return false;
+        }
+        let stream = handle.stream.lock().unwrap_or_else(|e| e.into_inner());
+        self.pool.can_use_default_stream_async(*stream)
+    }
+
+    /// Copies a byte range between buffers from the same CUDA context and slab pool.
+    pub(crate) fn copy_from_device_range(
+        &mut self,
+        dst_offset: usize,
+        src: &CudaBuffer,
+        src_offset: usize,
+        byte_count: usize,
+    ) -> FireResult<()> {
+        if !Arc::ptr_eq(&self.pool, &src.pool) {
+            return Err(FireError::DeviceMismatch(format!(
+                "CUDA range copy pool/context mismatch: dst cuda:{} vs src cuda:{}",
+                self.ordinal, src.ordinal
+            )));
+        }
+        let dst_ptr = self.range_ptr(dst_offset, byte_count)?;
+        let src_ptr = src.range_ptr(src_offset, byte_count)?;
+        self.pool.copy_dtod(dst_ptr, src_ptr, byte_count)
+    }
+
+    fn range_ptr(&self, offset: usize, byte_count: usize) -> FireResult<CuDevicePtr> {
+        if offset > self.byte_len || byte_count > self.byte_len - offset {
+            return Err(FireError::OutOfBounds(format!(
+                "CUDA buffer of {} bytes cannot address {byte_count} bytes at offset {offset}",
+                self.byte_len
+            )));
+        }
+        self.ptr
+            .checked_add(offset as CuDevicePtr)
+            .ok_or_else(|| FireError::OutOfBounds("CUDA range copy device pointer overflow".into()))
+    }
 }
 
 impl Drop for CudaBuffer {
@@ -940,20 +981,42 @@ pub(crate) mod mock_vram {
         byte_count: usize,
     ) -> CuResult {
         let mut table = vram_table().lock().unwrap_or_else(|e| e.into_inner());
-        let Some(src_copy) = table
-            .get(&src_device)
-            .and_then(|s| s.get(..byte_count).map(|sl| sl.to_vec()))
-        else {
+        fn locate(
+            table: &HashMap<CuDevicePtr, Vec<u8>>,
+            address: CuDevicePtr,
+            byte_count: usize,
+        ) -> Option<(CuDevicePtr, std::ops::Range<usize>)> {
+            table
+                .iter()
+                .filter_map(|(&base, bytes)| {
+                    let start = usize::try_from(address.checked_sub(base)?).ok()?;
+                    let end = start.checked_add(byte_count)?;
+                    (end <= bytes.len()).then_some((base, start..end))
+                })
+                .max_by_key(|(base, _)| *base)
+        }
+        let Some((src_base, src_range)) = locate(&table, src_device, byte_count) else {
             return 1;
         };
-        let Some(dst_buf) = table.get_mut(&dst_device) else {
+        let Some((dst_base, dst_range)) = locate(&table, dst_device, byte_count) else {
             return 1;
         };
-        if byte_count > dst_buf.len() {
+        let src_copy = table[&src_base][src_range].to_vec();
+        table.get_mut(&dst_base).expect("located buffer")[dst_range].copy_from_slice(&src_copy);
+        CUDA_SUCCESS
+    }
+
+    unsafe extern "system" fn mock_cu_memcpy_dtod_async(
+        dst_device: CuDevicePtr,
+        src_device: CuDevicePtr,
+        byte_count: usize,
+        stream: CuStream,
+    ) -> CuResult {
+        if stream.is_null() {
             return 1;
         }
-        dst_buf[..byte_count].copy_from_slice(&src_copy);
-        CUDA_SUCCESS
+        // SAFETY: The mock validates that both ranges exist before copying their bytes.
+        unsafe { mock_cu_memcpy_dtod(dst_device, src_device, byte_count) }
     }
 
     unsafe extern "system" fn mock_cu_memset_d8(
@@ -1355,7 +1418,7 @@ pub(crate) mod mock_vram {
             cu_mem_free_host: Some(mock_cu_mem_free_host),
             cu_memcpy_htod_async: Some(mock_cu_memcpy_htod_async),
             cu_memcpy_dtoh_async: Some(mock_cu_memcpy_dtoh_async),
-            cu_memcpy_dtod_async: None,
+            cu_memcpy_dtod_async: Some(mock_cu_memcpy_dtod_async),
             cu_memset_d8_async: None,
             cu_stream_begin_capture: Some(mock_cu_stream_begin_capture),
             cu_stream_end_capture: Some(mock_cu_stream_end_capture),
@@ -1383,6 +1446,50 @@ pub(crate) mod mock_vram {
 mod tests {
     use super::mock_vram::{is_live_ptr, mock_driver};
     use super::*;
+
+    #[test]
+    fn cuda_buffer_copy_device_range_respects_offsets_and_logical_lengths() {
+        let handle = CudaRuntimeHandle::new(
+            0,
+            mock_vram::mock_driver_with_async(),
+            0xCAFEusize as CuContext,
+            0xF00Dusize as CuStream,
+        );
+        let pool = CudaSlabPool::new(handle);
+        let source = pool.alloc_from_bytes(&[10, 20, 30, 40]).expect("source");
+        let mut destination = pool
+            .alloc_from_bytes(&[1, 2, 3, 4, 5])
+            .expect("destination");
+        assert!(destination.can_copy_async_on_default_stream());
+
+        destination
+            .copy_from_device_range(2, &source, 1, 2)
+            .expect("copy middle of source into destination");
+        assert_eq!(
+            destination.read_to_host_bytes().expect("read destination"),
+            [1, 2, 20, 30, 5]
+        );
+
+        assert!(matches!(
+            destination.copy_from_device_range(4, &source, 1, 2),
+            Err(FireError::OutOfBounds(_))
+        ));
+        assert!(matches!(
+            destination.copy_from_device_range(0, &source, 3, 2),
+            Err(FireError::OutOfBounds(_))
+        ));
+        assert!(matches!(
+            destination.copy_from_device_range(usize::MAX, &source, 0, 2),
+            Err(FireError::OutOfBounds(_))
+        ));
+        destination
+            .copy_from_device_range(5, &source, 4, 0)
+            .expect("empty copy at end of buffers");
+        assert_eq!(
+            destination.read_to_host_bytes().expect("read destination"),
+            [1, 2, 20, 30, 5]
+        );
+    }
 
     #[test]
     fn cuda_slab_pool_reuses_slabs_zeroes_memory_and_empties_cache() {

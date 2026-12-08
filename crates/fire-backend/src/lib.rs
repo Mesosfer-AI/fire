@@ -1744,6 +1744,26 @@ pub fn run_copy_into_strided_cuda(
     }
 }
 
+/// Updates a contiguous CUDA range with scalar-weight lerp against a separate source.
+pub fn run_lerp_scalar_inplace_cuda(
+    dst: &mut StorageBuffer,
+    dst_offset: usize,
+    end: TensorView<'_>,
+    weight: f32,
+) -> FireResult<()> {
+    ensure_same_device(dst.device(), end.device(), "run_lerp_scalar_inplace_cuda")?;
+    let StorageBuffer::Cuda(dst) = dst else {
+        return Err(FireError::DeviceMismatch(
+            "run_lerp_scalar_inplace_cuda requires CUDA buffers".into(),
+        ));
+    };
+    let ordinal = dst.ordinal();
+    cuda::cuda_context_for_ordinal(ordinal)?
+        .launch_lerp_scalar_inplace(dst, dst_offset, end, weight)?;
+    record_cuda_op(ordinal);
+    Ok(())
+}
+
 /// Executes in-place strided `dst[i] = dst[i] + alpha * rhs[i]` accumulating in `f32`
 /// (`F32`/`F16`/`BF16`) natively on `Device::Cuda(_)` with zero host fallback.
 #[allow(clippy::too_many_arguments)]

@@ -1097,7 +1097,10 @@ pub(crate) fn run_cuda_cat(
     let out_bytes = checked_byte_len(out_numel, first.dtype, OP)?;
 
     let ctx = cuda::cuda_context_for_ordinal(ord)?;
-    let mut out = ctx.alloc_zeroed(out_bytes)?;
+    // The destinations of the input slices partition the output, so every byte is written.
+    let mut out = ctx.alloc_uninit(out_bytes)?;
+    // Pool D2D copies use the default stream. Keep the kernel dispatch on custom streams.
+    let use_dense_copy = dim == 0 && out.can_copy_async_on_default_stream();
     let out_strides = Strides::contiguous(&out_shape);
     let axis_stride = out_strides.as_slice()[dim];
     let mut axis_cursor = 0usize;
@@ -1110,15 +1113,24 @@ pub(crate) fn run_cuda_cat(
             let dst_offset = axis_cursor.checked_mul(axis_stride).ok_or_else(|| {
                 FireError::OutOfBounds("cat(): destination offset overflow".into())
             })?;
-            ctx.launch_copy_into_strided(
-                &mut out,
-                v.shape,
-                &out_strides,
-                dst_offset,
-                elem_bytes,
-                src_ref.as_buf(),
-                src_off,
-            )?;
+            if use_dense_copy && v.is_contiguous() {
+                let dst_bytes = checked_byte_len(dst_offset, first.dtype, OP)?;
+                let src_bytes = src_off.checked_mul(elem_bytes).ok_or_else(|| {
+                    FireError::OutOfBounds("cat(): source byte offset overflow".into())
+                })?;
+                let bytes = checked_byte_len(v_numel, first.dtype, OP)?;
+                out.copy_from_device_range(dst_bytes, src_ref.as_buf(), src_bytes, bytes)?;
+            } else {
+                ctx.launch_copy_into_strided(
+                    &mut out,
+                    v.shape,
+                    &out_strides,
+                    dst_offset,
+                    elem_bytes,
+                    src_ref.as_buf(),
+                    src_off,
+                )?;
+            }
         }
         axis_cursor += v_axis;
     }

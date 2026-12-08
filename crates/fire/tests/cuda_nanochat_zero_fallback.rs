@@ -34,6 +34,36 @@ impl Drop for MockCudaGuard {
     }
 }
 
+#[test]
+fn cuda_lerp_scalar_inplace_updates_contiguous_views_without_allocating() -> FireResult<()> {
+    let ordinal = 884;
+    let _cuda = MockCudaGuard::install(ordinal)?;
+    let device = Device::Cuda(ordinal);
+    let context = existing_cuda_context(ordinal).expect("installed CUDA context");
+    for dtype in [DType::F32, DType::F16, DType::BF16] {
+        let base = Tensor::from_f32(&[9., 0., 2., 4., 9.], &[5], device)?.to_dtype(dtype)?;
+        let end = Tensor::from_f32(&[6., 6., 8., 10., 6.], &[5], device)?.to_dtype(dtype)?;
+        let dst = base.narrow(0, 1, 3)?;
+        let src = end.narrow(0, 1, 3)?;
+        let version = base.storage_version();
+        let alloc_calls = context.memory_stats().alloc_calls;
+
+        dst.lerp_scalar_(&src, 0.25)?;
+
+        assert_eq!(context.memory_stats().alloc_calls, alloc_calls, "{dtype}");
+        assert_eq!(base.storage_version(), version + 1);
+        assert_eq!(base.to_f32_vec()?, [9., 1.5, 3.5, 5.5, 9.]);
+        assert_eq!(end.to_f32_vec()?, [6., 6., 8., 10., 6.]);
+    }
+
+    let empty = Tensor::zeros(&[0, 2], DType::F32, device)?;
+    let end = Tensor::zeros(&[0, 2], DType::F32, device)?;
+    let version = empty.storage_version();
+    empty.lerp_scalar_(&end, 0.25)?;
+    assert_eq!(empty.storage_version(), version + 1);
+    Ok(())
+}
+
 struct NanoChatStepOut {
     loss: f32,
     wq: Vec<f32>,
@@ -920,5 +950,41 @@ fn wave2_p2_zero_fallback_compare_reduce_and_flash_attn_parity() -> FireResult<(
         5e-2,
     );
 
+    Ok(())
+}
+
+#[test]
+fn cuda_tanh_backward_from_output_allocates_only_the_gradient() -> FireResult<()> {
+    let ordinal = 889;
+    let _cuda = MockCudaGuard::install(ordinal)?;
+    let device = Device::Cuda(ordinal);
+    let context = existing_cuda_context(ordinal).expect("installed CUDA context");
+    let x = Tensor::from_f32(
+        &[-0.5, 0., 0.5, f32::INFINITY, f32::NAN, -16.],
+        &[2, 3],
+        device,
+    )?
+    .with_requires_grad(true);
+    let grad_storage = Tensor::from_f32(
+        &[99., 0.75, -0., -2., f32::INFINITY, 1., -2., 99.],
+        &[8],
+        device,
+    )?;
+    let grad = grad_storage.narrow(0, 1, 6)?.reshape(&[2, 3])?;
+    let y = x.tanh()?;
+    let expected: Vec<_> = y
+        .to_f32_vec()?
+        .into_iter()
+        .zip(grad.to_f32_vec()?)
+        .map(|(output, upstream)| upstream * (1.0 - output * output))
+        .collect();
+    let alloc_calls = context.memory_stats().alloc_calls;
+    y.backward_with_grad(grad)?;
+    assert_eq!(context.memory_stats().alloc_calls - alloc_calls, 1);
+    assert_eq!(x.grad().as_ref().map(Tensor::device), Some(device));
+    let actual = x.grad().expect("input grad").to_f32_vec()?;
+    for (a, e) in actual.into_iter().zip(expected) {
+        assert!(a.to_bits() == e.to_bits() || (a.is_nan() && e.is_nan()));
+    }
     Ok(())
 }

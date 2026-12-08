@@ -629,7 +629,7 @@ impl Tensor {
     }
 
     /// In-place linear interpolation `self = lerp(self, end, weight)` with scalar `weight`,
-    /// bumping storage version and copying back device-to-device with zero CPU fallback on iGPU.
+    /// bumping the shared storage version.
     pub fn lerp_scalar_(&self, end: &Tensor, weight: f64) -> FireResult<()> {
         self.ensure_inplace_allowed("lerp_")?;
         validate_same_device("lerp_", self, end)?;
@@ -641,6 +641,31 @@ impl Tensor {
                 "lerp_: broadcast shape {out_shape} cannot write in-place into shape {}",
                 self.shape()
             )));
+        }
+        if matches!(self.device(), Device::Cuda(_))
+            && matches!(self.dtype(), DType::F32 | DType::F16 | DType::BF16)
+            && self.shape() == end.shape()
+            && self.is_contiguous()
+            && end.is_contiguous()
+            && self.storage_id() != end.storage_id()
+        {
+            let dst = self.storage();
+            let run = |dst_buf: &mut fire_backend::StorageBuffer,
+                       end_view: fire_backend::TensorView<'_>| {
+                fire_backend::run_lerp_scalar_inplace_cuda(
+                    dst_buf,
+                    self.storage_offset(),
+                    end_view,
+                    weight as f32,
+                )
+            };
+            if dst.storage_id() < end.storage_id() {
+                dst.with_buffer_mut(|dst_buf| end.with_view(|end_view| run(dst_buf, end_view)))?;
+            } else {
+                end.with_view(|end_view| dst.with_buffer_mut(|dst_buf| run(dst_buf, end_view)))?;
+            }
+            dst.bump_version();
+            return Ok(());
         }
         let out = no_grad(|| self.lerp_scalar(end, weight))?;
         self.copy_(&out)

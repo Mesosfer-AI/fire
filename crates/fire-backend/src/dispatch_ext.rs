@@ -2339,6 +2339,27 @@ pub fn run_unary_backward(
     }
 }
 
+/// Computes FP32 tanh backward from the saved forward output on CUDA.
+pub fn run_tanh_backward_from_output_cuda(
+    grad_out: TensorView<'_>,
+    output: TensorView<'_>,
+) -> FireResult<StorageBuffer> {
+    ensure_same_device(
+        grad_out.device(),
+        output.device(),
+        "tanh_backward_from_output",
+    )?;
+    let Device::Cuda(ordinal) = output.device() else {
+        return Err(FireError::DeviceMismatch(
+            "tanh_backward_from_output expects CUDA inputs".into(),
+        ));
+    };
+    let ctx = cuda::cuda_context_for_ordinal(ordinal)?;
+    let grad_in = ctx.run_tanh_backward_from_output_f32(grad_out, output)?;
+    record_cuda_op(ordinal);
+    Ok(StorageBuffer::Cuda(grad_in))
+}
+
 /// Fills a strided view in-place on `Device::Igpu` with zero host fallback.
 pub fn run_fill_strided_igpu(
     dst: &mut StorageBuffer,

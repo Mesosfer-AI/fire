@@ -273,8 +273,14 @@ def worker_micro(framework: str) -> dict[str, Any]:
     _run("5b_sdpa_sliding_window_d6_f32", _sdpa_sw)
     if is_fire: _run("5d_sdpa_native_sw128_d6_f32", lambda: (lambda q, k, v: _fb(lambda: F.scaled_dot_product_attention(q, k, v, is_causal=True, window_size=128), [q, k, v]))(rn(4, 6, 256, 64, g=True), rn(4, 6, 256, 64, g=True), rn(4, 6, 256, 64, g=True)))
     _run("6_mlp_relu_sq_d6_f32", lambda: (lambda x: _fb(lambda: F.relu(x).square(), [x]))(rn(4, 256, 1536, g=True)))
-    _run("7a_softcap_ce_d6_f32", lambda: (lambda l, t: _fb(lambda: F.cross_entropy(15.0 * mod.tanh(l / 15.0), t, ignore_index=-1), [l]))(rn(1024, 4096, g=True), mod.randint(0, 4096, (1024,), device="cuda", dtype=i64)))
+    def _softcap_ce(tokens: int, vocab: int) -> dict[str, Any]:
+        logits = rn(tokens, vocab, g=True)
+        targets = mod.randint(0, vocab, (tokens,), device="cuda", dtype=i64)
+        return _fb(lambda: F.cross_entropy(15.0 * mod.tanh(logits / 15.0), targets, ignore_index=-1), [logits])
+
+    _run("7a_softcap_ce_d6_f32", lambda: _softcap_ce(1024, 4096))
     if is_fire: _run("7b_fused_linear_ce_d6_f32", lambda: (lambda x, w, t: _fb(lambda: mod.fused_linear_cross_entropy(x, w, t, bias=None), [x, w]))(rn(1024, 384, g=True), rn(4096, 384, g=True), mod.randint(0, 4096, (1024,), device="cuda", dtype=i64)))
+    _run("7c_softcap_ce_d12_f32", lambda: _softcap_ce(2048, 32768))
     def _muon_p() -> dict[str, Any]:
         x0 = rn(6, 384, 1536)
         def _fn() -> Any:
@@ -284,15 +290,23 @@ def worker_micro(framework: str) -> dict[str, Any]:
                 return x
         return _bench(_fn)
     _run("8a_muon_polar_noncontig_6x384x1536_f32", _muon_p)
-    def _adamw() -> dict[str, Any]:
-        p, g, m, v = rn(4096, 384), rn(4096, 384), mod.zeros(4096, 384, device="cuda", dtype=f32), mod.zeros(4096, 384, device="cuda", dtype=f32)
+    def _adamw(rows: int, cols: int) -> dict[str, Any]:
+        p, g = rn(rows, cols), rn(rows, cols)
+        m, v = (mod.zeros(rows, cols, device="cuda", dtype=f32) for _ in range(2))
         st_t, lr_t, b1_t, b2_t, eps_t, wd_t = (mod.tensor(val, dtype=f32) for val in (1.0, 1e-3, 0.8, 0.95, 1e-10, 0.01))
         def _fn() -> None:
             with mod.no_grad():
                 p.mul_(1 - lr_t * wd_t); m.lerp_(g, 1 - b1_t); v.lerp_(g.square(), 1 - b2_t)
                 p.add_(m / ((v / (1 - b2_t ** st_t)).sqrt() + eps_t), alpha=-(lr_t / (1 - b1_t ** st_t)))
         return _bench(_fn)
-    _run("8c_adamw_4096x384_f32", _adamw)
+    _run("8c_adamw_4096x384_f32", lambda: _adamw(4096, 384))
+    _run("8d_adamw_32768x768_f32", lambda: _adamw(32768, 768))
+
+    def _stack_muon() -> dict[str, Any]:
+        matrices = [rn(768, 3072) for _ in range(12)]
+        return _bench(lambda: mod.stack(matrices))
+
+    _run("8e_muon_stack_12x768x3072_f32", _stack_muon)
     return out
 
 
@@ -357,11 +371,17 @@ def print_summary(results: dict[str, Any]) -> None:
                 print(f"  Fire step ops -> cuda={step_stats['cuda_ops']}, fallback={step_stats['cpu_fallback_ops']}, cpu={step_stats['cpu_ops']}", flush=True)
     mf, mp = results.get("micro_profiler_t4", {}).get("fire", {}), results.get("micro_profiler_t4", {}).get("pytorch", {})
     print("\nMicro-Profiler Highlights (ms, Fire Before -> After vs PyTorch):", flush=True)
-    for k in ("3a_linear_3d_d6_f32", "3b_matmul_2d_contig_d6_f32", "3c_matmul_2d_d12_f16", "3d_lm_head_d6_f32", "5a_sdpa_causal_d6_f32", "6_mlp_relu_sq_d6_f32", "7a_softcap_ce_d6_f32", "8a_muon_polar_noncontig_6x384x1536_f32", "8c_adamw_4096x384_f32"):
+    for k in (
+        "3a_linear_3d_d6_f32", "3b_matmul_2d_contig_d6_f32", "3c_matmul_2d_d12_f16",
+        "3d_lm_head_d6_f32", "5a_sdpa_causal_d6_f32", "6_mlp_relu_sq_d6_f32",
+        "7a_softcap_ce_d6_f32", "8a_muon_polar_noncontig_6x384x1536_f32", "8c_adamw_4096x384_f32",
+        "7c_softcap_ce_d12_f32", "8d_adamw_32768x768_f32", "8e_muon_stack_12x768x3072_f32",
+    ):
         fe, pe = mf.get(k, {}), mp.get(k, {})
         av, pv = fe.get("fwd_bwd_ms") or fe.get("fwd_ms") or fe.get("median_ms"), pe.get("fwd_bwd_ms") or pe.get("fwd_ms") or pe.get("median_ms")
         fb = (fe.get("fwd_bwd_stats") or fe.get("fwd_stats") or fe.get("exec_stats") or {}).get("cpu_fallback_ops", "?")
-        print(f"  {k:38s}: {BASELINE.get(k, 0):8.2f} -> {av if isinstance(av, (int, float)) else -1:8.3f} ms (fb={fb}) | PT={pv if isinstance(pv, (int, float)) else -1:7.3f} ms", flush=True)
+        before = f"{BASELINE[k]:8.2f}" if k in BASELINE else f"{'—':>8s}"
+        print(f"  {k:38s}: {before} -> {av if isinstance(av, (int, float)) else -1:8.3f} ms (fb={fb}) | PT={pv if isinstance(pv, (int, float)) else -1:7.3f} ms", flush=True)
 
 
 def orchestrate(patch_after: bool = False) -> None:

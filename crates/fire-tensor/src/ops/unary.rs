@@ -195,8 +195,21 @@ impl GradNode for UnaryBackward {
             }
             UnaryOp::Tanh => {
                 let y = saved_ref(&saved)?;
-                let one = scalar_const_like(1.0, y)?;
-                grad_output.mul(&one.sub(&y.mul(y)?)?)?
+                if matches!(y.device(), Device::Cuda(_))
+                    && y.dtype() == DType::F32
+                    && grad_output.is_contiguous()
+                    && y.is_contiguous()
+                {
+                    let grad = Tensor::with_two_views(
+                        grad_output,
+                        y,
+                        fire_backend::run_tanh_backward_from_output_cuda,
+                    )?;
+                    Tensor::from_storage_buffer(grad, y.shape().clone(), y.dtype())
+                } else {
+                    let one = scalar_const_like(1.0, y)?;
+                    grad_output.mul(&one.sub(&y.mul(y)?)?)?
+                }
             }
             UnaryOp::Sigmoid => {
                 let y = saved_ref(&saved)?;

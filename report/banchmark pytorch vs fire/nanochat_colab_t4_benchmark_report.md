@@ -43,6 +43,23 @@ Re-running the identical unmodified `karpathy/nanochat` suite on Google Colab **
 > [!NOTE]
 > Sections 2–7 below retain the detailed Wave 1 (`aecfb32`) full JSON breakdown (`nanochat_colab_t4_results.json`, including isolated RAM/VRAM & KVCache sub-tables). The Wave 2 (`109fdf7`) live summary above supersedes the headline training & micro-profiler latencies.
 
+### 1.2 Wave 3 training phase breakdown on Tesla T4
+
+The Colab console output from runner `478796d` reports these same-session eager medians. The runner uses one warmup step, three timed d6 steps, and two timed d12 steps for each backend and dtype. The complete step calls NanoChat's `opt.step()` and synchronizes at the end. The phase measurements come from separate steps with synchronization at each phase boundary. The Colab command downloads and stages the repository's `main` branch.
+
+| Workload | Fire step (ms) | PyTorch step (ms) | Fire / PyTorch | Extra forward + loss (ms) | Extra backward (ms) | Extra AdamW (ms) | Extra Muon (ms) | CPU fallbacks |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| d6 FP32 | 127.00 | 85.21 | 1.49x | 10.90 | 11.75 | 5.34 | 10.00 | 0 |
+| d6 FP16 | 107.73 | 66.54 | 1.62x | 9.55 | 14.51 | 5.25 | 9.35 | 0 |
+| d12 FP32 | 1816.14 | 1153.79 | 1.57x | 14.14 | 186.40 | 146.16 | 293.04 | 0 |
+| d12 FP16 | 1411.45 | 716.93 | 1.97x | 58.83 | 223.18 | 142.01 | 258.76 | 0 |
+
+The follow-up Colab suite includes isolated softcap plus cross-entropy at `[2048, 32768]`, one AdamW matrix update at `[32768, 768]`, and Muon packing at `[12, 768, 3072]`. The CUDA changes target saved-output `tanh` backward, contiguous scalar `lerp_` for the optimizer, and contiguous batch packing. Their Tesla T4 latencies are unmeasured.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Mesosfer-AI/fire/main/scripts/run_colab_t4_suite.py | python3 -u
+```
+
 ### Headline Before-vs-After Findings on Tesla T4
 
 1. **`115.6x–252.8x` End-to-End Speedup Across `NanoChat-d6` (`18.48M`) & `NanoChat-d12` (`286.26M`):**

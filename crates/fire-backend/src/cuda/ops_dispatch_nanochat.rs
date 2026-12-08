@@ -39,7 +39,7 @@ use crate::cuda::kernels_nanochat::{
     CUDA_NANOCHAT_COPY_INTO_STRIDED_SRC, CUDA_NANOCHAT_COUNT_VALID_TARGETS_SRC,
     CUDA_NANOCHAT_EMBEDDING_BWD_SRC, CUDA_NANOCHAT_EMBEDDING_FWD_SRC,
     CUDA_NANOCHAT_FILL_STRIDED_SRC, CUDA_NANOCHAT_LERP_SCALAR_SRC, CUDA_NANOCHAT_LERP_TENSOR_SRC,
-    CUDA_NANOCHAT_RMS_NORM_BWD_SRC, CUDA_NANOCHAT_UNARY_BWD_SRC,
+    CUDA_NANOCHAT_RMS_NORM_BWD_SRC, CUDA_NANOCHAT_TANH_BWD_SRC, CUDA_NANOCHAT_UNARY_BWD_SRC,
 };
 use crate::cuda::nvrtc::PtxCacheHit;
 use crate::cuda::ops_dispatch::mock_math::{
@@ -684,6 +684,71 @@ impl super::CudaContext {
             start.dtype,
         )?;
         Ok(out)
+    }
+
+    /// Interpolates a contiguous destination in place using a separate contiguous source.
+    pub(crate) fn launch_lerp_scalar_inplace(
+        &self,
+        dst: &mut CudaBuffer,
+        dst_offset: usize,
+        end: TensorView<'_>,
+        weight: f32,
+    ) -> FireResult<PtxCacheHit> {
+        const OP: &str = "CudaContext::launch_lerp_scalar_inplace";
+        self.ensure_pool_nc(dst, OP, "dst")?;
+        let src = self.require_cuda_buf_nc(&end, OP, "end")?;
+        let numel = end.shape.checked_numel()?;
+        if numel == 0 {
+            return Ok(PtxCacheHit::Memory);
+        }
+        if !end.is_contiguous() || src.device_ptr() == dst.device_ptr() {
+            return Err(FireError::InvalidArgument(format!(
+                "{OP}: end must be contiguous and use separate storage"
+            )));
+        }
+        let elem_bytes = end.dtype.byte_size();
+        ensure_buf_capacity(
+            dst,
+            checked_range_bytes(dst_offset, numel, elem_bytes, OP, "dst")?,
+            OP,
+            "dst",
+        )?;
+        ensure_buf_capacity(
+            src,
+            checked_range_bytes(end.offset, numel, elem_bytes, OP, "end")?,
+            OP,
+            "end",
+        )?;
+        let grid = grid_1d_strided(numel, OP)?;
+        let mut dst_ptr = dst.device_ptr();
+        let mut end_ptr = src.device_ptr();
+        let mut dst_off = checked_u64(dst_offset, OP, "dst_offset")?;
+        let mut end_off = checked_u64(end.offset, OP, "end_offset")?;
+        let mut n = checked_u64(numel, OP, "n")?;
+        let mut w = weight;
+        let mut dtype = cuda_nanochat_float_dtype_code(end.dtype)?;
+        let mut args = [
+            arg_ptr(&mut dst_ptr),
+            arg_ptr(&mut end_ptr),
+            arg_ptr(&mut dst_off),
+            arg_ptr(&mut end_off),
+            arg_ptr(&mut n),
+            arg_ptr(&mut w),
+            arg_ptr(&mut dtype),
+        ];
+        // SAFETY: The distinct device allocations and both contiguous ranges were validated.
+        // The arguments match `fire_cuda_lerp_scalar_inplace` in `CUDA_NANOCHAT_LERP_SCALAR_SRC`.
+        unsafe {
+            self.launch_cached_kernel(
+                "fire_cuda_lerp_scalar_inplace",
+                CUDA_NANOCHAT_LERP_SCALAR_SRC,
+                &[],
+                grid,
+                [BLOCK_1D, 1, 1],
+                0,
+                &mut args,
+            )
+        }
     }
 
     /// Launches `fire_cuda_lerp_tensor` for up-to-8D 3-way broadcast `lerp(start, end, weight)`
@@ -1552,6 +1617,62 @@ impl super::CudaContext {
             x.dtype,
         )?;
         Ok(out)
+    }
+
+    /// Computes the FP32 tanh input gradient using the saved forward output.
+    pub(crate) fn run_tanh_backward_from_output_f32(
+        &self,
+        grad_out: TensorView<'_>,
+        output: TensorView<'_>,
+    ) -> FireResult<CudaBuffer> {
+        const OP: &str = "CudaContext::run_tanh_backward_from_output_f32";
+        if grad_out.dtype != DType::F32 || output.dtype != DType::F32 {
+            return Err(FireError::DTypeMismatch(format!(
+                "{OP}: expected FP32 inputs"
+            )));
+        }
+        if grad_out.shape != output.shape {
+            return Err(FireError::ShapeMismatch(format!(
+                "{OP}: input shapes differ"
+            )));
+        }
+        let (grad, grad_offset) = self.ensure_contiguous_cuda_nc(grad_out, OP, "grad_out")?;
+        let (output_ref, output_offset) = self.ensure_contiguous_cuda_nc(output, OP, "output")?;
+        let n = output.shape.checked_numel()?;
+        let grad_in = self
+            .pool
+            .alloc_uninit(checked_elem_bytes(n, 4, OP, "grad_in")?)?;
+        if n == 0 {
+            return Ok(grad_in);
+        }
+        let mut grad_ptr = grad.device_ptr();
+        let mut output_ptr = output_ref.device_ptr();
+        let mut grad_in_ptr = grad_in.device_ptr();
+        let mut grad_offset = checked_u64(grad_offset, OP, "grad_offset")?;
+        let mut output_offset = checked_u64(output_offset, OP, "output_offset")?;
+        let mut elements = checked_u64(n, OP, "n")?;
+        let mut args = [
+            arg_ptr(&mut grad_ptr),
+            arg_ptr(&mut output_ptr),
+            arg_ptr(&mut grad_in_ptr),
+            arg_ptr(&mut grad_offset),
+            arg_ptr(&mut output_offset),
+            arg_ptr(&mut elements),
+        ];
+        // SAFETY: Both inputs have validated pool buffers and ranges. `grad_in` owns a
+        // fresh allocation for n elements and `args` matches the kernel signature.
+        unsafe {
+            self.launch_cached_kernel(
+                "fire_cuda_tanh_bwd_from_output_f32",
+                CUDA_NANOCHAT_TANH_BWD_SRC,
+                &[],
+                grid_1d_strided(n, OP)?,
+                [BLOCK_1D, 1, 1],
+                0,
+                &mut args,
+            )?;
+        }
+        Ok(grad_in)
     }
 
     // ------------------------------------------------------------------------
@@ -2591,6 +2712,35 @@ pub(crate) unsafe fn try_eval_mock_nanochat_kernel(
             }
             true
         }
+        "fire_cuda_lerp_scalar_inplace" => {
+            // SAFETY: Matches `CudaContext::launch_lerp_scalar_inplace` 7-arg ABI.
+            let (Some(dst), Some(end), Some(dst_off), Some(end_off), Some(n), Some(w), Some(dt)) =
+                (unsafe {
+                    (
+                        read_arg::<u64>(params, 0),
+                        read_arg::<u64>(params, 1),
+                        read_arg::<u64>(params, 2),
+                        read_arg::<u64>(params, 3),
+                        read_arg::<u64>(params, 4),
+                        read_arg::<f32>(params, 5),
+                        read_arg::<i32>(params, 6),
+                    )
+                })
+            else {
+                return true;
+            };
+            if let (Some(mut dst_buf), Some(end_buf)) = (clone_vram(dst), clone_vram(end)) {
+                for i in 0..n as usize {
+                    let di = dst_off as usize + i;
+                    let ei = end_off as usize + i;
+                    let a = load_float_elem(&dst_buf, di, dt);
+                    let b = load_float_elem(&end_buf, ei, dt);
+                    store_float_elem(&mut dst_buf, di, dt, lerp_f32_mock(a, b, w));
+                }
+                write_vram(dst, &dst_buf);
+            }
+            true
+        }
         "fire_cuda_lerp_tensor" => {
             // SAFETY: Matches `CudaContext::launch_lerp_tensor` 10-arg ABI.
             let (
@@ -3170,6 +3320,39 @@ pub(crate) unsafe fn try_eval_mock_nanochat_kernel(
                     store_float_elem(&mut out, idx, dt, eval_unary_bwd_f32(op, gv, xv));
                 }
                 write_vram(out_ptr, &out);
+            }
+            true
+        }
+        "fire_cuda_tanh_bwd_from_output_f32" => {
+            // SAFETY: Matches the six-argument saved-output tanh backward ABI.
+            let (
+                Some(grad_ptr),
+                Some(output_ptr),
+                Some(grad_in_ptr),
+                Some(grad_offset),
+                Some(output_offset),
+                Some(n),
+            ) = (unsafe {
+                (
+                    read_arg::<u64>(params, 0),
+                    read_arg::<u64>(params, 1),
+                    read_arg::<u64>(params, 2),
+                    read_arg::<u64>(params, 3),
+                    read_arg::<u64>(params, 4),
+                    read_arg::<u64>(params, 5),
+                )
+            })
+            else {
+                return true;
+            };
+            if let (Some(grad), Some(output)) = (clone_vram(grad_ptr), clone_vram(output_ptr)) {
+                let mut grad_in = Vec::with_capacity((n as usize).saturating_mul(4));
+                for index in 0..n as usize {
+                    let upstream = load_float_elem(&grad, grad_offset as usize + index, 0);
+                    let y = load_float_elem(&output, output_offset as usize + index, 0);
+                    grad_in.extend_from_slice(&(upstream * (1.0 - y * y)).to_le_bytes());
+                }
+                write_vram(grad_in_ptr, &grad_in);
             }
             true
         }

@@ -370,6 +370,25 @@ extern "C" __global__ void fire_cuda_lerp_scalar(
         fire_store_elem(out, flat, dtype_code, fire_nc_lerp_f32(sv, ev, weight));
     }
 }
+
+extern "C" __global__ void fire_cuda_lerp_scalar_inplace(
+    unsigned char* __restrict__ dst,
+    const unsigned char* __restrict__ end,
+    unsigned long long dst_off,
+    unsigned long long end_off,
+    unsigned long long n,
+    float weight,
+    int dtype_code
+) {
+    unsigned long long step = (unsigned long long)gridDim.x * blockDim.x;
+    for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+         i < n;
+         i += step) {
+        float start_value = fire_load_elem(dst, dst_off + i, dtype_code);
+        float end_value = fire_load_elem(end, end_off + i, dtype_code);
+        fire_store_elem(dst, dst_off + i, dtype_code, fire_nc_lerp_f32(start_value, end_value, weight));
+    }
+}
 "#
 );
 
@@ -1091,6 +1110,24 @@ extern "C" __global__ void fire_cuda_unary_bwd(
 );
 
 // ============================================================================
+/// FP32 tanh backward reuses the saved output directly. Explicit round-to-nearest operations
+/// preserve the rounding of the individual eager kernels and prevent FMA contraction.
+pub const CUDA_NANOCHAT_TANH_BWD_SRC: &str = r#"
+extern "C" __global__ void fire_cuda_tanh_bwd_from_output_f32(
+    const float* grad_out, const float* output, float* __restrict__ grad_in,
+    unsigned long long grad_offset, unsigned long long output_offset, unsigned long long n
+) {
+    unsigned long long step = (unsigned long long)gridDim.x * blockDim.x;
+    for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+         i < n; i += step) {
+        float y = output[output_offset + i];
+        float derivative = __fsub_rn(1.0f, __fmul_rn(y, y));
+        grad_in[i] = __fmul_rn(grad_out[grad_offset + i], derivative);
+    }
+}
+"#;
+
+// ============================================================================
 // 7. Native Embedding Forward & Backward (`fire_cuda_embedding_fwd`, `fire_cuda_embedding_bwd`)
 // ============================================================================
 
@@ -1454,7 +1491,7 @@ extern "C" __global__ void fire_cuda_axpy_strided(
 "#
 );
 
-/// Catalog of all 18 standalone NanoChat NVRTC `(entry_symbol_name, cuda_cpp_source)` pairs.
+/// Catalog of standalone NanoChat NVRTC `(entry_symbol_name, cuda_cpp_source)` pairs.
 pub fn nanochat_cuda_kernel_catalog() -> &'static [(&'static str, &'static str)] {
     &[
         (
@@ -1462,6 +1499,10 @@ pub fn nanochat_cuda_kernel_catalog() -> &'static [(&'static str, &'static str)]
             CUDA_NANOCHAT_BINARY_BROADCAST_SRC,
         ),
         ("fire_cuda_lerp_scalar", CUDA_NANOCHAT_LERP_SCALAR_SRC),
+        (
+            "fire_cuda_lerp_scalar_inplace",
+            CUDA_NANOCHAT_LERP_SCALAR_SRC,
+        ),
         ("fire_cuda_lerp_tensor", CUDA_NANOCHAT_LERP_TENSOR_SRC),
         ("fire_cuda_clamp", CUDA_NANOCHAT_CLAMP_SRC),
         ("fire_cuda_clamp_bwd", CUDA_NANOCHAT_CLAMP_BWD_SRC),
@@ -1477,6 +1518,10 @@ pub fn nanochat_cuda_kernel_catalog() -> &'static [(&'static str, &'static str)]
         ),
         ("fire_cuda_rms_norm_bwd", CUDA_NANOCHAT_RMS_NORM_BWD_SRC),
         ("fire_cuda_unary_bwd", CUDA_NANOCHAT_UNARY_BWD_SRC),
+        (
+            "fire_cuda_tanh_bwd_from_output_f32",
+            CUDA_NANOCHAT_TANH_BWD_SRC,
+        ),
         ("fire_cuda_embedding_fwd", CUDA_NANOCHAT_EMBEDDING_FWD_SRC),
         ("fire_cuda_embedding_bwd", CUDA_NANOCHAT_EMBEDDING_BWD_SRC),
         ("fire_cuda_apply_rope_fwd", CUDA_NANOCHAT_APPLY_ROPE_FWD_SRC),
@@ -1550,9 +1595,9 @@ mod tests {
     }
 
     #[test]
-    fn nanochat_cuda_catalog_has_18_standalone_balanced_kernels() {
+    fn nanochat_cuda_catalog_has_standalone_balanced_kernels() {
         let catalog = nanochat_cuda_kernel_catalog();
-        assert_eq!(catalog.len(), 18);
+        assert_eq!(catalog.len(), 20);
         let mut seen = HashSet::new();
         for &(entry, src) in catalog {
             assert!(seen.insert(entry), "duplicate kernel '{entry}'");
