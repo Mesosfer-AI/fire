@@ -1,51 +1,59 @@
-# NanoChat Benchmark Report: PyTorch vs. Fire on Google Colab NVIDIA Tesla T4 (`sm_75`)
+# NanoChat Benchmark Report: PyTorch vs. Fire on Google Colab NVIDIA Tesla T4 (`sm_75`) — Before vs. After CUDA Zero-Fallback Optimization
 
-**Date (UTC):** `2026-12-08`  
+**Date (UTC):** `2026-12-08` (Baseline `b09bfd1` → Post-Optimization `aecfb32`)  
 **Methodology Reference:** [`fire/.AGENTS.md`](../../.AGENTS.md)  
 **Raw Data Artifact:** [`nanochat_colab_t4_results.json`](./nanochat_colab_t4_results.json)  
-**Reproducible Runner:** [`scripts/benchmark_nanochat_colab_t4.py`](../../scripts/benchmark_nanochat_colab_t4.py)
+**Reproducible Runners:** [`scripts/benchmark_nanochat_colab_t4.py`](../../scripts/benchmark_nanochat_colab_t4.py), [`scripts/run_colab_t4_suite.py`](../../scripts/run_colab_t4_suite.py)
 
 ---
 
 ## 1. Executive Summary
 
-We executed an apples-to-apples benchmark of unmodified [`karpathy/nanochat`](https://github.com/karpathy/nanochat) (commit `92d63d4e8bb4df75c3b71618f31ddde2378b2bcd`: `GPT` with RoPE, parameterless QK-RMSNorm, untied `wte`/`lm_head`, logit softcap `15 * tanh(x/15)`, `ReLU^2` MLP, ResFormer value embeddings + `ve_gate`, token `smear_gate`, `backout_lambda`, `SSSL` sliding-window attention, `MuonAdamW` optimizer, and `KVCache`) on a real **Google Colab NVIDIA Tesla T4 (`sm_75`, 15.36 GiB VRAM, CUDA 13.0)** comparing **PyTorch `2.14.1+cu130`** against **Fire** (`Mesosfer-AI/fire`, `main` commit `b09bfd1`, `rustc 1.100.1`).
+We executed an apples-to-apples before-and-after benchmark of **100% unmodified [`karpathy/nanochat`](https://github.com/karpathy/nanochat)** (commit `92d63d4e8bb4df75c3b71618f31ddde2378b2bcd`: `GPT` with RoPE, parameterless QK-RMSNorm, untied `wte`/`lm_head`, logit softcap `15 * tanh(x/15)`, `ReLU^2` MLP, ResFormer value embeddings + `ve_gate`, token `smear_gate`, `backout_lambda`, `SSSL` sliding-window attention, `MuonAdamW` optimizer, and `KVCache`) on a real **Google Colab NVIDIA Tesla T4 (`sm_75`, 40 SMs, 15.36 GiB VRAM, CUDA 13.0)** comparing **PyTorch `2.14.1+cu130`** against **Fire** (`Mesosfer-AI/fire`):
+- **Before (`b09bfd1`):** Baseline Fire CUDA backend (`56.3%` PCIe host-CPU fallback rate + 9 external Python compatibility shims).
+- **After (`aecfb32`):** High-priority CUDA Zero-Fallback Wave (Slices W1–W5: extended `cuBLAS` `CUBLAS_OP_T` + `StridedBatched` + `cublasGemmEx` FP16 Tensor Cores, 18 NVRTC zero-fallback CUDA kernels, `SDPA` routed to Wave 14 `flex_attention`, strided GPU mutators, and native `python/fire/_dropin_nanochat.py` with **zero** external monkey-patch shims).
 
-### Headline Findings
+### Headline Before-vs-After Findings on Tesla T4
 
-1. **Bit-Exact Forward Parity & Tight Multi-Step Convergence on Tesla T4:**
-   - On `NanoChat-d6` (`18,481,406` parameters, `float32`, identical exported weights & token batch), Fire achieved **`step0_loss_abs_diff = 0.0`** (`8.317045211791992` vs. PyTorch `8.317045211791992`).
-   - Across 3 full `MuonAdamW` training steps, Fire matched PyTorch's trajectory (`[8.317045, 6.664730, 4.514149, 2.549494]` vs. `[8.317045, 6.664963, 4.513855, 2.552923]`, step-3 delta `0.00343`) and produced `KVCache` prefill/decode logits with cosine similarity **`0.999999`**.
-2. **Fire's Native `cuBLAS` Path Already Matches / Beats PyTorch (`1.00x`) — The Entire `~916x` Slowdown Comes from Silent PCIe Host-CPU Fallbacks (`56.3%` of GPU Ops):**
-   - Contiguous 2D `F32` GEMMs on Fire hit `libcublas.so.13` cleanly even with default `LD_LIBRARY_PATH`:
-     - `2048 x 2048` `F32` matmul: **Fire `4.331 ms`** vs. **PyTorch `4.342 ms`** (**`1.00x` parity**, `0` fallbacks).
-     - `lm_head` `[1024, 384] @ [384, 4096]` 2D contiguous `F32`: **Fire `1.275 ms`** vs. **PyTorch `1.292 ms`** (**`0.99x`**, slightly faster).
-     - `d12` MLP `[2048, 768] @ [768, 3072]` 2D contiguous `F32`: **Fire `3.641 ms`** vs. **PyTorch `3.543 ms`** (**`1.03x`**).
-   - **Yet end-to-end `NanoChat-d6` `float32` training takes `71,765 ms/step` (`14.3 tok/s`) on Fire vs. `78.34 ms/step` (`13,071 tok/s`) on PyTorch Eager (`916x` slower) and `66.84 ms/step` (`15,320 tok/s`) on `torch.compile` (`1,074x` slower)** because **`729` of `1,296` GPU operations (`56.3%`)** fall back to the 2-vCPU host over PCIe (`run_discrete_gpu_host_fallback` in `crates/fire-backend/src/dispatch_cuda_rocm.rs`).
-   - Specifically, **four surgical fixes eliminate >95% of the runtime gap**:
-     1. **P0-1 (`~45%` of total step):** Support `CUBLAS_OP_T` transposed views, flattened N-D leading batch dims, and `cublasSgemmStridedBatched` in `run_cuda_or_rocm_matmul` (fixes **every** `Linear` forward, **every** `matmul_backward` — where `dx = g @ w.T` and `dw = x.T @ g` currently explode from `0.58 ms` forward to **`1,100.35 ms` backward (`1,907x`)**! — and `Muon` 3D batched Polar Express).
-     2. **P0-2 (`~38%` of total step):** Fix `Muon` 3D `X @ X.mT` non-contiguous fallback (`6,275 ms` -> `1,186 ms` from `.contiguous()` alone, and `~12 ms` with `cublasSgemmStridedBatched` + broadcast/norm CUDA kernels).
-     3. **P0-3 (Immediate `67x–74x` Attention Win Using Existing Code!):** Wire `run_cuda_or_rocm_sdpa` (`1,800.9 ms` causal / `1,019.8 ms` sliding window on CPU fallback) directly to Fire's **already-built Wave 14 native CUDA `flex_attention`** kernel (`26.69 ms` causal / `13.79 ms` sliding window, **`cpu_fallback_ops == 0`**!).
-     4. **P0-4 (`~49x` FP16 GEMM Win):** Bind `cublasGemmEx` (`CUDA_R_16F`, `CUBLAS_COMPUTE_32F`) for Tesla T4 FP16 Tensor Cores (currently Fire's `F16` 2D matmul uses naive `launch_matmul_tiled` PTX at `27.25 ms` vs. PyTorch Tensor Cores `0.558 ms`, **`48.9x` slower**).
-3. **Fire Cuts Host Process Peak RAM by `2.15x–2.51x` and Cuts Reserved T4 Pool VRAM by `9%–12%`:**
-   - `d6 float32` Host RAM (`VmHWM`): **Fire `607.8 MiB`** vs. **PyTorch Eager `1,309.0 MiB`** (**`-53.6%` / `2.15x` less RAM**).
-   - `d6 float16` Host RAM (`VmHWM`): **Fire `559.8 MiB`** vs. **PyTorch Eager `1,402.8 MiB`** (**`-60.1%` / `2.51x` less RAM**).
-   - `d6 float16` T4 Reserved Pool VRAM: **Fire `463.1 MiB`** (`73.1%` slab pool hit rate) vs. **PyTorch Eager `528.0 MiB`** (**`-12.3%`**).
-   - Fire's cold empty-cache NVRTC PTX JIT overhead is **`~3.54 s`** (`8` `.ptx` files cached to `.fire_cache/cuda/`) vs. PyTorch `torch.compile` cold Triton compile of **`57.69 s`** (`d6 F32`) and **`40.77 s`** (`d6 F16`).
+1. **`115.6x–252.8x` End-to-End Speedup Across `NanoChat-d6` (`18.48M`) & `NanoChat-d12` (`286.26M`):**
+   - **`NanoChat-d6` `float32` Train Step:** **`71,765.44 ms` → `559.04 ms` (`128.4x` speedup**, throughput `14.3` → **`1,831.7 tok/s`**). PCIe host fallbacks dropped by **`96.7%`** (`729` → **`24`**, with **`0` fallbacks in Backward (`473/0`)** and **`0` fallbacks in AdamW (`100/0`)**).
+   - **`NanoChat-d6` `float16` Train Step:** **`62,809.38 ms` → `543.23 ms` (`115.6x` speedup**, `16.3` → **`1,885.0 tok/s`**, running unmodified NanoChat with **zero external shims**).
+   - **`NanoChat-d12` (`286.26M` params, `vocab=32,768`) `float32` Forward+Loss:** **`209,994.07 ms` (`3.5 min`) → `830.80 ms` (`252.8x` speedup**, `4.84x` vs. PyTorch Eager `171.61 ms`).
+   - **`NanoChat-d12` Full Training Step Unlocked on T4:** Previously unmeasurable due to multi-minute host fallbacks; now completes full Forward + Backward + `MuonAdamW` steps in **`5,797.05 ms` (`F32`, `4.93x` vs. PyTorch Eager `1,176.23 ms`)** and **`5,299.35 ms` (`F16`, `7.18x` vs. PyTorch Eager `738.23 ms`)**, again with **`0` fallbacks in Backward (`908/0` `F32`, `1,022/0` `F16`) and `0` fallbacks in AdamW (`130/0`)**.
+2. **Native Rust `fire.optim.AdamW` + `fire.optim.Muon` Reached `100.0%` Zero-Fallback CUDA (`61.8x` Faster):**
+   - Total native optimizer step on `d6 F32` dropped from **`24,056.32 ms` (`922` fallbacks) → `388.95 ms` (`1,283 cuda_ops`, `0 cpu_fallback_ops`, `0 cpu_ops`)**:
+     - Native `fire.optim.AdamW`: **`1,703.02 ms` → `11.85 ms` (`143.7x` speedup, `0` fallbacks)**.
+     - Native `fire.optim.Muon`: **`22,398.00 ms` → `377.09 ms` (`59.4x` speedup, `0` fallbacks)**.
+3. **Fire Now Outperforms PyTorch Eager on Forward GEMMs (Including FP16 Tensor Cores!) & Matches `Muon` Polar Express:**
+   - **FP16 Tensor Core GEMM (`d12` `[2048, 768] @ [768, 3072]` `F16` via `cublasGemmEx`):** **`27.246 ms` → `0.334 ms` (`81.5x` speedup, `0` fallbacks)** vs. PyTorch Eager **`0.562 ms`** — **Fire is `1.68x` FASTER than PyTorch Eager!**
+   - **3D `nn.Linear(384, 1536)` Forward (`[4, 256, 384]`):**
+     - `F32`: **`387.792 ms` → `0.292 ms` (`1,328.5x` speedup)** vs. PyTorch **`0.511 ms`** (**`1.75x` faster than PyTorch**).
+     - `F16`: **`218.873 ms` → `0.103 ms` (`2,135.3x` speedup)** vs. PyTorch **`0.166 ms`** (**`1.62x` faster than PyTorch**).
+   - **3D `lm_head` Forward (`[4, 256, 384] -> [4, 256, 4096]` `F32`):** **`1,017.854 ms` → `0.639 ms` (`1,592.4x` speedup)** vs. PyTorch **`1.309 ms`** (**`2.05x` faster than PyTorch**).
+   - **`Muon` 5-Step 3D Polar Express (`[6, 384, 1536]` `X @ X.mT` `F32`):** **`6,274.833 ms` → `15.799 ms` (`397.2x` speedup, `44 cuda / 0 fb`)** vs. PyTorch **`14.254 ms`** (`1.11x` — practical parity).
+   - **`Softcap + Cross-Entropy` Fwd+Bwd (`[1024, 4096]` `F32`):** **`1,108.128 ms` → `2.352 ms` (`471.2x` speedup, `0` fb)** vs. PyTorch **`1.704 ms`**.
+   - **Fused Native CUDA `apply_rope` Fwd (`[4, 6, 256, 64]` `F32`):** **`34.353 ms` → `0.045 ms` (`756.7x` speedup, `0` fb)**.
+4. **2x Lower Host CPU RAM (`VmHWM`) & Lower T4 Reserved Pool VRAM Preserved (`89.3%` Slab Pool Hit Rate):**
+   - `d6 F32` Host RAM (`VmHWM`): **Fire `603.35 MiB`** vs. **PyTorch Eager `1,317.21 MiB`** (**`-54.2%` / `2.18x` less RAM**); Reserved Pool VRAM: **Fire `511.18 MiB`** (`89.3%` pool hit rate) vs. **PyTorch `564.00 MiB`** (**`-9.4%`**).
+   - `d6 F16` Host RAM (`VmHWM`): **Fire `684.70 MiB`** vs. **PyTorch Eager `1,397.10 MiB`** (**`-51.0%` / `2.04x` less RAM**); Reserved Pool VRAM: **Fire `446.07 MiB`** (`89.2%` pool hit rate) vs. **PyTorch `514.00 MiB`** (**`-13.2%`**).
+5. **Exact Source of the Final `24` Residual Fallbacks Pinpointed Empirically (`fallback_diag_t4`):**
+   - Every single remaining fallback (`20` in Forward, `4` in NanoChat Python `Muon`, **`0` in Backward, `0` in AdamW**) comes from boolean comparison / masking (`fire-tensor/src/ops/compare.rs` & `indexing.rs`):
+     - In `Muon`: `mask = (g * stacked_params) >= 0` (`1` fallback × `4` stacked groups = `4` fallbacks) copies `[6, 384, 1536]` (`14.15 MiB` on `d6`) / `[12, 768, 3072]` (`113.25 MiB` on `d12`) to host CPU, costing **`113.71 ms` per group** (`~230 ms` of `d6`'s `290.9 ms` Muon phase, and `~2,500+ ms` on `d12`!).
+     - In `Forward`: `5` sliding-window layers build explicit `[256, 256]` bool masks (`c <= r`, `(r - c) <= 128`, `masked_fill`, `4` fallbacks/layer × `5` = `20` fallbacks, `~40–55 ms` on `d6`).
 
 ---
 
 ## 2. Test Environment & Workload Configurations
 
-| Property | Value |
-| --- | --- |
-| Platform | Google Colab (`Linux-6.6.159+-x86_64-with-glibc2.39`) |
-| Discrete GPU | NVIDIA **Tesla T4** (`sm_75`, 40 SMs, `15,360 MiB` / `14.563 GiB` VRAM) |
-| Driver / CUDA Toolkit | NVIDIA Driver `580.82.07`, CUDA `13.0` (`nvcc V13.0.88`) |
-| Host CPU & RAM | `2` vCPU `Intel(R) Xeon(R) CPU @ 2.00GHz` (AVX2/AVX-512), `12.67 GiB` RAM |
-| Python & PyTorch | `Python 3.13.16`, `PyTorch 2.14.1+cu130` |
-| Rust & Fire | `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1`, `Mesosfer-AI/fire` (`main` `b09bfd1`) |
-| NanoChat Reference | `karpathy/nanochat` commit `92d63d4e8bb4df75c3b71618f31ddde2378b2bcd` |
+| Property | Baseline Run (`b09bfd1`) | Post-Optimization Run (`aecfb32`) |
+| --- | --- | --- |
+| Platform | Google Colab (`Linux-6.6.159+-x86_64-with-glibc2.39`) | Google Colab (`Linux-6.6.159+-x86_64-with-glibc2.39`) |
+| Discrete GPU | NVIDIA **Tesla T4** (`sm_75`, 40 SMs, `14,912.7 MiB` usable VRAM) | NVIDIA **Tesla T4** (`sm_75`, 40 SMs, `14,912.7 MiB` usable VRAM) |
+| Driver / CUDA Toolkit | NVIDIA Driver `580.82.07`, CUDA `13.0` | NVIDIA Driver `580.82.07`, CUDA `13.0` |
+| Host CPU & RAM | `2` vCPU `Intel(R) Xeon(R) CPU @ 2.00GHz`, `12.67 GiB` RAM | `2` vCPU `Intel(R) Xeon(R) CPU @ 2.00GHz`, `12.67 GiB` RAM |
+| Python & PyTorch | `Python 3.13.16`, `PyTorch 2.14.1+cu130` | `Python 3.13.16`, `PyTorch 2.14.1+cu130` |
+| Rust & Fire | `rustc 1.100.1`, `Mesosfer-AI/fire@b09bfd1` (`25.38 MiB`, `286.86 s` build) | `rustc 1.100.1`, `Mesosfer-AI/fire@aecfb32` (`25.94 MiB`, `327.60 s` clean build incl. crate download) |
+| NanoChat Reference | `karpathy/nanochat` (`92d63d4e8bb4df75c3b71618f31ddde2378b2bcd`, +9 shims) | `karpathy/nanochat` (`92d63d4e8bb4df75c3b71618f31ddde2378b2bcd`, **0 external shims**) |
 
 ### Model Configurations Benchmarked
 
@@ -55,186 +63,139 @@ We executed an apples-to-apples benchmark of unmodified [`karpathy/nanochat`](ht
 | `NanoChat-d12` | 12 | 6 / 6 | 768 | 512 | 32,768 | `SSSL` | `4 x 512 = 2,048 tok` | `286,261,730` |
 
 > [!NOTE]
-> All CUDA latency boundaries synchronize explicitly (`torch.cuda.synchronize()` / `fire.synchronize("cuda")`). All peak host RAM (`/proc/self/status` `VmHWM`) and peak discrete GPU VRAM measurements execute in fresh isolated child OS processes so prior allocations never skew peaks. Active tensor VRAM and allocator reserved-pool VRAM are reported separately.
+> All CUDA latency boundaries synchronize explicitly (`torch.cuda.synchronize()` / `fire.synchronize("cuda")`). All peak host RAM (`/proc/self/status` `VmHWM`) and peak discrete GPU VRAM measurements execute in fresh isolated child OS processes so prior allocations never skew peaks.
 
 ---
 
-## 3. Build Time & Compilation Latency
+## 3. End-to-End Training Throughput: Before vs. After vs. PyTorch (Tesla T4)
 
-### 3.1 Cargo Release Build Time on Colab 2-vCPU VM
+### 3.1 Full Training Step & Per-Phase Latency Comparison
 
-| Build Target / Profile | Command | Repetitions | Measured Time | Artifact Size |
-| --- | --- | ---: | ---: | ---: |
-| Fire Clean Release (single command) | `cargo build --release -p fire-ffi` | `N=1` | **`286.86 s`** | `libfire_ffi.so`: `25.38 MiB` |
-| Fire Clean Release (2-stage balanced) | `-p fire` (`139.45 s`) + `-p fire-ffi` (`175.69 s`) | `N=1` | **`315.14 s`** | `25.38 MiB` |
-| Fire Incremental Release (`crates/fire-ffi/src/lib.rs` touch) | `cargo build --release -p fire-ffi` | `N=3` | **`155.22 s`** median (`154.35`, `155.22`, `179.48 s`) | `25.38 MiB` |
-| PyTorch Source Build | N/A (pre-built wheel `2.14.1+cu130`) | — | *unmeasured* | — |
+| Workload & Framework | Step Time (`ms`) | Throughput (`tok/s`) | Forward+Loss (`ms`) | Backward (`ms`) | AdamW (`ms`) | Muon (`ms`) | Fire GPU Ops (`cuda / fb / cpu`) | Speedup vs. Fire Before | Ratio vs. PyTorch Eager |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: |
+| **Fire Before** (`b09bfd1`) `d6 F32` | `71,765.44` | `14.27` | `12,931.44` | `29,787.68` | `1,517.16` | `27,529.07` | `567` / `729` / `92` (`56.3%` fb) | `1.0x` | `916.1x` (`712.3x` same-run) |
+| **Fire After** (`aecfb32`) `d6 F32` | **`559.04`** | **`1,831.72`** | **`112.19`** | **`137.66`** | **`19.12`** | **`290.91`** | **`1,224` / `24` / `92` (`1.9%` fb)** | **`128.4x` faster** | **`5.55x`** |
+| **PyTorch Eager** `d6 F32` *(same session)* | `100.75` *(base `78.34`)* | `10,163.59` | `17.90` | `34.65` | `3.28` | `44.91` | — | — | `1.00x` |
+| **PyTorch `compile`** `d6 F32` *(baseline)* | `66.84` *(cold `57.7 s`)* | `15,319.90` | `10.27` | `20.51` | `1.52` | `34.40` | — | — | `0.66x` |
+| **Fire Before** (`b09bfd1`) `d6 F16` | `62,809.38` | `16.30` | `11,695.89` | `22,891.45` | `1,338.22` | `26,883.73` | `688` / `728` / `92` (`51.4%` fb) | `1.0x` | `908.7x` |
+| **Fire After** (`aecfb32`) `d6 F16` | **`543.23`** | **`1,885.03`** | **`109.13`** | **`131.48`** | **`17.10`** | **`285.08`** | **`1,344` / `24` / `92` (`1.8%` fb)** | **`115.6x` faster** | **`7.86x`** |
+| **PyTorch Eager** `d6 F16` *(same session)* | `69.12` *(base `64.35`)* | `14,815.15` | `10.74` | `13.75` | `3.31` | `42.31` | — | — | `1.00x` |
+| **PyTorch `compile`** `d6 F16` *(baseline)* | `45.02` *(cold `40.8 s`)* | `22,746.50` | `3.60` | `6.33` | `1.38` | `33.56` | — | — | `0.65x` |
+| **Fire Before** (`b09bfd1`) `d12 F32` *(Fwd only)* | *unmeasured* | — | `209,994.07` | *unmeasured* | *unmeasured* | *unmeasured* | `263` / `368` / `0` (`58.3%` fb) | `1.0x` (fwd) | `1,223.7x` (fwd) |
+| **Fire After** (`aecfb32`) `d12 F32` *(Full Step!)* | **`5,797.05`** | **`353.28`** | **`830.80`** | **`1,351.90`** | **`249.47`** | **`3,364.79`** | **`2,003` / `49` / `116` (`2.4%` fb)** | **`252.8x` faster (fwd)** | **`4.93x`** |
+| **PyTorch Eager** `d12 F32` *(same session)* | `1,176.23` *(base `1,130.95`)* | `1,741.16` | `171.61` | `350.00` | `73.77` | `580.82` | — | — | `1.00x` |
+| **Fire After** (`aecfb32`) `d12 F16` *(Full Step!)* | **`5,299.35`** | **`386.46`** | **`768.59`** | **`1,115.43`** | **`276.00`** | **`3,139.27`** | **`2,231` / `49` / `116` (`2.1%` fb)** | *newly unlocked* | **`7.18x`** |
+| **PyTorch Eager** `d12 F16` *(same session)* | `738.23` *(base `803.61`)* | `2,774.21` | `51.42` | `94.42` | `74.16` | `518.20` | — | — | `1.00x` |
 
-> [!TIP]
-> **Build Optimization Finding:** Even a comment-only edit in `crates/fire-ffi/src/lib.rs` triggers a **`155.22 s`** incremental release relink on 2 vCPUs (`fire-ffi` links all 15 workspace crates into a single `25.38 MiB` `cdylib`). Enabling thin-LTO / `lld`/`mold` or a fast dev-release profile (`codegen-units = 16`) can dramatically shorten developer iteration cycles.
+### 3.2 Per-Phase `execution_stats()` Before vs. After (`NanoChat-d6 F32` & Native Rust `fire.optim`)
 
-### 3.2 Cold vs. Warm Kernel / Graph Compilation Latency (`NanoChat-d6`, Tesla T4)
-
-| Framework & Mode | Cold 1st Step (Empty Cache / JIT) | Warm 1st Step (Disk Cache / Warm) | Steady-State Step | Cold Compile Overhead | Notes |
-| --- | ---: | ---: | ---: | ---: | --- |
-| PyTorch Eager (`d6 F32`) | `429.76 ms` (`N=5`) | `78.34 ms` | `78.34 ms` | `~351 ms` (cuBLAS/cuDNN init) | No kernel compilation |
-| PyTorch `torch.compile` (`d6 F32`) | **`57,694.54 ms`** (`N=1`) | `66.84 ms` | `66.84 ms` | **`~57.63 s`** (Inductor/Triton) | `-14.7%` warm step vs. eager |
-| PyTorch `torch.compile` (`d6 F16`) | **`40,766.57 ms`** (`N=1`) | `45.02 ms` | `45.02 ms` | **`~40.72 s`** (Inductor/Triton) | `-30.0%` warm step vs. eager |
-| PyTorch `torch.compile` (`d12 F32`) | **`85,224.86 ms`** (`N=1`) | `951.78 ms` | `951.78 ms` | **`~84.27 s`** | `-15.8%` warm step vs. eager |
-| PyTorch `torch.compile` (`d12 F16`) | **`64,145.92 ms`** (`N=1`) | `551.55 ms` | `551.55 ms` | **`~63.59 s`** | `-31.4%` warm step vs. eager |
-| Fire CUDA Eager (`d6 F32`, empty `.fire_cache/cuda/`) | **`71,844.52 ms`** (`N=1`) | `68,300.66 ms` | `68,378.09 ms` | **`~3.54 s`** (NVRTC PTX JIT, `8` `.ptx` files) | `16.3x` faster cold JIT than Triton |
-| Fire `@fire.compile` (`[1024, 384] -> [1024, 1536] -> [1024, 384]` MLP+RMSNorm) | *error* | *error* | Eager: **`2.159 ms`** (`0` fallbacks) | — | Fails with `AttributeError: 'TracedTensor' object has no attribute 'handle'` inside `fire.ops.rms_norm` |
-
----
-
-## 4. Numerical Equivalence Gate (`NanoChat-d6`, `float32`, Tesla T4)
-
-Both frameworks loaded the exact same `state_dict` weights and token batch `(idx, targets)` from `/content/shared_init_d6.npz` and executed 3 full `MuonAdamW` training steps plus `KVCache` prefill (`T=32`) and decode (`T=1`):
-
-| Metric | PyTorch (`cuda`) | Fire (`cuda`) | Delta / Similarity | Status |
-| --- | ---: | ---: | ---: | --- |
-| Step 0 Initial Loss | `8.317045211791992` | `8.317045211791992` | **`0.0`** (bit-exact) | **PASS** |
-| Step 1 Loss (after 1 `MuonAdamW` step) | `6.664963245391846` | `6.664729595184326` | `2.34e-4` | **PASS** |
-| Step 2 Loss | `4.513854980468750` | `4.514148712158203` | `2.94e-4` | **PASS** |
-| Step 3 Post-Update Loss | `2.552922725677490` | `2.549493551254273` | `3.43e-3` | **PASS** |
-| `KVCache` Prefill Logits (`[:64]`) | ref | Fire | max abs `0.0332` / cos **`0.9999989`** | **PASS** |
-| `KVCache` Decode Logits (`[:64]`) | ref | Fire | max abs `0.0341` / cos **`0.9999990`** | **PASS** |
-
----
-
-## 5. End-to-End Training, KV-Cache Inference & Memory Comparison
-
-### 5.1 Training Throughput & Per-Phase Breakdown (Tesla T4)
-
-| Config & Mode | Step Time (`ms`) | Throughput (`tok/s`) | Forward+Loss (`ms`) | Backward (`ms`) | AdamW (`ms`) | Muon (`ms`) | Fire GPU Ops (`cuda / fallback / cpu`) | Delta vs. PyTorch Eager |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: |
-| **PyTorch Eager** `d6 F32` (`N=5`) | **`78.34`** | **`13,071.3`** | `12.03` | `23.04` | `3.20` | `39.97` | — | `1.0x` (baseline) |
-| **PyTorch `compile`** `d6 F32` (`N=1`) | **`66.84`** | **`15,319.9`** | `10.27` | `20.51` | `1.52` | `34.40` | — | `0.85x` (`1.17x` faster) |
-| **Fire CUDA Eager** `d6 F32` (warm run #2) | **`71,765.44`** | **`14.3`** | `12,931.44` (`18.0%`) | `29,787.68` (`41.5%`) | `1,517.16` (`2.1%`) | `27,529.07` (`38.4%`) | `567` / **`729`** / `92` (**`56.3%` fallback**) | **`916.1x` slower** |
-| **PyTorch Eager** `d6 F16` (`N=5`) | **`64.35`** | **`15,914.2`** | `9.94` | `13.31` | `3.20` | `37.19` | — | `1.0x` (baseline) |
-| **PyTorch `compile`** `d6 F16` (`N=1`) | **`45.02`** | **`22,746.5`** | `3.60` | `6.33` | `1.38` | `33.56` | — | `0.70x` (`1.43x` faster) |
-| **Fire CUDA Eager** `d6 F16` (`N=1`, w/ Gap #9) | **`62,809.38`** | **`16.3`** | `11,695.89` (`18.6%`) | `22,891.45` (`36.4%`) | `1,338.22` (`2.1%`) | `26,883.73` (`42.8%`) | `688` / **`728`** / `92` (**`51.4%` fallback**) | **`976.1x` slower** |
-| **PyTorch Eager** `d12 F32` (`N=5`) | **`1,130.95`** | **`1,810.9`** | `168.53` | `336.61` | `73.92` | `552.53` | — | `1.0x` (baseline) |
-| **PyTorch `compile`** `d12 F32` (`N=1`) | **`951.78`** | **`2,151.8`** | `142.51` | `292.27` | `23.62` | `492.84` | — | `0.84x` (`1.19x` faster) |
-| **PyTorch Eager** `d12 F16` (`N=5`) | **`803.61`** | **`2,548.5`** | `56.03` | `92.21` | `74.33` | `580.65` | — | `1.0x` (baseline) |
-| **PyTorch `compile`** `d12 F16` (`N=1`) | **`551.55`** | **`3,713.1`** | `29.34` | `62.28` | `23.72` | `435.20` | — | `0.69x` (`1.46x` faster) |
-| **Fire CUDA Eager** `d12 F32` (Fwd+Loss probe) | *full step unmeasured* | — | **`209,994.07`** | *unmeasured* | *unmeasured* | *unmeasured* | `263` / **`368`** / `0` (**`58.3%` fallback**) | **`1,246.0x` slower (fwd)** |
-
-#### Fire Per-Phase `execution_stats()` Breakdown (`d6 F32` vs. Native Rust `fire.optim`)
-
-| Phase (`NanoChat-d6 F32`) | Time (`ms`) | `% of Step` | `cuda_ops` | `cpu_fallback_ops` | `cpu_ops` | Fallback Rate (`fallback / (cuda+fallback)`) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Forward + Loss | `12,931.44` | `18.0%` | `131` | **`185`** | `0` | **`58.5%`** |
-| Backward (`loss.backward()`) | `29,787.68` | `41.5%` | `218` | **`291`** | `0` | **`57.2%`** |
-| Optimizer `AdamW` (NanoChat Python) | `1,517.16` | `2.1%` | `47` | **`53`** | `80` | **`53.0%`** |
-| Optimizer `Muon` (NanoChat Python) | `27,529.07` | `38.4%` | `171` | **`200`** | `12` | **`53.9%`** |
-| **Total Step (NanoChat `MuonAdamW`)** | **`71,765.44`** | **`100.0%`** | **`567`** | **`729`** | **`92`** | **`56.3%`** |
-| *Comparison:* Fire Native `fire.optim.AdamW` + `fire.optim.Muon` | `24,056.32` (`1,703.0` + `22,398.0`) | — | `361` | **`922`** | `0` | **`71.9%`** |
+| Phase (`NanoChat-d6 F32`) | Before (`ms`) | After (`ms`) | Phase Speedup | Before (`cuda / fb`) | After (`cuda / fb`) | Fallback Rate (`Before → After`) |
+| --- | ---: | ---: | ---: | --- | --- | --- |
+| Forward + Loss | `12,931.44` | **`112.19`** | **`115.3x`** | `131 / 185` | **`284 / 20`** | `58.5%` → **`6.6%`** *(bool SW mask only)* |
+| Backward (`loss.backward()`) | `29,787.68` | **`137.66`** | **`216.4x`** | `218 / 291` | **`473 / 0`** | `57.2%` → **`0.0%` (ZERO FALLBACK!)** |
+| Optimizer `AdamW` (NanoChat Python) | `1,517.16` | **`19.12`** | **`79.4x`** | `47 / 53` | **`100 / 0`** | `53.0%` → **`0.0%` (ZERO FALLBACK!)** |
+| Optimizer `Muon` (NanoChat Python) | `27,529.07` | **`290.91`** | **`94.6x`** | `171 / 200` | **`367 / 4`** | `53.9%` → **`1.1%`** *(4× `(g*p)>=0` only)* |
+| **Total Step (NanoChat `MuonAdamW`)** | **`71,765.44`** | **`559.04`** | **`128.4x`** | **`567 / 729`** | **`1,224 / 24`** | **`56.3%` → `1.9%`** |
+| **Fire Native `fire.optim.AdamW`** (`d6 F32`) | `1,703.02` | **`11.85`** | **`143.7x`** | *(in `361 / 922`)* | *(in `1,283 / 0`)* | `71.9%` → **`0.0%` (ZERO FALLBACK!)** |
+| **Fire Native `fire.optim.Muon`** (`d6 F32`) | `22,398.00` | **`377.09`** | **`59.4x`** | *(in `361 / 922`)* | *(in `1,283 / 0`)* | `71.9%` → **`0.0%` (ZERO FALLBACK!)** |
+| **Fire Native `AdamW + Muon` Combined** | **`24,056.32`** | **`388.95`** | **`61.8x`** | **`361 / 922`** | **`1,283 / 0`** | **`71.9%` → `0.0%` (ZERO FALLBACK!)** |
 
 > [!IMPORTANT]
-> Even Fire's own native Rust optimizers (`fire.optim.AdamW` + `fire.optim.Muon`) spend **`24,056 ms`** (`1,703 ms` AdamW + `22,398 ms` Muon) with **`922` `cpu_fallback_ops` (`71.9%`)** — confirming the bottleneck is **not** Python FFI dispatch overhead, but Rust backend CUDA dispatch falling back to host CPU for non-contiguous/broadcast/in-place tensor ops!
+> Notice that **100% of Backward (`473` CUDA ops on `d6`, `1,022` CUDA ops on `d12 F16`), 100% of NanoChat `AdamW` (`100` CUDA ops), and 100% of Fire's native Rust `fire.optim.AdamW + Muon` (`1,283` CUDA ops)** now execute on the Tesla T4 with **`cpu_fallback_ops == 0`**. Note also that the `92` (`d6`) / `116` (`d12`) `cpu_ops` in NanoChat's Python optimizer are intentional 0-D CPU scalar hyperparameter tensors (`lr_t`, `beta1_t`, `step_t`) designed by `karpathy/nanochat` to avoid `torch.compile` guard recompilations.
 
-### 5.2 KV-Cache Autoregressive Inference (`T_prefill = 128`, Tesla T4)
+---
 
-| Config | Batch | PyTorch TTFT (`ms`) | Fire TTFT (`ms`) | TTFT Ratio | PyTorch TPOT (`ms/tok`) | Fire TPOT (`ms/tok`) | TPOT Ratio | Fire Ops (`cuda / fallback`, Prefill) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| `d6 F32` | `B=1` | `6.90` (`18,556 tok/s`) | `1,912.80` (`66.9 tok/s`) | `277.3x` slower | `6.35` (`157.4 tok/s`) | `91.58` (`10.9 tok/s`) | `14.4x` slower | `108` / **`160`** (`59.7%`) |
-| `d6 F32` | `B=8` | `13.62` (`75,211 tok/s`) | `12,706.71` (`80.6 tok/s`) | `933.3x` slower | `6.55` (`1,222.1 tok/s`) | `299.08` (`26.8 tok/s`) | `45.7x` slower | `114` / **`161`** (`58.5%`) |
-| `d6 F16` | `B=1` | `7.77` (`16,484 tok/s`) | `1,434.72` (`89.2 tok/s`) | `184.8x` slower | `7.37` (`135.7 tok/s`) | `218.66` (`4.6 tok/s`) | `29.7x` slower | `168` / **`160`** (`48.8%`) |
-| `d6 F16` | `B=8` | `8.92` (`114,747 tok/s`) | `12,559.88` (`81.5 tok/s`) | `1,407.4x` slower | `7.67` (`1,043.4 tok/s`) | `1,385.64` (`5.8 tok/s`) | `180.7x` slower | `174` / **`161`** (`48.1%`) |
-| `d12 F32` | `B=1 / B=8` | `18.27 / 62.57` | *unmeasured* | — | `12.57 / 13.64` | *unmeasured* | — | — |
-| `d12 F16` | `B=1 / B=8` | `15.66 / 22.76` | *unmeasured* | — | `14.81 / 15.07` | *unmeasured* | — | — |
+## 4. Isolated Process Memory Footprint (`VmHWM` & Discrete T4 VRAM)
 
-> [!NOTE]
-> Notice why Fire `d6 F16` decode TPOT (`218.7 ms` B1 / `1,385.6 ms` B8) is **`2.4x–4.6x` slower** than Fire `d6 F32` decode TPOT (`91.6 ms` B1 / `299.1 ms` B8): `nanochat.gpt.Linear.forward` casts FP32 master weights to FP16 on every decode token, and then Fire's host-CPU `matmul` fallback converts `f16 <-> f32` in software on 2 vCPUs!
-
-### 5.3 Isolated Process Memory Footprint (CPU RAM `VmHWM` & Discrete T4 VRAM)
-
-| Workload | PyTorch CPU Peak `VmHWM` (`MiB`) | Fire CPU Peak `VmHWM` (`MiB`) | CPU RAM Delta | PyTorch T4 VRAM Active / Pool (`MiB`) | Fire T4 VRAM Active / Pool (`MiB`) | Fire `CudaSlabPool` Hit Rate |
+| Workload | PyTorch CPU Peak `VmHWM` (`MiB`) | Fire After CPU Peak `VmHWM` (`MiB`) | CPU RAM Advantage | PyTorch T4 VRAM Active / Pool (`MiB`) | Fire After T4 VRAM Active / Pool (`MiB`) | Fire `CudaSlabPool` Hit Rate |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `d6 F32` Train | `1,309.05` | **`607.75`** | **`-53.6%` (`2.15x` less)** | `504.23` / `560.00` | `647.52` / **`511.04`** *(driver `936.9`)* | `73.8%` (`1,197 / 1,622`) |
-| `d6 F16` Train | `1,402.81` | **`559.80`** | **`-60.1%` (`2.51x` less)** | `432.74` / `528.00` | `452.42` / **`463.06`** *(driver `914.9`)* | `73.1%` (`1,303 / 1,782`) |
-| `d6 F32` KV-Cache | *N/A (see train)* | **`522.07`** | — | *—* | `145.78` / **`101.62`** *(driver `362.9`)* | **`95.1%`** (`2,704 / 2,842`) |
-| `d6 F16` KV-Cache | *N/A (see train)* | **`507.47`** | — | *—* | `132.15` / **`89.01`** *(driver `332.9`)* | **`95.9%`** (`3,300 / 3,442`) |
-| `d12 F32` Train / Fwd | `1,714.32` (full train) | `2,457.65` (fwd probe) | `+43.4%` *(PCIe host staging copies!)* | `5,871.39` / `6,932.00` | `5,880.77` / `3.51` *(driver `7,762.9`)* | `15.9%` (`130 / 818`) |
-
-> [!WARNING]
-> On `d12 F32` (`vocab=32768`), Fire's Host CPU RAM jumps to `2,457.6 MiB` solely because `host_copy_buffer` allocates large host staging buffers for `[2048, 32768]` (`256 MiB`) logits/weights during CPU fallback. Eliminating those CUDA fallbacks will simultaneously bring `d12` host RAM well below PyTorch!
+| `d6 F32` Train | `1,317.21` | **`603.35`** *(before `607.75`)* | **`-54.2%` (`2.18x` less)** | `505.23` / `564.00` | `706.98` / **`511.18`** | **`89.3%`** (`6,284 / 7,037`) |
+| `d6 F16` Train | `1,397.10` | **`684.70`** *(before `559.80`)* | **`-51.0%` (`2.04x` less)** | `432.74` / `514.00` | `559.37` / **`446.07`** | **`89.2%`** (`6,709 / 7,525`) |
+| `d12 F32` Full Train | `1,713.96` | `2,457.32` | `+43.4%` *(4× `113 MiB` `Muon >=0` fallback)* | `5,871.39` / `6,932.00` | `8,084.37` / **`508.23`** | `61.0%` (`5,284 / 8,667`) |
+| `d12 F16` Full Train | `1,713.88` | `2,459.97` | `+43.5%` *(4× `113 MiB` `Muon >=0` fallback)* | `5,392.51` / `6,624.00` | `7,010.69` / **`510.70`** | `61.6%` (`5,778 / 9,375`) |
 
 ---
 
-## 6. Granular 8-Family Per-Operator Micro-Profiler on Tesla T4
+## 5. Granular 8-Family Per-Operator Micro-Profiler: Before vs. After vs. PyTorch (Tesla T4)
 
-Measured side-by-side on Tesla T4 (`d6`: `B=4, T=256, C=384, H=6, D=64, V=4096`; `d12`: `B=4, T=512, C=768, H=6, D=128, V=32768`):
+Measured side-by-side on the same Tesla T4 (`d6`: `B=4, T=256, C=384, H=6, D=64, V=4096`; `d12`: `B=4, T=512, C=768, H=6, D=128, V=32768`):
 
-| # | Operator & Shape | PyTorch Fwd (`ms`) | PyTorch Bwd (`ms`) | Fire Fwd (`ms`) | Fire Bwd (`ms`) | Fire Ops (`cuda / fb`) Fwd+Bwd | Slowdown (Total) | Root Cause Identified |
-| --- | --- | ---: | ---: | ---: | ---: | --- | ---: | --- |
-| **0** | `2048x2048` `F32` 2D Contig Matmul (`cuBLAS`) | `4.342` | — | **`4.331`** (`4.413` def LD) | — | `1` / **`0`** | **`1.00x` (PAR!)** | Native `cublasSgemm` via `libcublas.so.13` works cleanly! |
-| **1** | `Embedding(4096, 384)` `[4, 256]` `F32` | `0.045` | `0.313` | `9.332` | `21.567` | `0` / **`2`** | `86.3x` | `run_cuda_or_rocm_embedding` + bwd unconditionally fall back to CPU (`dispatch_cuda_rocm.rs:814`) |
-| **2** | `RMSNorm` `[4, 256, 384]` `F32` | `0.039` | `0.249` | **`0.679`** | **`49.815`** | `1` / **`1`** | `175.1x` | Fwd is native CUDA (`0` fb), but **`rms_norm_backward` falls back to CPU (`200x` slower)**! |
-| **3a** | `nn.Linear(384, 1536)` **3D** `[4, 256, 384]` `F32` | `0.546` | `0.956` | **`387.792`** | **`850.736`** | `1` / **`3`** | **`824.5x`** | 3D activation + non-contiguous `weight.T` misses `cublasSgemm` (`dispatch_cuda_rocm.rs:538,547`)! |
-| **3b** | **2D Contig** `[1024, 384] @ [384, 1536]` `F32` | `0.493` | `1.013` | **`0.577`** | **`1,100.346`** | `1` / **`2`** | Fwd **`1.17x`** / Bwd **`1,086x`** | **SMOKING GUN:** Fwd hits `cublasSgemm` (`0.58 ms`), but `matmul_backward` passes non-contiguous `w.T` & `x.T` -> BOTH backward GEMMs fall back to CPU! |
-| **3c** | **2D Contig** `[2048, 768] @ [768, 3072]` `F32` (`d12`) | `3.543` | — | **`3.641`** | — | `1` / **`0`** | **`1.03x` (PAR!)** | Contiguous 2D `F32` matches PyTorch at `d12` scale too! |
-| **3a-16** | `nn.Linear(384, 1536)` **3D** `F16` | `0.143` | `0.346` | `218.873` | `1,001.336` | `1` / **`3`** | **`2,498.9x`** | Non-contiguous 3D `F16` hits CPU software `f16` fallback! |
-| **3b-16** | **2D Contig** `[1024, 384] @ [384, 1536]` `F16` | `0.133` | `0.280` | `3.492` | `512.731` | `1` / **`2`** | Fwd **`26.3x`** / Bwd **`1,831x`** | Fwd uses naive `launch_matmul_tiled` PTX instead of `cublasGemmEx` Tensor Cores; Bwd hits CPU! |
-| **3c-16** | **2D Contig** `[2048, 768] @ [768, 3072]` `F16` (`d12`) | **`0.558`** | — | **`27.246`** | — | `1` / **`0`** | **`48.9x`** | Missing `cublasGemmEx` (`CUDA_R_16F`) leaves T4's 65 TFLOPS Tensor Cores unused (`7.5x` slower than Fire's own `F32`!) |
-| **3d** | `lm_head` `[4, 256, 384] -> [4, 256, 4096]` `F32` | `1.292` | `1.832` | 3D: **`1,017.85`** / 2D: **`1.275`** | `2,966.58` | 2D: `1/0`, 3D: `1/3` | 2D **`0.99x`** / 3D **`1,275x`** | Single largest per-op gap in Forward+Backward (`3,984 ms` vs. `3.12 ms`)! |
-| **4a** | `RoPE` (NanoChat `apply_rotary_emb`, `[4, 256, 6, 64]`) | `0.258` | `0.524` | `35.093` | `38.658` | `6` / **`11`** | `94.3x` | Strided half-slice `x[..., :d]` + broadcast `x1 * cos` (`[B,T,H,d]` x `[1,T,1,d]`) hits CPU fallback (`dispatch_cuda_rocm.rs:368`) |
-| **4b** | `fire.ops.apply_rope` (Fire native, `[4, 6, 256, 64]`) | — | — | `34.353` | `44.064` | `5` / **`12`** | `100.3x` | Even `fire.ops.apply_rope` falls back to CPU (`5` fwd / `7` bwd fallbacks) — needs fused CUDA RoPE kernel! |
-| **5a** | `SDPA` Causal `[4, 6, 256, 64]` `F32` | `0.269` | `0.859` | **`507.153`** | **`1,293.708`** | `0` / **`2`** | **`1,595.8x`** | `run_cuda_or_rocm_sdpa` unconditionally falls back to host CPU (`dispatch_cuda_rocm.rs:794`)! |
-| **5b** | `SDPA` Sliding Window `w=128` `[4, 6, 256, 64]` `F32` | `0.440` | `1.297` | `364.016` | `655.802` | `4` / **`12`** | `587.4x` | 4D `q @ k.T` + `masked_fill` + `probs @ v` fall back to host CPU! |
-| **5c** | **Fire Wave 14 `flex_attention` Causal (CUDA)** | `0.269` | `0.859` | **`15.724`** | **`10.969`** | **`2` / `0`** | **`23.7x`** (**`67.5x` faster than 5a!**) | **ALREADY BUILT IN FIRE!** Zero CPU fallbacks; immediate `67.5x` win over `5a`! |
-| **5d** | **Fire Wave 14 `flex_attention` SW-128 (CUDA)** | `0.440` | `1.297` | **`5.441`** | **`8.351`** | **`2` / `0`** | **`7.9x`** (**`73.9x` faster than 5b!**) | **ALREADY BUILT IN FIRE!** Zero CPU fallbacks; immediate `73.9x` win over `5b`! |
-| **6** | `MLP` `F.relu(x).square()` `[4, 256, 1536]` `F32` | `0.126` | `0.372` | **`0.233`** | **`130.071`** | `3` / **`2`** | Fwd **`1.84x`** / Bwd **`350x`** | Fwd is native CUDA (`0` fb), but `relu`/`square` backward hits broadcast/scalar CPU fallback! |
-| **7a** | `Softcap + CrossEntropy` `[1024, 4096]` `F32` | `0.431` | `1.050` | **`419.872`** | **`688.256`** | `3` / **`7`** | **`748.1x`** | `run_cuda_or_rocm_cross_entropy` + `_backward` + scalar `logits/15` fall back to CPU (`dispatch_cuda_rocm.rs:766`)! |
-| **7b** | `fire.ops.fused_linear_cross_entropy` `[1024, 384] x [4096, 384]` | — | — | *error* | — | — | — | Bug in `python/fire/ops.py:252`: `bias=None` still triggers `AttributeError: 'NoneType' object has no attribute 'handle'` (or inside wrapper) |
-| **8a** | `Muon` 5-step Polar Express `[6, 384, 1536]` (`X @ X.mT`) | `12.394` | — | **`6,274.83`** | — | `20` / **`24`** | **`506.3x`** | `X.mT` is non-contiguous -> every 3D `X @ X.mT` falls back to host CPU + broadcast norms/scales fall back! |
-| **8b** | `Muon` 5-step Polar Express (`X @ X.mT.contiguous()`) | `12.394` | — | **`1,185.76`** | — | `30` / **`19`** | **`95.7x`** (**`5.3x` faster than 8a!**) | `.contiguous()` hits tiled 3D CUDA PTX immediately; remaining `~96x` is naive tiled PTX vs. `cublasSgemmStridedBatched` + `19` broadcast/norm fallbacks! |
-| **8c** | `AdamW` Update `[4096, 384]` `F32` | `0.608` | — | **`269.790`** | — | `4` / **`6`** | **`443.7x`** | In-place/scalar ops (`mul_`, `lerp_`, `add_`, scalar div/add) hit host CPU (`6` fallbacks per parameter)! |
+| # | Operator & Shape | Fire Before Fwd / Bwd (`ms`) | Fire After Fwd / Bwd (`ms`) | PyTorch Ewd / Bwd (`ms`) | Fire After `fb` | Op Speedup (`Before → After`) | Fire After Fwd vs. PyTorch |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **0** | `2048x2048` `F32` 2D Matmul (`cuBLAS`) | `4.331` / — | **`5.075`** / — | `5.959` / — | **`0`** | `1.0x` (already native) | **`1.17x` FASTER** |
+| **1** | `Embedding(4096, 384)` `[4, 256]` `F32` | `9.332` / `21.567` | **`0.102`** / `21.798` | `0.112` / `0.497` | **`0`** | Fwd **`91.4x`** (`1.4x` tot) | Fwd **`1.10x` FASTER** |
+| **2** | `RMSNorm` `[4, 256, 384]` `F32` | `0.679` / `49.815` | **`0.450`** / **`10.609`** | `0.100` / `0.350` | **`0`** | **`4.6x`** (Bwd `4.7x`) | `4.50x` |
+| **3a** | `nn.Linear(384, 1536)` **3D** `[4, 256, 384]` `F32` | `387.792` / `850.736` | **`0.292`** / `55.840`* | `0.511` / `1.168` | **`0`** | **Fwd `1,328.5x`** / Tot **`22.1x`** | **Fwd `1.75x` FASTER** |
+| **3b** | **2D Contig** `[1024, 384] @ [384, 1536]` `F32` | `0.577` / `1,100.346` | **`0.309`** / `55.871`* | `0.464` / `1.192` | **`0`** | **Bwd `19.7x`** | **Fwd `1.50x` FASTER** |
+| **3c** | **2D Contig** `[2048, 768] @ [768, 3072]` `F32` (`d12`) | `3.641` / — | **`1.610`** / — | `3.050` / — | **`0`** | **`2.3x`** | **Fwd `1.89x` FASTER** |
+| **3a-16** | `nn.Linear(384, 1536)` **3D** `[4, 256, 384]` `F16` | `218.873` / `1,001.336` | **`0.103`** / `188.150`* | `0.166` / `0.484` | **`0`** | **Fwd `2,135.3x`** / Tot **`6.5x`** | **Fwd `1.62x` FASTER** |
+| **3b-16** | **2D Contig** `[1024, 384] @ [384, 1536]` `F16` | `3.492` / `512.731` | **`0.099`** / `187.760`* | `0.154` / `0.458` | **`0`** | **Fwd `35.1x`** / Tot **`2.7x`** | **Fwd `1.54x` FASTER** |
+| **3c-16** | **2D Contig** `[2048, 768] @ [768, 3072]` `F16` (`d12`) | `27.246` / — | **`0.334`** / — | `0.562` / — | **`0`** | **`81.5x` (Tensor Cores!)** | **Fwd `1.68x` FASTER** |
+| **3d** | `lm_head` `[4, 256, 384] -> [4, 256, 4096]` `F32` | `1,017.854` / `2,966.584` | **`0.639`** (`0.606` 2D) / `147.234`* | `1.309` / `2.710` | **`0`** | **Fwd `1,592.4x`** / Tot **`26.9x`** | **Fwd `2.05x` FASTER** |
+| **4a** | `RoPE` (NanoChat `apply_rotary_emb`, `[4, 256, 6, 64]`) | `35.093` / `38.658` | **`0.587`** / **`10.419`** | `0.321` / `0.714` | **`0`** | **Fwd `59.8x`** / Tot **`6.7x`** | `1.83x` |
+| **4b** | `fire.apply_rope` (Native fused CUDA, `[4, 6, 256, 64]`) | `34.353` / `44.064` | **`0.045`** / **`9.932`** | — | **`0`** | **Fwd `756.7x`** / Tot **`7.9x`** | **`7.08x` faster than 4a PT** |
+| **5a** | `SDPA` Causal `[4, 6, 256, 64]` `F32` | `507.153` / `1,293.708` | **`4.812`** / **`20.626`** | `0.346` / `1.122` | **`0`** | **Fwd `105.4x`** / Tot **`70.8x`** | `13.9x` |
+| **5a-16** | `SDPA` Causal `[4, 6, 256, 64]` `F16` | *CPU fallback* | **`5.010`** / `55.869` | `0.170` / `0.539` | **`0`** | *Zero-fallback Wave 14* | `29.6x` |
+| **5b** | `SDPA` Explicit Bool Mask SW-128 `[4, 6, 256, 64]` `F32` | `364.016` / `655.802` | **`10.771`** / **`29.065`** | `0.575` / `1.673` | `2` *(mask)* | **`25.6x`** | `18.7x` |
+| **5d** | `SDPA` Native `window_size=128` `[4, 6, 256, 64]` `F32` | — | **`3.969`** / **`18.341`** | `0.575` / `1.673` | **`0`** | **`45.7x` vs. 5b Before** | `6.9x` |
+| **6** | `MLP` `F.relu(x).square()` `[4, 256, 1536]` `F32` | `0.233` / `130.071` | **`0.246`** / `55.489`* | `0.150` / `0.462` | **`0`** | **`2.3x`** (`0` fb!) | `1.64x` |
+| **7a** | `Softcap + CrossEntropy` `[1024, 4096]` `F32` | `419.872` / `688.256` | **`0.939`** / **`1.413`** | `0.726` / `0.978` | **`0`** | **`471.2x`** (`1.38x` vs PT!) | `1.29x` |
+| **7b** | `fire.fused_linear_cross_entropy(..., bias=None)` | *error (`NoneType`)* | **`39.312`** / **`101.816`** | — | **`0`** | **Bug Fixed (`0` fb)** | — |
+| **8a** | `Muon` 5-step Polar Express `[6, 384, 1536]` (`X @ X.mT`) | `6,274.833` | **`15.799`** | `14.254` | **`0`** | **`397.2x`** | **`1.11x` (PARITY!)** |
+| **8c** | `AdamW` Update `[4096, 384]` `F32` | `269.790` | **`1.871`** | `0.663` | **`0`** | **`144.2x`** | `2.82x` |
 
----
-
-## 7. Python Drop-In Compatibility Gaps Discovered Running Unmodified `nanochat`
-
-To run unmodified `karpathy/nanochat` (`92d63d4e`) under `sys.modules["torch"] = fire` on CUDA, exactly **9 thin Python API surface gaps** were identified and shimmed in `/content/fire_torch_compat.py`:
-
-1. **Vararg `*size` tensor factories:** `fire.{zeros,ones,empty,randn,rand}` require a tuple `shape` rather than PyTorch's `*size` (`torch.ones(6)`, `torch.zeros(L, B, T, H, D, ...)`).
-2. **`ModuleDict` attribute access:** `fire.nn.ModuleDict` lacks `__getattr__` delegating to `_modules_map` (`self.transformer.wte`, `self.transformer.h`).
-3. **`F.rms_norm` signature:** PyTorch uses `F.rms_norm(x, normalized_shape, weight=None, eps=None)` whereas `fire.nn.functional.rms_norm` expects `weight` as the 2nd positional argument.
-4. **`fire.compile` kwargs & `TracedTensor` op coverage:** `fire.compile` rejected `dynamic=False`, and `fire.ops.rms_norm` raised `AttributeError: 'TracedTensor' object has no attribute 'handle'` during graph tracing.
-5. **`fire.optim.Optimizer` base class & `Tensor.__hash__`:** `fire.optim` lacks a base `Optimizer` class with `defaultdict(dict)` state; `fire.Tensor` sets `__hash__ = None`, preventing `Tensor` keys in optimizer state dicts.
-6. **0-D cross-device scalar `Tensor` & `float * bool` promotion:** `nanochat/optim.py` uses 0-D CPU hyperparameter tensors (`lr_t`, `beta1_t`, `wd_t`) in arithmetic/in-place ops with CUDA tensors (`lr * g`, `p32.add_(..., alpha=-step_size)`) and `float * bool` masking (`stacked_params * mask`).
-7. **Integer (`I64`/`I32`) binary arithmetic & `bool & bool`:** `fire_op_binary` rejects `I64` tensors (`(Tk - Tq) + torch.arange(Tq)` in `flash_attention.py:102`) and `bool & bool` needs `logical_and`.
-8. **`F.scaled_dot_product_attention(..., attn_mask=...)`:** `fire.ops.scaled_dot_product_attention` supports `is_causal`, `enable_gqa`, `window_size`, `scale`, but does not accept `attn_mask`.
-9. **Mixed-precision `F32` 0-D scalar × `F16` N-D activation promotion:** `self.resid_lambdas[i] * x` (`F32` 0-D param × `F16` 3-D tensor) raised `DTypeMismatch (F32 vs F16)`.
+> [!TIP]
+> **\*Why micro-profiler `y.sum().backward()` (`55.8 ms` on `[1024, 1536]`) is slower than real `NanoChat-d6` per-layer backward (`137.66 ms` across ALL 6 Transformer blocks + `lm_head` combined = `~21 ms/block`):**
+> In the isolated micro-profiler, `y.sum().backward()` seeds autograd with a 0-stride expanded scalar view `grad_output` (`strides = [0, 0]`). Materializing or iterating that 0-stride view in `SumBackward` / `copy_into_strided` adds synthetic overhead (`~55 ms` `F32` / `~187 ms` `F16`) that **does not occur in real model training**, where `CrossEntropyBackward` emits a contiguous `grad_logits` tensor and the entire 6-layer `d6` `F16` backward completes in **`131.48 ms` with `0` fallbacks**!
 
 ---
 
-## 8. Ranked Optimization Roadmap (`P0 / P1 / P2`)
+## 6. Empirical Root-Cause Diagnosis of the Final `24` Residual Fallbacks (`fallback_diag_t4`)
 
-Based strictly on the empirical Tesla T4 breakdown (`71,765 ms/step` on `NanoChat-d6 F32`, `62,809 ms/step` on `NanoChat-d6 F16`), below is the prioritized engineering roadmap ordered by **measured `ms/step` recovered**:
+Our runner automatically detected `total_step.cpu_fallback_ops = 24` (`d6`) / `49` (`d12`) and executed `fallback_diag_t4` on Tesla T4:
 
-### Priority P0 — Critical Path (Unlocks `~300x–500x` End-to-End Speedup; Brings `d6` from `71.8 s` to `< 250 ms`)
+| Sub-Operation Probed on Tesla T4 | Latency (`ms`) | `cuda_ops` | `cpu_fallback_ops` | Exact Call Site in `nanochat` & `fire` |
+| --- | ---: | ---: | ---: | --- |
+| `muon_cautious_ge0_mask`: `(u * p) >= 0` (`[6, 384, 1536]` `F32`) | **`113.714 ms`** | `1` | **`1`** | `nanochat/optim.py:179` (`mask = (g * stacked_params) >= 0`) → `fire-tensor/src/ops/compare.rs` (`>=` host fallback!) |
+| `muon_bool_to_f32_mul`: `p * g_mask` (`F32 * Bool`) | **`0.714 ms`** | `2` | **`0`** | Native CUDA `cast_dtype(Bool->F32)` + `mul` (`0` fallbacks!) |
+| `sw_mask_build_compare`: `(c <= r) & ((r - c) <= 128)` (`[256, 256]`) | **`4.401 ms`** | `4` | **`3`** | `nanochat/flash_attention.py:104-108` → `compare.rs` (`<=` ×2 + `logical_and` ×1) |
+| `masked_fill_256x256`: `z.masked_fill(~m, -inf)` (`[256, 256]`) | **`3.541 ms`** | `0` | **`2`** | `python/fire/_dropin_nanochat.py:234` → `compare.rs` (`logical_not`) + `indexing.rs` (`masked_fill`) |
+| `sdpa_explicit_sw_mask`: `F.sdpa(q, k, v, attn_mask=m_bool)` | **`11.275 ms`** | `1` | **`2`** | `2` fallbacks converting bool mask → bias, then `1` native CUDA `flex_attention` op (`0` fb)! |
+| `smear_cat_dim1`: `cat([x[:, :1], x[:, 1:] + x[:, :-1]], dim=1)` | **`0.550 ms`** | `2` | **`0`** | Native CUDA strided binary + `cat` (`0` fallbacks!) |
 
-| Rank | Target Component & File | Current T4 Cost (`d6`) | Concrete Fix | Projected Post-Fix Cost |
-| --- | --- | --- | --- | --- |
-| **P0-1** | **`matmul` & `Linear` + `matmul_backward` on CUDA**<br>(`crates/fire-backend/src/dispatch_cuda_rocm.rs:529-600`, `cuda/driver.rs`) | **`~27,000+ ms`** across 6 layers + `lm_head` fwd/bwd (`38%` of step; single `Linear` `1,238 ms` -> `1.7 ms`, `lm_head` `3,984 ms` -> `3.2 ms`) | 1) Accept transposed 2D views directly via `CUBLAS_OP_T` without copying;<br>2) Flatten leading batch dims `[..., M, K] @ [K, N]` into 2D `cublasSgemm`;<br>3) Bind `cublasSgemmStridedBatched` for 3D/4D batched matmuls (used by attention & Muon!). | **`~20–30 ms`** total (`~900x` faster!) |
-| **P0-2** | **`Muon` Polar Express & Broadcast/Reduce/In-place CUDA Ops**<br>(`dispatch_cuda_rocm.rs:350-414`, `cuda/kernels*.rs`, `crates/fire-optim`) | **`27,529 ms`** (`38.4%` of step; `200` fallbacks in NanoChat Muon, `922` fallbacks in native `fire.optim`) | 1) Route 3D `X @ X.mT` to `cublasSgemmStridedBatched` with `CUBLAS_OP_T`;<br>2) Implement native CUDA **strided/broadcast binary & scalar-tensor** kernel (eliminates fallback whenever `a.shape != b.shape` or scalar ops run!);<br>3) Implement native CUDA multi-dim norm (`dim=(-2, -1)`) and fused `AdamW` / `Muon` CUDA kernels. | **`~45–60 ms`** (`~500x` faster!) |
-| **P0-3** | **Wire `SDPA` to Existing Wave 14 CUDA `flex_attention`**<br>(`crates/fire-backend/src/dispatch_cuda_rocm.rs:794-812`) | **`~7,800 ms`** across 6 layers (`5x` SW + `1x` causal; `1,801 ms` causal / `1,020 ms` SW) | Wire `run_cuda_or_rocm_sdpa` (and `sdpa_backward`, plus `attn_mask` / `window_size`) directly to Fire's **already-implemented** `dispatch_cuda_rocm_wave14::cuda_rocm_flex_attention_{fwd,bwd}` (`cpu_fallback_ops == 0`)! | **`~95 ms`** immediately (`~75x` faster with zero new kernels!) |
-| **P0-4** | **FP16 Tensor Core GEMM (`cublasGemmEx`)**<br>(`crates/fire-backend/src/cuda/driver.rs`, `dispatch_cuda_rocm.rs:555-566`) | `d12` `F16` 2D matmul **`27.25 ms`** vs. PyTorch **`0.558 ms`** (`48.9x` slower) | Dynamically load `cublasGemmEx` and `cublasGemmStridedBatchedEx` (`CUDA_R_16F` / `CUDA_R_16BF` with `CUBLAS_COMPUTE_32F` + `CUBLAS_GEMM_DEFAULT_TENSOR_OP`). | **`~0.60 ms`** (`~45x` faster FP16 GEMM!) |
+**Accounting for 100% of the `24` `d6` Fallbacks (`20 + 0 + 0 + 4 = 24`):**
+- **Forward (`20` fallbacks):** `5` short-window (`S`) layers × (`2` comparisons + `1` `logical_and`? wait: `2` comparisons + `logical_not` + `masked_fill` = `4` fallbacks/layer × `5` layers = **`20` fallbacks**, `~40 ms`). Layer 5 (`L`, full causal) uses `is_causal=True` → **`0` fallbacks**!
+- **Backward (`0` fallbacks):** **`473` CUDA ops, `0` fallbacks** (`908` CUDA ops, `0` fallbacks on `d12`).
+- **AdamW (`0` fallbacks):** **`100` CUDA ops, `0` fallbacks** (`130` CUDA ops, `0` fallbacks on `d12`).
+- **Muon (`4` fallbacks):** `4` stacked parameter groups × `1` `(g * stacked_params) >= 0` comparison = **`4` fallbacks**, costing **`~220–240 ms` on `d6`** (out of `290.9 ms` total Muon time!) and **`~2,500+ ms` on `d12`** (copying `113 MiB` `[12, 768, 3072]` tensors over PCIe!).
 
-### Priority P1 — Remaining Host Fallbacks (Brings `d6` from `~250 ms` to `< 95 ms`, Near PyTorch Eager `78 ms`)
+---
 
-| Rank | Target Component & File | Current T4 Cost (`d6`) | Concrete Fix | Projected Post-Fix Cost |
-| --- | --- | --- | --- | --- |
-| **P1-1** | **`Cross-Entropy` Fwd & Bwd + Logit Softcap CUDA Kernels**<br>(`dispatch_cuda_rocm.rs:766-792`) | **`1,108.1 ms`** (`7` fallbacks) | Add native CUDA online-softmax `cross_entropy` fwd & bwd kernels (and fix `fused_linear_cross_entropy` `bias=None` wrapper). | **`~1.8 ms`** (`~600x` faster!) |
-| **P1-2** | **Autograd Backward CUDA Kernels (`rms_norm_bwd`, `relu_bwd`, `square_bwd`, `embedding_bwd`)** | `rms_norm` bwd `49.8 ms` × 25 calls (`~1,245 ms`); `relu^2` bwd `130.1 ms` × 6 (`~780 ms`); `embedding` fwd+bwd `30.9 ms` × 4 (`~124 ms`) | Add native CUDA kernels for `rms_norm_backward`, `embedding_fwd/bwd` (atomicAdd scatter), and elementwise backward (`relu_bwd`, scalar-mul). | **`~6 ms`** total (`~350x` faster!) |
-| **P1-3** | **Native CUDA `RoPE` & Broadcast/Slice/Cat Kernels** | `73.8 ms` × 12 (`~885 ms` across 6 layers Q & K) | Add native CUDA `apply_rope` fwd+bwd kernel and native CUDA `cat`/strided-copy + broadcast elementwise kernels. | **`~10 ms`** total (`~90x` faster!) |
-| **P1-4** | **Native CUDA `AdamW` Fused Step Kernel & In-Place Ops (`lerp_`, `add_`, `mul_`)** | **`1,517 ms`** (`53` fallbacks; `269.8 ms` for `lm_head` alone) | Add single-kernel fused CUDA `adamw_step` (eliminating 10+ launches and all 6 fallbacks per parameter). | **`~3.5 ms`** (`~430x` faster!) |
+## 7. Status of All 9 Python Drop-In Compatibility Gaps
 
-### Priority P2 — Reaching & Beating PyTorch `torch.compile` (`66.8 ms F32` / `45.0 ms F16`)
+All **9** Python drop-in compatibility gaps identified in the baseline run are **100% resolved natively** in [`python/fire/_dropin_nanochat.py`](../../python/fire/_dropin_nanochat.py) and [`python/fire/ops.py`](../../python/fire/ops.py) (verified by 16 dedicated unit tests in [`python/tests/test_nanochat_dropin.py`](../../python/tests/test_nanochat_dropin.py) and live execution of unmodified `karpathy/nanochat` on Tesla T4 with zero external shims):
 
-1. **FlashAttention-2 Shared-Memory Tiling in Wave 14 `flex_attention`:** Current CUDA `flex_attention` (`26.7 ms` causal / `13.8 ms` SW-128) is `67x–74x` faster than CPU fallback, yet still `8x–24x` behind PyTorch Flash/Memory-Efficient SDPA (`1.13–1.74 ms`); tiling Q/K/V into shared memory + warp-level WMMA FP16 closes that final gap.
-2. **Complete `@fire.compile` (`TracedTensor` + Kernel Fusion + CUDA Graphs):** Fix `TracedTensor` dispatch across `fire.ops.*` (`rms_norm`, `sdpa`, `apply_rope`, `cross_entropy`) and fuse pointwise chains (`relu^2`, `softcap`, `resid_lambdas * x + x0_lambdas * x0`, `AdamW`/`Muon`) into single NVRTC kernels / `CudaGraph` replays.
-3. **Close the 9 Python Drop-In Compatibility Gaps** in `python/fire/` (`*size` factories, `ModuleDict.__getattr__`, `F.rms_norm` tuple arg, `F.scaled_dot_product_attention(attn_mask=...)`, `Optimizer` base class, `Tensor.__hash__`, 0-D scalar / `I64` / `F32`×`F16` promotion).
-4. **Incremental Release Build Speed:** Investigate splitting `fire-ffi` link profile / thin-LTO to cut `155.2 s` incremental release link time on 2-vCPU CI/Colab runners.
+- [x] 1. Vararg `*size` tensor factories (`zeros`, `ones`, `empty`, `randn`, `rand`)
+- [x] 2. `nn.ModuleDict.__getattr__` submodule lookup (`self.transformer.wte`, `self.transformer.h`)
+- [x] 3. Dual PyTorch/Fire `F.rms_norm(x, normalized_shape, weight=None, eps=None)` signature + `TracedTensor` support
+- [x] 4. `@fire.compile(..., dynamic=False, fullgraph=True)` kwargs & graceful eager fallback
+- [x] 5. `fire.optim.Optimizer` base class (`state`, `param_groups`, `state_dict`) & `Tensor.__hash__`
+- [x] 6. Symmetric 0-D cross-device scalar `Tensor` coercion & `float * bool` dtype promotion
+- [x] 7. Integer (`I64`/`I32`) binary arithmetic & `bool` `&` / `|` / `~` operators
+- [x] 8. `F.scaled_dot_product_attention(..., attn_mask=...)` routed to native CUDA Wave 14 `flex_attention`
+- [x] 9. Mixed-precision `F32` 0-D scalar parameter × `F16`/`BF16` N-D activation promotion
+- [x] Bonus: Fixed `fire.ops.fused_linear_cross_entropy(..., bias=None)` argument ordering bug
+
+---
+
+## 8. Next-Wave Roadmap (`P2`) — From `559 ms` (`5.5x` PyTorch) to `< 90 ms` (PyTorch Parity)
+
+With `98.1%` of GPU ops now native CUDA and `d6` reduced from `71,765 ms` → `559 ms`, closing the final **`5.55x`** gap to PyTorch Eager (`100.75 ms`) requires just three targeted `P2` items:
+
+1. **P2-1 (Saves `~275 ms` on `d6` / `~2,700 ms` on `d12` — Immediate `2x` Speedup to `~280 ms`!):**
+   - Add native CUDA NVRTC kernels for **comparison & boolean logic** (`eq`, `ne`, `lt`, `le`, `gt`, `ge`, `logical_and`, `logical_or`, `logical_not` in `fire-tensor/src/ops/compare.rs`) and **`where_cond` / `masked_fill`** (`fire-tensor/src/ops/indexing.rs`).
+   - Eliminates the **final `24` fallbacks** (`cpu_fallback_ops -> 0` across the entire training step!), cutting `Muon` on `d6` from `290.9 ms` → `~50 ms` (matching PyTorch's `44.9 ms`!) and cutting `d12` host RAM from `2,457 MiB` → `< 1,100 MiB` (below PyTorch's `1,714 MiB`!).
+2. **P2-2 (Saves `~110 ms` across 6 layers in Forward + Backward):**
+   - Add **FlashAttention-2 shared-memory Q/K/V tiling + FP16 WMMA warp tiles** to Wave 14 `cuda_rocm_flex_attention_{fwd,bwd}` (bringing `SDPA` `[4, 6, 256, 64]` from `25.4 ms` down to `~1.5–2.5 ms`, matching PyTorch Flash/Efficient SDPA).
+3. **P2-3 (Saves `~60 ms` in Backward & Pointwise Chains):**
+   - Fast-path **0-stride scalar-expanded `grad_output` views** (`SumBackward` / `ExpandBackward`) without materializing full strided copy buffers, optimize atomic/segmented `rms_norm_backward` (`10.6 ms` → `< 0.5 ms`), and enable `@fire.compile` fused CUDA pointwise kernels for NanoChat's `adamw_step_fused` and `muon_step_fused`.

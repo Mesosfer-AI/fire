@@ -7,7 +7,7 @@ Run directly inside a Google Colab T4 cell:
 from __future__ import annotations
 
 import argparse, base64, datetime, glob, json, math, os, platform, shutil, site
-import statistics, subprocess, sys, tarfile, textwrap, time, urllib.request, zlib
+import statistics, subprocess, sys, tarfile, textwrap, time, types, urllib.request, zlib
 from pathlib import Path
 from typing import Any, Callable
 
@@ -100,6 +100,8 @@ def run_child(cmd: list[str], env: dict[str, str], label: str, *, marker: bool =
 
 def _load_mod(framework: str, dtype: str) -> tuple[Any, Callable[[], None]]:
     os.environ["NANOCHAT_DTYPE"] = dtype
+    for _opt in ("rustbpe", "tiktoken"):
+        sys.modules.setdefault(_opt, types.ModuleType(_opt))
     for p in (str(FIRE_DIR / "python"), str(FIRE_DIR / "scripts"), str(NANOCHAT_DIR)):
         if p not in sys.path: sys.path.insert(0, p)
     if framework == "fire":
@@ -347,7 +349,7 @@ def print_summary(results: dict[str, Any]) -> None:
         print(f"  {k:38s}: {BASELINE.get(k, 0):8.2f} -> {av if isinstance(av, (int, float)) else -1:8.3f} ms (fb={fb}) | PT={pv if isinstance(pv, (int, float)) else -1:7.3f} ms", flush=True)
 
 
-def orchestrate() -> None:
+def orchestrate(patch_after: bool = False) -> None:
     import torch
     if not torch.cuda.is_available(): sys.exit("ERROR: CUDA GPU not available! Enable T4 GPU in Colab Runtime -> Change runtime type.")
     props, ld_path = torch.cuda.get_device_properties(0), build_ld_path()
@@ -360,6 +362,31 @@ def orchestrate() -> None:
         "python_version": platform.python_version(), "pytorch_version": torch.__version__,
     }
     print(f"[ENV] {props.name} (sm_{props.major}{props.minor}, {env_info['total_vram_mib']} MiB) | CUDA {torch.version.cuda} | PyTorch {torch.__version__}", flush=True)
+    so_dst = FIRE_DIR / "python" / "fire" / "libfire_ffi.so"
+    if patch_after and so_dst.exists() and OUT_JSON.exists():
+        self_py = str(FIRE_DIR / "scripts" / "run_colab_t4_suite.py")
+        urllib.request.urlretrieve("https://raw.githubusercontent.com/Mesosfer-AI/fire/main/scripts/run_colab_t4_suite.py", self_py)
+        cenv = {**os.environ, "LD_LIBRARY_PATH": ld_path, "PYTHONPATH": f"{FIRE_DIR / 'python'}:{FIRE_DIR / 'scripts'}:{NANOCHAT_DIR}", "PYTHONUNBUFFERED": "1"}
+        wk = lambda name, label, extra=(), tmo=240: run_child([sys.executable, "-u", self_py, "--worker", name, *extra], cenv, label, timeout_s=tmo)
+        results = json.loads(OUT_JSON.read_text(encoding="utf-8"))
+        parity: dict[str, Any] = {}
+        for dt in ("float32", "float16"):
+            npz = f"/tmp/shared_init_d6_{dt}.npz"
+            pt_p = wk("parity_pt", f"Suite A Parity PyTorch d6 {dt}", ("--dtype", dt, "--init-npz", npz), 180)
+            fr_p = wk("parity_fire", f"Suite A Parity Fire d6 {dt}", ("--dtype", dt, "--init-npz", npz), 240)
+            e: dict[str, Any] = {"pytorch": pt_p, "fire": fr_p}
+            if "losses" in pt_p and "losses" in fr_p:
+                e.update({"step0_loss_abs_diff": abs(pt_p["losses"][0] - fr_p["losses"][0]), "step3_loss_abs_diff": abs(pt_p["losses"][-1] - fr_p["losses"][-1]), "pre_logits_max_abs_diff": max(abs(a - b) for a, b in zip(pt_p["pre_logits"], fr_p["pre_logits"])), "pre_logits_cos_sim": _cos_sim(pt_p["pre_logits"], fr_p["pre_logits"]), "dec_logits_max_abs_diff": max(abs(a - b) for a, b in zip(pt_p["dec_logits"], fr_p["dec_logits"])), "dec_logits_cos_sim": _cos_sim(pt_p["dec_logits"], fr_p["dec_logits"])})
+            parity[f"d6_{dt}"] = e
+        results["parity_t4"] = parity
+        results["kv_infer_t4"] = {f"{fw}_d6_{dt}": wk("kv_infer", f"Suite B KVCache {fw} d6 {dt}", ("--framework", fw, "--dtype", dt), 240) for fw in ("fire", "pytorch") for dt in ("float32", "float16")}
+        OUT_JSON.write_text(json.dumps(results, indent=2), encoding="utf-8")
+        compact = json.dumps(results, separators=(",", ":")).encode("utf-8")
+        b64 = base64.b64encode(zlib.compress(compact, level=9)).decode("ascii")
+        print(f"\nPatched {OUT_JSON} ({len(compact)} bytes -> {len(b64)} b64 chars)\n=== BEGIN_FIRE_T4_JSON_B64 ===", flush=True)
+        for ln in textwrap.wrap(b64, 100): print(ln, flush=True)
+        print("=== END_FIRE_T4_JSON_B64 ===", flush=True)
+        return
     cargo_bin = str(Path.home() / ".cargo" / "bin")
     if cargo_bin not in os.environ.get("PATH", ""): os.environ["PATH"] = f"{cargo_bin}:{os.environ.get('PATH', '')}"
     if shutil.which("cargo") is None:
@@ -435,6 +462,7 @@ def main() -> None:
     ap.add_argument("--framework", choices=["fire", "pytorch"], default="fire")
     ap.add_argument("--dtype", choices=["float32", "float16"], default="float32")
     ap.add_argument("--init-npz", default="/tmp/shared_init_d6_float32.npz")
+    ap.add_argument("--patch-after", action="store_true")
     a = ap.parse_args()
     dispatch = {
         "cuda_check": worker_cuda_check, "parity_pt": lambda: worker_parity("pytorch", a.dtype, a.init_npz),
@@ -442,7 +470,7 @@ def main() -> None:
         "native_opt": worker_native_opt, "micro_fire": lambda: worker_micro("fire"),
         "micro_pt": lambda: worker_micro("pytorch"), "fallback_diag": worker_fallback_diag,
     }
-    if a.worker is None: orchestrate()
+    if a.worker is None: orchestrate(patch_after=bool(a.patch_after))
     else: print(f"{JSON_START}\n{json.dumps(dispatch[a.worker]())}\n{JSON_END}", flush=True)
 
 
