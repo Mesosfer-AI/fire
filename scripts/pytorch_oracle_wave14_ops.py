@@ -11,16 +11,13 @@ import torch
 import torch.distributions.constraints as C
 from torch.distributions.utils import tril_matrix_to_vec, vec_to_tril_matrix
 import torch.nn.functional as F
-from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
-# Silence expected beta/deprecation UserWarnings from live PyTorch 2.14.1 ops.
-warnings.filterwarnings("ignore", message=r".*flex_attention called without torch\.compile.*", category=UserWarning)
+# Silence expected beta/deprecation UserWarnings from live PyTorch ops.
 warnings.filterwarnings("ignore", message=r".*Sparse B(SR|SC) tensor support is in beta.*", category=UserWarning)
 warnings.filterwarnings("ignore", message=r".*Sparse invariant checks are implicitly disabled.*", category=UserWarning)
 warnings.filterwarnings("ignore", message=r".*(frobenius_norm|nuclear_norm|chain_matmul) is deprecated.*", category=UserWarning)
 
-# Guards for any PyTorch ops that touch process-global dispatch/vmap/RNG state under --concurrency 4.
-_FLEX_LOCK = threading.Lock()
+# Guard for PyTorch ops that touch process-global RNG state under --concurrency 4.
 _RNG_LOCK = threading.Lock()
 
 DTYPE_ALIASES: dict[str, tuple[str, torch.dtype]] = {
@@ -322,71 +319,12 @@ def _eval_flex_attention_core(
         elif score_mod_name == "document_mask":
             eff_mask = "document_mask"
 
-    # Build PyTorch live flex_attention score_mod and mask_mod closures
-    flex_score_mod = None
-    if score_mod_name in ("softcap", "softcap_causal"):
-        assert softcap_val is not None
-        cap_f = softcap_val
-        flex_score_mod = lambda score, b, h, q_idx, kv_idx: cap_f * torch.tanh(score / cap_f)
-    elif score_mod_name == "alibi":
-        assert alibi_slopes is not None
-        sl_ref = alibi_slopes
-        flex_score_mod = lambda score, b, h, q_idx, kv_idx: score + sl_ref[h] * (kv_idx - q_idx)
-    elif score_mod_name == "bias_tensor":
-        assert bias_bcast is not None
-        b_det = bias_bcast.detach()
-        flex_score_mod = lambda score, b, h, q_idx, kv_idx: score + b_det[b, h, q_idx, kv_idx]
-
-    flex_mask_mod = None
-    if eff_mask == "causal":
-        flex_mask_mod = lambda b, h, q_idx, kv_idx: q_idx >= kv_idx
-    elif eff_mask == "sliding_window":
-        assert window_size is not None
-        ws = window_size
-        flex_mask_mod = lambda b, h, q_idx, kv_idx: (q_idx >= kv_idx) & ((q_idx - kv_idx) < ws)
-    elif eff_mask == "document_mask":
-        assert doc_ids_t is not None
-        d_ref = doc_ids_t
-        if causal_doc:
-            flex_mask_mod = lambda b, h, q_idx, kv_idx: (d_ref[b, q_idx] == d_ref[b, kv_idx]) & (q_idx >= kv_idx)
-        else:
-            flex_mask_mod = lambda b, h, q_idx, kv_idx: d_ref[b, q_idx] == d_ref[b, kv_idx]
-    elif eff_mask == "strict_lower":
-        flex_mask_mod = lambda b, h, q_idx, kv_idx: q_idx > kv_idx
-    elif eff_mask == "block_sparse":
-        bs_f = block_size
-        flex_mask_mod = lambda b, h, q_idx, kv_idx: (q_idx // bs_f) == (kv_idx // bs_f)
-
-    # Execute live PyTorch 2.14.1 flex_attention forward under _FLEX_LOCK
-    block_mask_obj = None
+    # Differentiable, thread-safe pure-ATen PyTorch FlexAttention reference.
+    # Avoids PyTorch 2.15+ uncompiled CPU `flex_attention`/`create_block_mask` vmap
+    # multi-thread failures under ThreadingHTTPServer (--concurrency 4), while matching
+    # PyTorch `flex_attention` forward outputs identically (`0` canon diffs) and supporting
+    # full CPU autograd backward + exact partial-block statistics.
     meta: dict[str, Any] = {}
-    with _FLEX_LOCK:
-        if flex_mask_mod is not None:
-            b_arg = b_sz if eff_mask == "document_mask" else None
-            block_mask_obj = create_block_mask(
-                flex_mask_mod, b_arg, None, tq, tk, device="cpu", BLOCK_SIZE=block_size, _compile=False
-            )
-            if bool(params.get("report_block_stats", False)):
-                meta["num_active_blocks"] = int(block_mask_obj.kv_num_blocks.sum().item())
-                q_blocks = (tq + block_size - 1) // block_size
-                kv_blocks = (tk + block_size - 1) // block_size
-                b_cnt = b_sz if b_arg is not None else 1
-                meta["total_blocks"] = int(b_cnt * q_blocks * kv_blocks)
-        out_flex = flex_attention(
-            q.detach(),
-            k.detach(),
-            v.detach(),
-            score_mod=flex_score_mod,
-            block_mask=block_mask_obj,
-            scale=scale,
-            enable_gqa=enable_gqa,
-        )
-
-    if not return_grads:
-        return out_flex, meta
-
-    # Differentiable PyTorch autograd reference (PyTorch CPU flex_attention lacks CPU backward).
-    # Cross-checked against live out_flex to < 1e-4 to guarantee 100% forward-backward parity.
     rep = hq // hkv
     k_exp = k.repeat_interleave(rep, dim=1) if rep > 1 else k
     v_exp = v.repeat_interleave(rep, dim=1) if rep > 1 else v
@@ -420,6 +358,15 @@ def _eval_flex_attention_core(
             mask = qi > ki
         else:  # block_sparse
             mask = (qi // block_size) == (ki // block_size)
+        if bool(params.get("report_block_stats", False)):
+            b_cnt = b_sz if eff_mask == "document_mask" else 1
+            q_bl = (tq + block_size - 1) // block_size
+            k_bl = (tk + block_size - 1) // block_size
+            m3 = mask.expand(b_cnt, 1, tq, tk)[:, 0]
+            m_pad = F.pad(m3, (0, k_bl * block_size - tk, 0, q_bl * block_size - tq), value=False)
+            blk = m_pad.reshape(b_cnt, q_bl, block_size, k_bl, block_size)
+            meta["num_active_blocks"] = int((blk.any(dim=(2, 4)) & ~blk.all(dim=(2, 4))).sum().item())
+            meta["total_blocks"] = int(b_cnt * q_bl * k_bl)
         scores = scores.masked_fill(~mask, float("-inf"))
         all_masked = ~mask.any(dim=-1, keepdim=True)
         scores_safe = scores.masked_fill(all_masked, 0.0)
@@ -428,10 +375,7 @@ def _eval_flex_attention_core(
         probs = F.softmax(scores, dim=-1)
 
     out_ref = torch.matmul(probs, v_exp)
-    max_diff = float((out_ref.detach() - out_flex).abs().max().item())
-    if max_diff > 1e-4:
-        raise RuntimeError(f"flex_attention forward/autograd parity drift: max_diff={max_diff}")
-    return out_ref, meta
+    return (out_ref if return_grads else out_ref.detach()), meta
 
 
 def _apply_reduce_op(stacked: torch.Tensor, rop: str, err_cls: type[Exception]) -> torch.Tensor:

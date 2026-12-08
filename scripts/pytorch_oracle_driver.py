@@ -697,6 +697,11 @@ def dispatch_payload(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
             },
         )
     except Exception as exc:  # noqa: BLE001
+        print(
+            f"[pytorch_oracle_driver] unexpected error in op={op}: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
         return (
             400,
             {
