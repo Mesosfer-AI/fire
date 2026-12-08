@@ -1,0 +1,450 @@
+#!/usr/bin/env python3
+"""One-command Google Colab NVIDIA Tesla T4 re-benchmark & parity suite for Fire vs. PyTorch.
+
+Run directly inside a Google Colab T4 cell:
+    !curl -sSL https://raw.githubusercontent.com/Mesosfer-AI/fire/main/scripts/run_colab_t4_suite.py | python3 -u
+"""
+from __future__ import annotations
+
+import argparse, base64, datetime, glob, json, math, os, platform, shutil, site
+import statistics, subprocess, sys, tarfile, textwrap, time, urllib.request, zlib
+from pathlib import Path
+from typing import Any, Callable
+
+FIRE_TARBALL = "https://github.com/Mesosfer-AI/fire/archive/refs/heads/main.tar.gz"
+FIRE_API_MAIN = "https://api.github.com/repos/Mesosfer-AI/fire/commits/main"
+NANOCHAT_COMMIT = "92d63d4e8bb4df75c3b71618f31ddde2378b2bcd"
+NANOCHAT_TARBALL = f"https://github.com/karpathy/nanochat/archive/{NANOCHAT_COMMIT}.tar.gz"
+FIRE_DIR, NANOCHAT_DIR, OUT_JSON = Path("/content/fire"), Path("/content/nanochat_pkg"), Path("/content/nanochat_colab_t4_after.json")
+JSON_START, JSON_END = "@@JSON_START@@", "@@JSON_END@@"
+POLAR_COEFFS = (
+    (8.156554524902461, -22.48329292557795, 15.878769915207462), (4.042929935166739, -2.808917465908714, 0.5000178451051316),
+    (3.8916678022926607, -2.772484153217685, 0.5060648178503393), (3.285753657755655, -2.3681294933425376, 0.46449024233003106),
+    (2.3465413258596377, -1.7097828382687081, 0.42323551169305323),
+)
+BASELINE = {
+    "d6_f32_step_ms": 71765.442, "d6_f16_step_ms": 62809.38, "d12_f32_fwd_ms": 209994.071,
+    "pt_d6_f32_ms": 78.34, "pt_d6_f16_ms": 64.345, "pt_d12_f32_ms": 1130.945, "pt_d12_f16_ms": 803.609,
+    "1_embedding_d6_f32": 30.899, "2_rmsnorm_d6_f32": 50.495, "3a_linear_3d_d6_f32": 1238.528,
+    "3b_matmul_2d_contig_d6_f32": 1100.923, "3c_matmul_2d_d12_f16": 27.246, "3d_lm_head_d6_f32": 3984.438,
+    "4a_rope_nanochat_d6_f32": 73.751, "5a_sdpa_causal_d6_f32": 1800.861, "5b_sdpa_sliding_window_d6_f32": 1019.818,
+    "6_mlp_relu_sq_d6_f32": 130.304, "7a_softcap_ce_d6_f32": 1108.128,
+    "8a_muon_polar_noncontig_6x384x1536_f32": 6274.833, "8c_adamw_4096x384_f32": 269.79,
+}
+
+
+def run_cmd_stream(cmd: list[str], *, cwd: Path | None = None) -> int:
+    proc = subprocess.Popen(cmd, cwd=str(cwd) if cwd else None, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    assert proc.stdout is not None
+    for line in proc.stdout: print(line, end="", flush=True)
+    return proc.wait()
+
+
+def build_ld_path() -> str:
+    import torch
+    _ = torch.empty(1, device="cuda")
+    dirs: list[str] = []; seen: set[str] = set()
+    def _add(p: str) -> None:
+        if p and os.path.isdir(p) and p not in seen: seen.add(p); dirs.append(p)
+    if Path("/proc/self/maps").exists():
+        for ln in Path("/proc/self/maps").read_text(encoding="utf-8", errors="ignore").splitlines():
+            parts = ln.split()
+            if len(parts) >= 6 and ".so" in parts[-1] and any(k in os.path.basename(parts[-1]) for k in ("libcuda", "libnvrtc", "libcublas", "libcusolver", "libcudart")):
+                _add(os.path.dirname(parts[-1]))
+    for std in ("/usr/lib64-nvidia", "/usr/local/cuda/lib64", "/usr/local/cuda/targets/x86_64-linux/lib"): _add(std)
+    for root in list(site.getsitepackages()) + list(sys.path):
+        for pat in glob.glob(os.path.join(root, "nvidia", "*", "lib")): _add(pat)
+    for cur in os.environ.get("LD_LIBRARY_PATH", "").split(":"): _add(cur)
+    return ":".join(dirs)
+
+
+def download_and_extract(url: str, dest: Path, *, preserve: tuple[str, ...] = ()) -> None:
+    ts = int(time.time())
+    tgz, ext, bak = Path(f"/tmp/dl_{dest.name}_{ts}.tar.gz"), Path(f"/tmp/ext_{dest.name}_{ts}"), Path(f"/tmp/bak_{dest.name}_{ts}")
+    req = urllib.request.Request(url, headers={"User-Agent": "fire-colab-bench/1.0", "Cache-Control": "no-cache"})
+    with urllib.request.urlopen(req, timeout=120) as resp, tgz.open("wb") as fh: shutil.copyfileobj(resp, fh)
+    ext.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(tgz, "r:gz") as tf:
+        tf.extractall(ext, filter="data") if sys.version_info >= (3, 12) else tf.extractall(ext)
+    roots = [p for p in ext.iterdir() if p.is_dir()]
+    if not roots: raise RuntimeError(f"Empty archive from {url}")
+    saved: list[tuple[str, Path]] = []
+    if dest.exists():
+        bak.mkdir(parents=True, exist_ok=True)
+        for nm in preserve:
+            if (dest / nm).exists(): shutil.move(str(dest / nm), str(bak / nm)); saved.append((nm, bak / nm))
+        shutil.rmtree(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True); shutil.move(str(roots[0]), str(dest))
+    for nm, bp in saved:
+        if (dest / nm).exists(): shutil.rmtree(dest / nm)
+        shutil.move(str(bp), str(dest / nm))
+    shutil.rmtree(ext, ignore_errors=True); shutil.rmtree(bak, ignore_errors=True); tgz.unlink(missing_ok=True)
+
+
+def run_child(cmd: list[str], env: dict[str, str], label: str, *, marker: bool = True, timeout_s: int = 360) -> dict[str, Any]:
+    print(f"[RUN] {label} ...", flush=True); t0 = time.perf_counter()
+    try: cp = subprocess.run(cmd, cwd=str(FIRE_DIR), env=env, capture_output=True, text=True, timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        print(f"[TIMEOUT] {label} ({timeout_s}s)", flush=True); return {"error": f"TimeoutExpired after {timeout_s}s"}
+    dt, out = round(time.perf_counter() - t0, 2), cp.stdout or ""
+    if cp.returncode != 0:
+        tail = ((cp.stderr or "") + "\n" + out).strip().splitlines()[-12:]
+        print(f"[FAIL] {label} (rc={cp.returncode}, {dt}s): {' | '.join(tail[-3:])}", flush=True)
+        return {"error": f"rc={cp.returncode}", "tail": tail}
+    try:
+        payload = out.split(JSON_START)[-1].split(JSON_END)[0].strip() if (marker and JSON_START in out and JSON_END in out) else out[out.find("{"):].strip()
+        res = json.loads(payload); print(f"[OK] {label} ({dt}s)", flush=True); return res
+    except Exception as exc:
+        print(f"[PARSE_ERR] {label}: {exc}", flush=True); return {"error": f"JSON parse failed: {exc}", "stdout_tail": out.splitlines()[-8:]}
+
+
+def _load_mod(framework: str, dtype: str) -> tuple[Any, Callable[[], None]]:
+    os.environ["NANOCHAT_DTYPE"] = dtype
+    for p in (str(FIRE_DIR / "python"), str(FIRE_DIR / "scripts"), str(NANOCHAT_DIR)):
+        if p not in sys.path: sys.path.insert(0, p)
+    if framework == "fire":
+        from benchmark_nanochat_colab_t4 import install_fire_torch_compat
+        mod = install_fire_torch_compat(str(FIRE_DIR / "python"), compile_mode="eager")
+        return mod, (lambda: mod.synchronize("cuda"))
+    import torch as mod
+    mod.compile = lambda fn=None, *a, **kw: (lambda f: f) if fn is None else fn  # type: ignore[assignment]
+    return mod, mod.cuda.synchronize
+
+
+def _cos_sim(a: list[float], b: list[float]) -> float:
+    return round(sum(x * y for x, y in zip(a, b)) / max(math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(y * y for y in b)), 1e-12), 7)
+
+
+def _exec_stats(mod: Any) -> dict[str, int]:
+    s = mod.execution_stats()
+    return {k: int(s[k]) for k in ("cuda_ops", "cpu_ops", "cpu_fallback_ops")}
+
+
+def worker_cuda_check() -> dict[str, Any]:
+    sys.path.insert(0, str(FIRE_DIR / "python")); import fire
+    avail = bool(fire.cuda_is_available())
+    return {"cuda_is_available": avail, "cuda_device_count": int(fire.cuda_device_count()) if avail else 0, "device_name": str(fire.device_name("cuda")) if avail else "unavailable"}
+
+
+def worker_parity(framework: str, dtype: str, npz_path: str) -> dict[str, Any]:
+    import numpy as np
+    mod, sync = _load_mod(framework, dtype)
+    from benchmark_nanochat_colab_t4 import make_nanochat_config
+    from nanochat.common import COMPUTE_DTYPE
+    from nanochat.engine import KVCache
+    from nanochat.gpt import GPT
+    cfg, bsz, seq_len = make_nanochat_config("d6")
+    if framework == "pytorch": mod.manual_seed(42); mod.cuda.manual_seed_all(42)
+    model = GPT(cfg); model.init_weights(); model.to("cuda")
+    if framework == "pytorch":
+        idx, tgt = mod.randint(0, cfg.vocab_size, (bsz, seq_len), device="cuda", dtype=mod.int64), mod.randint(0, cfg.vocab_size, (bsz, seq_len), device="cuda", dtype=mod.int64)
+        pre_idx, dec_idx = mod.randint(0, cfg.vocab_size, (1, 32), device="cuda", dtype=mod.int64), mod.randint(0, cfg.vocab_size, (1, 1), device="cuda", dtype=mod.int64)
+        np.savez(npz_path, **{f"w::{k}": v.detach().cpu().numpy() for k, v in model.named_parameters()}, idx=idx.cpu().numpy(), tgt=tgt.cpu().numpy(), pre_idx=pre_idx.cpu().numpy(), dec_idx=dec_idx.cpu().numpy())
+    else:
+        data = np.load(npz_path)
+        with mod.no_grad():
+            for k, dst in model.named_parameters(): dst.copy_(mod.from_numpy(np.ascontiguousarray(data[f"w::{k}"])).to(device="cuda", dtype=dst.dtype))
+        idx, tgt, pre_idx, dec_idx = (mod.from_numpy(np.ascontiguousarray(data[n])).to(device="cuda", dtype=mod.int64) for n in ("idx", "tgt", "pre_idx", "dec_idx"))
+    opt, losses, step_ms, st0 = model.setup_optimizer(), [], [], None
+    for s in range(3):
+        if framework == "fire": mod.reset_execution_stats()
+        sync(); t0 = time.perf_counter(); loss = model(idx, targets=tgt); losses.append(float(loss.item()))
+        loss.backward(); opt.step(); opt.zero_grad(set_to_none=True); sync(); step_ms.append(round((time.perf_counter() - t0) * 1000.0, 3))
+        if framework == "fire" and s == 0: st0 = _exec_stats(mod)
+    with mod.no_grad():
+        losses.append(float(model(idx, targets=tgt).item()))
+        kv = KVCache(1, cfg.n_kv_head, 64, cfg.n_embd // cfg.n_head, cfg.n_layer, "cuda", COMPUTE_DTYPE)
+        pre_l = [float(v) for v in model(pre_idx, kv_cache=kv)[0, -1, :64].float().to(device="cpu").tolist()]
+        dec_l = [float(v) for v in model(dec_idx, kv_cache=kv)[0, -1, :64].float().to(device="cpu").tolist()]
+    sync()
+    return {"losses": losses, "step_times_ms": step_ms, "pre_logits": pre_l, "dec_logits": dec_l, **({"step0_exec_stats": st0} if st0 else {})}
+
+
+def worker_kv_infer(framework: str, dtype: str) -> dict[str, Any]:
+    mod, sync = _load_mod(framework, dtype)
+    from benchmark_nanochat_colab_t4 import get_peak_cpu_mib, make_nanochat_config
+    from nanochat.common import COMPUTE_DTYPE
+    from nanochat.engine import KVCache
+    from nanochat.gpt import GPT
+    mod.reset_peak_memory("cuda") if framework == "fire" else mod.cuda.reset_peak_memory_stats()
+    cfg, _, _ = make_nanochat_config("d6"); model = GPT(cfg); model.init_weights(); model.to("cuda")
+    t_pre, t_dec, reps, batches = 128, 32, 3, {}
+    with mod.no_grad():
+        for bsz in (1, 8):
+            pre_idx, dec_idx = mod.randint(0, cfg.vocab_size, (bsz, t_pre), device="cuda", dtype=mod.int64), mod.randint(0, cfg.vocab_size, (bsz, 1), device="cuda", dtype=mod.int64)
+            kv = KVCache(bsz, cfg.n_kv_head, t_pre + t_dec + 8, cfg.n_embd // cfg.n_head, cfg.n_layer, "cuda", COMPUTE_DTYPE)
+            _ = model(pre_idx, kv_cache=kv)
+            for _ in range(2): _ = model(dec_idx, kv_cache=kv)
+            sync(); ttfts, tpots, pre_st, dec_st = [], [], None, None
+            for r in range(reps):
+                kv.reset()
+                if framework == "fire": mod.reset_execution_stats()
+                sync(); t0 = time.perf_counter(); _ = model(pre_idx, kv_cache=kv); sync(); t1 = time.perf_counter()
+                if framework == "fire" and r == reps - 1: pre_st = _exec_stats(mod); mod.reset_execution_stats()
+                t2 = time.perf_counter()
+                for _ in range(t_dec): _ = model(dec_idx, kv_cache=kv)
+                sync(); t3 = time.perf_counter()
+                if framework == "fire" and r == reps - 1: dec_st = _exec_stats(mod)
+                ttfts.append((t1 - t0) * 1000.0); tpots.append(((t3 - t2) * 1000.0) / t_dec)
+            mt, mp = statistics.median(ttfts), statistics.median(tpots)
+            batches[f"B{bsz}"] = {
+                "batch_size": bsz, "prefill_len": t_pre, "decode_steps": t_dec,
+                "ttft_ms": round(mt, 3), "prefill_tok_per_s": round((bsz * t_pre) / (mt / 1000.0), 1),
+                "tpot_ms": round(mp, 3), "decode_tok_per_s": round(bsz / (mp / 1000.0), 1),
+                **({"prefill_exec_stats": pre_st, "decode_exec_stats": dec_st} if pre_st else {}),
+            }
+    vm_hwm, _ = get_peak_cpu_mib()
+    vram = ({"peak_active_mib": round(mod.memory_stats("cuda")["peak_active_bytes"] / 1048576, 3), "reserved_pooled_mib": round(mod.memory_stats("cuda")["reserved_pooled_bytes"] / 1048576, 3)} if framework == "fire" else {"peak_active_mib": round(mod.cuda.max_memory_allocated() / 1048576, 3), "reserved_pooled_mib": round(mod.cuda.max_memory_reserved() / 1048576, 3)})
+    return {"framework": framework, "scale": "d6", "dtype": dtype, "batches": batches, "peak_cpu_hwm_mib": vm_hwm, "vram": vram}
+
+
+def worker_native_opt() -> dict[str, Any]:
+    mod, sync = _load_mod("fire", "float32")
+    from benchmark_nanochat_colab_t4 import make_nanochat_config
+    from nanochat.gpt import GPT
+    cfg, bsz, seq_len = make_nanochat_config("d6"); model = GPT(cfg); model.init_weights(); model.to("cuda")
+    muon_p = [p for n, p in model.named_parameters() if n.startswith("transformer.h.") and p.ndim == 2]; mids = {id(p) for p in muon_p}
+    opt_a = mod.optim.AdamW([p for p in model.parameters() if id(p) not in mids], lr=1e-3, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.01)
+    opt_m = mod.optim.Muon(muon_p, lr=0.02, momentum=0.95, weight_decay=0.01, ns_steps=5)
+    idx, tgt = mod.randint(0, cfg.vocab_size, (bsz, seq_len), device="cuda", dtype=mod.int64), mod.randint(0, cfg.vocab_size, (bsz, seq_len), device="cuda", dtype=mod.int64)
+    a_ms, m_ms, stats = [], [], {}
+    for step in range(4):
+        model(idx, targets=tgt).backward(); sync(); mod.reset_execution_stats()
+        t0 = time.perf_counter(); opt_a.step(); sync(); t1 = time.perf_counter(); sa = _exec_stats(mod)
+        opt_m.step(); sync(); t2 = time.perf_counter(); sm = _exec_stats(mod)
+        opt_a.zero_grad(); opt_m.zero_grad()
+        if step >= 1:
+            a_ms.append((t1 - t0) * 1000.0); m_ms.append((t2 - t1) * 1000.0)
+            stats = {**sm, "adamw_fallback_ops": sa["cpu_fallback_ops"], "muon_fallback_ops": sm["cpu_fallback_ops"] - sa["cpu_fallback_ops"]}
+    ma, mm = statistics.median(a_ms), statistics.median(m_ms)
+    return {"fire_native_adamw_median_ms": round(ma, 3), "fire_native_muon_median_ms": round(mm, 3), "fire_native_total_median_ms": round(ma + mm, 3), "fire_native_stats": stats}
+
+
+def worker_micro(framework: str) -> dict[str, Any]:
+    mod, sync = _load_mod(framework, "float32")
+    F, is_fire, f32, f16, i64 = mod.nn.functional, framework == "fire", mod.float32, mod.float16, mod.int64
+    rn = lambda *sh, dt=f32, g=False: mod.randn(*sh, device="cuda", dtype=dt, requires_grad=g)
+    def _bench(fn: Callable[[], Any], wu: int = 2, it: int = 5) -> dict[str, Any]:
+        for _ in range(wu): fn()
+        sync(); ts, st = [], None
+        for i in range(it):
+            if is_fire and i == 0: mod.reset_execution_stats()
+            sync(); t0 = time.perf_counter(); fn(); sync(); ts.append((time.perf_counter() - t0) * 1000.0)
+            if is_fire and i == 0: st = _exec_stats(mod)
+        return {"median_ms": round(statistics.median(ts), 4), "iters": it, **({"exec_stats": st} if st else {})}
+    def _fb(fn: Callable[[], Any], ps: list[Any], wu: int = 2, it: int = 5) -> dict[str, Any]:
+        for _ in range(wu):
+            for p in ps: p.grad = None
+            y = fn(); (y if y.ndim == 0 else y.sum()).backward()
+        sync(); ft, bt, fs, fbs = [], [], None, None
+        for i in range(it):
+            for p in ps: p.grad = None
+            if is_fire and i == 0: mod.reset_execution_stats()
+            sync(); t0 = time.perf_counter(); y = fn(); sync(); t1 = time.perf_counter()
+            if is_fire and i == 0: fs = _exec_stats(mod)
+            (y if y.ndim == 0 else y.sum()).backward(); sync(); t2 = time.perf_counter()
+            if is_fire and i == 0: fbs = _exec_stats(mod)
+            ft.append((t1 - t0) * 1000.0); bt.append((t2 - t1) * 1000.0)
+        mf, mb = statistics.median(ft), statistics.median(bt)
+        return {"fwd_ms": round(mf, 4), "bwd_ms": round(mb, 4), "fwd_bwd_ms": round(mf + mb, 4), **({"fwd_stats": fs, "fwd_bwd_stats": fbs} if fs else {})}
+    out: dict[str, Any] = {}
+    def _run(k: str, th: Callable[[], dict[str, Any]]) -> None:
+        try: out[k] = th()
+        except Exception as exc: out[k] = {"error": f"{type(exc).__name__}: {exc}"}
+
+    _run("0_matmul_2048_f32", lambda: (lambda a, b: _bench(lambda: a @ b))(rn(2048, 2048), rn(2048, 2048)))
+    _run("1_embedding_d6_f32", lambda: (lambda w, idx: _fb((lambda: mod.embedding(w, idx)) if is_fire else (lambda: F.embedding(idx, w)), [w]))(rn(4096, 384, g=True), mod.randint(0, 4096, (4, 256), device="cuda", dtype=i64)))
+    _run("2_rmsnorm_d6_f32", lambda: (lambda x: _fb(lambda: F.rms_norm(x, (384,)), [x]))(rn(4, 256, 384, g=True)))
+    for tag, dt in (("f32", f32), ("f16", f16)):
+        _run(f"3a_linear_3d_d6_{tag}", lambda dt=dt: (lambda x, w: _fb(lambda: F.linear(x, w), [x, w]))(rn(4, 256, 384, dt=dt, g=True), rn(1536, 384, dt=dt, g=True)))
+        _run(f"3b_matmul_2d_contig_d6_{tag}", lambda dt=dt: (lambda x, w: _fb(lambda: x @ w, [x, w]))(rn(1024, 384, dt=dt, g=True), rn(384, 1536, dt=dt, g=True)))
+        _run(f"3c_matmul_2d_d12_{tag}", lambda dt=dt: (lambda r: {"fwd_ms": r["median_ms"], **({"fwd_stats": r["exec_stats"]} if "exec_stats" in r else {})})((lambda a, b: _bench(lambda: a @ b))(rn(2048, 768, dt=dt), rn(768, 3072, dt=dt))))
+    _run("3d_lm_head_d6_f32", lambda: (lambda x, w, x2, w2: {**_fb(lambda: F.linear(x, w), [x, w]), "fwd_2d_contig_ms": _bench(lambda: x2 @ w2)["median_ms"]})(rn(4, 256, 384, g=True), rn(4096, 384, g=True), rn(1024, 384), rn(384, 4096)))
+    _run("4a_rope_nanochat_d6_f32", lambda: (lambda x, cs, sn: _fb(lambda: mod.cat([x[..., :32] * cs + x[..., 32:] * sn, x[..., :32] * (-sn) + x[..., 32:] * cs], 3), [x]))(rn(4, 256, 6, 64, g=True), rn(1, 256, 1, 32), rn(1, 256, 1, 32)))
+    if is_fire: _run("4b_rope_fire_native_d6_f32", lambda: (lambda x: _fb(lambda: mod.apply_rope(x, 100000.0, 0), [x]))(rn(4, 6, 256, 64, g=True)))
+    for tag, dt in (("f32", f32), ("f16", f16)):
+        _run(f"5a_sdpa_causal_d6_{tag}", lambda dt=dt: (lambda q, k, v: _fb(lambda: F.scaled_dot_product_attention(q, k, v, is_causal=True), [q, k, v]))(rn(4, 6, 256, 64, dt=dt, g=True), rn(4, 6, 256, 64, dt=dt, g=True), rn(4, 6, 256, 64, dt=dt, g=True)))
+    def _sdpa_sw() -> dict[str, Any]:
+        q, k, v = rn(4, 6, 256, 64, g=True), rn(4, 6, 256, 64, g=True), rn(4, 6, 256, 64, g=True)
+        r, c = mod.arange(256, device="cuda").unsqueeze(1), mod.arange(256, device="cuda").unsqueeze(0)
+        sw = (c <= r) & ((r - c) <= 128)
+        return _fb(lambda: F.scaled_dot_product_attention(q, k, v, attn_mask=sw), [q, k, v])
+    _run("5b_sdpa_sliding_window_d6_f32", _sdpa_sw)
+    if is_fire: _run("5d_sdpa_native_sw128_d6_f32", lambda: (lambda q, k, v: _fb(lambda: F.scaled_dot_product_attention(q, k, v, is_causal=True, window_size=128), [q, k, v]))(rn(4, 6, 256, 64, g=True), rn(4, 6, 256, 64, g=True), rn(4, 6, 256, 64, g=True)))
+    _run("6_mlp_relu_sq_d6_f32", lambda: (lambda x: _fb(lambda: F.relu(x).square(), [x]))(rn(4, 256, 1536, g=True)))
+    _run("7a_softcap_ce_d6_f32", lambda: (lambda l, t: _fb(lambda: F.cross_entropy(15.0 * mod.tanh(l / 15.0), t, ignore_index=-1), [l]))(rn(1024, 4096, g=True), mod.randint(0, 4096, (1024,), device="cuda", dtype=i64)))
+    if is_fire: _run("7b_fused_linear_ce_d6_f32", lambda: (lambda x, w, t: _fb(lambda: mod.fused_linear_cross_entropy(x, w, t, bias=None), [x, w]))(rn(1024, 384, g=True), rn(4096, 384, g=True), mod.randint(0, 4096, (1024,), device="cuda", dtype=i64)))
+    def _muon_p() -> dict[str, Any]:
+        x0 = rn(6, 384, 1536)
+        def _fn() -> Any:
+            with mod.no_grad():
+                x = x0 / (x0.norm(dim=(-2, -1), keepdim=True) * 1.01 + 1e-6)
+                for a, b, c in POLAR_COEFFS: A = x @ x.mT; x = a * x + (b * A + c * (A @ A)) @ x
+                return x
+        return _bench(_fn)
+    _run("8a_muon_polar_noncontig_6x384x1536_f32", _muon_p)
+    def _adamw() -> dict[str, Any]:
+        p, g, m, v = rn(4096, 384), rn(4096, 384), mod.zeros(4096, 384, device="cuda", dtype=f32), mod.zeros(4096, 384, device="cuda", dtype=f32)
+        st_t, lr_t, b1_t, b2_t, eps_t, wd_t = (mod.tensor(val, dtype=f32) for val in (1.0, 1e-3, 0.8, 0.95, 1e-10, 0.01))
+        def _fn() -> None:
+            with mod.no_grad():
+                p.mul_(1 - lr_t * wd_t); m.lerp_(g, 1 - b1_t); v.lerp_(g.square(), 1 - b2_t)
+                p.add_(m / ((v / (1 - b2_t ** st_t)).sqrt() + eps_t), alpha=-(lr_t / (1 - b1_t ** st_t)))
+        return _bench(_fn)
+    _run("8c_adamw_4096x384_f32", _adamw)
+    return out
+
+
+def worker_fallback_diag() -> dict[str, Any]:
+    mod, sync = _load_mod("fire", "float32")
+    F, f32 = mod.nn.functional, mod.float32
+    r, c = mod.arange(256, device="cuda").unsqueeze(1), mod.arange(256, device="cuda").unsqueeze(0)
+    m_bool, z256 = (c <= r) & ((r - c) <= 128), mod.zeros(256, 256, device="cuda", dtype=f32)
+    u, p = mod.randn(6, 384, 1536, device="cuda", dtype=f32), mod.randn(6, 384, 1536, device="cuda", dtype=f32)
+    g_mask, x3, q = (u * p) >= 0, mod.randn(4, 256, 384, device="cuda", dtype=f32), mod.randn(4, 6, 256, 64, device="cuda", dtype=f32)
+    probes = {
+        "sw_mask_build_compare": lambda: (c <= r) & ((r - c) <= 128), "masked_fill_256x256": lambda: z256.masked_fill(m_bool.logical_not(), float("-inf")),
+        "muon_cautious_ge0_mask": lambda: (u * p) >= 0, "muon_bool_to_f32_mul": lambda: p * g_mask,
+        "smear_cat_dim1": lambda: mod.cat([x3[:, :1], x3[:, 1:] + x3[:, :-1]], dim=1), "sdpa_explicit_sw_mask": lambda: F.scaled_dot_product_attention(q, q, q, attn_mask=m_bool),
+    }
+    res: dict[str, Any] = {}
+    for name, fn in probes.items():
+        try:
+            with mod.no_grad():
+                fn(); sync(); mod.reset_execution_stats(); t0 = time.perf_counter(); fn(); sync()
+                res[name] = {"ms": round((time.perf_counter() - t0) * 1000.0, 3), **_exec_stats(mod)}
+        except Exception as exc: res[name] = {"error": f"{type(exc).__name__}: {exc}"}
+    return res
+
+
+def print_summary(results: dict[str, Any]) -> None:
+    print("\n" + "=" * 86 + "\n  FIRE CUDA ZERO-FALLBACK OPTIMIZATION — TESLA T4 BEFORE vs. AFTER vs. PYTORCH\n" + "=" * 86, flush=True)
+    tr = results.get("training_t4", {})
+    rows = [
+        ("d6 F32 Train Step (ms)", BASELINE["d6_f32_step_ms"], tr.get("fire_d6_float32", {}).get("step_median_ms"), tr.get("pytorch_d6_float32_eager", {}).get("step_median_ms", BASELINE["pt_d6_f32_ms"])),
+        ("d6 F16 Train Step (ms)", BASELINE["d6_f16_step_ms"], tr.get("fire_d6_float16", {}).get("step_median_ms"), tr.get("pytorch_d6_float16_eager", {}).get("step_median_ms", BASELINE["pt_d6_f16_ms"])),
+        ("d12 F32 Fwd+Loss (ms)", BASELINE["d12_f32_fwd_ms"], tr.get("fire_d12_float32", {}).get("phases_median_ms", {}).get("forward_loss"), tr.get("pytorch_d12_float32_eager", {}).get("phases_median_ms", {}).get("forward_loss")),
+        ("d12 F32 Train Step (ms)", None, tr.get("fire_d12_float32", {}).get("step_median_ms"), tr.get("pytorch_d12_float32_eager", {}).get("step_median_ms", BASELINE["pt_d12_f32_ms"])),
+        ("d12 F16 Train Step (ms)", None, tr.get("fire_d12_float16", {}).get("step_median_ms"), tr.get("pytorch_d12_float16_eager", {}).get("step_median_ms", BASELINE["pt_d12_f16_ms"])),
+    ]
+    print(f"{'Metric':34s} | {'Before':>10s} | {'After':>10s} | {'Speedup':>9s} | {'PyTorch':>9s} | {'vs PT':>7s}\n" + "-" * 86, flush=True)
+    for lbl, bef, aft, pt in rows:
+        b_s = f"{bef:10.2f}" if isinstance(bef, (int, float)) else f"{'—':>10s}"
+        a_s = f"{aft:10.2f}" if isinstance(aft, (int, float)) else f"{'ERR':>10s}"
+        p_s = f"{pt:9.2f}" if isinstance(pt, (int, float)) else f"{'—':>9s}"
+        sp = f"{bef / aft:8.1f}x" if (isinstance(bef, (int, float)) and isinstance(aft, (int, float)) and aft > 0) else f"{'—':>9s}"
+        vp = f"{aft / pt:6.2f}x" if (isinstance(aft, (int, float)) and isinstance(pt, (int, float)) and pt > 0) else f"{'—':>7s}"
+        print(f"{lbl:34s} | {b_s} | {a_s} | {sp} | {p_s} | {vp}", flush=True)
+    for k in ("fire_d6_float32", "fire_d6_float16", "fire_d12_float32", "fire_d12_float16"):
+        tot = tr.get(k, {}).get("phase_execution_stats", {}).get("total_step")
+        if tot: print(f"  {k:18s} ops -> cuda={tot['cuda_ops']}, fallback={tot['cpu_fallback_ops']}, cpu={tot['cpu_ops']}", flush=True)
+    mf, mp = results.get("micro_profiler_t4", {}).get("fire", {}), results.get("micro_profiler_t4", {}).get("pytorch", {})
+    print("\nMicro-Profiler Highlights (ms, Fire Before -> After vs PyTorch):", flush=True)
+    for k in ("3a_linear_3d_d6_f32", "3b_matmul_2d_contig_d6_f32", "3c_matmul_2d_d12_f16", "3d_lm_head_d6_f32", "5a_sdpa_causal_d6_f32", "6_mlp_relu_sq_d6_f32", "7a_softcap_ce_d6_f32", "8a_muon_polar_noncontig_6x384x1536_f32", "8c_adamw_4096x384_f32"):
+        fe, pe = mf.get(k, {}), mp.get(k, {})
+        av, pv = fe.get("fwd_bwd_ms") or fe.get("fwd_ms") or fe.get("median_ms"), pe.get("fwd_bwd_ms") or pe.get("fwd_ms") or pe.get("median_ms")
+        fb = (fe.get("fwd_bwd_stats") or fe.get("fwd_stats") or fe.get("exec_stats") or {}).get("cpu_fallback_ops", "?")
+        print(f"  {k:38s}: {BASELINE.get(k, 0):8.2f} -> {av if isinstance(av, (int, float)) else -1:8.3f} ms (fb={fb}) | PT={pv if isinstance(pv, (int, float)) else -1:7.3f} ms", flush=True)
+
+
+def orchestrate() -> None:
+    import torch
+    if not torch.cuda.is_available(): sys.exit("ERROR: CUDA GPU not available! Enable T4 GPU in Colab Runtime -> Change runtime type.")
+    props, ld_path = torch.cuda.get_device_properties(0), build_ld_path()
+    drv = subprocess.run(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"], capture_output=True, text=True).stdout.strip()
+    mem_gib = round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / (1024**3), 2) if hasattr(os, "sysconf") else 0.0
+    env_info: dict[str, Any] = {
+        "platform": f"Google Colab ({platform.platform()})", "gpu_name": props.name, "compute_capability": f"{props.major}.{props.minor}",
+        "sm_count": props.multi_processor_count, "total_vram_mib": round(props.total_memory / 1048576, 1), "driver_version": drv,
+        "cuda_version": torch.version.cuda, "cpu_cores": os.cpu_count(), "host_ram_gib": mem_gib,
+        "python_version": platform.python_version(), "pytorch_version": torch.__version__,
+    }
+    print(f"[ENV] {props.name} (sm_{props.major}{props.minor}, {env_info['total_vram_mib']} MiB) | CUDA {torch.version.cuda} | PyTorch {torch.__version__}", flush=True)
+    cargo_bin = str(Path.home() / ".cargo" / "bin")
+    if cargo_bin not in os.environ.get("PATH", ""): os.environ["PATH"] = f"{cargo_bin}:{os.environ.get('PATH', '')}"
+    if shutil.which("cargo") is None:
+        print("[SETUP] Installing rustup minimal toolchain...", flush=True)
+        if run_cmd_stream(["bash", "-lc", "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal"]) != 0: sys.exit("ERROR: rustup failed")
+    fire_sha = "main"
+    try:
+        with urllib.request.urlopen(urllib.request.Request(FIRE_API_MAIN, headers={"User-Agent": "fire-colab-bench/1.0"}), timeout=8) as r: fire_sha = json.loads(r.read().decode())["sha"][:7]
+    except Exception: pass
+    print(f"[SETUP] Downloading Mesosfer-AI/fire@main ({fire_sha}) -> {FIRE_DIR} ...", flush=True)
+    download_and_extract(FIRE_TARBALL, FIRE_DIR, preserve=("target", ".fire_cache"))
+    env_info.update({"fire_commit": fire_sha, "rustc_version": subprocess.run(["rustc", "--version"], capture_output=True, text=True).stdout.strip(), "cargo_version": subprocess.run(["cargo", "--version"], capture_output=True, text=True).stdout.strip()})
+    print("[BUILD] Running `cargo build --release -p fire-ffi` ...", flush=True)
+    tb0 = time.perf_counter()
+    if run_cmd_stream(["cargo", "build", "--release", "-p", "fire-ffi"], cwd=FIRE_DIR) != 0: sys.exit("ERROR: cargo build failed")
+    build_s = round(time.perf_counter() - tb0, 2)
+    so_src, so_dst = FIRE_DIR / "target" / "release" / "libfire_ffi.so", FIRE_DIR / "python" / "fire" / "libfire_ffi.so"
+    so_dst.unlink(missing_ok=True); shutil.copy2(so_src, so_dst)
+    print(f"[BUILD] libfire_ffi.so ready ({round(so_dst.stat().st_size / 1048576, 2)} MiB, {build_s}s)", flush=True)
+    if not (NANOCHAT_DIR / "nanochat" / "gpt.py").exists():
+        print(f"[SETUP] Downloading karpathy/nanochat@{NANOCHAT_COMMIT[:8]} -> {NANOCHAT_DIR} ...", flush=True)
+        download_and_extract(NANOCHAT_TARBALL, NANOCHAT_DIR)
+
+    cenv = {**os.environ, "LD_LIBRARY_PATH": ld_path, "PYTHONPATH": f"{FIRE_DIR / 'python'}:{FIRE_DIR / 'scripts'}:{NANOCHAT_DIR}", "PYTHONUNBUFFERED": "1"}
+    self_py, bench_py = str(FIRE_DIR / "scripts" / "run_colab_t4_suite.py"), str(FIRE_DIR / "scripts" / "benchmark_nanochat_colab_t4.py")
+    wk = lambda name, label, extra=(), tmo=240: run_child([sys.executable, "-u", self_py, "--worker", name, *extra], cenv, label, timeout_s=tmo)
+    cuda_chk = wk("cuda_check", "Fire CUDA Check", tmo=60)
+    if not cuda_chk.get("cuda_is_available"): sys.exit(f"ERROR: Fire CUDA unavailable: {cuda_chk} | LD_LIBRARY_PATH={ld_path}")
+
+    parity: dict[str, Any] = {}
+    for dt in ("float32", "float16"):
+        npz = f"/tmp/shared_init_d6_{dt}.npz"
+        pt_p = wk("parity_pt", f"Suite A Parity PyTorch d6 {dt}", ("--dtype", dt, "--init-npz", npz), 180)
+        fr_p = wk("parity_fire", f"Suite A Parity Fire d6 {dt}", ("--dtype", dt, "--init-npz", npz), 240)
+        e: dict[str, Any] = {"pytorch": pt_p, "fire": fr_p}
+        if "losses" in pt_p and "losses" in fr_p:
+            e.update({"step0_loss_abs_diff": abs(pt_p["losses"][0] - fr_p["losses"][0]), "step3_loss_abs_diff": abs(pt_p["losses"][-1] - fr_p["losses"][-1]), "pre_logits_max_abs_diff": max(abs(a - b) for a, b in zip(pt_p["pre_logits"], fr_p["pre_logits"])), "pre_logits_cos_sim": _cos_sim(pt_p["pre_logits"], fr_p["pre_logits"]), "dec_logits_max_abs_diff": max(abs(a - b) for a, b in zip(pt_p["dec_logits"], fr_p["dec_logits"])), "dec_logits_cos_sim": _cos_sim(pt_p["dec_logits"], fr_p["dec_logits"])})
+        parity[f"d6_{dt}"] = e
+
+    training = {
+        key: run_child([sys.executable, "-u", bench_py, "--framework", fw, "--scale", sc, "--dtype", dt, "--warmup", str(wu), "--steps", str(st), "--nanochat-dir", str(NANOCHAT_DIR), "--fire-python-dir", str(FIRE_DIR / "python")], cenv, f"Suite B Train {key}", marker=False, timeout_s=tmo)
+        for key, fw, sc, dt, wu, st, tmo in (
+            ("fire_d6_float32", "fire", "d6", "float32", 1, 3, 240), ("fire_d6_float16", "fire", "d6", "float16", 1, 3, 240),
+            ("fire_d12_float32", "fire", "d12", "float32", 1, 2, 420), ("fire_d12_float16", "fire", "d12", "float16", 1, 2, 420),
+            ("pytorch_d6_float32_eager", "pytorch", "d6", "float32", 1, 3, 180), ("pytorch_d6_float16_eager", "pytorch", "d6", "float16", 1, 3, 180),
+            ("pytorch_d12_float32_eager", "pytorch", "d12", "float32", 1, 2, 240), ("pytorch_d12_float16_eager", "pytorch", "d12", "float16", 1, 2, 240),
+        )
+    }
+    kv_infer = {f"{fw}_d6_{dt}": wk("kv_infer", f"Suite B KVCache {fw} d6 {dt}", ("--framework", fw, "--dtype", dt), 240) for fw in ("fire", "pytorch") for dt in ("float32", "float16")}
+    native_opt = wk("native_opt", "Suite B Native Rust fire.optim d6 f32", tmo=240)
+    d6_fb = training.get("fire_d6_float32", {}).get("phase_execution_stats", {}).get("total_step", {}).get("cpu_fallback_ops", 0)
+    fb_diag = wk("fallback_diag", f"Fallback Diagnostic (residual fb={d6_fb})", tmo=180) if (isinstance(d6_fb, int) and d6_fb > 0) else None
+    micro = {"fire": wk("micro_fire", "Suite C Micro-Profiler Fire (8 families)", tmo=360), "pytorch": wk("micro_pt", "Suite C Micro-Profiler PyTorch (8 families)", tmo=240)}
+
+    results = {
+        "benchmark_date_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "environment": env_info, "build_s": build_s, "libfire_ffi_so_mib": round(so_dst.stat().st_size / 1048576, 2),
+        "cuda_check": cuda_chk, "parity_t4": parity, "training_t4": training,
+        "kv_infer_t4": kv_infer, "native_opt_t4": native_opt, "fallback_diag_t4": fb_diag, "micro_profiler_t4": micro,
+    }
+    OUT_JSON.write_text(json.dumps(results, indent=2), encoding="utf-8")
+    print_summary(results)
+    compact = json.dumps(results, separators=(",", ":")).encode("utf-8")
+    b64 = base64.b64encode(zlib.compress(compact, level=9)).decode("ascii")
+    print(f"\nSaved full JSON to {OUT_JSON} ({len(compact)} bytes -> {len(b64)} b64 chars)\n=== BEGIN_FIRE_T4_JSON_B64 ===", flush=True)
+    for ln in textwrap.wrap(b64, 100): print(ln, flush=True)
+    print("=== END_FIRE_T4_JSON_B64 ===", flush=True)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="One-command Colab T4 benchmark runner for Fire vs. PyTorch")
+    ap.add_argument("--worker", choices=["cuda_check", "parity_pt", "parity_fire", "kv_infer", "native_opt", "micro_fire", "micro_pt", "fallback_diag"])
+    ap.add_argument("--framework", choices=["fire", "pytorch"], default="fire")
+    ap.add_argument("--dtype", choices=["float32", "float16"], default="float32")
+    ap.add_argument("--init-npz", default="/tmp/shared_init_d6_float32.npz")
+    a = ap.parse_args()
+    dispatch = {
+        "cuda_check": worker_cuda_check, "parity_pt": lambda: worker_parity("pytorch", a.dtype, a.init_npz),
+        "parity_fire": lambda: worker_parity("fire", a.dtype, a.init_npz), "kv_infer": lambda: worker_kv_infer(a.framework, a.dtype),
+        "native_opt": worker_native_opt, "micro_fire": lambda: worker_micro("fire"),
+        "micro_pt": lambda: worker_micro("pytorch"), "fallback_diag": worker_fallback_diag,
+    }
+    if a.worker is None: orchestrate()
+    else: print(f"{JSON_START}\n{json.dumps(dispatch[a.worker]())}\n{JSON_END}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
