@@ -208,11 +208,20 @@ class TestSdpaAttnMaskAndDropout(unittest.TestCase):
         self.assertIsNotNone(bias.grad)
         self.assertFalse(bool(bias.grad.isnan().any().item()))
 
-        # 3D inputs [H, T, D]
+        # 3D inputs [H, T, D] + bool mask cache hit & in-place mutation invalidation
         q3, k3, v3 = fire.randn(H, T, D), fire.randn(H, T, D), fire.randn(H, T, D)
         m3 = fire.tril(fire.ones(T, T)).to(dtype=fire.bool)
         out3 = F.scaled_dot_product_attention(q3, k3, v3, attn_mask=m3)
+        out3_cached = F.scaled_dot_product_attention(q3, k3, v3, attn_mask=m3)
         self.assertEqual(tuple(out3.shape), (H, T, D))
+        self.assertLess((out3 - out3_cached).abs().amax().item(), 1e-6)
+        m3_mut = m3.clone()
+        _ = F.scaled_dot_product_attention(q3, k3, v3, attn_mask=m3_mut)
+        m3_mut.copy_(fire.ones(T, T).to(dtype=fire.bool))
+        out3_full = F.scaled_dot_product_attention(q3, k3, v3, attn_mask=m3_mut)
+        out3_unmasked = F.scaled_dot_product_attention(q3, k3, v3)
+        self.assertLess((out3_full - out3_unmasked).abs().amax().item(), 1e-5)
+        self.assertGreater((out3_full - out3).abs().amax().item(), 1e-3)
 
         # Legacy positional bool is_causal still supported
         out_leg = fire.sdpa(q.detach(), k.detach(), v.detach(), True)

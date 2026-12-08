@@ -815,13 +815,15 @@ extern "C" __global__ void fire_cuda_ce_ext_bwd(
 );
 
 /// Standalone NVRTC valid-target counter kernel (`fire_cuda_count_valid_targets`) counting
-/// `targets[i] != ignore_index` (`I32` or `I64`) into a single `u64` device counter.
+/// `targets[i] != ignore_index` (and `0 <= targets[i] < vocab` when `vocab > 0`) into a single
+/// `u64` device counter.
 pub const CUDA_NANOCHAT_COUNT_VALID_TARGETS_SRC: &str = r#"
 extern "C" __global__ void fire_cuda_count_valid_targets(
     const unsigned char* __restrict__ targets,
     unsigned long long* __restrict__ out_count,
     unsigned long long t_off,
     unsigned long long n,
+    unsigned long long vocab,
     long long ignore_index,
     int idx_is_i64
 ) {
@@ -836,7 +838,7 @@ extern "C" __global__ void fire_cuda_count_valid_targets(
         long long t = (idx_is_i64 != 0)
             ? ((const long long*)targets)[t_off + idx]
             : (long long)(((const int*)targets)[t_off + idx]);
-        if (t != ignore_index) {
+        if (t != ignore_index && (vocab == 0ULL || (t >= 0LL && (unsigned long long)t < vocab))) {
             local_cnt += 1ULL;
         }
     }
@@ -1118,7 +1120,9 @@ extern "C" __global__ void fire_cuda_embedding_fwd(
                 ? ((const long long*)indices)[idx_off + row]
                 : (long long)(((const int*)indices)[idx_off + row]);
             if (raw_idx < 0LL || (unsigned long long)raw_idx >= vocab_size) {
-                atomicOr(err_flag, 1u);
+                if (err_flag != 0) {
+                    atomicOr(err_flag, 1u);
+                }
             }
         }
         return;
@@ -1134,14 +1138,38 @@ extern "C" __global__ void fire_cuda_embedding_fwd(
             ? ((const long long*)indices)[idx_off + row]
             : (long long)(((const int*)indices)[idx_off + row]);
         if (raw_idx < 0LL || (unsigned long long)raw_idx >= vocab_size) {
-            atomicOr(err_flag, 1u);
+            if (err_flag != 0) {
+                atomicOr(err_flag, 1u);
+            }
+            if (elem_bytes == 4u) {
+                ((unsigned int*)out)[gid] = 0u;
+            } else if (elem_bytes == 2u) {
+                ((unsigned short*)out)[gid] = 0u;
+            } else if (elem_bytes == 8u) {
+                ((unsigned long long*)out)[gid] = 0ULL;
+            } else {
+                unsigned long long db = gid * (unsigned long long)elem_bytes;
+                for (unsigned int k = 0u; k < elem_bytes; ++k) {
+                    out[db + k] = 0u;
+                }
+            }
             continue;
         }
         unsigned long long src_elem = w_off + (unsigned long long)raw_idx * embed_dim + col;
-        unsigned long long sb = src_elem * (unsigned long long)elem_bytes;
-        unsigned long long db = gid * (unsigned long long)elem_bytes;
-        for (unsigned int k = 0u; k < elem_bytes; ++k) {
-            out[db + k] = weight[sb + k];
+        if (elem_bytes == 4u) {
+            ((unsigned int*)out)[gid] = ((const unsigned int*)weight)[src_elem];
+        } else if (elem_bytes == 2u) {
+            ((unsigned short*)out)[gid] = ((const unsigned short*)weight)[src_elem];
+        } else if (elem_bytes == 8u) {
+            ((unsigned long long*)out)[gid] = ((const unsigned long long*)weight)[src_elem];
+        } else if (elem_bytes == 1u) {
+            out[gid] = weight[src_elem];
+        } else {
+            unsigned long long sb = src_elem * (unsigned long long)elem_bytes;
+            unsigned long long db = gid * (unsigned long long)elem_bytes;
+            for (unsigned int k = 0u; k < elem_bytes; ++k) {
+                out[db + k] = weight[sb + k];
+            }
         }
     }
 }
@@ -1175,7 +1203,9 @@ extern "C" __global__ void fire_cuda_embedding_bwd(
                 ? ((const long long*)indices)[idx_off + row]
                 : (long long)(((const int*)indices)[idx_off + row]);
             if (raw_idx < 0LL || (unsigned long long)raw_idx >= vocab_size) {
-                atomicOr(err_flag, 1u);
+                if (err_flag != 0) {
+                    atomicOr(err_flag, 1u);
+                }
             }
         }
         return;
@@ -1191,7 +1221,9 @@ extern "C" __global__ void fire_cuda_embedding_bwd(
             ? ((const long long*)indices)[idx_off + row]
             : (long long)(((const int*)indices)[idx_off + row]);
         if (raw_idx < 0LL || (unsigned long long)raw_idx >= vocab_size) {
-            atomicOr(err_flag, 1u);
+            if (err_flag != 0) {
+                atomicOr(err_flag, 1u);
+            }
             continue;
         }
         float gv = fire_load_elem(grad_out, go_off + gid, dtype_code);

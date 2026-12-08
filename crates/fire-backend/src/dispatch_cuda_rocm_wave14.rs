@@ -247,6 +247,59 @@ fn channels_last_3d_strides(dims: &[usize]) -> [usize; 5] {
 // 1. FlexAttention Forward & Backward
 // ============================================================================
 
+const P3_CUBLAS_ATTN_MAX_SCORES: usize = 16_777_216;
+
+#[inline]
+fn is_p3_cublas_attn_eligible(
+    q: &TensorView<'_>,
+    k: &TensorView<'_>,
+    v: &TensorView<'_>,
+    bias: Option<&TensorView<'_>>,
+    block_mask: Option<&TensorView<'_>>,
+    doc_ids: Option<&TensorView<'_>>,
+    score_mod_code: u8,
+) -> bool {
+    if !matches!(q.dtype, DType::F32 | DType::F16 | DType::BF16)
+        || k.dtype != q.dtype
+        || v.dtype != q.dtype
+    {
+        return false;
+    }
+    if !matches!(score_mod_code, 0 | 1 | 2 | 7) || block_mask.is_some() || doc_ids.is_some() {
+        return false;
+    }
+    let (qd, kd, vd) = (q.shape.dims(), k.shape.dims(), v.shape.dims());
+    if qd.len() != 4 || kd.len() != 4 || vd.len() != 4 {
+        return false;
+    }
+    let (batch, hq, seq_q, hd) = (qd[0], qd[1], qd[2], qd[3]);
+    let (hkv, seq_k, hdv) = (kd[1], kd[2], vd[3]);
+    if kd[0] != batch
+        || vd != kd
+        || hd == 0
+        || hdv != hd
+        || hq == 0
+        || hkv == 0
+        || !hq.is_multiple_of(hkv)
+    {
+        return false;
+    }
+    let scores_ok = batch
+        .checked_mul(hq)
+        .and_then(|x| x.checked_mul(seq_q))
+        .and_then(|x| x.checked_mul(seq_k))
+        .is_some_and(|n| n > 0 && n <= P3_CUBLAS_ATTN_MAX_SCORES);
+    if !scores_ok {
+        return false;
+    }
+    if let Some(bv) = bias {
+        if !matches!(bv.dtype, DType::F32 | DType::F16 | DType::BF16) || bv.shape.rank() > 4 {
+            return false;
+        }
+    }
+    true
+}
+
 #[inline]
 fn is_p2_flash_attn_eligible(
     q: &TensorView<'_>,
@@ -333,6 +386,28 @@ pub(crate) fn cuda_rocm_flex_attention_fwd(
 
     match q.device() {
         Device::Cuda(ord) => run_cuda_wave14(ord, |ctx| {
+            if ctx.has_cublas()
+                && is_p3_cublas_attn_eligible(
+                    &q,
+                    &k,
+                    &v,
+                    bias.as_ref(),
+                    block_mask.as_ref(),
+                    doc_ids.as_ref(),
+                    score_mod_code,
+                )
+            {
+                let (out_buf, lse_buf) = ctx.run_cublas_flash_attn_fwd_p3(
+                    q,
+                    k,
+                    v,
+                    bias,
+                    u32::from(score_mod_code),
+                    scale,
+                    window_size,
+                )?;
+                return Ok((StorageBuffer::Cuda(out_buf), StorageBuffer::Cuda(lse_buf)));
+            }
             if is_p2_flash_attn_eligible(
                 &q,
                 &k,
@@ -468,6 +543,39 @@ pub(crate) fn cuda_rocm_flex_attention_bwd(
 
     match q.device() {
         Device::Cuda(ord) => run_cuda_wave14(ord, |ctx| {
+            if !need_dbias
+                && grad_out.dtype == orig_dtype
+                && out.dtype == orig_dtype
+                && ctx.has_cublas()
+                && is_p3_cublas_attn_eligible(
+                    &q,
+                    &k,
+                    &v,
+                    bias.as_ref(),
+                    block_mask.as_ref(),
+                    doc_ids.as_ref(),
+                    score_mod_code,
+                )
+            {
+                let (dq, dk, dv) = ctx.run_cublas_flash_attn_bwd_p3(
+                    grad_out,
+                    q,
+                    k,
+                    v,
+                    out,
+                    lse,
+                    bias,
+                    u32::from(score_mod_code),
+                    scale,
+                    window_size,
+                )?;
+                return Ok((
+                    StorageBuffer::Cuda(dq),
+                    StorageBuffer::Cuda(dk),
+                    StorageBuffer::Cuda(dv),
+                    None,
+                ));
+            }
             if !need_dbias
                 && grad_out.dtype == orig_dtype
                 && out.dtype == orig_dtype

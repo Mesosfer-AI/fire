@@ -1473,7 +1473,538 @@ extern "C" __global__ void fire_cuda_flash_attn_bwd_dq_p2(
 "#
 );
 
-/// Returns all 16 Wave 2 (`P2`) standalone NVRTC `(entry_name, source)` pairs (not added to
+// ============================================================================
+// 5. Wave 3 (`P3`) cuBLAS Attention Softmax Fwd/Bwd, Half2 Embedding Bwd, & Async CE Bwd
+// ============================================================================
+
+/// Standalone NVRTC single-pass block-per-row masked softmax kernel (`fire_cuda_attn_softmax_fwd_p3`)
+/// operating in-place on `S = scale * (Q @ K^T)` from `cuBLAS` (`F32`/`F16`/`BF16`), writing `P`
+/// in-place and `LSE` (`F32`), with register caching for `seq_k <= 1024`, mask-first `Inf`/`NaN`
+/// isolation, and exact all-masked `-inf` row handling.
+pub const CUDA_P3_ATTN_SOFTMAX_FWD_SRC: &str = concat!(
+    cuda_dtype_header_str!(),
+    cuda_p2_flash_helpers_str!(),
+    r#"
+__device__ __forceinline__ float fire_p3_max_nan(float a, float b) {
+    if (isnan(a)) return a;
+    if (isnan(b)) return b;
+    return (b > a) ? b : a;
+}
+
+extern "C" __global__ void fire_cuda_attn_softmax_fwd_p3(
+    const unsigned char* scores,
+    unsigned char* probs,
+    const unsigned char* __restrict__ bias,
+    float* __restrict__ lse,
+    unsigned long long bias_off,
+    unsigned int batch,
+    unsigned int num_heads,
+    unsigned int seq_q,
+    unsigned int seq_k,
+    unsigned int score_mod_code,
+    unsigned int window_size,
+    int has_bias,
+    int scores_dtype_code,
+    int probs_dtype_code,
+    int bias_dtype_code,
+    unsigned long long bias_b_stride,
+    unsigned long long bias_h_stride,
+    unsigned long long bias_q_stride,
+    unsigned long long bias_k_stride
+) {
+    __shared__ float s_val[8];
+    __shared__ float s_sum[8];
+    __shared__ int s_has[8];
+
+    unsigned long long total_rows =
+        (unsigned long long)batch * (unsigned long long)num_heads * (unsigned long long)seq_q;
+    unsigned int tid = threadIdx.x;
+    unsigned int lane = tid & 31u;
+    unsigned int warp_id = tid >> 5u;
+
+    for (unsigned long long row = (unsigned long long)blockIdx.x;
+         row < total_rows;
+         row += (unsigned long long)gridDim.x) {
+        unsigned int q_idx = (unsigned int)(row % (unsigned long long)seq_q);
+        unsigned long long tmp = row / (unsigned long long)seq_q;
+        unsigned int h = (unsigned int)(tmp % (unsigned long long)num_heads);
+        unsigned int b = (unsigned int)(tmp / (unsigned long long)num_heads);
+        unsigned long long row_base = row * (unsigned long long)seq_k;
+        unsigned long long bias_row_base = (has_bias != 0)
+            ? (bias_off
+                + (unsigned long long)b * bias_b_stride
+                + (unsigned long long)h * bias_h_stride
+                + (unsigned long long)q_idx * bias_q_stride)
+            : 0ULL;
+
+        float reg_s[4];
+        unsigned char reg_ok[4];
+        float local_max = fire_p2_neg_inf();
+        int has_val = 0;
+
+        unsigned int c_idx = 0u;
+        for (unsigned int kv_idx = tid; kv_idx < seq_k; kv_idx += 256u) {
+            int ok = fire_p2_flash_unmasked(q_idx, kv_idx, score_mod_code, window_size);
+            float sc = fire_p2_neg_inf();
+            if (ok != 0) {
+                if (has_bias != 0) {
+                    float bv = fire_load_elem(
+                        bias,
+                        bias_row_base + (unsigned long long)kv_idx * bias_k_stride,
+                        bias_dtype_code
+                    );
+                    if (isinf(bv) && bv < 0.0f) {
+                        ok = 0;
+                    } else {
+                        sc = fire_load_elem(scores, row_base + (unsigned long long)kv_idx, scores_dtype_code) + bv;
+                        if (isinf(sc) && sc < 0.0f) {
+                            ok = 0;
+                        }
+                    }
+                } else {
+                    sc = fire_load_elem(scores, row_base + (unsigned long long)kv_idx, scores_dtype_code);
+                    if (isinf(sc) && sc < 0.0f) {
+                        ok = 0;
+                    }
+                }
+            }
+            if (seq_k <= 1024u) {
+                reg_s[c_idx] = sc;
+                reg_ok[c_idx] = (unsigned char)ok;
+            }
+            if (ok != 0) {
+                if (has_val == 0) {
+                    local_max = sc;
+                    has_val = 1;
+                } else {
+                    local_max = fire_p3_max_nan(local_max, sc);
+                }
+            }
+            c_idx += 1u;
+        }
+
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_down_sync(0xffffffffu, local_max, off);
+            int oh = __shfl_down_sync(0xffffffffu, has_val, off);
+            if (oh != 0) {
+                if (has_val == 0) {
+                    local_max = ov;
+                    has_val = 1;
+                } else {
+                    local_max = fire_p3_max_nan(local_max, ov);
+                }
+            }
+        }
+        if (lane == 0u) {
+            s_val[warp_id] = local_max;
+            s_has[warp_id] = has_val;
+        }
+        __syncthreads();
+
+        if (warp_id == 0u) {
+            float wv = (lane < 8u) ? s_val[lane] : fire_p2_neg_inf();
+            int wh = (lane < 8u) ? s_has[lane] : 0;
+            for (int off = 4; off > 0; off >>= 1) {
+                float ov = __shfl_down_sync(0xffffffffu, wv, off);
+                int oh = __shfl_down_sync(0xffffffffu, wh, off);
+                if (oh != 0) {
+                    if (wh == 0) {
+                        wv = ov;
+                        wh = 1;
+                    } else {
+                        wv = fire_p3_max_nan(wv, ov);
+                    }
+                }
+            }
+            if (lane == 0u) {
+                s_val[0] = wv;
+                s_has[0] = wh;
+            }
+        }
+        __syncthreads();
+
+        int any_valid = s_has[0];
+        float row_max = s_val[0];
+
+        if (any_valid == 0) {
+            for (unsigned int kv_idx = tid; kv_idx < seq_k; kv_idx += 256u) {
+                fire_store_elem(probs, row_base + (unsigned long long)kv_idx, probs_dtype_code, 0.0f);
+            }
+            if (tid == 0u) {
+                lse[row] = fire_p2_neg_inf();
+            }
+            __syncthreads();
+            continue;
+        }
+
+        float local_sum = 0.0f;
+        if (seq_k <= 1024u) {
+            c_idx = 0u;
+            for (unsigned int kv_idx = tid; kv_idx < seq_k; kv_idx += 256u) {
+                if (reg_ok[c_idx] != 0u) {
+                    float w = expf(reg_s[c_idx] - row_max);
+                    reg_s[c_idx] = w;
+                    local_sum += w;
+                } else {
+                    reg_s[c_idx] = 0.0f;
+                }
+                c_idx += 1u;
+            }
+        } else {
+            for (unsigned int kv_idx = tid; kv_idx < seq_k; kv_idx += 256u) {
+                int ok = fire_p2_flash_unmasked(q_idx, kv_idx, score_mod_code, window_size);
+                if (ok != 0) {
+                    float bv = 0.0f;
+                    if (has_bias != 0) {
+                        bv = fire_load_elem(
+                            bias,
+                            bias_row_base + (unsigned long long)kv_idx * bias_k_stride,
+                            bias_dtype_code
+                        );
+                        if (isinf(bv) && bv < 0.0f) {
+                            ok = 0;
+                        }
+                    }
+                    if (ok != 0) {
+                        float sc = fire_load_elem(scores, row_base + (unsigned long long)kv_idx, scores_dtype_code) + bv;
+                        if (!(isinf(sc) && sc < 0.0f)) {
+                            local_sum += expf(sc - row_max);
+                        }
+                    }
+                }
+            }
+        }
+
+        for (int off = 16; off > 0; off >>= 1) {
+            local_sum += __shfl_down_sync(0xffffffffu, local_sum, off);
+        }
+        if (lane == 0u) {
+            s_sum[warp_id] = local_sum;
+        }
+        __syncthreads();
+
+        if (warp_id == 0u) {
+            float ws = (lane < 8u) ? s_sum[lane] : 0.0f;
+            for (int off = 4; off > 0; off >>= 1) {
+                ws += __shfl_down_sync(0xffffffffu, ws, off);
+            }
+            if (lane == 0u) {
+                s_sum[0] = ws;
+            }
+        }
+        __syncthreads();
+
+        float sum_exp = s_sum[0];
+        int valid_out = (sum_exp > 0.0f || isnan(sum_exp) || isnan(row_max)) ? 1 : 0;
+        float inv_sum = (valid_out != 0) ? (1.0f / sum_exp) : 0.0f;
+        if (tid == 0u) {
+            lse[row] = (valid_out != 0) ? (row_max + logf(sum_exp)) : fire_p2_neg_inf();
+        }
+
+        if (seq_k <= 1024u) {
+            c_idx = 0u;
+            for (unsigned int kv_idx = tid; kv_idx < seq_k; kv_idx += 256u) {
+                float pv = (reg_ok[c_idx] != 0u && valid_out != 0) ? (reg_s[c_idx] * inv_sum) : 0.0f;
+                fire_store_elem(probs, row_base + (unsigned long long)kv_idx, probs_dtype_code, pv);
+                c_idx += 1u;
+            }
+        } else {
+            for (unsigned int kv_idx = tid; kv_idx < seq_k; kv_idx += 256u) {
+                float pv = 0.0f;
+                if (valid_out != 0 && fire_p2_flash_unmasked(q_idx, kv_idx, score_mod_code, window_size) != 0) {
+                    int ok = 1;
+                    float bv = 0.0f;
+                    if (has_bias != 0) {
+                        bv = fire_load_elem(
+                            bias,
+                            bias_row_base + (unsigned long long)kv_idx * bias_k_stride,
+                            bias_dtype_code
+                        );
+                        if (isinf(bv) && bv < 0.0f) {
+                            ok = 0;
+                        }
+                    }
+                    if (ok != 0) {
+                        float sc = fire_load_elem(scores, row_base + (unsigned long long)kv_idx, scores_dtype_code) + bv;
+                        if (!(isinf(sc) && sc < 0.0f)) {
+                            pv = expf(sc - row_max) * inv_sum;
+                        }
+                    }
+                }
+                fire_store_elem(probs, row_base + (unsigned long long)kv_idx, probs_dtype_code, pv);
+            }
+        }
+        __syncthreads();
+    }
+}
+"#
+);
+
+/// Standalone NVRTC fused attention backward softmax kernel (`fire_cuda_attn_softmax_bwd_p3`)
+/// computing `delta = dot(dO, O)` per row in registers and overwriting `dP -> P` and
+/// `S -> dS_unscaled = P * (dP - delta)` in a single pass (`scale` applied in `cuBLAS` `alpha`).
+pub const CUDA_P3_ATTN_SOFTMAX_BWD_SRC: &str = concat!(
+    cuda_dtype_header_str!(),
+    cuda_p2_flash_helpers_str!(),
+    r#"
+extern "C" __global__ void fire_cuda_attn_softmax_bwd_p3(
+    const unsigned char* __restrict__ grad_out,
+    const unsigned char* __restrict__ out,
+    const float* __restrict__ lse,
+    const unsigned char* __restrict__ bias,
+    unsigned char* __restrict__ s_and_ds,
+    const unsigned char* dp_in,
+    unsigned char* p_out,
+    unsigned long long go_off,
+    unsigned long long o_off,
+    unsigned long long lse_off,
+    unsigned long long bias_off,
+    unsigned int batch,
+    unsigned int num_heads,
+    unsigned int seq_q,
+    unsigned int seq_k,
+    unsigned int head_dim,
+    unsigned int score_mod_code,
+    unsigned int window_size,
+    int has_bias,
+    int q_dtype_code,
+    int scores_dtype_code,
+    int bias_dtype_code,
+    unsigned long long bias_b_stride,
+    unsigned long long bias_h_stride,
+    unsigned long long bias_q_stride,
+    unsigned long long bias_k_stride
+) {
+    __shared__ float s_delta[8];
+
+    unsigned long long total_rows =
+        (unsigned long long)batch * (unsigned long long)num_heads * (unsigned long long)seq_q;
+    unsigned int tid = threadIdx.x;
+    unsigned int lane = tid & 31u;
+    unsigned int warp_id = tid >> 5u;
+
+    for (unsigned long long row = (unsigned long long)blockIdx.x;
+         row < total_rows;
+         row += (unsigned long long)gridDim.x) {
+        unsigned long long o_row_base = row * (unsigned long long)head_dim;
+        float local_dot = 0.0f;
+        for (unsigned int d = tid; d < head_dim; d += 256u) {
+            float g = fire_load_elem(grad_out, go_off + o_row_base + (unsigned long long)d, q_dtype_code);
+            float o = fire_load_elem(out, o_off + o_row_base + (unsigned long long)d, q_dtype_code);
+            local_dot += g * o;
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            local_dot += __shfl_down_sync(0xffffffffu, local_dot, off);
+        }
+        if (lane == 0u) {
+            s_delta[warp_id] = local_dot;
+        }
+        __syncthreads();
+
+        if (warp_id == 0u) {
+            float wd = (lane < 8u) ? s_delta[lane] : 0.0f;
+            for (int off = 4; off > 0; off >>= 1) {
+                wd += __shfl_down_sync(0xffffffffu, wd, off);
+            }
+            if (lane == 0u) {
+                s_delta[0] = wd;
+            }
+        }
+        __syncthreads();
+
+        float delta = s_delta[0];
+        float lse_q = lse[lse_off + row];
+        unsigned long long row_base = row * (unsigned long long)seq_k;
+
+        if (isinf(lse_q) && lse_q < 0.0f) {
+            for (unsigned int kv_idx = tid; kv_idx < seq_k; kv_idx += 256u) {
+                fire_store_elem(p_out, row_base + (unsigned long long)kv_idx, q_dtype_code, 0.0f);
+                fire_store_elem(s_and_ds, row_base + (unsigned long long)kv_idx, scores_dtype_code, 0.0f);
+            }
+            __syncthreads();
+            continue;
+        }
+
+        unsigned int q_idx = (unsigned int)(row % (unsigned long long)seq_q);
+        unsigned long long tmp = row / (unsigned long long)seq_q;
+        unsigned int h = (unsigned int)(tmp % (unsigned long long)num_heads);
+        unsigned int b = (unsigned int)(tmp / (unsigned long long)num_heads);
+        unsigned long long bias_row_base = (has_bias != 0)
+            ? (bias_off
+                + (unsigned long long)b * bias_b_stride
+                + (unsigned long long)h * bias_h_stride
+                + (unsigned long long)q_idx * bias_q_stride)
+            : 0ULL;
+
+        for (unsigned int kv_idx = tid; kv_idx < seq_k; kv_idx += 256u) {
+            float p = 0.0f;
+            float ds = 0.0f;
+            if (fire_p2_flash_unmasked(q_idx, kv_idx, score_mod_code, window_size) != 0) {
+                int ok = 1;
+                float bv = 0.0f;
+                if (has_bias != 0) {
+                    bv = fire_load_elem(
+                        bias,
+                        bias_row_base + (unsigned long long)kv_idx * bias_k_stride,
+                        bias_dtype_code
+                    );
+                    if (isinf(bv) && bv < 0.0f) {
+                        ok = 0;
+                    }
+                }
+                if (ok != 0) {
+                    float sc = fire_load_elem(s_and_ds, row_base + (unsigned long long)kv_idx, scores_dtype_code) + bv;
+                    if (!(isinf(sc) && sc < 0.0f)) {
+                        float dp = fire_load_elem(dp_in, row_base + (unsigned long long)kv_idx, scores_dtype_code);
+                        p = expf(sc - lse_q);
+                        ds = p * (dp - delta);
+                    }
+                }
+            }
+            fire_store_elem(p_out, row_base + (unsigned long long)kv_idx, q_dtype_code, p);
+            fire_store_elem(s_and_ds, row_base + (unsigned long long)kv_idx, scores_dtype_code, ds);
+        }
+        __syncthreads();
+    }
+}
+"#
+);
+
+/// Standalone NVRTC asynchronous warp-shuffle extended cross-entropy backward kernel
+/// (`fire_cuda_ce_ext_bwd_p3`) reading `*valid_count_ptr` directly on device with zero host sync.
+pub const CUDA_P3_CE_EXT_BWD_SRC: &str = concat!(
+    cuda_dtype_header_str!(),
+    r#"
+__device__ __forceinline__ float fire_p3_ce_max_nan(float a, float b) {
+    if (isnan(a)) return a;
+    if (isnan(b)) return b;
+    return (b > a) ? b : a;
+}
+
+extern "C" __global__ void fire_cuda_ce_ext_bwd_p3(
+    const unsigned char* __restrict__ grad_out,
+    const unsigned char* __restrict__ logits,
+    const unsigned char* __restrict__ targets,
+    const unsigned long long* __restrict__ valid_count_ptr,
+    unsigned char* __restrict__ grad_logits,
+    unsigned long long go_off,
+    unsigned long long l_off,
+    unsigned long long t_off,
+    unsigned long long rows,
+    unsigned long long vocab,
+    long long ignore_index,
+    float label_smoothing,
+    float ext_scale,
+    unsigned int red_mode,
+    int idx_is_i64,
+    int dtype_code
+) {
+    __shared__ float s_buf[8];
+    __shared__ float s_sum[8];
+    unsigned int tid = threadIdx.x;
+    unsigned int lane = tid & 31u;
+    unsigned int warp_id = tid >> 5u;
+    unsigned long long valid_count =
+        (red_mode == 1u && valid_count_ptr != 0) ? valid_count_ptr[0] : 1ULL;
+
+    for (unsigned long long r = (unsigned long long)blockIdx.x;
+         r < rows;
+         r += (unsigned long long)gridDim.x) {
+        long long target = (idx_is_i64 != 0)
+            ? ((const long long*)targets)[t_off + r]
+            : (long long)(((const int*)targets)[t_off + r]);
+
+        unsigned long long out_base = r * vocab;
+        if (target == ignore_index
+            || target < 0LL
+            || (unsigned long long)target >= vocab
+            || (red_mode == 1u && valid_count == 0ULL)) {
+            for (unsigned long long c = (unsigned long long)tid; c < vocab; c += 256ULL) {
+                fire_store_elem(grad_logits, out_base + c, dtype_code, 0.0f);
+            }
+            __syncthreads();
+            continue;
+        }
+
+        unsigned long long in_base = l_off + r * vocab;
+
+        // Pass 1: warp-shuffle row max with NaN propagation.
+        float local_max = __uint_as_float(0xFF800000u);
+        for (unsigned long long c = (unsigned long long)tid; c < vocab; c += 256ULL) {
+            float v = fire_load_elem(logits, in_base + c, dtype_code);
+            local_max = fire_p3_ce_max_nan(local_max, v);
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            local_max = fire_p3_ce_max_nan(local_max, __shfl_down_sync(0xffffffffu, local_max, off));
+        }
+        if (lane == 0u) {
+            s_buf[warp_id] = local_max;
+        }
+        __syncthreads();
+        if (warp_id == 0u) {
+            float wm = (lane < 8u) ? s_buf[lane] : __uint_as_float(0xFF800000u);
+            for (int off = 4; off > 0; off >>= 1) {
+                wm = fire_p3_ce_max_nan(wm, __shfl_down_sync(0xffffffffu, wm, off));
+            }
+            if (lane == 0u) {
+                s_buf[0] = wm;
+            }
+        }
+        __syncthreads();
+        float row_max = s_buf[0];
+
+        // Pass 2: warp-shuffle sum_exp.
+        float local_sum = 0.0f;
+        for (unsigned long long c = (unsigned long long)tid; c < vocab; c += 256ULL) {
+            float v = fire_load_elem(logits, in_base + c, dtype_code);
+            local_sum += expf(v - row_max);
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            local_sum += __shfl_down_sync(0xffffffffu, local_sum, off);
+        }
+        if (lane == 0u) {
+            s_sum[warp_id] = local_sum;
+        }
+        __syncthreads();
+        if (warp_id == 0u) {
+            float ws = (lane < 8u) ? s_sum[lane] : 0.0f;
+            for (int off = 4; off > 0; off >>= 1) {
+                ws += __shfl_down_sync(0xffffffffu, ws, off);
+            }
+            if (lane == 0u) {
+                s_sum[0] = ws;
+            }
+        }
+        __syncthreads();
+        float sum_exp = s_sum[0];
+
+        float row_scale = 0.0f;
+        if (red_mode == 0u) {
+            row_scale = fire_load_elem(grad_out, go_off + r, dtype_code) * ext_scale;
+        } else if (red_mode == 1u) {
+            row_scale = (fire_load_elem(grad_out, go_off, dtype_code) / (float)valid_count) * ext_scale;
+        } else {
+            row_scale = fire_load_elem(grad_out, go_off, dtype_code) * ext_scale;
+        }
+
+        float inv_sum = 1.0f / sum_exp;
+        float smooth_w = label_smoothing / (float)vocab;
+        float target_w = 1.0f - label_smoothing;
+        unsigned long long target_u = (unsigned long long)target;
+
+        for (unsigned long long c = (unsigned long long)tid; c < vocab; c += 256ULL) {
+            float z = fire_load_elem(logits, in_base + c, dtype_code);
+            float p = expf(z - row_max) * inv_sum;
+            float q = (c == target_u) ? (smooth_w + target_w) : smooth_w;
+            fire_store_elem(grad_logits, out_base + c, dtype_code, row_scale * (p - q));
+        }
+        __syncthreads();
+    }
+}
+"#
+);
+
+/// Returns all 19 Wave 2/3 (`P2`/`P3`) standalone NVRTC `(entry_name, source)` pairs (not added to
 /// `cuda_full_kernel_catalog()` so the 80-kernel catalog invariant remains unchanged).
 pub fn p2_cuda_kernel_catalog() -> Vec<(&'static str, &'static str)> {
     vec![
@@ -1511,6 +2042,15 @@ pub fn p2_cuda_kernel_catalog() -> Vec<(&'static str, &'static str)> {
             "fire_cuda_flash_attn_bwd_dq_p2",
             CUDA_P2_FLASH_ATTN_BWD_DQ_SRC,
         ),
+        (
+            "fire_cuda_attn_softmax_fwd_p3",
+            CUDA_P3_ATTN_SOFTMAX_FWD_SRC,
+        ),
+        (
+            "fire_cuda_attn_softmax_bwd_p3",
+            CUDA_P3_ATTN_SOFTMAX_BWD_SRC,
+        ),
+        ("fire_cuda_ce_ext_bwd_p3", CUDA_P3_CE_EXT_BWD_SRC),
     ]
 }
 
@@ -1576,9 +2116,9 @@ mod tests {
     }
 
     #[test]
-    fn p2_cuda_catalog_has_16_unique_standalone_balanced_kernels() {
+    fn p2_cuda_catalog_has_19_unique_standalone_balanced_kernels() {
         let cat = p2_cuda_kernel_catalog();
-        assert_eq!(cat.len(), 16);
+        assert_eq!(cat.len(), 19);
         let mut seen = HashSet::new();
         for &(entry, src) in &cat {
             assert!(seen.insert(entry), "duplicate P2 kernel '{entry}'");

@@ -476,6 +476,17 @@ impl StorageBuffer {
         }
     }
 
+    /// Allocates an uninitialized pooled buffer on `Device::Cuda` (for callers guaranteed to
+    /// overwrite every byte asynchronously before any read) and zeroed on other devices.
+    pub fn alloc_uninit_cuda_or_zeroed(device: Device, byte_len: usize) -> FireResult<Self> {
+        match device {
+            Device::Cuda(ord) => Ok(Self::Cuda(
+                cuda::cuda_context_for_ordinal(ord)?.alloc_uninit(byte_len)?,
+            )),
+            other => Self::alloc_zeroed(other, byte_len),
+        }
+    }
+
     /// Allocates a buffer on `device` populated with `bytes`.
     pub fn from_bytes(device: Device, bytes: &[u8]) -> FireResult<Self> {
         match device {

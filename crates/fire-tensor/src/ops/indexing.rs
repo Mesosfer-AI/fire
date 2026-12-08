@@ -398,7 +398,10 @@ impl Tensor {
             )));
         }
         let _ = Shape::broadcast(self.shape(), mask.shape())?;
-        let fill_t = Tensor::from_bytes(fill, &[], self.dtype(), self.device())?;
+        let mut pat16 = [0u8; 16];
+        let copy_len = fill.len().min(16);
+        pat16[..copy_len].copy_from_slice(&fill[..copy_len]);
+        let fill_t = Tensor::full_pattern(&[], pat16, fill.len(), self.dtype(), self.device())?;
         let raw = no_grad(|| Tensor::where_cond(mask, &fill_t, self))?;
         attach_if_grad(raw, self.requires_grad(), || {
             Ok(MaskedFillBackward(SavedSlot::new((

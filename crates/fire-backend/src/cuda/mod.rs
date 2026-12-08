@@ -536,6 +536,7 @@ pub struct CudaContext {
     modules: Mutex<HashMap<(u64, String), LoadedModule>>,
     fast_modules: Mutex<HashMap<FastModuleKey, FastModuleEntry>>,
     cublas: Option<Mutex<CublasState>>,
+    bf16_gemm_ex_unsupported: std::sync::atomic::AtomicBool,
 }
 
 // SAFETY: CUDA Driver API contexts are safe to share across threads when made current via
@@ -711,6 +712,7 @@ impl CudaContext {
             modules: Mutex::new(HashMap::new()),
             fast_modules: Mutex::new(HashMap::new()),
             cublas,
+            bf16_gemm_ex_unsupported: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -1129,7 +1131,7 @@ impl CudaContext {
         Ok(())
     }
 
-    fn cast_buffer_slice_on_device(
+    pub(crate) fn cast_buffer_slice_on_device(
         &self,
         src: &CudaBuffer,
         src_offset_elems: usize,
@@ -1144,7 +1146,7 @@ impl CudaContext {
                     "cublas_gemm_row_major cast buffer size overflows usize".into(),
                 )
             })?;
-        let out = self.pool.alloc_zeroed(out_bytes)?;
+        let out = self.pool.alloc_uninit(out_bytes)?;
         self.cast_buffer_slice_into_ptr(
             src,
             out.device_ptr(),
@@ -1163,12 +1165,34 @@ impl CudaContext {
         b: &CudaBuffer,
         c: &mut CudaBuffer,
         p: CublasGemmParams,
+        c_dtype: DType,
         a_span: usize,
         b_span: usize,
         c_span: usize,
     ) -> FireResult<()> {
         let a_f32 = self.cast_buffer_slice_on_device(a, p.a_offset, a_span, p.dtype, DType::F32)?;
-        let b_f32 = self.cast_buffer_slice_on_device(b, p.b_offset, b_span, p.dtype, DType::F32)?;
+        let same_ab =
+            a.device_ptr() == b.device_ptr() && p.a_offset == p.b_offset && a_span == b_span;
+        let b_f32_owned = if same_ab {
+            None
+        } else {
+            Some(self.cast_buffer_slice_on_device(b, p.b_offset, b_span, p.dtype, DType::F32)?)
+        };
+        let b_f32_ref = b_f32_owned.as_ref().unwrap_or(&a_f32);
+
+        if c_dtype == DType::F32 {
+            return self.cublas_gemm_row_major(
+                &a_f32,
+                b_f32_ref,
+                c,
+                CublasGemmParams {
+                    a_offset: 0,
+                    b_offset: 0,
+                    dtype: DType::F32,
+                    ..p
+                },
+            );
+        }
 
         if p.c_offset == 0 || self.handle.driver.is_live_library() {
             let c_dense_span = p.ldc == p.n
@@ -1180,13 +1204,13 @@ impl CudaContext {
                         "cublas_gemm_row_major fallback C size overflows usize".into(),
                     )
                 })?;
-                self.pool.alloc_zeroed(bytes)?
+                self.pool.alloc_uninit(bytes)?
             } else {
                 self.cast_buffer_slice_on_device(c, p.c_offset, c_span, p.dtype, DType::F32)?
             };
             self.cublas_gemm_row_major(
                 &a_f32,
-                &b_f32,
+                b_f32_ref,
                 &mut c_f32,
                 CublasGemmParams {
                     a_offset: 0,
@@ -1210,7 +1234,7 @@ impl CudaContext {
             let mut c_f32 = self.cast_buffer_slice_on_device(c, 0, c_end, p.dtype, DType::F32)?;
             self.cublas_gemm_row_major(
                 &a_f32,
-                &b_f32,
+                b_f32_ref,
                 &mut c_f32,
                 CublasGemmParams {
                     a_offset: 0,
@@ -1236,6 +1260,20 @@ impl CudaContext {
         b: &CudaBuffer,
         c: &mut CudaBuffer,
         p: CublasGemmParams,
+    ) -> FireResult<()> {
+        self.cublas_gemm_row_major_mixed_c(a, b, c, p, p.dtype)
+    }
+
+    /// Computes row-major GEMM with an explicit output buffer dtype `c_dtype` (either `p.dtype` or
+    /// `DType::F32` when `p.dtype` is `F16`/`BF16`, enabling native Tensor-Core `F16 -> F32`
+    /// outputs without intermediate overflow/underflow).
+    pub fn cublas_gemm_row_major_mixed_c(
+        &self,
+        a: &CudaBuffer,
+        b: &CudaBuffer,
+        c: &mut CudaBuffer,
+        p: CublasGemmParams,
+        c_dtype: DType,
     ) -> FireResult<()> {
         let Some(cublas_mutex) = &self.cublas else {
             return Err(FireError::BackendUnavailable(
@@ -1263,7 +1301,26 @@ impl CudaContext {
                 )));
             }
         };
+        if c_dtype != p.dtype
+            && !(matches!(p.dtype, DType::F16 | DType::BF16) && c_dtype == DType::F32)
+        {
+            return Err(FireError::DTypeMismatch(format!(
+                "cublas_gemm_row_major_mixed_c does not support A/B={} with C={}",
+                p.dtype, c_dtype
+            )));
+        }
+        let c_cuda_dtype = match c_dtype {
+            DType::F32 => CUDA_R_32F,
+            DType::F16 => CUDA_R_16F,
+            DType::BF16 => CUDA_R_16BF,
+            other => {
+                return Err(FireError::DTypeMismatch(format!(
+                    "cublas_gemm_row_major supports F32, F16, and BF16; got {other}"
+                )));
+            }
+        };
         let elem_bytes = p.dtype.byte_size();
+        let c_elem_bytes = c_dtype.byte_size();
 
         if p.stride_a < 0 || p.stride_b < 0 || p.stride_c < 0 {
             return Err(FireError::InvalidArgument(format!(
@@ -1328,7 +1385,7 @@ impl CudaContext {
             p.ldc,
             p.c_offset,
             p.stride_c,
-            elem_bytes,
+            c_elem_bytes,
             c.len(),
             "C",
         )?;
@@ -1346,7 +1403,7 @@ impl CudaContext {
                 && p.ldc == p.n
                 && (p.batch_count == 1 || usize::try_from(p.stride_c).ok() == p.m.checked_mul(p.n));
             if p.beta == 0.0 && c_dense_from_zero {
-                let c_bytes = c_span.checked_mul(elem_bytes).ok_or_else(|| {
+                let c_bytes = c_span.checked_mul(c_elem_bytes).ok_or_else(|| {
                     FireError::InvalidArgument("cublas_gemm_row_major C bytes overflow".into())
                 })?;
                 return self.pool.memset_zero(c.device_ptr(), c_bytes);
@@ -1354,7 +1411,7 @@ impl CudaContext {
             let c_end_bytes = p
                 .c_offset
                 .checked_add(c_span)
-                .and_then(|elems| elems.checked_mul(elem_bytes))
+                .and_then(|elems| elems.checked_mul(c_elem_bytes))
                 .ok_or_else(|| {
                     FireError::InvalidArgument("cublas_gemm_row_major C end bytes overflow".into())
                 })?;
@@ -1367,8 +1424,8 @@ impl CudaContext {
                 for r in 0..p.m {
                     let row_base = batch_base + r * p.ldc;
                     for col in 0..p.n {
-                        let byte_off = (row_base + col) * elem_bytes;
-                        match p.dtype {
+                        let byte_off = (row_base + col) * c_elem_bytes;
+                        match c_dtype {
                             DType::F32 => {
                                 let dst = &mut bytes[byte_off..byte_off + 4];
                                 let out_v = if p.beta == 0.0 {
@@ -1411,9 +1468,19 @@ impl CudaContext {
             return self.pool.write_htod(c.device_ptr(), &bytes);
         }
 
+        if p.dtype == DType::BF16
+            && self.nvrtc.is_some()
+            && self
+                .bf16_gemm_ex_unsupported
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return self
+                .cublas_gemm_f16_bf16_device_fallback(a, b, c, p, c_dtype, a_span, b_span, c_span);
+        }
+
         let a_ptr = checked_device_ptr_at(a.device_ptr(), p.a_offset, elem_bytes, "A")?;
         let b_ptr = checked_device_ptr_at(b.device_ptr(), p.b_offset, elem_bytes, "B")?;
-        let c_ptr = checked_device_ptr_at(c.device_ptr(), p.c_offset, elem_bytes, "C")?;
+        let c_ptr = checked_device_ptr_at(c.device_ptr(), p.c_offset, c_elem_bytes, "C")?;
 
         let m_i = c_int::try_from(p.m)
             .map_err(|_| FireError::InvalidArgument("cuBLAS m overflows c_int".into()))?;
@@ -1649,7 +1716,7 @@ impl CudaContext {
                                 ld_second,
                                 beta_ptr,
                                 c_ptr as *mut c_void,
-                                cuda_dtype,
+                                c_cuda_dtype,
                                 ldc_col,
                                 compute_type,
                                 algo,
@@ -1683,7 +1750,7 @@ impl CudaContext {
                                 0,
                                 beta_ptr,
                                 c_ptr as *mut c_void,
-                                cuda_dtype,
+                                c_cuda_dtype,
                                 ldc_col,
                                 0,
                                 1,
@@ -1720,7 +1787,7 @@ impl CudaContext {
                             stride_second,
                             beta_ptr,
                             c_ptr as *mut c_void,
-                            cuda_dtype,
+                            c_cuda_dtype,
                             ldc_col,
                             stride_c,
                             batch_i,
@@ -1755,7 +1822,7 @@ impl CudaContext {
                             ld_second,
                             beta_ptr,
                             c_ptr as *mut c_void,
-                            cuda_dtype,
+                            c_cuda_dtype,
                             ldc_col,
                             compute_type,
                             algo,
@@ -1793,7 +1860,7 @@ impl CudaContext {
                         let c_bi = checked_device_ptr_at(
                             c.device_ptr(),
                             p.c_offset + bi * stride_c_u,
-                            elem_bytes,
+                            c_elem_bytes,
                             "C",
                         )?;
                         // SAFETY: Valid cuBLAS handle and validated per-batch device addresses.
@@ -1814,7 +1881,7 @@ impl CudaContext {
                                 ld_second,
                                 beta_ptr,
                                 c_bi as *mut c_void,
-                                cuda_dtype,
+                                c_cuda_dtype,
                                 ldc_col,
                                 compute_type,
                                 algo,
@@ -1836,8 +1903,18 @@ impl CudaContext {
             drop(state);
             drop(stream_guard);
             if self.nvrtc.is_some() {
-                return self
-                    .cublas_gemm_f16_bf16_device_fallback(a, b, c, p, a_span, b_span, c_span);
+                // Only latch on missing GemmEx or arch/dtype rejection (`ARCH_MISMATCH=8`,
+                // `NOT_SUPPORTED=15`) so transient errors on `sm_80+` never disable native BF16.
+                if p.dtype == DType::BF16
+                    && c_dtype == DType::BF16
+                    && matches!(last_status, None | Some(8) | Some(15))
+                {
+                    self.bf16_gemm_ex_unsupported
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                return self.cublas_gemm_f16_bf16_device_fallback(
+                    a, b, c, p, c_dtype, a_span, b_span, c_span,
+                );
             }
             if let Some(st) = last_status {
                 return cublas_check(st, "cublasGemmEx");

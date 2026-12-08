@@ -452,7 +452,7 @@ impl Tensor {
         Self::full_with_dtype(shape, f64::from(val), DType::F32, device)
     }
 
-    fn full_pattern(
+    pub(crate) fn full_pattern(
         shape: &[usize],
         pat: [u8; 16],
         width: usize,
@@ -471,12 +471,8 @@ impl Tensor {
                 let buf = StorageBuffer::alloc_zeroed(device, byte_len)?;
                 return Ok(Self::from_storage_buffer(buf, shape_obj, dtype));
             }
-            if numel == 1 {
-                let buf = StorageBuffer::from_bytes(device, &pat[..width])?;
-                return Ok(Self::from_storage_buffer(buf, shape_obj, dtype));
-            }
             if shape_obj.rank() <= 8 {
-                let mut buf = StorageBuffer::alloc_zeroed(device, byte_len)?;
+                let mut buf = StorageBuffer::alloc_uninit_cuda_or_zeroed(device, byte_len)?;
                 let strides = Strides::contiguous(&shape_obj);
                 fire_backend::run_fill_pattern_strided_cuda(
                     &mut buf, &shape_obj, &strides, 0, pat, width,

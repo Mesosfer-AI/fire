@@ -12,8 +12,8 @@
 //!    `run_cross_entropy_ext_backward_scaled`, `run_count_valid_targets`).
 //! 5. Fused shared-memory `RMSNorm` backward (`run_rms_norm_backward`).
 //! 6. Analytical unary backward (`launch_unary_bwd`, `run_unary_backward`) for all 32 [`UnaryOp`]s.
-//! 7. Native bounds-checked embedding forward & atomic backward (`run_embedding`,
-//!    `run_embedding_backward`).
+//! 7. Native async embedding forward & atomic `F32`-accumulated backward (`run_embedding`,
+//!    `run_embedding_backward`; out-of-bounds indices zero/skip without host readback sync).
 //! 8. Half-split RoPE forward & backward (`run_apply_rope`, `run_apply_rope_backward`).
 //! 9. Strided in-place mutators (`launch_fill_strided`, `run_fill_strided`,
 //!    `launch_copy_into_strided`, `launch_axpy_strided`).
@@ -34,7 +34,7 @@ use crate::cuda::kernels_nanochat::{
     cuda_nanochat_binary_dtype_code, cuda_nanochat_float_dtype_code, encode_fill_pattern_16,
     Broadcast2Meta, Broadcast3Meta, Strided1Meta, CUDA_NANOCHAT_APPLY_ROPE_BWD_SRC,
     CUDA_NANOCHAT_APPLY_ROPE_FWD_SRC, CUDA_NANOCHAT_AXPY_STRIDED_SRC,
-    CUDA_NANOCHAT_BINARY_BROADCAST_SRC, CUDA_NANOCHAT_CE_EXT_BWD_SRC, CUDA_NANOCHAT_CE_EXT_FWD_SRC,
+    CUDA_NANOCHAT_BINARY_BROADCAST_SRC, CUDA_NANOCHAT_CE_EXT_FWD_SRC,
     CUDA_NANOCHAT_CE_REDUCE_FINALIZE_SRC, CUDA_NANOCHAT_CLAMP_BWD_SRC, CUDA_NANOCHAT_CLAMP_SRC,
     CUDA_NANOCHAT_COPY_INTO_STRIDED_SRC, CUDA_NANOCHAT_COUNT_VALID_TARGETS_SRC,
     CUDA_NANOCHAT_EMBEDDING_BWD_SRC, CUDA_NANOCHAT_EMBEDDING_FWD_SRC,
@@ -1013,6 +1013,7 @@ impl super::CudaContext {
         let mut out_ptr = count_buf.device_ptr();
         let mut t_off = checked_u64(t_off_sz, OP, "t_off")?;
         let mut n_u64 = checked_u64(numel, OP, "n")?;
+        let mut vocab_u64 = 0u64;
         let mut ign = ignore_index;
 
         let mut args = [
@@ -1020,6 +1021,7 @@ impl super::CudaContext {
             arg_ptr(&mut out_ptr),
             arg_ptr(&mut t_off),
             arg_ptr(&mut n_u64),
+            arg_ptr(&mut vocab_u64),
             arg_ptr(&mut ign),
             arg_ptr(&mut idx_is_i64),
         ];
@@ -1223,8 +1225,8 @@ impl super::CudaContext {
     ) -> FireResult<CudaBuffer> {
         const OP: &str = "CudaContext::run_cross_entropy_ext_backward_scaled";
         let (n, v) = validate_cross_entropy_ext_backward(&grad_out, &logits, &targets, opts)?;
-        let mut dtype_code = cuda_nanochat_float_dtype_code(logits.dtype)?;
-        let mut idx_is_i64 = index_is_i64(targets.dtype, OP, "targets")?;
+        let dtype_code = cuda_nanochat_float_dtype_code(logits.dtype)?;
+        let idx_is_i64 = index_is_i64(targets.dtype, OP, "targets")?;
         let _ = self.require_cuda_buf_nc(&grad_out, OP, "grad_out")?;
         let _ = self.require_cuda_buf_nc(&logits, OP, "logits")?;
         let _ = self.require_cuda_buf_nc(&targets, OP, "targets")?;
@@ -1241,84 +1243,66 @@ impl super::CudaContext {
         let (l_ref, l_off_sz) = self.ensure_contiguous_cuda_nc(logits, OP, "logits")?;
         let (t_ref, t_off_sz) = self.ensure_contiguous_cuda_nc(targets, OP, "targets")?;
 
-        let valid_count: usize = if opts.reduction == ReductionMode::Mean {
-            let cnt = self.count_valid_targets_contig(
-                t_ref.as_buf(),
-                t_off_sz,
-                n,
-                opts.ignore_index,
-                idx_is_i64,
-            )?;
-            if cnt == 0 {
-                return self.pool.alloc_zeroed(out_bytes);
+        let valid_count_buf: Option<CudaBuffer> = if opts.reduction == ReductionMode::Mean {
+            let count_buf = self.pool.alloc_zeroed(8)?;
+            let c_grid = grid_1d_strided(n, OP)?;
+            let mut t_ptr_c = t_ref.device_ptr();
+            let mut c_out_ptr = count_buf.device_ptr();
+            let mut t_off_c = checked_u64(t_off_sz, OP, "t_off")?;
+            let mut n_u64_c = checked_u64(n, OP, "n")?;
+            let mut vocab_u64_c = checked_u64(v, OP, "vocab")?;
+            let mut ign_c = opts.ignore_index;
+            let mut is_i64_c = idx_is_i64;
+            let mut c_args = [
+                arg_ptr(&mut t_ptr_c),
+                arg_ptr(&mut c_out_ptr),
+                arg_ptr(&mut t_off_c),
+                arg_ptr(&mut n_u64_c),
+                arg_ptr(&mut vocab_u64_c),
+                arg_ptr(&mut ign_c),
+                arg_ptr(&mut is_i64_c),
+            ];
+            // SAFETY: Validated pool buffers; `c_args` matches `fire_cuda_count_valid_targets`.
+            unsafe {
+                self.launch_cached_kernel(
+                    "fire_cuda_count_valid_targets",
+                    CUDA_NANOCHAT_COUNT_VALID_TARGETS_SRC,
+                    &[],
+                    c_grid,
+                    [BLOCK_1D, 1, 1],
+                    0,
+                    &mut c_args,
+                )?;
             }
-            cnt
+            Some(count_buf)
         } else {
-            1
+            None
         };
 
-        let grad_logits = self.pool.alloc_uninit(out_bytes)?;
-        let err_flag = self.pool.alloc_zeroed(4)?;
-
-        let grid = grid_rows_strided(n, OP)?;
-        let mut go_ptr = go_ref.device_ptr();
-        let mut l_ptr = l_ref.device_ptr();
-        let mut t_ptr = t_ref.device_ptr();
-        let mut gl_ptr = grad_logits.device_ptr();
-        let mut err_ptr = err_flag.device_ptr();
-        let mut go_off = checked_u64(go_off_sz, OP, "go_off")?;
-        let mut l_off = checked_u64(l_off_sz, OP, "l_off")?;
-        let mut t_off = checked_u64(t_off_sz, OP, "t_off")?;
-        let mut rows_u64 = checked_u64(n, OP, "rows")?;
-        let mut vocab_u64 = checked_u64(v, OP, "vocab")?;
-        let mut vc_u64 = checked_u64(valid_count, OP, "valid_count")?;
-        let mut ign = opts.ignore_index;
-        let mut smooth = opts.label_smoothing;
-        let mut ext_scale = scale;
-        let mut red_mode: u32 = match opts.reduction {
+        let mut grad_logits = self.pool.alloc_uninit(out_bytes)?;
+        let red_mode: u32 = match opts.reduction {
             ReductionMode::None => 0,
             ReductionMode::Mean => 1,
             ReductionMode::Sum => 2,
         };
-
-        let mut args = [
-            arg_ptr(&mut go_ptr),
-            arg_ptr(&mut l_ptr),
-            arg_ptr(&mut t_ptr),
-            arg_ptr(&mut gl_ptr),
-            arg_ptr(&mut err_ptr),
-            arg_ptr(&mut go_off),
-            arg_ptr(&mut l_off),
-            arg_ptr(&mut t_off),
-            arg_ptr(&mut rows_u64),
-            arg_ptr(&mut vocab_u64),
-            arg_ptr(&mut vc_u64),
-            arg_ptr(&mut ign),
-            arg_ptr(&mut smooth),
-            arg_ptr(&mut ext_scale),
-            arg_ptr(&mut red_mode),
-            arg_ptr(&mut idx_is_i64),
-            arg_ptr(&mut dtype_code),
-        ];
-        // SAFETY: All buffers belong to `self.pool` with validated capacities; `args` matches
-        // `fire_cuda_ce_ext_bwd` in `CUDA_NANOCHAT_CE_EXT_BWD_SRC`.
-        unsafe {
-            self.launch_cached_kernel(
-                "fire_cuda_ce_ext_bwd",
-                CUDA_NANOCHAT_CE_EXT_BWD_SRC,
-                &[],
-                grid,
-                [BLOCK_1D, 1, 1],
-                0,
-                &mut args,
-            )?;
-        }
-
-        if read_err_flag(&err_flag)? {
-            return Err(FireError::OutOfBounds(format!(
-                "cross_entropy_ext_backward target out of bounds for vocab size {v}"
-            )));
-        }
+        let _ = self.launch_ce_ext_bwd_p3(
+            go_ref.as_buf(),
+            go_off_sz,
+            l_ref.as_buf(),
+            l_off_sz,
+            t_ref.as_buf(),
+            t_off_sz,
+            valid_count_buf.as_ref(),
+            &mut grad_logits,
+            n,
+            v,
+            opts.ignore_index,
+            opts.label_smoothing,
+            scale,
+            red_mode,
+            idx_is_i64,
+            dtype_code,
+        )?;
         Ok(grad_logits)
     }
 
@@ -1574,8 +1558,8 @@ impl super::CudaContext {
     // 7. Native Embedding Forward & Backward (`run_embedding`, `run_embedding_backward`)
     // ------------------------------------------------------------------------
 
-    /// Runs bounds-checked embedding lookup natively on CUDA (`F32`/`F16`/`BF16`, `I32`/`I64`
-    /// indices), returning `(out_shape, out)`.
+    /// Runs async embedding lookup natively on CUDA (`F32`/`F16`/`BF16`, `I32`/`I64` indices),
+    /// returning `(out_shape, out)`. Out-of-bounds indices write zero without host readback sync.
     pub fn run_embedding(
         &self,
         weight: TensorView<'_>,
@@ -1599,14 +1583,13 @@ impl super::CudaContext {
         let (w_ref, w_off_sz) = self.ensure_contiguous_cuda_nc(weight, OP, "weight")?;
         let (i_ref, i_off_sz) = self.ensure_contiguous_cuda_nc(indices, OP, "indices")?;
         let out = self.pool.alloc_uninit(out_bytes)?;
-        let err_flag = self.pool.alloc_zeroed(4)?;
 
         let work_items = if dim == 0 { n_indices } else { out_numel };
         let grid = grid_1d_strided(work_items, OP)?;
         let mut w_ptr = w_ref.device_ptr();
         let mut i_ptr = i_ref.device_ptr();
         let mut out_ptr = out.device_ptr();
-        let mut err_ptr = err_flag.device_ptr();
+        let mut err_ptr = 0u64;
         let mut w_off = checked_u64(w_off_sz, OP, "w_off")?;
         let mut idx_off = checked_u64(i_off_sz, OP, "idx_off")?;
         let mut n_idx_u64 = checked_u64(n_indices, OP, "num_indices")?;
@@ -1628,7 +1611,8 @@ impl super::CudaContext {
             arg_ptr(&mut eb_u32),
         ];
         // SAFETY: All buffers belong to `self.pool` with validated capacities; `args` matches
-        // `fire_cuda_embedding_fwd` in `CUDA_NANOCHAT_EMBEDDING_FWD_SRC`.
+        // `fire_cuda_embedding_fwd` in `CUDA_NANOCHAT_EMBEDDING_FWD_SRC` (`err_ptr == 0` disables
+        // synchronous host readback, matching PyTorch CUDA async embedding semantics).
         unsafe {
             self.launch_cached_kernel(
                 "fire_cuda_embedding_fwd",
@@ -1641,16 +1625,13 @@ impl super::CudaContext {
             )?;
         }
 
-        if read_err_flag(&err_flag)? {
-            return Err(FireError::OutOfBounds(format!(
-                "Embedding index out of bounds for vocab size {vocab}"
-            )));
-        }
         Ok((out_shape, out))
     }
 
-    /// Runs bounds-checked atomic embedding backward natively on CUDA (`F32`/`F16`/`BF16`,
-    /// `I32`/`I64` indices), accumulating into `F32` and casting on-device when `dtype != F32`.
+    /// Runs async atomic embedding backward natively on CUDA (`F32`/`F16`/`BF16`, `I32`/`I64`
+    /// indices), accumulating into `F32` via hardware `atomicAdd` (avoiding `BF16`/`F16` gradient
+    /// swamping on frequent tokens) and casting on-device when `dtype != F32`. Out-of-bounds
+    /// indices are skipped without host readback sync.
     pub fn run_embedding_backward(
         &self,
         grad_out: TensorView<'_>,
@@ -1679,7 +1660,6 @@ impl super::CudaContext {
         let grad_w_f32 =
             self.pool
                 .alloc_zeroed(checked_elem_bytes(total_weight_elems, 4, OP, "grad_w_f32")?)?;
-        let err_flag = self.pool.alloc_zeroed(4)?;
 
         let work_items = if embed_dim == 0 {
             n_indices
@@ -1693,7 +1673,7 @@ impl super::CudaContext {
         let mut go_ptr = go_ref.device_ptr();
         let mut i_ptr = i_ref.device_ptr();
         let mut gw_ptr = grad_w_f32.device_ptr();
-        let mut err_ptr = err_flag.device_ptr();
+        let mut err_ptr = 0u64;
         let mut go_off = checked_u64(go_off_sz, OP, "go_off")?;
         let mut idx_off = checked_u64(i_off_sz, OP, "idx_off")?;
         let mut n_idx_u64 = checked_u64(n_indices, OP, "num_indices")?;
@@ -1714,7 +1694,8 @@ impl super::CudaContext {
             arg_ptr(&mut dtype_code),
         ];
         // SAFETY: All buffers belong to `self.pool` with validated capacities; `args` matches
-        // `fire_cuda_embedding_bwd` in `CUDA_NANOCHAT_EMBEDDING_BWD_SRC`.
+        // `fire_cuda_embedding_bwd` in `CUDA_NANOCHAT_EMBEDDING_BWD_SRC` (`err_ptr == 0` disables
+        // synchronous host readback).
         unsafe {
             self.launch_cached_kernel(
                 "fire_cuda_embedding_bwd",
@@ -1725,12 +1706,6 @@ impl super::CudaContext {
                 0,
                 &mut args,
             )?;
-        }
-
-        if read_err_flag(&err_flag)? {
-            return Err(FireError::OutOfBounds(format!(
-                "embedding_backward index out of bounds for vocab size {vocab_size}"
-            )));
         }
 
         self.cast_f32_buf_on_device_nc(grad_w_f32, total_weight_elems, grad_out.dtype)
@@ -3028,12 +3003,13 @@ pub(crate) unsafe fn try_eval_mock_nanochat_kernel(
             true
         }
         "fire_cuda_count_valid_targets" => {
-            // SAFETY: Matches `CudaContext::run_count_valid_targets` 6-arg ABI.
+            // SAFETY: Matches `fire_cuda_count_valid_targets` 7-arg ABI.
             let (
                 Some(t_ptr),
                 Some(out_ptr),
                 Some(t_off),
                 Some(n),
+                Some(vocab),
                 Some(ignore_index),
                 Some(idx_is_i64),
             ) = (unsafe {
@@ -3042,8 +3018,9 @@ pub(crate) unsafe fn try_eval_mock_nanochat_kernel(
                     read_arg::<u64>(params, 1),
                     read_arg::<u64>(params, 2),
                     read_arg::<u64>(params, 3),
-                    read_arg::<i64>(params, 4),
-                    read_arg::<i32>(params, 5),
+                    read_arg::<u64>(params, 4),
+                    read_arg::<i64>(params, 5),
+                    read_arg::<i32>(params, 6),
                 )
             })
             else {
@@ -3053,9 +3030,8 @@ pub(crate) unsafe fn try_eval_mock_nanochat_kernel(
                 let is_i64 = idx_is_i64 != 0;
                 let mut valid = 0u64;
                 for i in 0..(n as usize) {
-                    if nc_read_index(&targets, (t_off as usize).saturating_add(i), is_i64)
-                        != ignore_index
-                    {
+                    let t = nc_read_index(&targets, (t_off as usize).saturating_add(i), is_i64);
+                    if t != ignore_index && (vocab == 0 || (t >= 0 && (t as u64) < vocab)) {
                         valid += 1;
                     }
                 }

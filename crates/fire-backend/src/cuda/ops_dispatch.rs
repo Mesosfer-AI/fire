@@ -8556,4 +8556,94 @@ mod tests {
             .collect();
         assert_eq!(isel_vals, vec![8, -4]);
     }
+
+    #[test]
+    fn cublas_mixed_f16_to_f32_and_bf16_latch_behavior() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = new_mock_cuda_context(0).expect("mock cuda ctx");
+
+        // Mixed-precision F16 inputs -> F32 output must not overflow F16 max (65504.0):
+        // dot([128.0; 8], [128.0; 8]) = 8 * 16384 = 131072.0.
+        let h128 = DType::f32_to_f16_bits(128.0).to_le_bytes();
+        let mut ab_bytes = Vec::with_capacity(16);
+        for _ in 0..8 {
+            ab_bytes.extend_from_slice(&h128);
+        }
+        let a_buf = ctx.alloc_from_bytes(&ab_bytes).expect("a_f16");
+        let b_buf = ctx.alloc_from_bytes(&ab_bytes).expect("b_f16");
+        let mut c_f32 = ctx.pool.alloc_uninit(4).expect("c_f32");
+        ctx.cublas_gemm_row_major_mixed_c(
+            &a_buf,
+            &b_buf,
+            &mut c_f32,
+            crate::cuda::CublasGemmParams {
+                batch_count: 1,
+                m: 1,
+                n: 1,
+                k: 8,
+                a_offset: 0,
+                b_offset: 0,
+                c_offset: 0,
+                trans_a: false,
+                trans_b: true,
+                lda: 8,
+                ldb: 8,
+                ldc: 1,
+                stride_a: 8,
+                stride_b: 8,
+                stride_c: 1,
+                alpha: 1.0,
+                beta: 0.0,
+                dtype: DType::F16,
+            },
+            DType::F32,
+        )
+        .expect("mixed F16->F32 GEMM");
+        let out_bytes = c_f32.read_to_host_bytes().expect("d2h c_f32");
+        let out_val = f32::from_le_bytes([out_bytes[0], out_bytes[1], out_bytes[2], out_bytes[3]]);
+        assert!(
+            (out_val - 131_072.0).abs() < 1e-2,
+            "expected 131072.0 in F32 output, got {out_val}"
+        );
+
+        // Normal mock BF16 GEMM succeeds directly and must NOT latch `bf16_gemm_ex_unsupported`.
+        let bf2 = DType::f32_to_bf16_bits(2.0).to_le_bytes();
+        let mut bf_bytes = Vec::with_capacity(8);
+        for _ in 0..4 {
+            bf_bytes.extend_from_slice(&bf2);
+        }
+        let a_bf = ctx.alloc_from_bytes(&bf_bytes).expect("a_bf16");
+        let mut c_bf = ctx.pool.alloc_uninit(8).expect("c_bf16");
+        ctx.cublas_gemm_row_major(
+            &a_bf,
+            &a_bf,
+            &mut c_bf,
+            crate::cuda::CublasGemmParams {
+                batch_count: 1,
+                m: 2,
+                n: 2,
+                k: 2,
+                a_offset: 0,
+                b_offset: 0,
+                c_offset: 0,
+                trans_a: false,
+                trans_b: true,
+                lda: 2,
+                ldb: 2,
+                ldc: 2,
+                stride_a: 4,
+                stride_b: 4,
+                stride_c: 4,
+                alpha: 1.0,
+                beta: 0.0,
+                dtype: DType::BF16,
+            },
+        )
+        .expect("mock bf16 gemm");
+        assert!(
+            !ctx.bf16_gemm_ex_unsupported
+                .load(std::sync::atomic::Ordering::Relaxed),
+            "successful BF16 GemmEx must not latch bf16_gemm_ex_unsupported"
+        );
+    }
 }

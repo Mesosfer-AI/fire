@@ -631,5 +631,294 @@ fn wave2_p2_zero_fallback_compare_reduce_and_flash_attn_parity() -> FireResult<(
     assert!(out_nan.to_f32_vec()?.iter().all(|v| v.is_nan()));
     assert!(lse_nan.to_f32_vec()?.iter().all(|v| v.is_nan()));
 
+    // Wave 3 (P3-1): cuBLAS Attention with head_dim = 160 (> 128) & GQA + masked +Inf key immunity.
+    for dev_run in [Device::Cpu, cuda_dev] {
+        let fb0 = execution_stats().cpu_fallback_ops;
+        let q160 = Tensor::deterministic_sin(&[1, 4, 8, 160], 29.0, 0.3, dev_run)?
+            .with_requires_grad(true);
+        let k160 = Tensor::deterministic_sin(&[1, 2, 8, 160], 31.0, 0.3, dev_run)?
+            .with_requires_grad(true);
+        let v160 = Tensor::deterministic_sin(&[1, 2, 8, 160], 37.0, 0.3, dev_run)?
+            .with_requires_grad(true);
+        let dy160 = Tensor::deterministic_sin(&[1, 4, 8, 160], 41.0, 0.2, dev_run)?;
+        let (o160, _) = flex_attention_with_lse(
+            &q160,
+            &k160,
+            &v160,
+            Some(&FlexScoreMod::Causal),
+            None,
+            None,
+            true,
+        )?;
+        o160.mul(&dy160)?.sum_dims(&[], false)?.backward()?;
+        if matches!(dev_run, Device::Cuda(_)) {
+            assert_eq!(execution_stats().cpu_fallback_ops - fb0, 0);
+        }
+        assert!(o160.to_f32_vec()?.iter().all(|v| v.is_finite()));
+        assert!(q160
+            .grad()
+            .expect("dq160")
+            .to_f32_vec()?
+            .iter()
+            .all(|v| v.is_finite()));
+        assert!(k160
+            .grad()
+            .expect("dk160")
+            .to_f32_vec()?
+            .iter()
+            .all(|v| v.is_finite()));
+        assert!(v160
+            .grad()
+            .expect("dv160")
+            .to_f32_vec()?
+            .iter()
+            .all(|v| v.is_finite()));
+    }
+    // Masked future +Inf key in Causal attention must NOT corrupt row 0 forward output/LSE
+    // (cuBLAS dense backward follows IEEE-754 `0.0 * Inf = NaN` like PyTorch `math` SDPA).
+    let q_inf = Tensor::ones(&[1, 1, 2, 4], DType::F32, cuda_dev)?.with_requires_grad(true);
+    let k_inf = Tensor::from_f32(
+        &[1.0, 0.5, -0.5, 0.25, f32::INFINITY, 1.0, 1.0, 1.0],
+        &[1, 1, 2, 4],
+        cuda_dev,
+    )?
+    .with_requires_grad(true);
+    let v_inf = Tensor::from_f32(
+        &[2.0, -1.0, 0.5, 3.0, 9.0, 9.0, 9.0, 9.0],
+        &[1, 1, 2, 4],
+        cuda_dev,
+    )?
+    .with_requires_grad(true);
+    let (o_inf, lse_inf) = flex_attention_with_lse(
+        &q_inf,
+        &k_inf,
+        &v_inf,
+        Some(&FlexScoreMod::Causal),
+        None,
+        None,
+        false,
+    )?;
+    let o_inf_v = o_inf.to_f32_vec()?;
+    assert_f32_close(
+        "causal_masked_inf_row0",
+        &o_inf_v[0..4],
+        &[2.0, -1.0, 0.5, 3.0],
+        1e-5,
+    );
+    assert!(lse_inf.to_f32_vec()?[0].is_finite());
+
+    // Wave 3 (P3-1 / H2): F16 cuBLAS attention backward keeps S/dP/dS in F32 so tiny dS (~1e-8)
+    // does NOT flush to zero in F16 while dQ remains representable (~1e-4).
+    {
+        let q_c = Tensor::deterministic_sin(&[1, 2, 64, 16], 71.0, 0.002, Device::Cpu)?
+            .to_dtype(DType::F16)?
+            .with_requires_grad(true);
+        let k_c = Tensor::deterministic_sin(&[1, 2, 64, 16], 73.0, 200.0, Device::Cpu)?
+            .to_dtype(DType::F16)?
+            .with_requires_grad(true);
+        let v_c = Tensor::deterministic_sin(&[1, 2, 64, 16], 79.0, 0.05, Device::Cpu)?
+            .to_dtype(DType::F16)?
+            .with_requires_grad(true);
+        let go_c = Tensor::deterministic_sin(&[1, 2, 64, 16], 83.0, 2e-4, Device::Cpu)?
+            .to_dtype(DType::F16)?;
+        let (o_c, _) = flex_attention_with_lse(
+            &q_c,
+            &k_c,
+            &v_c,
+            Some(&FlexScoreMod::Causal),
+            None,
+            None,
+            false,
+        )?;
+        o_c.to_dtype(DType::F32)?
+            .mul(&go_c.to_dtype(DType::F32)?)?
+            .sum_dims(&[], false)?
+            .backward()?;
+
+        let q_g = Tensor::deterministic_sin(&[1, 2, 64, 16], 71.0, 0.002, cuda_dev)?
+            .to_dtype(DType::F16)?
+            .with_requires_grad(true);
+        let k_g = Tensor::deterministic_sin(&[1, 2, 64, 16], 73.0, 200.0, cuda_dev)?
+            .to_dtype(DType::F16)?
+            .with_requires_grad(true);
+        let v_g = Tensor::deterministic_sin(&[1, 2, 64, 16], 79.0, 0.05, cuda_dev)?
+            .to_dtype(DType::F16)?
+            .with_requires_grad(true);
+        let go_g = Tensor::deterministic_sin(&[1, 2, 64, 16], 83.0, 2e-4, cuda_dev)?
+            .to_dtype(DType::F16)?;
+        let fb_f16 = execution_stats().cpu_fallback_ops;
+        let (o_g, _) = flex_attention_with_lse(
+            &q_g,
+            &k_g,
+            &v_g,
+            Some(&FlexScoreMod::Causal),
+            None,
+            None,
+            false,
+        )?;
+        o_g.to_dtype(DType::F32)?
+            .mul(&go_g.to_dtype(DType::F32)?)?
+            .sum_dims(&[], false)?
+            .backward()?;
+        assert_eq!(execution_stats().cpu_fallback_ops - fb_f16, 0);
+        let dq_c = q_c
+            .grad()
+            .expect("cpu dq f16")
+            .to_dtype(DType::F32)?
+            .to_f32_vec()?;
+        let dq_g = q_g
+            .grad()
+            .expect("gpu dq f16")
+            .to_dtype(DType::F32)?
+            .to_f32_vec()?;
+        let dq_g_max = dq_g.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        assert!(
+            dq_g_max > 1e-5,
+            "F16 attention backward dQ underflowed: max={dq_g_max}"
+        );
+        assert_f32_close("f16_attn_bwd_small_ds_dq", &dq_c, &dq_g, 1e-4);
+    }
+
+    // Wave 3 (P3-2 / H1): Async F32-accumulated embedding backward (F16 & BF16) with duplicate
+    // indices + 512-duplicate BF16 anti-swamping check vs CPU.
+    for dt in [DType::F16, DType::BF16] {
+        let idx_vals = [0i64, 2, 0, 2, 1, 0];
+        let w_cpu = Tensor::deterministic_sin(&[4, 8], 43.0, 0.4, Device::Cpu)?
+            .to_dtype(dt)?
+            .with_requires_grad(true);
+        let idx_cpu = Tensor::from_i64(&idx_vals, &[2, 3], Device::Cpu)?;
+        let go_cpu = Tensor::deterministic_sin(&[2, 3, 8], 47.0, 0.3, Device::Cpu)?.to_dtype(dt)?;
+        let e_cpu = Embedding::from_weight(w_cpu.clone())?;
+        e_cpu
+            .forward_indices(&idx_cpu)?
+            .mul(&go_cpu)?
+            .sum_dims(&[], false)?
+            .backward()?;
+
+        let w_gpu = Tensor::deterministic_sin(&[4, 8], 43.0, 0.4, cuda_dev)?
+            .to_dtype(dt)?
+            .with_requires_grad(true);
+        let idx_gpu = Tensor::from_i64(&idx_vals, &[2, 3], cuda_dev)?;
+        let go_gpu = Tensor::deterministic_sin(&[2, 3, 8], 47.0, 0.3, cuda_dev)?.to_dtype(dt)?;
+        let fb_e = execution_stats().cpu_fallback_ops;
+        let e_gpu = Embedding::from_weight(w_gpu.clone())?;
+        e_gpu
+            .forward_indices(&idx_gpu)?
+            .mul(&go_gpu)?
+            .sum_dims(&[], false)?
+            .backward()?;
+        assert_eq!(execution_stats().cpu_fallback_ops - fb_e, 0);
+        let tol = if dt == DType::F16 { 5e-3 } else { 3e-2 };
+        assert_f32_close(
+            &format!("emb_bwd_f32_accum_{dt}"),
+            &w_cpu
+                .grad()
+                .expect("cpu emb gw")
+                .to_dtype(DType::F32)?
+                .to_f32_vec()?,
+            &w_gpu
+                .grad()
+                .expect("gpu emb gw")
+                .to_dtype(DType::F32)?
+                .to_f32_vec()?,
+            tol,
+        );
+    }
+    // 512 duplicates of token 0 with BF16 grad=0.0009 must accumulate to ~0.46 (not swamp at 0.25).
+    {
+        let w_bf = Tensor::zeros(&[4, 4], DType::BF16, cuda_dev)?.with_requires_grad(true);
+        let idx_dup = Tensor::from_i64(&[0i64; 512], &[512], cuda_dev)?;
+        let go_small = Tensor::full(&[512, 4], 0.0009, cuda_dev)?.to_dtype(DType::BF16)?;
+        let e_bf = Embedding::from_weight(w_bf.clone())?;
+        e_bf.forward_indices(&idx_dup)?
+            .to_dtype(DType::F32)?
+            .mul(&go_small.to_dtype(DType::F32)?)?
+            .sum_dims(&[], false)?
+            .backward()?;
+        let gw0 = w_bf
+            .grad()
+            .expect("bf16 dup gw")
+            .to_dtype(DType::F32)?
+            .to_f32_vec()?[0];
+        assert!(
+            (0.40..=0.52).contains(&gw0),
+            "BF16 512-duplicate embedding grad swamped: got {gw0}, expected ~0.46"
+        );
+    }
+
+    // Wave 3 (P3-2): Async device-pointer CE backward (`Mean`, `Sum`, `None`, and all-ignored).
+    for red in [ReductionMode::Mean, ReductionMode::Sum, ReductionMode::None] {
+        let l_cpu =
+            Tensor::deterministic_sin(&[4, 16], 53.0, 0.6, Device::Cpu)?.with_requires_grad(true);
+        let t_cpu = Tensor::from_i64(&[-1, 3, 7, -1], &[4], Device::Cpu)?;
+        let l_gpu =
+            Tensor::deterministic_sin(&[4, 16], 53.0, 0.6, cuda_dev)?.with_requires_grad(true);
+        let t_gpu = Tensor::from_i64(&[-1, 3, 7, -1], &[4], cuda_dev)?;
+        let opts = CrossEntropyOpts {
+            ignore_index: -1,
+            reduction: red,
+            label_smoothing: 0.1,
+        };
+        let loss_c = l_cpu.cross_entropy_ext(&t_cpu, opts)?;
+        (if red == ReductionMode::None {
+            loss_c.sum_dims(&[], false)?
+        } else {
+            loss_c
+        })
+        .backward()?;
+        let fb_ce = execution_stats().cpu_fallback_ops;
+        let loss_g = l_gpu.cross_entropy_ext(&t_gpu, opts)?;
+        (if red == ReductionMode::None {
+            loss_g.sum_dims(&[], false)?
+        } else {
+            loss_g
+        })
+        .backward()?;
+        assert_eq!(execution_stats().cpu_fallback_ops - fb_ce, 0);
+        assert_f32_close(
+            &format!("ce_ext_bwd_p3_{red:?}"),
+            &l_cpu.grad().expect("cpu ce gl").to_f32_vec()?,
+            &l_gpu.grad().expect("gpu ce gl").to_f32_vec()?,
+            1e-4,
+        );
+    }
+    // All-ignored targets in Mean CE backward must produce exact finite zeros (no 0/0 NaN).
+    let l_all_ign =
+        Tensor::deterministic_sin(&[4, 8], 59.0, 0.5, cuda_dev)?.with_requires_grad(true);
+    let t_all_ign = Tensor::from_i64(&[-1, -1, -1, -1], &[4], cuda_dev)?;
+    let fb_ign = execution_stats().cpu_fallback_ops;
+    let loss_ign = l_all_ign.cross_entropy_ext(
+        &t_all_ign,
+        CrossEntropyOpts {
+            ignore_index: -1,
+            reduction: ReductionMode::Mean,
+            label_smoothing: 0.0,
+        },
+    )?;
+    loss_ign.backward()?;
+    assert_eq!(execution_stats().cpu_fallback_ops - fb_ign, 0);
+    assert!(l_all_ign
+        .grad()
+        .expect("all ign gl")
+        .to_f32_vec()?
+        .iter()
+        .all(|&v| v == 0.0));
+
+    // Wave 3 (P3-3): Shared-operand BF16 `X @ X.mT` GEMM parity with 0 fallbacks.
+    let x_bf16_cpu =
+        Tensor::deterministic_sin(&[2, 8, 16], 61.0, 0.4, Device::Cpu)?.to_dtype(DType::BF16)?;
+    let x_bf16_gpu =
+        Tensor::deterministic_sin(&[2, 8, 16], 61.0, 0.4, cuda_dev)?.to_dtype(DType::BF16)?;
+    let fb_bf = execution_stats().cpu_fallback_ops;
+    let xx_gpu = x_bf16_gpu.matmul(&x_bf16_gpu.transpose(-2, -1)?)?;
+    assert_eq!(execution_stats().cpu_fallback_ops - fb_bf, 0);
+    let xx_cpu = x_bf16_cpu.matmul(&x_bf16_cpu.transpose(-2, -1)?)?;
+    assert_f32_close(
+        "bf16_shared_operand_xxt",
+        &xx_cpu.to_dtype(DType::F32)?.to_f32_vec()?,
+        &xx_gpu.to_dtype(DType::F32)?.to_f32_vec()?,
+        5e-2,
+    );
+
     Ok(())
 }

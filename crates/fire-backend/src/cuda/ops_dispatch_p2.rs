@@ -16,12 +16,14 @@ use crate::cuda::kernels_p2::{
     CUDA_P2_FLASH_ATTN_BWD_PREP_SRC, CUDA_P2_FLASH_ATTN_FWD_SRC, CUDA_P2_FLOAT_PRED_SRC,
     CUDA_P2_LOGICAL_BINARY_SRC, CUDA_P2_LOGICAL_UNARY_SRC, CUDA_P2_MASKED_FILL_STRIDED_SRC,
     CUDA_P2_REDUCE_BLOCK_SRC, CUDA_P2_REDUCE_STAGE1_SRC, CUDA_P2_STRIDED_TO_DENSE_SRC,
-    CUDA_P2_WHERE_BROADCAST_SRC,
+    CUDA_P2_WHERE_BROADCAST_SRC, CUDA_P3_ATTN_SOFTMAX_BWD_SRC, CUDA_P3_ATTN_SOFTMAX_FWD_SRC,
+    CUDA_P3_CE_EXT_BWD_SRC,
 };
 use crate::cuda::kernels_wave10::CudaReduceOp;
 use crate::cuda::kernels_wave13::cuda_wave13_dtype17_code;
 use crate::cuda::nvrtc::PtxCacheHit;
 use crate::cuda::pool::CudaBuffer;
+use crate::cuda::CublasGemmParams;
 use crate::{StorageBuffer, TensorView};
 
 const BLOCK_1D: u32 = 256;
@@ -342,11 +344,16 @@ enum CudaBufRefP2<'a> {
 
 impl CudaBufRefP2<'_> {
     #[inline]
-    fn device_ptr(&self) -> u64 {
+    fn as_buf(&self) -> &CudaBuffer {
         match self {
-            Self::Borrowed(b) => b.device_ptr(),
-            Self::Owned(b) => b.device_ptr(),
+            Self::Borrowed(b) => b,
+            Self::Owned(b) => b,
         }
+    }
+
+    #[inline]
+    fn device_ptr(&self) -> u64 {
+        self.as_buf().device_ptr()
     }
 }
 
@@ -1812,6 +1819,785 @@ impl super::CudaContext {
         }
 
         Ok((dq, dk, dv))
+    }
+
+    // ------------------------------------------------------------------------
+    // 5. Wave 3 (`P3`) cuBLAS Tensor-Core Attention, Half2 Embedding Bwd, & Async CE Bwd
+    // ------------------------------------------------------------------------
+
+    /// Runs `cuBLAS`-backed (`cublasSgemmStridedBatched` / `cublasGemmStridedBatchedEx` Tensor
+    /// Cores) attention forward with a single-pass warp-shuffle masked softmax kernel across
+    /// `F32`/`F16`/`BF16`, zero-copy GQA batch grouping, any `head_dim >= 1`, and zero extra
+    /// saved autograd buffers (returns `(out, lse)` only).
+    ///
+    /// For `DType::F16`, `Q @ K^T` writes `F32` scores via mixed-precision Tensor-Core `cuBLAS`
+    /// (`CUDA_R_16F -> CUDA_R_32F`) before softmax casts `P` back to `F16` so scores `> 65504`
+    /// never overflow or get silently masked. Masked positions in `S` are isolated before softmax;
+    /// as with PyTorch `math` SDPA, dense `cuBLAS` GEMMs (`P @ V`) follow IEEE-754 `0.0 * Inf = NaN`
+    /// if masked `V` elements themselves are non-finite.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_cublas_flash_attn_fwd_p3(
+        &self,
+        q: TensorView<'_>,
+        k: TensorView<'_>,
+        v: TensorView<'_>,
+        bias: Option<TensorView<'_>>,
+        score_mod_code: u32,
+        scale: f32,
+        window_size: usize,
+    ) -> FireResult<(CudaBuffer, CudaBuffer)> {
+        const OP: &str = "CudaContext::run_cublas_flash_attn_fwd_p3";
+        let mut probs_dtype_code = cuda_nanochat_float_dtype_code(q.dtype)?;
+        if k.dtype != q.dtype || v.dtype != q.dtype {
+            return Err(FireError::DTypeMismatch(format!(
+                "{OP}: q/k/v dtypes must match, got {}, {}, {}",
+                q.dtype, k.dtype, v.dtype
+            )));
+        }
+        let (qd, kd, vd) = (q.shape.dims(), k.shape.dims(), v.shape.dims());
+        if qd.len() != 4 || kd.len() != 4 || vd.len() != 4 {
+            return Err(FireError::ShapeMismatch(format!(
+                "{OP}: expected 4D q/k/v, got {}, {}, {}",
+                q.shape, k.shape, v.shape
+            )));
+        }
+        let (batch, num_heads, seq_q, head_dim) = (qd[0], qd[1], qd[2], qd[3]);
+        let (num_kv_heads, seq_k) = (kd[1], kd[2]);
+        if kd[0] != batch || vd != kd || kd[3] != head_dim {
+            return Err(FireError::ShapeMismatch(format!(
+                "{OP}: incompatible q/k/v shapes {}, {}, {}",
+                q.shape, k.shape, v.shape
+            )));
+        }
+        if head_dim == 0 {
+            return Err(FireError::InvalidArgument(format!(
+                "{OP}: head_dim must be >= 1"
+            )));
+        }
+        if num_kv_heads == 0 || !num_heads.is_multiple_of(num_kv_heads) {
+            return Err(FireError::ShapeMismatch(format!(
+                "{OP}: num_heads ({num_heads}) must be divisible by non-zero num_kv_heads ({num_kv_heads})"
+            )));
+        }
+
+        let (q_ref, q_off_sz) = self.ensure_contig_p2(q, OP, "q")?;
+        let (k_ref, k_off_sz) = self.ensure_contig_p2(k, OP, "k")?;
+        let (v_ref, v_off_sz) = self.ensure_contig_p2(v, OP, "v")?;
+        let target_4d = Shape::try_new(&[batch, num_heads, seq_q, seq_k])?;
+        let (bias_info, mut has_bias) = self.resolve_flash_bias(bias, &target_4d, OP)?;
+
+        let out_numel = q.shape.checked_numel()?;
+        let lse_numel = batch
+            .checked_mul(num_heads)
+            .and_then(|x| x.checked_mul(seq_q))
+            .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: lse numel overflow")))?;
+        let eb = q.dtype.byte_size();
+        let out_bytes = checked_elem_bytes(out_numel, eb, OP, "out")?;
+        let lse_bytes = checked_elem_bytes(lse_numel, 4, OP, "lse")?;
+        if out_numel == 0 || seq_k == 0 {
+            let out = self.pool.alloc_zeroed(out_bytes)?;
+            let lse = if lse_numel > 0 {
+                let mut neg_inf = Vec::with_capacity(lse_bytes);
+                for _ in 0..lse_numel {
+                    neg_inf.extend_from_slice(&f32::NEG_INFINITY.to_le_bytes());
+                }
+                self.pool.alloc_from_bytes(&neg_inf)?
+            } else {
+                self.pool.alloc_zeroed(0)?
+            };
+            return Ok((out, lse));
+        }
+
+        let gqa_ratio = num_heads / num_kv_heads;
+        let batch_count = batch
+            .checked_mul(num_kv_heads)
+            .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: batch_count overflow")))?;
+        let m_grp = gqa_ratio
+            .checked_mul(seq_q)
+            .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: m_grp overflow")))?;
+        let scores_numel = lse_numel
+            .checked_mul(seq_k)
+            .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: scores numel overflow")))?;
+        let q_stride = i64::try_from(
+            m_grp
+                .checked_mul(head_dim)
+                .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: q_stride overflow")))?,
+        )
+        .map_err(|_| FireError::InvalidArgument(format!("{OP}: q_stride overflows i64")))?;
+        let k_stride = i64::try_from(
+            seq_k
+                .checked_mul(head_dim)
+                .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: k_stride overflow")))?,
+        )
+        .map_err(|_| FireError::InvalidArgument(format!("{OP}: k_stride overflows i64")))?;
+        let s_stride = i64::try_from(
+            m_grp
+                .checked_mul(seq_k)
+                .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: s_stride overflow")))?,
+        )
+        .map_err(|_| FireError::InvalidArgument(format!("{OP}: s_stride overflows i64")))?;
+
+        let use_f32_scores = q.dtype == DType::F16;
+        let scores_dtype = if use_f32_scores { DType::F32 } else { q.dtype };
+        let mut scores_dtype_code = cuda_nanochat_float_dtype_code(scores_dtype)?;
+        let mut s_buf = self.pool.alloc_uninit(checked_elem_bytes(
+            scores_numel,
+            scores_dtype.byte_size(),
+            OP,
+            "scores",
+        )?)?;
+        let p_buf_opt = if use_f32_scores {
+            Some(
+                self.pool
+                    .alloc_uninit(checked_elem_bytes(scores_numel, eb, OP, "probs")?)?,
+            )
+        } else {
+            None
+        };
+        let mut out = self.pool.alloc_uninit(out_bytes)?;
+        let lse = self.pool.alloc_uninit(lse_bytes)?;
+
+        // 1. S = scale * (Q_grp @ K^T) via cuBLAS StridedBatched (F16 inputs -> F32 scores)
+        self.cublas_gemm_row_major_mixed_c(
+            q_ref.as_buf(),
+            k_ref.as_buf(),
+            &mut s_buf,
+            CublasGemmParams {
+                batch_count,
+                m: m_grp,
+                n: seq_k,
+                k: head_dim,
+                a_offset: q_off_sz,
+                b_offset: k_off_sz,
+                c_offset: 0,
+                trans_a: false,
+                trans_b: true,
+                lda: head_dim,
+                ldb: head_dim,
+                ldc: seq_k,
+                stride_a: q_stride,
+                stride_b: k_stride,
+                stride_c: s_stride,
+                alpha: scale,
+                beta: 0.0,
+                dtype: q.dtype,
+            },
+            scores_dtype,
+        )?;
+
+        // 2. Single-pass masked softmax: S (F32 for F16, else q.dtype) -> P (q.dtype) + F32 LSE
+        let mut s_ptr = s_buf.device_ptr();
+        let mut p_ptr = p_buf_opt.as_ref().map_or(s_ptr, CudaBuffer::device_ptr);
+        let (mut bias_ptr, bias_off_sz, mut bias_dt, bias_st) = match &bias_info {
+            Some((r, off, dt, st)) => (r.device_ptr(), *off, *dt, *st),
+            None => (0u64, 0usize, 0i32, [0u64; 4]),
+        };
+        let mut lse_ptr = lse.device_ptr();
+        let mut bias_off = checked_u64(bias_off_sz, OP, "bias_off")?;
+        let mut batch_u32 = checked_u32(batch, OP, "batch")?;
+        let mut nh_u32 = checked_u32(num_heads, OP, "num_heads")?;
+        let mut sq_u32 = checked_u32(seq_q, OP, "seq_q")?;
+        let mut sk_u32 = checked_u32(seq_k, OP, "seq_k")?;
+        let mut sm_u32 = score_mod_code;
+        let mut win_u32 = checked_u32(window_size, OP, "window_size")?;
+        let mut bb_st = bias_st[0];
+        let mut bh_st = bias_st[1];
+        let mut bq_st = bias_st[2];
+        let mut bk_st = bias_st[3];
+
+        let grid = [
+            checked_u32(lse_numel.clamp(1, MAX_GRID_X), OP, "grid_x")?,
+            1,
+            1,
+        ];
+        let mut sm_args = [
+            arg_ptr(&mut s_ptr),
+            arg_ptr(&mut p_ptr),
+            arg_ptr(&mut bias_ptr),
+            arg_ptr(&mut lse_ptr),
+            arg_ptr(&mut bias_off),
+            arg_ptr(&mut batch_u32),
+            arg_ptr(&mut nh_u32),
+            arg_ptr(&mut sq_u32),
+            arg_ptr(&mut sk_u32),
+            arg_ptr(&mut sm_u32),
+            arg_ptr(&mut win_u32),
+            arg_ptr(&mut has_bias),
+            arg_ptr(&mut scores_dtype_code),
+            arg_ptr(&mut probs_dtype_code),
+            arg_ptr(&mut bias_dt),
+            arg_ptr(&mut bb_st),
+            arg_ptr(&mut bh_st),
+            arg_ptr(&mut bq_st),
+            arg_ptr(&mut bk_st),
+        ];
+        // SAFETY: Validated pool buffers; `sm_args` matches `fire_cuda_attn_softmax_fwd_p3`.
+        unsafe {
+            self.launch_cached_kernel(
+                "fire_cuda_attn_softmax_fwd_p3",
+                CUDA_P3_ATTN_SOFTMAX_FWD_SRC,
+                &[],
+                grid,
+                [BLOCK_1D, 1, 1],
+                0,
+                &mut sm_args,
+            )?;
+        }
+        let p_buf = if let Some(pb) = p_buf_opt {
+            drop(s_buf);
+            pb
+        } else {
+            s_buf
+        };
+
+        // 3. O = P_grp @ V via cuBLAS StridedBatched
+        self.cublas_gemm_row_major(
+            &p_buf,
+            v_ref.as_buf(),
+            &mut out,
+            CublasGemmParams {
+                batch_count,
+                m: m_grp,
+                n: head_dim,
+                k: seq_k,
+                a_offset: 0,
+                b_offset: v_off_sz,
+                c_offset: 0,
+                trans_a: false,
+                trans_b: false,
+                lda: seq_k,
+                ldb: head_dim,
+                ldc: head_dim,
+                stride_a: s_stride,
+                stride_b: k_stride,
+                stride_c: q_stride,
+                alpha: 1.0,
+                beta: 0.0,
+                dtype: q.dtype,
+            },
+        )?;
+
+        Ok((out, lse))
+    }
+
+    /// Runs `cuBLAS`-backed attention backward (`!need_dbias`) recomputing `S = scale * (Q @ K^T)`
+    /// from saved `(O, LSE)` via 5 `StridedBatched` cuBLAS GEMMs + 1 fused single-pass softmax-bwd
+    /// kernel (`dO·O` delta + `P` and unscaled `dS`, with `scale` folded into `cuBLAS` `alpha`).
+    ///
+    /// For `DType::F16`, `S`, `dP`, and `dS` stay in `F32` (mixed-precision Tensor-Core `Q@K^T`
+    /// and `dO@V^T`, Tensor-Core `P^T@dO`, and `F32` `dS@K`/`dS^T@Q`) so small gradients never
+    /// underflow to zero in `F16` and large scores never overflow. As with PyTorch `math` SDPA,
+    /// dense `cuBLAS` GEMMs follow IEEE-754 `0.0 * Inf = NaN` if masked `K`/`V` inputs are non-finite.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_cublas_flash_attn_bwd_p3(
+        &self,
+        grad_out: TensorView<'_>,
+        q: TensorView<'_>,
+        k: TensorView<'_>,
+        v: TensorView<'_>,
+        out: TensorView<'_>,
+        lse: TensorView<'_>,
+        bias: Option<TensorView<'_>>,
+        score_mod_code: u32,
+        scale: f32,
+        window_size: usize,
+    ) -> FireResult<(CudaBuffer, CudaBuffer, CudaBuffer)> {
+        const OP: &str = "CudaContext::run_cublas_flash_attn_bwd_p3";
+        let mut q_dtype_code = cuda_nanochat_float_dtype_code(q.dtype)?;
+        if k.dtype != q.dtype
+            || v.dtype != q.dtype
+            || grad_out.dtype != q.dtype
+            || out.dtype != q.dtype
+        {
+            return Err(FireError::DTypeMismatch(format!(
+                "{OP}: grad_out/q/k/v/out dtypes must match {}",
+                q.dtype
+            )));
+        }
+        let (qd, kd, vd) = (q.shape.dims(), k.shape.dims(), v.shape.dims());
+        if qd.len() != 4 || kd.len() != 4 || vd.len() != 4 {
+            return Err(FireError::ShapeMismatch(format!(
+                "{OP}: expected 4D q/k/v, got {}, {}, {}",
+                q.shape, k.shape, v.shape
+            )));
+        }
+        let (batch, num_heads, seq_q, head_dim) = (qd[0], qd[1], qd[2], qd[3]);
+        let (num_kv_heads, seq_k) = (kd[1], kd[2]);
+        if kd[0] != batch
+            || vd != kd
+            || kd[3] != head_dim
+            || grad_out.shape != q.shape
+            || out.shape != q.shape
+            || lse.shape.dims() != [batch, num_heads, seq_q]
+        {
+            return Err(FireError::ShapeMismatch(format!(
+                "{OP}: incompatible shapes q={}, k={}, v={}, grad_out={}, out={}, lse={}",
+                q.shape, k.shape, v.shape, grad_out.shape, out.shape, lse.shape
+            )));
+        }
+        if head_dim == 0 {
+            return Err(FireError::InvalidArgument(format!(
+                "{OP}: head_dim must be >= 1"
+            )));
+        }
+        if num_kv_heads == 0 || !num_heads.is_multiple_of(num_kv_heads) {
+            return Err(FireError::ShapeMismatch(format!(
+                "{OP}: num_heads ({num_heads}) must be divisible by non-zero num_kv_heads ({num_kv_heads})"
+            )));
+        }
+
+        let (go_ref, go_off_sz) = self.ensure_contig_p2(grad_out, OP, "grad_out")?;
+        let (q_ref, q_off_sz) = self.ensure_contig_p2(q, OP, "q")?;
+        let (k_ref, k_off_sz) = self.ensure_contig_p2(k, OP, "k")?;
+        let (v_ref, v_off_sz) = self.ensure_contig_p2(v, OP, "v")?;
+        let (o_ref, o_off_sz) = self.ensure_contig_p2(out, OP, "out")?;
+        let (lse_ref, lse_off_sz) = if lse.dtype == DType::F32 {
+            self.ensure_contig_p2(lse, OP, "lse")?
+        } else {
+            (
+                CudaBufRefP2::Owned(self.run_cast_dtype(lse, DType::F32)?),
+                0,
+            )
+        };
+        let target_4d = Shape::try_new(&[batch, num_heads, seq_q, seq_k])?;
+        let (bias_info, mut has_bias) = self.resolve_flash_bias(bias, &target_4d, OP)?;
+
+        let eb = q.dtype.byte_size();
+        let q_bytes = checked_elem_bytes(q.shape.checked_numel()?, eb, OP, "dq")?;
+        let k_bytes = checked_elem_bytes(k.shape.checked_numel()?, eb, OP, "dk")?;
+        let v_bytes = checked_elem_bytes(v.shape.checked_numel()?, eb, OP, "dv")?;
+        let total_rows = batch
+            .checked_mul(num_heads)
+            .and_then(|x| x.checked_mul(seq_q))
+            .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: total_rows overflow")))?;
+        if total_rows == 0 || seq_k == 0 {
+            return Ok((
+                self.pool.alloc_zeroed(q_bytes)?,
+                self.pool.alloc_zeroed(k_bytes)?,
+                self.pool.alloc_zeroed(v_bytes)?,
+            ));
+        }
+
+        let gqa_ratio = num_heads / num_kv_heads;
+        let batch_count = batch
+            .checked_mul(num_kv_heads)
+            .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: batch_count overflow")))?;
+        let m_grp = gqa_ratio
+            .checked_mul(seq_q)
+            .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: m_grp overflow")))?;
+        let scores_numel = total_rows
+            .checked_mul(seq_k)
+            .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: scores numel overflow")))?;
+        let use_f32_scores = q.dtype == DType::F16;
+        let scores_dtype = if use_f32_scores { DType::F32 } else { q.dtype };
+        let mut scores_dtype_code = cuda_nanochat_float_dtype_code(scores_dtype)?;
+        let scores_bytes =
+            checked_elem_bytes(scores_numel, scores_dtype.byte_size(), OP, "scores")?;
+        let q_stride = i64::try_from(
+            m_grp
+                .checked_mul(head_dim)
+                .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: q_stride overflow")))?,
+        )
+        .map_err(|_| FireError::InvalidArgument(format!("{OP}: q_stride overflows i64")))?;
+        let k_stride = i64::try_from(
+            seq_k
+                .checked_mul(head_dim)
+                .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: k_stride overflow")))?,
+        )
+        .map_err(|_| FireError::InvalidArgument(format!("{OP}: k_stride overflows i64")))?;
+        let s_stride = i64::try_from(
+            m_grp
+                .checked_mul(seq_k)
+                .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: s_stride overflow")))?,
+        )
+        .map_err(|_| FireError::InvalidArgument(format!("{OP}: s_stride overflows i64")))?;
+
+        let mut s_buf = self.pool.alloc_uninit(scores_bytes)?;
+        let mut dp_buf = self.pool.alloc_uninit(scores_bytes)?;
+        let p_buf_opt = if use_f32_scores {
+            Some(
+                self.pool
+                    .alloc_uninit(checked_elem_bytes(scores_numel, eb, OP, "probs")?)?,
+            )
+        } else {
+            None
+        };
+        let mut dv = self.pool.alloc_uninit(v_bytes)?;
+
+        // 1. S = scale * (Q_grp @ K^T) (F16 inputs -> F32 scores)
+        self.cublas_gemm_row_major_mixed_c(
+            q_ref.as_buf(),
+            k_ref.as_buf(),
+            &mut s_buf,
+            CublasGemmParams {
+                batch_count,
+                m: m_grp,
+                n: seq_k,
+                k: head_dim,
+                a_offset: q_off_sz,
+                b_offset: k_off_sz,
+                c_offset: 0,
+                trans_a: false,
+                trans_b: true,
+                lda: head_dim,
+                ldb: head_dim,
+                ldc: seq_k,
+                stride_a: q_stride,
+                stride_b: k_stride,
+                stride_c: s_stride,
+                alpha: scale,
+                beta: 0.0,
+                dtype: q.dtype,
+            },
+            scores_dtype,
+        )?;
+
+        // 2. dP = dO_grp @ V^T (F16 inputs -> F32 dP)
+        self.cublas_gemm_row_major_mixed_c(
+            go_ref.as_buf(),
+            v_ref.as_buf(),
+            &mut dp_buf,
+            CublasGemmParams {
+                batch_count,
+                m: m_grp,
+                n: seq_k,
+                k: head_dim,
+                a_offset: go_off_sz,
+                b_offset: v_off_sz,
+                c_offset: 0,
+                trans_a: false,
+                trans_b: true,
+                lda: head_dim,
+                ldb: head_dim,
+                ldc: seq_k,
+                stride_a: q_stride,
+                stride_b: k_stride,
+                stride_c: s_stride,
+                alpha: 1.0,
+                beta: 0.0,
+                dtype: q.dtype,
+            },
+            scores_dtype,
+        )?;
+
+        // 3. Fused single-pass softmax backward: delta = dot(dO, O), P (q.dtype), dS (scores_dtype)
+        let mut go_ptr = go_ref.device_ptr();
+        let mut o_ptr = o_ref.device_ptr();
+        let mut lse_ptr = lse_ref.device_ptr();
+        let (mut bias_ptr, bias_off_sz, mut bias_dt, bias_st) = match &bias_info {
+            Some((r, off, dt, st)) => (r.device_ptr(), *off, *dt, *st),
+            None => (0u64, 0usize, 0i32, [0u64; 4]),
+        };
+        let mut s_ptr = s_buf.device_ptr();
+        let mut dp_ptr = dp_buf.device_ptr();
+        let mut p_ptr = p_buf_opt.as_ref().map_or(dp_ptr, CudaBuffer::device_ptr);
+        let mut go_off = checked_u64(go_off_sz, OP, "go_off")?;
+        let mut o_off = checked_u64(o_off_sz, OP, "o_off")?;
+        let mut lse_off = checked_u64(lse_off_sz, OP, "lse_off")?;
+        let mut bias_off = checked_u64(bias_off_sz, OP, "bias_off")?;
+        let mut batch_u32 = checked_u32(batch, OP, "batch")?;
+        let mut nh_u32 = checked_u32(num_heads, OP, "num_heads")?;
+        let mut sq_u32 = checked_u32(seq_q, OP, "seq_q")?;
+        let mut sk_u32 = checked_u32(seq_k, OP, "seq_k")?;
+        let mut hd_u32 = checked_u32(head_dim, OP, "head_dim")?;
+        let mut sm_u32 = score_mod_code;
+        let mut win_u32 = checked_u32(window_size, OP, "window_size")?;
+        let mut bb_st = bias_st[0];
+        let mut bh_st = bias_st[1];
+        let mut bq_st = bias_st[2];
+        let mut bk_st = bias_st[3];
+
+        let grid = [
+            checked_u32(total_rows.clamp(1, MAX_GRID_X), OP, "grid_x")?,
+            1,
+            1,
+        ];
+        let mut bwd_args = [
+            arg_ptr(&mut go_ptr),
+            arg_ptr(&mut o_ptr),
+            arg_ptr(&mut lse_ptr),
+            arg_ptr(&mut bias_ptr),
+            arg_ptr(&mut s_ptr),
+            arg_ptr(&mut dp_ptr),
+            arg_ptr(&mut p_ptr),
+            arg_ptr(&mut go_off),
+            arg_ptr(&mut o_off),
+            arg_ptr(&mut lse_off),
+            arg_ptr(&mut bias_off),
+            arg_ptr(&mut batch_u32),
+            arg_ptr(&mut nh_u32),
+            arg_ptr(&mut sq_u32),
+            arg_ptr(&mut sk_u32),
+            arg_ptr(&mut hd_u32),
+            arg_ptr(&mut sm_u32),
+            arg_ptr(&mut win_u32),
+            arg_ptr(&mut has_bias),
+            arg_ptr(&mut q_dtype_code),
+            arg_ptr(&mut scores_dtype_code),
+            arg_ptr(&mut bias_dt),
+            arg_ptr(&mut bb_st),
+            arg_ptr(&mut bh_st),
+            arg_ptr(&mut bq_st),
+            arg_ptr(&mut bk_st),
+        ];
+        // SAFETY: Validated pool buffers; `bwd_args` matches `fire_cuda_attn_softmax_bwd_p3`.
+        unsafe {
+            self.launch_cached_kernel(
+                "fire_cuda_attn_softmax_bwd_p3",
+                CUDA_P3_ATTN_SOFTMAX_BWD_SRC,
+                &[],
+                grid,
+                [BLOCK_1D, 1, 1],
+                0,
+                &mut bwd_args,
+            )?;
+        }
+        let p_buf = if let Some(pb) = p_buf_opt {
+            drop(dp_buf);
+            pb
+        } else {
+            dp_buf
+        };
+
+        // 4. dV = P_grp^T @ dO_grp (automatically sums across GQA query heads!)
+        self.cublas_gemm_row_major(
+            &p_buf,
+            go_ref.as_buf(),
+            &mut dv,
+            CublasGemmParams {
+                batch_count,
+                m: seq_k,
+                n: head_dim,
+                k: m_grp,
+                a_offset: 0,
+                b_offset: go_off_sz,
+                c_offset: 0,
+                trans_a: true,
+                trans_b: false,
+                lda: seq_k,
+                ldb: head_dim,
+                ldc: head_dim,
+                stride_a: s_stride,
+                stride_b: q_stride,
+                stride_c: k_stride,
+                alpha: 1.0,
+                beta: 0.0,
+                dtype: q.dtype,
+            },
+        )?;
+        drop(p_buf);
+
+        // 5 & 6. dQ = scale * (dS @ K), dK = scale * (dS^T @ Q)
+        let (dq, dk) = if use_f32_scores {
+            let q_numel = q.shape.checked_numel()?;
+            let k_numel = k.shape.checked_numel()?;
+            let k_f32 = self.cast_buffer_slice_on_device(
+                k_ref.as_buf(),
+                k_off_sz,
+                k_numel,
+                DType::F16,
+                DType::F32,
+            )?;
+            let q_f32 = self.cast_buffer_slice_on_device(
+                q_ref.as_buf(),
+                q_off_sz,
+                q_numel,
+                DType::F16,
+                DType::F32,
+            )?;
+            let mut dq_f32 = self
+                .pool
+                .alloc_uninit(checked_elem_bytes(q_numel, 4, OP, "dq_f32")?)?;
+            let mut dk_f32 = self
+                .pool
+                .alloc_uninit(checked_elem_bytes(k_numel, 4, OP, "dk_f32")?)?;
+            self.cublas_gemm_row_major(
+                &s_buf,
+                &k_f32,
+                &mut dq_f32,
+                CublasGemmParams {
+                    batch_count,
+                    m: m_grp,
+                    n: head_dim,
+                    k: seq_k,
+                    a_offset: 0,
+                    b_offset: 0,
+                    c_offset: 0,
+                    trans_a: false,
+                    trans_b: false,
+                    lda: seq_k,
+                    ldb: head_dim,
+                    ldc: head_dim,
+                    stride_a: s_stride,
+                    stride_b: k_stride,
+                    stride_c: q_stride,
+                    alpha: scale,
+                    beta: 0.0,
+                    dtype: DType::F32,
+                },
+            )?;
+            self.cublas_gemm_row_major(
+                &s_buf,
+                &q_f32,
+                &mut dk_f32,
+                CublasGemmParams {
+                    batch_count,
+                    m: seq_k,
+                    n: head_dim,
+                    k: m_grp,
+                    a_offset: 0,
+                    b_offset: 0,
+                    c_offset: 0,
+                    trans_a: true,
+                    trans_b: false,
+                    lda: seq_k,
+                    ldb: head_dim,
+                    ldc: head_dim,
+                    stride_a: s_stride,
+                    stride_b: q_stride,
+                    stride_c: k_stride,
+                    alpha: scale,
+                    beta: 0.0,
+                    dtype: DType::F32,
+                },
+            )?;
+            drop(s_buf);
+            drop(k_f32);
+            drop(q_f32);
+            let dq_h =
+                self.cast_buffer_slice_on_device(&dq_f32, 0, q_numel, DType::F32, DType::F16)?;
+            let dk_h =
+                self.cast_buffer_slice_on_device(&dk_f32, 0, k_numel, DType::F32, DType::F16)?;
+            (dq_h, dk_h)
+        } else {
+            let mut dq = self.pool.alloc_uninit(q_bytes)?;
+            let mut dk = self.pool.alloc_uninit(k_bytes)?;
+            self.cublas_gemm_row_major(
+                &s_buf,
+                k_ref.as_buf(),
+                &mut dq,
+                CublasGemmParams {
+                    batch_count,
+                    m: m_grp,
+                    n: head_dim,
+                    k: seq_k,
+                    a_offset: 0,
+                    b_offset: k_off_sz,
+                    c_offset: 0,
+                    trans_a: false,
+                    trans_b: false,
+                    lda: seq_k,
+                    ldb: head_dim,
+                    ldc: head_dim,
+                    stride_a: s_stride,
+                    stride_b: k_stride,
+                    stride_c: q_stride,
+                    alpha: scale,
+                    beta: 0.0,
+                    dtype: q.dtype,
+                },
+            )?;
+            self.cublas_gemm_row_major(
+                &s_buf,
+                q_ref.as_buf(),
+                &mut dk,
+                CublasGemmParams {
+                    batch_count,
+                    m: seq_k,
+                    n: head_dim,
+                    k: m_grp,
+                    a_offset: 0,
+                    b_offset: q_off_sz,
+                    c_offset: 0,
+                    trans_a: true,
+                    trans_b: false,
+                    lda: seq_k,
+                    ldb: head_dim,
+                    ldc: head_dim,
+                    stride_a: s_stride,
+                    stride_b: q_stride,
+                    stride_c: k_stride,
+                    alpha: scale,
+                    beta: 0.0,
+                    dtype: q.dtype,
+                },
+            )?;
+            (dq, dk)
+        };
+
+        Ok((dq, dk, dv))
+    }
+
+    /// Launches asynchronous warp-shuffle extended cross-entropy backward reading `*valid_count_ptr`
+    /// directly on device with zero host readback syncs.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn launch_ce_ext_bwd_p3(
+        &self,
+        grad_out: &CudaBuffer,
+        go_off_sz: usize,
+        logits: &CudaBuffer,
+        l_off_sz: usize,
+        targets: &CudaBuffer,
+        t_off_sz: usize,
+        valid_count_buf: Option<&CudaBuffer>,
+        grad_logits: &mut CudaBuffer,
+        rows: usize,
+        vocab: usize,
+        ignore_index: i64,
+        label_smoothing: f32,
+        ext_scale: f32,
+        red_mode: u32,
+        idx_is_i64: i32,
+        dtype_code: i32,
+    ) -> FireResult<PtxCacheHit> {
+        const OP: &str = "CudaContext::launch_ce_ext_bwd_p3";
+        let grid = [checked_u32(rows.clamp(1, MAX_GRID_X), OP, "grid_x")?, 1, 1];
+        let mut go_ptr = grad_out.device_ptr();
+        let mut l_ptr = logits.device_ptr();
+        let mut t_ptr = targets.device_ptr();
+        let mut vc_ptr = valid_count_buf.map_or(0u64, CudaBuffer::device_ptr);
+        let mut gl_ptr = grad_logits.device_ptr();
+        let mut go_off = checked_u64(go_off_sz, OP, "go_off")?;
+        let mut l_off = checked_u64(l_off_sz, OP, "l_off")?;
+        let mut t_off = checked_u64(t_off_sz, OP, "t_off")?;
+        let mut rows_u64 = checked_u64(rows, OP, "rows")?;
+        let mut vocab_u64 = checked_u64(vocab, OP, "vocab")?;
+        let mut ign = ignore_index;
+        let mut smooth = label_smoothing;
+        let mut scale = ext_scale;
+        let mut rmode = red_mode;
+        let mut is_i64 = idx_is_i64;
+        let mut dt_code = dtype_code;
+        let mut args = [
+            arg_ptr(&mut go_ptr),
+            arg_ptr(&mut l_ptr),
+            arg_ptr(&mut t_ptr),
+            arg_ptr(&mut vc_ptr),
+            arg_ptr(&mut gl_ptr),
+            arg_ptr(&mut go_off),
+            arg_ptr(&mut l_off),
+            arg_ptr(&mut t_off),
+            arg_ptr(&mut rows_u64),
+            arg_ptr(&mut vocab_u64),
+            arg_ptr(&mut ign),
+            arg_ptr(&mut smooth),
+            arg_ptr(&mut scale),
+            arg_ptr(&mut rmode),
+            arg_ptr(&mut is_i64),
+            arg_ptr(&mut dt_code),
+        ];
+        // SAFETY: Validated pool buffers; `args` matches `fire_cuda_ce_ext_bwd_p3`.
+        unsafe {
+            self.launch_cached_kernel(
+                "fire_cuda_ce_ext_bwd_p3",
+                CUDA_P3_CE_EXT_BWD_SRC,
+                &[],
+                grid,
+                [BLOCK_1D, 1, 1],
+                0,
+                &mut args,
+            )
+        }
     }
 }
 
@@ -3432,6 +4218,401 @@ pub(crate) unsafe fn try_eval_mock_p2_kernel(
                     }
                 }
                 write_vram(dqp, &dq);
+            }
+            true
+        }
+        "fire_cuda_attn_softmax_fwd_p3" => {
+            // SAFETY: Matches `fire_cuda_attn_softmax_fwd_p3` 19-arg ABI.
+            let Some((
+                sp,
+                pp,
+                bp,
+                lp,
+                boff,
+                batch,
+                nh,
+                sq,
+                sk,
+                sm,
+                win,
+                has_bias,
+                sdt,
+                pdt,
+                bdt,
+                bb_st,
+                bh_st,
+                bq_st,
+                bk_st,
+            )) = (|| unsafe {
+                Some((
+                    read_arg::<u64>(params, 0)?,
+                    read_arg::<u64>(params, 1)?,
+                    read_arg::<u64>(params, 2)?,
+                    read_arg::<u64>(params, 3)?,
+                    read_arg::<u64>(params, 4)?,
+                    read_arg::<u32>(params, 5)?,
+                    read_arg::<u32>(params, 6)?,
+                    read_arg::<u32>(params, 7)?,
+                    read_arg::<u32>(params, 8)?,
+                    read_arg::<u32>(params, 9)?,
+                    read_arg::<u32>(params, 10)?,
+                    read_arg::<i32>(params, 11)?,
+                    read_arg::<i32>(params, 12)?,
+                    read_arg::<i32>(params, 13)?,
+                    read_arg::<i32>(params, 14)?,
+                    read_arg::<u64>(params, 15)?,
+                    read_arg::<u64>(params, 16)?,
+                    read_arg::<u64>(params, 17)?,
+                    read_arg::<u64>(params, 18)?,
+                ))
+            })()
+            else {
+                return true;
+            };
+            if let (Some(sbuf), Some(mut pbuf)) = (clone_vram(sp), clone_vram(pp)) {
+                let bias_buf = if has_bias != 0 { clone_vram(bp) } else { None };
+                let (b_u, nh_u, sq_u, sk_u) =
+                    (batch as usize, nh as usize, sq as usize, sk as usize);
+                let mut lse = vec![0u8; b_u * nh_u * sq_u * 4];
+                for b in 0..b_u {
+                    for h in 0..nh_u {
+                        for qi in 0..sq_u {
+                            let row = (b * nh_u + h) * sq_u + qi;
+                            let row_base = row * sk_u;
+                            let mut scores = Vec::with_capacity(sk_u);
+                            let mut ok_flags = Vec::with_capacity(sk_u);
+                            let mut row_max = f32::NEG_INFINITY;
+                            let mut any_valid = false;
+                            for ki in 0..sk_u {
+                                let mut ok = flash_unmasked(qi, ki, sm, win as usize);
+                                let mut sc = f32::NEG_INFINITY;
+                                if ok {
+                                    if let Some(ref bb) = bias_buf {
+                                        let bi = (boff as usize)
+                                            + b * (bb_st as usize)
+                                            + h * (bh_st as usize)
+                                            + qi * (bq_st as usize)
+                                            + ki * (bk_st as usize);
+                                        let bv = p2_load_f32(bb, bi, bdt);
+                                        if bv.is_infinite() && bv.is_sign_negative() {
+                                            ok = false;
+                                        } else {
+                                            sc = p2_load_f32(&sbuf, row_base + ki, sdt) + bv;
+                                            if sc.is_infinite() && sc.is_sign_negative() {
+                                                ok = false;
+                                            }
+                                        }
+                                    } else {
+                                        sc = p2_load_f32(&sbuf, row_base + ki, sdt);
+                                        if sc.is_infinite() && sc.is_sign_negative() {
+                                            ok = false;
+                                        }
+                                    }
+                                }
+                                if ok {
+                                    if !any_valid {
+                                        row_max = sc;
+                                        any_valid = true;
+                                    } else if sc.is_nan() || row_max.is_nan() {
+                                        row_max = f32::NAN;
+                                    } else if sc > row_max {
+                                        row_max = sc;
+                                    }
+                                }
+                                scores.push(sc);
+                                ok_flags.push(ok);
+                            }
+                            if !any_valid {
+                                for ki in 0..sk_u {
+                                    p2_store_f32(&mut pbuf, row_base + ki, pdt, 0.0);
+                                }
+                                p2_store_f32(&mut lse, row, 0, f32::NEG_INFINITY);
+                            } else {
+                                let mut sum_e = 0.0f32;
+                                let mut exps = Vec::with_capacity(sk_u);
+                                for ki in 0..sk_u {
+                                    let w = if ok_flags[ki] {
+                                        (scores[ki] - row_max).exp()
+                                    } else {
+                                        0.0
+                                    };
+                                    sum_e += w;
+                                    exps.push(w);
+                                }
+                                let valid_out = sum_e > 0.0 || sum_e.is_nan() || row_max.is_nan();
+                                let inv = if valid_out { 1.0 / sum_e } else { 0.0 };
+                                for (ki, &w) in exps.iter().enumerate() {
+                                    let pv = if ok_flags[ki] && valid_out {
+                                        w * inv
+                                    } else {
+                                        0.0
+                                    };
+                                    p2_store_f32(&mut pbuf, row_base + ki, pdt, pv);
+                                }
+                                let lse_v = if valid_out {
+                                    row_max + sum_e.ln()
+                                } else {
+                                    f32::NEG_INFINITY
+                                };
+                                p2_store_f32(&mut lse, row, 0, lse_v);
+                            }
+                        }
+                    }
+                }
+                write_vram(pp, &pbuf);
+                write_vram(lp, &lse);
+            }
+            true
+        }
+        "fire_cuda_attn_softmax_bwd_p3" => {
+            // SAFETY: Matches `fire_cuda_attn_softmax_bwd_p3` 26-arg ABI.
+            let Some((
+                gop,
+                op,
+                lp,
+                bp,
+                sp,
+                dpp,
+                pp,
+                go_off,
+                o_off,
+                l_off,
+                b_off,
+                batch,
+                nh,
+                sq,
+                sk,
+                hd,
+                sm,
+                win,
+                has_bias,
+                qdt,
+                sdt,
+                bdt,
+                bb_st,
+                bh_st,
+                bq_st,
+                bk_st,
+            )) = (|| unsafe {
+                Some((
+                    read_arg::<u64>(params, 0)?,
+                    read_arg::<u64>(params, 1)?,
+                    read_arg::<u64>(params, 2)?,
+                    read_arg::<u64>(params, 3)?,
+                    read_arg::<u64>(params, 4)?,
+                    read_arg::<u64>(params, 5)?,
+                    read_arg::<u64>(params, 6)?,
+                    read_arg::<u64>(params, 7)?,
+                    read_arg::<u64>(params, 8)?,
+                    read_arg::<u64>(params, 9)?,
+                    read_arg::<u64>(params, 10)?,
+                    read_arg::<u32>(params, 11)?,
+                    read_arg::<u32>(params, 12)?,
+                    read_arg::<u32>(params, 13)?,
+                    read_arg::<u32>(params, 14)?,
+                    read_arg::<u32>(params, 15)?,
+                    read_arg::<u32>(params, 16)?,
+                    read_arg::<u32>(params, 17)?,
+                    read_arg::<i32>(params, 18)?,
+                    read_arg::<i32>(params, 19)?,
+                    read_arg::<i32>(params, 20)?,
+                    read_arg::<i32>(params, 21)?,
+                    read_arg::<u64>(params, 22)?,
+                    read_arg::<u64>(params, 23)?,
+                    read_arg::<u64>(params, 24)?,
+                    read_arg::<u64>(params, 25)?,
+                ))
+            })()
+            else {
+                return true;
+            };
+            if let (Some(gob), Some(ob), Some(lb), Some(mut sbuf), Some(dpbuf), Some(mut pbuf)) = (
+                clone_vram(gop),
+                clone_vram(op),
+                clone_vram(lp),
+                clone_vram(sp),
+                clone_vram(dpp),
+                clone_vram(pp),
+            ) {
+                let bias_buf = if has_bias != 0 { clone_vram(bp) } else { None };
+                let (b_u, nh_u, sq_u, sk_u, hd_u) = (
+                    batch as usize,
+                    nh as usize,
+                    sq as usize,
+                    sk as usize,
+                    hd as usize,
+                );
+                for b in 0..b_u {
+                    for h in 0..nh_u {
+                        for qi in 0..sq_u {
+                            let row = (b * nh_u + h) * sq_u + qi;
+                            let o_base = row * hd_u;
+                            let mut delta = 0.0f32;
+                            for d in 0..hd_u {
+                                delta += p2_load_f32(&gob, (go_off as usize) + o_base + d, qdt)
+                                    * p2_load_f32(&ob, (o_off as usize) + o_base + d, qdt);
+                            }
+                            let lse_q = p2_load_f32(&lb, (l_off as usize) + row, 0);
+                            let row_base = row * sk_u;
+                            if lse_q.is_infinite() && lse_q.is_sign_negative() {
+                                for ki in 0..sk_u {
+                                    p2_store_f32(&mut pbuf, row_base + ki, qdt, 0.0);
+                                    p2_store_f32(&mut sbuf, row_base + ki, sdt, 0.0);
+                                }
+                                continue;
+                            }
+                            for ki in 0..sk_u {
+                                let mut p = 0.0f32;
+                                let mut ds = 0.0f32;
+                                if flash_unmasked(qi, ki, sm, win as usize) {
+                                    let mut ok = true;
+                                    let mut bv = 0.0f32;
+                                    if let Some(ref bb) = bias_buf {
+                                        let bi = (b_off as usize)
+                                            + b * (bb_st as usize)
+                                            + h * (bh_st as usize)
+                                            + qi * (bq_st as usize)
+                                            + ki * (bk_st as usize);
+                                        bv = p2_load_f32(bb, bi, bdt);
+                                        if bv.is_infinite() && bv.is_sign_negative() {
+                                            ok = false;
+                                        }
+                                    }
+                                    if ok {
+                                        let sc = p2_load_f32(&sbuf, row_base + ki, sdt) + bv;
+                                        if !(sc.is_infinite() && sc.is_sign_negative()) {
+                                            let dp = p2_load_f32(&dpbuf, row_base + ki, sdt);
+                                            p = (sc - lse_q).exp();
+                                            ds = p * (dp - delta);
+                                        }
+                                    }
+                                }
+                                p2_store_f32(&mut pbuf, row_base + ki, qdt, p);
+                                p2_store_f32(&mut sbuf, row_base + ki, sdt, ds);
+                            }
+                        }
+                    }
+                }
+                write_vram(pp, &pbuf);
+                write_vram(sp, &sbuf);
+            }
+            true
+        }
+        "fire_cuda_ce_ext_bwd_p3" => {
+            // SAFETY: Matches `fire_cuda_ce_ext_bwd_p3` 16-arg ABI.
+            let Some((
+                gop,
+                lp,
+                tp,
+                vcp,
+                glp,
+                go_off,
+                l_off,
+                t_off,
+                rows,
+                vocab,
+                ign,
+                smooth,
+                ext_scale,
+                rmode,
+                is_i64,
+                dt,
+            )) = (|| unsafe {
+                Some((
+                    read_arg::<u64>(params, 0)?,
+                    read_arg::<u64>(params, 1)?,
+                    read_arg::<u64>(params, 2)?,
+                    read_arg::<u64>(params, 3)?,
+                    read_arg::<u64>(params, 4)?,
+                    read_arg::<u64>(params, 5)?,
+                    read_arg::<u64>(params, 6)?,
+                    read_arg::<u64>(params, 7)?,
+                    read_arg::<u64>(params, 8)?,
+                    read_arg::<u64>(params, 9)?,
+                    read_arg::<i64>(params, 10)?,
+                    read_arg::<f32>(params, 11)?,
+                    read_arg::<f32>(params, 12)?,
+                    read_arg::<u32>(params, 13)?,
+                    read_arg::<i32>(params, 14)?,
+                    read_arg::<i32>(params, 15)?,
+                ))
+            })()
+            else {
+                return true;
+            };
+            if let (Some(gob), Some(lb), Some(tb)) =
+                (clone_vram(gop), clone_vram(lp), clone_vram(tp))
+            {
+                let valid_count = if rmode == 1 && vcp != 0 {
+                    clone_vram(vcp)
+                        .and_then(|vb| {
+                            vb.get(0..8).map(|s| {
+                                u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
+                            })
+                        })
+                        .unwrap_or(0)
+                } else {
+                    1
+                };
+                let (r_u, v_u) = (rows as usize, vocab as usize);
+                let eb = if dt == 0 { 4 } else { 2 };
+                let mut gl = vec![0u8; r_u * v_u * eb];
+                for r in 0..r_u {
+                    let t_pos = (t_off as usize) + r;
+                    let target = if is_i64 != 0 {
+                        tb.get(t_pos * 8..t_pos * 8 + 8).map_or(ign, |s| {
+                            i64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
+                        })
+                    } else {
+                        tb.get(t_pos * 4..t_pos * 4 + 4).map_or(ign, |s| {
+                            i64::from(i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+                        })
+                    };
+                    if target == ign
+                        || target < 0
+                        || (target as usize) >= v_u
+                        || (rmode == 1 && valid_count == 0)
+                    {
+                        continue;
+                    }
+                    let in_base = (l_off as usize) + r * v_u;
+                    let mut row_max = f32::NEG_INFINITY;
+                    for c in 0..v_u {
+                        let v = p2_load_f32(&lb, in_base + c, dt);
+                        if v.is_nan() || row_max.is_nan() {
+                            row_max = f32::NAN;
+                        } else if v > row_max {
+                            row_max = v;
+                        }
+                    }
+                    let mut sum_exp = 0.0f32;
+                    for c in 0..v_u {
+                        sum_exp += (p2_load_f32(&lb, in_base + c, dt) - row_max).exp();
+                    }
+                    let row_scale = match rmode {
+                        0 => p2_load_f32(&gob, (go_off as usize) + r, dt) * ext_scale,
+                        1 => {
+                            (p2_load_f32(&gob, go_off as usize, dt) / (valid_count as f32))
+                                * ext_scale
+                        }
+                        _ => p2_load_f32(&gob, go_off as usize, dt) * ext_scale,
+                    };
+                    let inv_sum = 1.0 / sum_exp;
+                    let smooth_w = smooth / (v_u as f32);
+                    let target_w = 1.0 - smooth;
+                    let target_u = target as usize;
+                    for c in 0..v_u {
+                        let z = p2_load_f32(&lb, in_base + c, dt);
+                        let p = (z - row_max).exp() * inv_sum;
+                        let q = if c == target_u {
+                            smooth_w + target_w
+                        } else {
+                            smooth_w
+                        };
+                        p2_store_f32(&mut gl, r * v_u + c, dt, row_scale * (p - q));
+                    }
+                }
+                write_vram(glp, &gl);
             }
             true
         }

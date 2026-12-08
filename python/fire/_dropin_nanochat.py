@@ -1,7 +1,7 @@
 """Native Python NanoChat drop-in compatibility layer for Fire."""
 from __future__ import annotations
 
-import collections, copy, functools, math
+import collections, copy, functools, math, weakref
 from collections.abc import Iterable, Sequence
 from typing import Any, Callable
 
@@ -28,10 +28,8 @@ def _coerce_ip_tensor(val: Any, sdev: str, sdt: str, tcls: type, *, to_scalar: b
 
 class Optimizer:
     """PyTorch-compatible base optimizer (`torch.optim.Optimizer`) for custom Python optimizers."""
-
     def __init__(self, params: Iterable[Any], defaults: dict[str, Any]) -> None:
-        if isinstance(params, _tcls()):
-            raise TypeError("params argument given to the optimizer should be an iterable of Tensors or dicts, but got Tensor")
+        if isinstance(params, _tcls()): raise TypeError("params argument given to the optimizer should be an iterable of Tensors or dicts, but got Tensor")
         self.defaults, self.state, self.param_groups = dict(defaults), collections.defaultdict(dict), []
         groups = list(params)
         for g in ([] if not groups else (groups if isinstance(groups[0], dict) else [{"params": groups}])):
@@ -66,8 +64,7 @@ class Optimizer:
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         tcls = _tcls()
-        if not isinstance(state_dict, dict) or "state" not in state_dict or "param_groups" not in state_dict:
-            raise ValueError("state_dict must be a dict containing 'state' and 'param_groups'")
+        if not isinstance(state_dict, dict) or "state" not in state_dict or "param_groups" not in state_dict: raise ValueError("state_dict must be a dict containing 'state' and 'param_groups'")
         saved = list(state_dict["param_groups"])
         if len(saved) != len(self.param_groups): raise ValueError("loaded state dict has a different number of parameter groups")
         id_map: dict[Any, Any] = {}
@@ -156,7 +153,7 @@ def _make_bin_wrapper(op_name: str, orig_fn: Callable[..., Any], tcls: type) -> 
                 elif _is_0d_real(other, tcls):
                     if memory.is_grad_enabled() and other.requires_grad: other = other.to(device=sdev)
                     else: return _m(self, int(other.item()) if (sdt in _INT_DTYPES and str(other.dtype) in _INT_DTYPES) else float(other.item()))
-            sdt, odt = str(self.dtype), str(other.dtype)
+            odt = str(other.dtype)
             if sdt == "bool" and odt != "bool": self, sdt = self.to(dtype=odt), odt
             elif odt == "bool" and sdt != "bool": other, odt = other.to(dtype=sdt), sdt
             elif sdt != odt and sdt in _FLOAT_DTYPES and odt in _FLOAT_DTYPES:
@@ -183,7 +180,6 @@ def attach_nanochat_dropin(fire_mod: Any, tensor_cls: Any) -> None:
     fire_mod._dropin_nanochat_attached, _TENSOR_CLS = True, tensor_cls
     from . import compile as compile_mod, functional, submodules_wave14, tensor as tensor_mod
     from .compile_ext import TracedTensor
-
     for fn_name in ("zeros", "ones", "empty", "randn", "rand"):
         orig_f = getattr(factories, fn_name)
         wrapped = functools.wraps(orig_f)(lambda *size, _f=orig_f, _n=fn_name, **kw: _f(_normalize_size(size, kw, _n), **kw))
@@ -201,8 +197,7 @@ def attach_nanochat_dropin(fire_mod: Any, tensor_cls: Any) -> None:
     orig_rms = ops.rms_norm
     def _compat_rms_norm(x: Any, *args: Any, **kwargs: Any) -> Any:
         ns, w, eff_eps = _parse_rms_norm_args(args, kwargs)
-        if ns is not None and (not ns or x.ndim < len(ns) or tuple(x.shape[-len(ns):]) != ns):
-            raise _ffi.FireError(f"rms_norm normalized_shape {ns} does not match input shape {x.shape}", code="SHAPE_MISMATCH")
+        if ns is not None and (not ns or x.ndim < len(ns) or tuple(x.shape[-len(ns):]) != ns): raise _ffi.FireError(f"rms_norm normalized_shape {ns} does not match input shape {x.shape}", code="SHAPE_MISMATCH")
         if isinstance(x, TracedTensor) or isinstance(w, TracedTensor):
             if not isinstance(x, TracedTensor) or (w is not None and not isinstance(w, TracedTensor)): raise _ffi.FireError("rms_norm tracing requires TracedTensor input and weight", code="INVALID_ARGUMENT")
             if ns is not None and len(ns) != 1: raise _ffi.FireError("rms_norm tracing only supports 1D normalized_shape", code="INVALID_ARGUMENT")
@@ -217,6 +212,7 @@ def attach_nanochat_dropin(fire_mod: Any, tensor_cls: Any) -> None:
         return orig_rms(x, w, eps=eff_eps)
     for m in (functional, ops, fire_mod): setattr(m, "rms_norm", _compat_rms_norm)
     orig_sdpa = ops.scaled_dot_product_attention
+    _mask_cache: dict[int, tuple[weakref.ref[Any], tuple[int, int, int, str, str], Any]] = {}
     def _compat_sdpa(q: Any, k: Any, v: Any, attn_mask: Any = None, dropout_p: float = 0.0, is_causal: bool = False, scale: float | None = None, enable_gqa: bool = False, *, window_size: int | None = None) -> Any:
         if isinstance(attn_mask, bool): is_causal, attn_mask = attn_mask, None
         dp = float(dropout_p)
@@ -230,8 +226,13 @@ def attach_nanochat_dropin(fire_mod: Any, tensor_cls: Any) -> None:
             if not isinstance(attn_mask, tensor_cls): raise _ffi.FireError(f"scaled_dot_product_attention: attn_mask must be Tensor, got {type(attn_mask).__name__}", code="INVALID_ARGUMENT")
             q_dev, q_dt = str(q4.device), str(q4.dtype)
             if str(attn_mask.dtype) == "bool":
-                m = attn_mask if str(attn_mask.device) == q_dev else attn_mask.to(device=q_dev)
-                with memory.no_grad(): bias = factories.zeros(m.shape, dtype=q_dt, device=q_dev).masked_fill(m.logical_not(), float("-inf"))
+                mid, key = id(attn_mask), (attn_mask._handle, attn_mask.storage_id, attn_mask.storage_version, q_dev, q_dt)
+                if (hit := _mask_cache.get(mid)) is not None and hit[0]() is attn_mask and hit[1] == key: bias = hit[2]
+                else:
+                    m = attn_mask if str(attn_mask.device) == q_dev else attn_mask.to(device=q_dev)
+                    with memory.no_grad(): bias = factories.zeros(m.shape, dtype=q_dt, device=q_dev).masked_fill(m.logical_not(), float("-inf"))
+                    r = weakref.ref(attn_mask, lambda ref, k=mid: _mask_cache.pop(k, None) if (_mask_cache.get(k) or (None,))[0] is ref else None)
+                    _mask_cache[mid] = (r, key, bias)
             else: bias = attn_mask if (str(attn_mask.device) == q_dev and str(attn_mask.dtype) == q_dt) else attn_mask.to(device=q_dev, dtype=q_dt)
             out = nn_attention.flex_attention(q4, k4, v4, score_mod="bias", bias=bias, scale=scale, enable_gqa=bool(enable_gqa))
         return out.squeeze(0) if sq3 else out
@@ -292,5 +293,4 @@ def attach_nanochat_dropin(fire_mod: Any, tensor_cls: Any) -> None:
     tensor_cls.__and__ = lambda self, other: self.logical_and(other) if (str(self.dtype) == "bool" and isinstance(other, tensor_cls) and str(other.dtype) == "bool") else orig_and(self, other)
     tensor_cls.__or__ = lambda self, other: self.logical_or(other) if (str(self.dtype) == "bool" and isinstance(other, tensor_cls) and str(other.dtype) == "bool") else orig_or(self, other)
     tensor_cls.__invert__ = lambda self: self.logical_not() if str(self.dtype) == "bool" else orig_inv(self)
-
 __all__ = ["Optimizer", "attach_nanochat_dropin"]
