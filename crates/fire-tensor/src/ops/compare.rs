@@ -307,6 +307,49 @@ impl Tensor {
         let both_exact_int = (self.dtype().is_integer() || self.dtype() == DType::Bool)
             && (other.dtype().is_integer() || other.dtype() == DType::Bool);
         let has_u64 = self.dtype() == DType::U64 || other.dtype() == DType::U64;
+        let has_signed_int = matches!(
+            self.dtype(),
+            DType::I8 | DType::I16 | DType::I32 | DType::I64
+        ) || matches!(
+            other.dtype(),
+            DType::I8 | DType::I16 | DType::I32 | DType::I64
+        );
+        if matches!(self.device(), Device::Cuda(_))
+            && !is_complex
+            && !(both_exact_int && has_u64 && has_signed_int)
+        {
+            let common = if self.dtype() == other.dtype() {
+                self.dtype()
+            } else {
+                DType::promote(self.dtype(), other.dtype())
+            };
+            let a = if self.dtype() == common {
+                self.clone()
+            } else {
+                crate::autograd::no_grad(|| self.to_dtype(common))?
+            };
+            let b = if other.dtype() == common {
+                other.clone()
+            } else {
+                crate::autograd::no_grad(|| other.to_dtype(common))?
+            };
+            let buf = if out_shape.rank() <= 8 {
+                Tensor::with_two_views(&a, &b, |va, vb| {
+                    fire_backend::run_compare_cuda(va, vb, &out_shape, op.op_code())
+                })?
+            } else {
+                let a_exp = a.expand(out_shape.dims())?.contiguous()?;
+                let b_exp = b.expand(out_shape.dims())?.contiguous()?;
+                Tensor::with_two_views(&a_exp, &b_exp, |va, vb| {
+                    fire_backend::dispatch_cuda_rocm_wave13::run_int_compare_gpu(
+                        va,
+                        vb,
+                        op.op_code(),
+                    )
+                })?
+            };
+            return Ok(Tensor::from_storage_buffer(buf, out_shape, DType::Bool));
+        }
         if self.device() == Device::Igpu
             && out_shape.rank() <= 8
             && !has_u64
@@ -377,6 +420,19 @@ impl Tensor {
         if self.numel() == 0 {
             return Tensor::from_bool(&[], self.dims(), self.device());
         }
+        if matches!(self.device(), Device::Cuda(_)) && !self.dtype().is_complex() {
+            let buf = if self.rank() <= 8 {
+                self.with_view(|va| fire_backend::run_compare_scalar_cuda(va, val, op.op_code()))?
+            } else {
+                let flat = self.contiguous()?.reshape(&[self.numel()])?;
+                flat.with_view(|va| fire_backend::run_compare_scalar_cuda(va, val, op.op_code()))?
+            };
+            return Ok(Tensor::from_storage_buffer(
+                buf,
+                self.shape().clone(),
+                DType::Bool,
+            ));
+        }
         if self.device() == Device::Igpu
             && self.rank() <= 8
             && is_igpu_native_cmp_dtype(self.dtype())
@@ -429,6 +485,23 @@ impl Tensor {
         }
         if self.numel() == 0 {
             return Tensor::from_bool(&[], self.dims(), self.device());
+        }
+        if matches!(self.device(), Device::Cuda(_)) && !self.dtype().is_complex() {
+            let buf = if self.rank() <= 8 {
+                self.with_view(|va| {
+                    fire_backend::run_compare_scalar_i64_cuda(va, val, op.op_code())
+                })?
+            } else {
+                let flat = self.contiguous()?.reshape(&[self.numel()])?;
+                flat.with_view(|va| {
+                    fire_backend::run_compare_scalar_i64_cuda(va, val, op.op_code())
+                })?
+            };
+            return Ok(Tensor::from_storage_buffer(
+                buf,
+                self.shape().clone(),
+                DType::Bool,
+            ));
         }
         if self.device() == Device::Igpu
             && self.rank() <= 8
@@ -536,6 +609,19 @@ impl Tensor {
 
     /// Returns a `DType::Bool` tensor indicating which elements are `NaN`.
     pub fn isnan(&self) -> FireResult<Tensor> {
+        if matches!(self.device(), Device::Cuda(_)) && self.numel() > 0 {
+            let buf = if self.rank() <= 8 {
+                self.with_view(|va| fire_backend::run_float_pred_cuda(va, 0))?
+            } else {
+                let flat = self.contiguous()?.reshape(&[self.numel()])?;
+                flat.with_view(|va| fire_backend::run_float_pred_cuda(va, 0))?
+            };
+            return Ok(Tensor::from_storage_buffer(
+                buf,
+                self.shape().clone(),
+                DType::Bool,
+            ));
+        }
         if self.device() == Device::Igpu
             && self.numel() > 0
             && self.rank() <= 8
@@ -548,6 +634,19 @@ impl Tensor {
 
     /// Returns a `DType::Bool` tensor indicating which elements are `+Inf` or `-Inf`.
     pub fn isinf(&self) -> FireResult<Tensor> {
+        if matches!(self.device(), Device::Cuda(_)) && self.numel() > 0 {
+            let buf = if self.rank() <= 8 {
+                self.with_view(|va| fire_backend::run_float_pred_cuda(va, 1))?
+            } else {
+                let flat = self.contiguous()?.reshape(&[self.numel()])?;
+                flat.with_view(|va| fire_backend::run_float_pred_cuda(va, 1))?
+            };
+            return Ok(Tensor::from_storage_buffer(
+                buf,
+                self.shape().clone(),
+                DType::Bool,
+            ));
+        }
         if self.device() == Device::Igpu
             && self.numel() > 0
             && self.rank() <= 8
@@ -581,6 +680,19 @@ impl Tensor {
         }
         if self.numel() == 0 {
             return Tensor::from_bool(&[], self.dims(), self.device());
+        }
+        if matches!(self.device(), Device::Cuda(_)) {
+            let buf = if self.rank() <= 8 {
+                self.with_view(fire_backend::run_logical_not_cuda)?
+            } else {
+                let flat = self.contiguous()?.reshape(&[self.numel()])?;
+                flat.with_view(fire_backend::run_logical_not_cuda)?
+            };
+            return Ok(Tensor::from_storage_buffer(
+                buf,
+                self.shape().clone(),
+                DType::Bool,
+            ));
         }
         if self.device() == Device::Igpu
             && self.rank() <= 8
@@ -623,6 +735,27 @@ impl Tensor {
         }
         if out_shape.numel() == 0 {
             return Tensor::from_bool(&[], out_shape.dims(), self.device());
+        }
+        if matches!(self.device(), Device::Cuda(_)) {
+            let buf = if out_shape.rank() <= 8 {
+                Tensor::with_two_views(self, other, |va, vb| {
+                    fire_backend::run_logical_binary_cuda(va, vb, &out_shape, op_code)
+                })?
+            } else {
+                let a_flat = self
+                    .expand(out_shape.dims())?
+                    .contiguous()?
+                    .reshape(&[out_shape.numel()])?;
+                let b_flat = other
+                    .expand(out_shape.dims())?
+                    .contiguous()?
+                    .reshape(&[out_shape.numel()])?;
+                let flat_sh = Shape::new(&[out_shape.numel()]);
+                Tensor::with_two_views(&a_flat, &b_flat, |va, vb| {
+                    fire_backend::run_logical_binary_cuda(va, vb, &flat_sh, op_code)
+                })?
+            };
+            return Ok(Tensor::from_storage_buffer(buf, out_shape, DType::Bool));
         }
         let both_exact_int = (self.dtype().is_integer() || self.dtype() == DType::Bool)
             && (other.dtype().is_integer() || other.dtype() == DType::Bool);

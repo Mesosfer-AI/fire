@@ -287,6 +287,15 @@ impl CudaSlabPool {
             popped
         };
         if let Some(ptr) = reused {
+            let cur = crate::cuda::async_rt::current_cuda_stream(self.handle.ordinal);
+            if !cur.is_default() && !cur.is_capturing() {
+                // Default-stream launches are asynchronous, so a recycled slab may still have
+                // pending work on `*self.handle.stream`. Sync the default stream before handing
+                // the slab to a non-default (`CU_STREAM_NON_BLOCKING`) stream.
+                let stream_guard = self.handle.stream.lock().unwrap_or_else(|e| e.into_inner());
+                self.handle.bind_context()?;
+                self.sync_stream_locked(*stream_guard)?;
+            }
             return Ok((ptr, bucket, true));
         }
 
@@ -304,12 +313,26 @@ impl CudaSlabPool {
         Ok((dptr, bucket, false))
     }
 
+    #[inline]
+    fn can_use_default_stream_async(&self, stream: CuStream) -> bool {
+        !stream.is_null()
+            && crate::cuda::async_rt::current_cuda_stream(self.handle.ordinal).is_default()
+    }
+
     pub(crate) fn memset_zero(&self, ptr: CuDevicePtr, bytes: usize) -> FireResult<()> {
         if bytes == 0 {
             return Ok(());
         }
         let stream_guard = self.handle.stream.lock().unwrap_or_else(|e| e.into_inner());
         self.handle.bind_context()?;
+        if self.can_use_default_stream_async(*stream_guard) {
+            if let Some(memset_async) = self.handle.driver.async_symbols.cu_memset_d8_async {
+                // SAFETY: Context is bound, `ptr` has device capacity >= `bytes`, and
+                // `*stream_guard` is the live context FIFO stream serialized by `stream_guard`.
+                let res = unsafe { memset_async(ptr, 0, bytes, *stream_guard) };
+                return cu_check(res, "cuMemsetD8Async");
+            }
+        }
         self.sync_stream_locked(*stream_guard)?;
         // SAFETY: `ptr` is a live CUDA device allocation with capacity >= `bytes`.
         let res = unsafe { (self.handle.driver.symbols.cu_memset_d8)(ptr, 0, bytes) };
@@ -462,6 +485,14 @@ impl CudaSlabPool {
         }
         let stream_guard = self.handle.stream.lock().unwrap_or_else(|e| e.into_inner());
         self.handle.bind_context()?;
+        if self.can_use_default_stream_async(*stream_guard) {
+            if let Some(dtod_async) = self.handle.driver.async_symbols.cu_memcpy_dtod_async {
+                // SAFETY: Context is bound, both `dst` and `src` are valid CUDA device allocations
+                // with capacity >= `bytes`, and `*stream_guard` serializes FIFO execution.
+                let res = unsafe { dtod_async(dst, src, bytes, *stream_guard) };
+                return cu_check(res, "cuMemcpyDtoDAsync_v2");
+            }
+        }
         self.sync_stream_locked(*stream_guard)?;
         // SAFETY: Both `dst` and `src` are valid CUDA device allocations on the same context
         // with capacity >= `bytes`.
@@ -1324,6 +1355,8 @@ pub(crate) mod mock_vram {
             cu_mem_free_host: Some(mock_cu_mem_free_host),
             cu_memcpy_htod_async: Some(mock_cu_memcpy_htod_async),
             cu_memcpy_dtoh_async: Some(mock_cu_memcpy_dtoh_async),
+            cu_memcpy_dtod_async: None,
+            cu_memset_d8_async: None,
             cu_stream_begin_capture: Some(mock_cu_stream_begin_capture),
             cu_stream_end_capture: Some(mock_cu_stream_end_capture),
             cu_graph_instantiate_with_flags: Some(mock_cu_graph_instantiate_with_flags),

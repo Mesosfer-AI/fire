@@ -239,6 +239,50 @@ pub fn run_flex_attention_bwd(
     StorageBuffer,
     Option<StorageBuffer>,
 )> {
+    run_flex_attention_bwd_with_options(
+        grad_out,
+        q,
+        k,
+        v,
+        out,
+        lse,
+        bias,
+        block_mask,
+        doc_ids,
+        slopes,
+        score_mod,
+        scale,
+        softcap,
+        window,
+        bias.is_some(),
+    )
+}
+
+/// Dispatches `FlexAttention` backward pass with explicit `need_dbias` control, enabling
+/// atomic-free FlashAttention-2 backward fast paths when `bias` does not require gradients.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn run_flex_attention_bwd_with_options(
+    grad_out: TensorView<'_>,
+    q: TensorView<'_>,
+    k: TensorView<'_>,
+    v: TensorView<'_>,
+    out: TensorView<'_>,
+    lse: TensorView<'_>,
+    bias: Option<TensorView<'_>>,
+    block_mask: Option<TensorView<'_>>,
+    doc_ids: Option<TensorView<'_>>,
+    slopes: Option<TensorView<'_>>,
+    score_mod: FlexScoreModKind,
+    scale: f32,
+    softcap: f32,
+    window: i32,
+    need_dbias: bool,
+) -> FireResult<(
+    StorageBuffer,
+    StorageBuffer,
+    StorageBuffer,
+    Option<StorageBuffer>,
+)> {
     let op = "flex_attention_bwd";
     let dev = q.device();
     ensure_same_device(dev, grad_out.device(), op)?;
@@ -320,7 +364,7 @@ pub fn run_flex_attention_bwd(
         Device::Cuda(_) | Device::Rocm(_) => {
             dispatch_cuda_rocm_wave14::cuda_rocm_flex_attention_bwd(
                 grad_out, q, k, v, out, lse, bias, block_mask, doc_ids, slopes, code, scale,
-                softcap, window,
+                softcap, window, need_dbias,
             )
         }
         Device::Meta => {

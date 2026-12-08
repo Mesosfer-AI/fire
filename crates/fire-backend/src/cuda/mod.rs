@@ -8,6 +8,7 @@ pub mod driver;
 pub mod introspect_nccl;
 pub mod kernels;
 pub mod kernels_nanochat;
+pub mod kernels_p2;
 pub mod kernels_wave10;
 pub mod kernels_wave12;
 pub mod kernels_wave13;
@@ -15,6 +16,7 @@ pub mod kernels_wave14;
 pub mod nvrtc;
 pub mod ops_dispatch;
 pub mod ops_dispatch_nanochat;
+pub mod ops_dispatch_p2;
 pub mod ops_dispatch_wave12;
 pub mod ops_dispatch_wave13;
 pub mod ops_dispatch_wave14;
@@ -371,6 +373,16 @@ struct LoadedModule {
     function: CuFunction,
 }
 
+type FastModuleKey = (usize, usize, usize, usize);
+
+const MAX_FAST_MODULES: usize = 256;
+
+struct FastModuleEntry {
+    function: CuFunction,
+    name: String,
+    source: String,
+}
+
 struct CublasState {
     lib: LoadedCublas,
     handle: CublasHandle,
@@ -522,6 +534,7 @@ pub struct CudaContext {
     nvrtc: Option<NvrtcCompiler>,
     ptx_cache: Mutex<PtxCache>,
     modules: Mutex<HashMap<(u64, String), LoadedModule>>,
+    fast_modules: Mutex<HashMap<FastModuleKey, FastModuleEntry>>,
     cublas: Option<Mutex<CublasState>>,
 }
 
@@ -696,6 +709,7 @@ impl CudaContext {
             nvrtc,
             ptx_cache: Mutex::new(ptx_cache),
             modules: Mutex::new(HashMap::new()),
+            fast_modules: Mutex::new(HashMap::new()),
             cublas,
         }))
     }
@@ -728,6 +742,11 @@ impl CudaContext {
     #[inline]
     pub fn has_cublas(&self) -> bool {
         self.cublas.is_some()
+    }
+
+    /// Allocates an uninitialized VRAM buffer from this context's [`CudaSlabPool`].
+    pub fn alloc_uninit(&self, bytes: usize) -> FireResult<CudaBuffer> {
+        self.pool.alloc_uninit(bytes)
     }
 
     /// Allocates a zero-initialized VRAM buffer from this context's [`CudaSlabPool`].
@@ -834,6 +853,10 @@ impl CudaContext {
             }
         }
         let mut mods = self.modules.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut fast = self.fast_modules.lock().unwrap_or_else(|e| e.into_inner());
+            fast.clear();
+        }
         let drained = std::mem::take(&mut *mods);
         for (_, loaded) in drained {
             if !loaded.module.is_null() {
@@ -908,13 +931,16 @@ impl CudaContext {
         })
     }
 
-    /// Compiles (or fetches from cache), loads, launches, and synchronizes a CUDA kernel while
-    /// holding locks in strict `stream -> modules -> ptx_cache` order.
+    /// Compiles (or fetches from cache), loads, and launches a CUDA kernel while holding locks in
+    /// strict `stream -> modules -> (fast_modules | ptx_cache)` order.
     ///
-    /// Raw `CUfunction` handles never escape the `modules` lock, and `cuStreamSynchronize` runs
-    /// before releasing locks, making concurrent `clear_kernel_cache()` UAF structurally impossible.
-    /// If loading a cached disk `.ptx` fails, the corrupt disk entry is automatically evicted,
-    /// recompiled via NVRTC, atomically rewritten to disk, and loaded.
+    /// Default-stream launches execute asynchronously on `*self.handle.stream` without per-launch
+    /// host stalls: `cuLaunchKernel` copies `kernelParams` before returning, and
+    /// `clear_kernel_cache()` synchronizes both stream and context before unloading any `CUmodule`.
+    /// Non-default user streams (when not capturing a CUDA Graph) still synchronize before release
+    /// to prevent cross-stream slab reuse races. If loading a cached disk `.ptx` fails, the corrupt
+    /// disk entry is automatically evicted, recompiled via NVRTC, atomically rewritten to disk, and
+    /// loaded.
     ///
     /// # Safety
     /// Every pointer in `args` must match the compiled CUDA kernel's parameter layout and remain
@@ -933,41 +959,76 @@ impl CudaContext {
         let stream_guard = self.handle.stream.lock().unwrap_or_else(|e| e.into_inner());
         let mut mods = self.modules.lock().unwrap_or_else(|e| e.into_inner());
 
-        let ptx_hash = {
-            let cache = self.ptx_cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache.cache_key(kernel_name, source, options)
-        };
-        let mod_key = (ptx_hash, kernel_name.to_string());
-
         self.handle.bind_context()?;
 
-        let (func, tier) = if let Some(loaded) = mods.get(&mod_key) {
-            (loaded.function, PtxCacheHit::Memory)
+        let use_fast = options.is_empty() && !kernel_name.contains("fused");
+        let fast_key: FastModuleKey = (
+            kernel_name.as_ptr() as usize,
+            kernel_name.len(),
+            source.as_ptr() as usize,
+            source.len(),
+        );
+        let fast_hit = if use_fast {
+            let fast = self.fast_modules.lock().unwrap_or_else(|e| e.into_inner());
+            fast.get(&fast_key)
+                .filter(|e| e.name == kernel_name && e.source == source)
+                .map(|e| e.function)
         } else {
-            let compiler = self.nvrtc.as_ref().ok_or_else(|| {
-                FireError::BackendUnavailable(
-                    "NVRTC runtime library is not available to compile CUDA kernels".into(),
-                )
-            })?;
-            let mut cache = self.ptx_cache.lock().unwrap_or_else(|e| e.into_inner());
-            let (ptx, _compile_us, mut tier) =
-                cache.get_or_compile(compiler, kernel_name, source, options)?;
+            None
+        };
 
-            let loaded = match self.load_module_and_function(&ptx, kernel_name) {
-                Ok(m) => m,
-                Err(_) if tier == PtxCacheHit::Disk => {
-                    // Corrupt or incompatible persisted `.ptx` on disk: evict, recompile atomically, and retry.
-                    let (fresh_ptx, _, fresh_tier) =
-                        cache.recompile_and_store(compiler, kernel_name, source, options)?;
-                    tier = fresh_tier;
-                    self.load_module_and_function(&fresh_ptx, kernel_name)?
-                }
-                Err(err) => return Err(err),
+        let (func, tier) = if let Some(func) = fast_hit {
+            (func, PtxCacheHit::Memory)
+        } else {
+            let ptx_hash = {
+                let cache = self.ptx_cache.lock().unwrap_or_else(|e| e.into_inner());
+                cache.cache_key(kernel_name, source, options)
             };
-            drop(cache);
+            let mod_key = (ptx_hash, kernel_name.to_string());
 
-            let func = loaded.function;
-            mods.insert(mod_key, loaded);
+            let (func, tier) = if let Some(loaded) = mods.get(&mod_key) {
+                (loaded.function, PtxCacheHit::Memory)
+            } else {
+                let compiler = self.nvrtc.as_ref().ok_or_else(|| {
+                    FireError::BackendUnavailable(
+                        "NVRTC runtime library is not available to compile CUDA kernels".into(),
+                    )
+                })?;
+                let mut cache = self.ptx_cache.lock().unwrap_or_else(|e| e.into_inner());
+                let (ptx, _compile_us, mut tier) =
+                    cache.get_or_compile(compiler, kernel_name, source, options)?;
+
+                let loaded = match self.load_module_and_function(&ptx, kernel_name) {
+                    Ok(m) => m,
+                    Err(_) if tier == PtxCacheHit::Disk => {
+                        // Corrupt or incompatible persisted `.ptx` on disk: evict, recompile atomically, and retry.
+                        let (fresh_ptx, _, fresh_tier) =
+                            cache.recompile_and_store(compiler, kernel_name, source, options)?;
+                        tier = fresh_tier;
+                        self.load_module_and_function(&fresh_ptx, kernel_name)?
+                    }
+                    Err(err) => return Err(err),
+                };
+                drop(cache);
+
+                let func = loaded.function;
+                mods.insert(mod_key, loaded);
+                (func, tier)
+            };
+
+            if use_fast {
+                let mut fast = self.fast_modules.lock().unwrap_or_else(|e| e.into_inner());
+                if fast.len() < MAX_FAST_MODULES || fast.contains_key(&fast_key) {
+                    fast.insert(
+                        fast_key,
+                        FastModuleEntry {
+                            function: func,
+                            name: kernel_name.to_string(),
+                            source: source.to_string(),
+                        },
+                    );
+                }
+            }
             (func, tier)
         };
 
@@ -1005,9 +1066,9 @@ impl CudaContext {
         };
         cu_check(launch_res, "cuLaunchKernel")?;
 
-        // Synchronize stream BEFORE releasing `mods` and `stream_guard`, except while `cur` is
-        // actively capturing a CUDA Graph (where `cuStreamSynchronize` is illegal).
-        if !is_capturing {
+        // Default-stream launches pipeline asynchronously on `*stream_guard`; non-default streams
+        // (when not capturing a CUDA Graph) synchronize so cross-stream slab reuse stays race-free.
+        if !cur.is_default() && !is_capturing {
             // SAFETY: `launch_stream` is a valid live `CUstream` on the bound context.
             let sync_res =
                 unsafe { (self.handle.driver.symbols.cu_stream_synchronize)(launch_stream) };
@@ -1790,10 +1851,15 @@ impl CudaContext {
         if is_capturing {
             Ok(())
         } else if syms.cublas_set_stream.is_some() {
-            // SAFETY: Synchronize the bound stream before releasing locks.
-            let post_sync =
-                unsafe { (self.handle.driver.symbols.cu_stream_synchronize)(launch_stream) };
-            cu_check(post_sync, "cuStreamSynchronize")
+            if cur.is_default() {
+                // Default-stream cuBLAS shares `*stream_guard` in strict FIFO order with kernels.
+                Ok(())
+            } else {
+                // SAFETY: Non-default user stream synchronizes before releasing locks.
+                let post_sync =
+                    unsafe { (self.handle.driver.symbols.cu_stream_synchronize)(launch_stream) };
+                cu_check(post_sync, "cuStreamSynchronize")
+            }
         } else {
             // SAFETY: cuBLAS executed on stream 0; synchronize context before releasing locks.
             let post_sync = unsafe { (self.handle.driver.symbols.cu_ctx_synchronize)() };

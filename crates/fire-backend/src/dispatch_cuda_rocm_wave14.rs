@@ -247,6 +247,53 @@ fn channels_last_3d_strides(dims: &[usize]) -> [usize; 5] {
 // 1. FlexAttention Forward & Backward
 // ============================================================================
 
+#[inline]
+fn is_p2_flash_attn_eligible(
+    q: &TensorView<'_>,
+    k: &TensorView<'_>,
+    v: &TensorView<'_>,
+    bias: Option<&TensorView<'_>>,
+    block_mask: Option<&TensorView<'_>>,
+    doc_ids: Option<&TensorView<'_>>,
+    score_mod_code: u8,
+) -> bool {
+    if !matches!(q.dtype, DType::F32 | DType::F16 | DType::BF16)
+        || k.dtype != q.dtype
+        || v.dtype != q.dtype
+    {
+        return false;
+    }
+    if !matches!(score_mod_code, 0 | 1 | 2 | 7) || block_mask.is_some() || doc_ids.is_some() {
+        return false;
+    }
+    let (qd, kd, vd) = (q.shape.dims(), k.shape.dims(), v.shape.dims());
+    if qd.len() != 4 || kd.len() != 4 || vd.len() != 4 {
+        return false;
+    }
+    let (batch, hq, seq_q, hd) = (qd[0], qd[1], qd[2], qd[3]);
+    let (hkv, seq_k, hdv) = (kd[1], kd[2], vd[3]);
+    if batch == 0
+        || batch > 65_535
+        || seq_q == 0
+        || seq_k == 0
+        || hd == 0
+        || hd > 128
+        || hdv != hd
+        || hq == 0
+        || hq > 65_535
+        || hkv == 0
+        || !hq.is_multiple_of(hkv)
+    {
+        return false;
+    }
+    if let Some(bv) = bias {
+        if !matches!(bv.dtype, DType::F32 | DType::F16 | DType::BF16) || bv.shape.rank() > 4 {
+            return false;
+        }
+    }
+    true
+}
+
 /// Native CUDA/ROCm FlexAttention forward dispatcher (`cpu_fallback_ops == 0`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cuda_rocm_flex_attention_fwd(
@@ -286,6 +333,26 @@ pub(crate) fn cuda_rocm_flex_attention_fwd(
 
     match q.device() {
         Device::Cuda(ord) => run_cuda_wave14(ord, |ctx| {
+            if is_p2_flash_attn_eligible(
+                &q,
+                &k,
+                &v,
+                bias.as_ref(),
+                block_mask.as_ref(),
+                doc_ids.as_ref(),
+                score_mod_code,
+            ) {
+                let (out_buf, lse_buf) = ctx.run_flash_attn_fwd_p2(
+                    q,
+                    k,
+                    v,
+                    bias,
+                    u32::from(score_mod_code),
+                    scale,
+                    window_size,
+                )?;
+                return Ok((StorageBuffer::Cuda(out_buf), StorageBuffer::Cuda(lse_buf)));
+            }
             let params = FlexAttentionCudaParams {
                 score_mod: cuda_score_mod_from_wave14_code(score_mod_code)?,
                 scale: Some(scale),
@@ -377,6 +444,7 @@ pub(crate) fn cuda_rocm_flex_attention_bwd(
     scale: f32,
     softcap: f32,
     window: i32,
+    need_dbias: bool,
 ) -> FireResult<(
     StorageBuffer,
     StorageBuffer,
@@ -396,10 +464,42 @@ pub(crate) fn cuda_rocm_flex_attention_bwd(
     let seq_k = kd[2];
     let (block_size_q, block_size_k) = infer_block_mask_sizes(block_mask, seq_q, seq_k);
     let window_size = if window > 0 { window as usize } else { 0 };
-    let need_dbias = bias.is_some();
+    let need_dbias = bias.is_some() && need_dbias;
 
     match q.device() {
         Device::Cuda(ord) => run_cuda_wave14(ord, |ctx| {
+            if !need_dbias
+                && grad_out.dtype == orig_dtype
+                && out.dtype == orig_dtype
+                && is_p2_flash_attn_eligible(
+                    &q,
+                    &k,
+                    &v,
+                    bias.as_ref(),
+                    block_mask.as_ref(),
+                    doc_ids.as_ref(),
+                    score_mod_code,
+                )
+            {
+                let (dq, dk, dv) = ctx.run_flash_attn_bwd_p2(
+                    grad_out,
+                    q,
+                    k,
+                    v,
+                    out,
+                    lse,
+                    bias,
+                    u32::from(score_mod_code),
+                    scale,
+                    window_size,
+                )?;
+                return Ok((
+                    StorageBuffer::Cuda(dq),
+                    StorageBuffer::Cuda(dk),
+                    StorageBuffer::Cuda(dv),
+                    None,
+                ));
+            }
             let params = FlexAttentionCudaParams {
                 score_mod: cuda_score_mod_from_wave14_code(score_mod_code)?,
                 scale: Some(scale),

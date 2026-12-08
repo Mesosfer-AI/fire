@@ -463,7 +463,7 @@ extern "C" __global__ void fire_cuda_softmax(
 "#
 );
 
-/// CUDA C++ fused RMSNorm along the last dimension (`fire_cuda_rms_norm`).
+/// CUDA C++ fused warp-shuffle block-reduced RMSNorm along the last dimension (`fire_cuda_rms_norm`).
 pub const CUDA_RMS_NORM_SRC: &str = concat!(
     cuda_dtype_header_str!(),
     r#"
@@ -479,20 +479,45 @@ extern "C" __global__ void fire_cuda_rms_norm(
     int has_weight,
     int dtype_code
 ) {
-    unsigned long long row = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (row >= rows || dim == 0ULL) return;
+    if (dim == 0ULL) return;
+    __shared__ float s_warp[8];
+    unsigned int tid = threadIdx.x;
+    unsigned int lane = tid & 31u;
+    unsigned int warp_id = tid >> 5u;
 
-    unsigned long long base = row * dim;
-    float sum_sq = 0.0f;
-    for (unsigned long long d = 0ULL; d < dim; ++d) {
-        float v = fire_load_elem(x, x_off + base + d, dtype_code);
-        sum_sq += v * v;
-    }
-    float inv_rms = rsqrtf(sum_sq / (float)dim + eps);
-    for (unsigned long long d = 0ULL; d < dim; ++d) {
-        float v = fire_load_elem(x, x_off + base + d, dtype_code);
-        float w = (has_weight != 0) ? fire_load_elem(weight, w_off + d, dtype_code) : 1.0f;
-        fire_store_elem(out, base + d, dtype_code, v * inv_rms * w);
+    for (unsigned long long row = (unsigned long long)blockIdx.x;
+         row < rows;
+         row += (unsigned long long)gridDim.x) {
+        unsigned long long base = row * dim;
+        float sum_sq = 0.0f;
+        for (unsigned long long d = (unsigned long long)tid; d < dim; d += 256ULL) {
+            float v = fire_load_elem(x, x_off + base + d, dtype_code);
+            sum_sq += v * v;
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            sum_sq += __shfl_down_sync(0xffffffffu, sum_sq, off);
+        }
+        if (lane == 0u) {
+            s_warp[warp_id] = sum_sq;
+        }
+        __syncthreads();
+        if (warp_id == 0u) {
+            float wv = (lane < 8u) ? s_warp[lane] : 0.0f;
+            for (int off = 4; off > 0; off >>= 1) {
+                wv += __shfl_down_sync(0xffffffffu, wv, off);
+            }
+            if (lane == 0u) {
+                s_warp[0] = rsqrtf(wv / (float)dim + eps);
+            }
+        }
+        __syncthreads();
+        float inv_rms = s_warp[0];
+        for (unsigned long long d = (unsigned long long)tid; d < dim; d += 256ULL) {
+            float v = fire_load_elem(x, x_off + base + d, dtype_code);
+            float w = (has_weight != 0) ? fire_load_elem(weight, w_off + d, dtype_code) : 1.0f;
+            fire_store_elem(out, base + d, dtype_code, v * inv_rms * w);
+        }
+        __syncthreads();
     }
 }
 "#

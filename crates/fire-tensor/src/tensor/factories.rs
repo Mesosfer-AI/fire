@@ -554,6 +554,10 @@ impl Tensor {
             let buf = StorageBuffer::alloc_zeroed(Device::Meta, byte_len)?;
             return Ok(Self::from_storage_buffer(buf, shape_obj, dtype));
         }
+        if matches!(device, Device::Cuda(_)) && len > 0 && !dtype.is_complex() {
+            let buf = fire_backend::run_arange_f64_cuda(device, len, start, step, dtype)?;
+            return Ok(Self::from_storage_buffer(buf, shape_obj, dtype));
+        }
         let mut bytes = Vec::with_capacity(byte_len);
         for i in 0..len {
             let (pat, width) = encode_scalar(start + (i as f64) * step, dtype);
@@ -597,6 +601,10 @@ impl Tensor {
         let byte_len = checked_byte_len(len, dtype)?;
         if device == Device::Meta {
             let buf = StorageBuffer::alloc_zeroed(Device::Meta, byte_len)?;
+            return Ok(Self::from_storage_buffer(buf, shape_obj, dtype));
+        }
+        if matches!(device, Device::Cuda(_)) && len > 0 && !dtype.is_complex() {
+            let buf = fire_backend::run_arange_i64_cuda(device, len, start, step, dtype)?;
             return Ok(Self::from_storage_buffer(buf, shape_obj, dtype));
         }
         let mut bytes = Vec::with_capacity(byte_len);

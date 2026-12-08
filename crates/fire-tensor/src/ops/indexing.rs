@@ -339,6 +339,20 @@ impl Tensor {
         let out_shape = Shape::broadcast(cond.shape(), &Shape::broadcast(x.shape(), y.shape())?)?;
         let raw = if cond.device() == Device::Meta || out_shape.numel() == 0 {
             Tensor::zeros(out_shape.dims(), x.dtype(), cond.device())?
+        } else if matches!(cond.device(), Device::Cuda(_)) {
+            let buf = if out_shape.rank() <= 8 {
+                Tensor::with_three_views(cond, x, y, |vc, vx, vy| {
+                    fire_backend::run_where_cuda(vc, vx, vy, &out_shape)
+                })?
+            } else {
+                let c_exp = cond.expand(out_shape.dims())?.contiguous()?;
+                let x_exp = x.expand(out_shape.dims())?.contiguous()?;
+                let y_exp = y.expand(out_shape.dims())?.contiguous()?;
+                Tensor::with_three_views(&c_exp, &x_exp, &y_exp, |vc, vx, vy| {
+                    fire_backend::dispatch_cuda_rocm_wave13::run_where17_gpu(vc, vx, vy)
+                })?
+            };
+            Tensor::from_storage_buffer(buf, out_shape, x.dtype())
         } else if cond.device() == Device::Igpu
             && out_shape.rank() <= 8
             && matches!(
@@ -412,6 +426,33 @@ impl Tensor {
         }
         let mst = Strides::contiguous(mask.shape()).expand(mask.shape(), self.shape())?;
         if self.device() == Device::Meta || self.numel() == 0 {
+            self.storage().bump_version();
+            return Ok(());
+        }
+        if matches!(self.device(), Device::Cuda(_)) && self.rank() <= 8 {
+            // Clone `mask` before write-locking `self` whenever they share the same Storage RwLock.
+            let mask_owned = if self.storage_id() == mask.storage_id() {
+                Some(mask.clone_tensor()?)
+            } else {
+                None
+            };
+            let mask_ref = mask_owned.as_ref().unwrap_or(mask);
+            let mut pat16 = [0u8; 16];
+            let copy_len = fill.len().min(16);
+            pat16[..copy_len].copy_from_slice(&fill[..copy_len]);
+            self.storage().with_buffer_mut(|buf| {
+                mask_ref.with_view(|mv| {
+                    fire_backend::run_masked_fill_strided_cuda(
+                        buf,
+                        self.shape(),
+                        self.strides(),
+                        self.storage_offset(),
+                        self.dtype(),
+                        mv,
+                        pat16,
+                    )
+                })
+            })?;
             self.storage().bump_version();
             return Ok(());
         }

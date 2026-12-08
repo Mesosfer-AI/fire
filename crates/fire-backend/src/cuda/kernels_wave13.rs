@@ -311,6 +311,9 @@ __device__ __forceinline__ void fire_dt17_store_from_u64(
     };
 }
 
+pub(crate) use cuda_wave13_dtype17_helpers_str;
+pub(crate) use cuda_wave13_float_helpers_str;
+
 // ============================================================================
 // 1. 3D Convolution Backward Input (`conv3d_bwd_input_kernel`)
 // ============================================================================

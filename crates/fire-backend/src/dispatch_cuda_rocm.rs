@@ -396,7 +396,7 @@ fn cuda_matmul_nd_with_ctx(
                     n.max(1),
                 ),
             };
-            let mut out = ctx.alloc_zeroed(out_bytes)?;
+            let mut out = ctx.alloc_uninit(out_bytes)?;
             ctx.cublas_gemm_row_major(
                 a_ref.as_buf(),
                 b_ref.as_buf(),
@@ -446,7 +446,7 @@ fn cuda_matmul_nd_with_ctx(
                 n.max(1),
             ),
         };
-        let mut out = ctx.alloc_zeroed(out_bytes)?;
+        let mut out = ctx.alloc_uninit(out_bytes)?;
         ctx.cublas_gemm_row_major(
             a_ref.as_buf(),
             b_ref.as_buf(),
@@ -551,7 +551,7 @@ fn cuda_matmul_nd_with_ctx(
         .checked_mul(n)
         .and_then(|v| i64::try_from(v).ok())
         .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: m*n overflows i64")))?;
-    let mut out = ctx.alloc_zeroed(out_bytes)?;
+    let mut out = ctx.alloc_uninit(out_bytes)?;
     ctx.cublas_gemm_row_major(
         a_ref.as_buf(),
         b_ref.as_buf(),
@@ -752,7 +752,7 @@ fn cuda_reduce_dims_op_with_ctx(
     // Global reduction (including 0-D scalar): single contiguous axis reduction.
     if dims.is_empty() || axes.len() == x.shape.rank() {
         let (x_ref, x_off) = materialize_cuda_if_needed(ctx, x, OP)?;
-        let mut out = ctx.alloc_zeroed(out_bytes)?;
+        let mut out = ctx.alloc_uninit(out_bytes)?;
         ctx.launch_reduce_axis(
             x_ref.as_buf(),
             &mut out,
@@ -816,8 +816,28 @@ fn cuda_reduce_dims_op_with_ctx(
     }
 
     // Associative multi-axis reduction (`Sum`, `Mean`, `Max`, `Min`) or single-axis `Var`:
-    // compose along descending axes on-device.
+    // coalesce contiguous reduced axes into a single parallel reduction pass whenever possible.
     let (mut cur_ref, mut cur_off) = materialize_cuda_if_needed(ctx, x, OP)?;
+    if let (Some(&max_ax), Some(&min_ax)) = (axes.first(), axes.last()) {
+        if axes.len() > 1 && cu_op != CudaReduceOp::Var && max_ax - min_ax + 1 == axes.len() {
+            let dims_sl = x.shape.dims();
+            let outer: usize = dims_sl[..min_ax].iter().product();
+            let axis: usize = dims_sl[min_ax..=max_ax].iter().product();
+            let inner: usize = dims_sl[max_ax + 1..].iter().product();
+            let mut out = ctx.alloc_uninit(out_bytes)?;
+            ctx.launch_reduce_axis(
+                cur_ref.as_buf(),
+                &mut out,
+                cur_off,
+                outer,
+                axis,
+                inner,
+                cu_op,
+                x.dtype,
+            )?;
+            return Ok((out_shape, out));
+        }
+    }
     let mut cur_dims = x.shape.dims().to_vec();
     for &ax in &axes {
         let outer: usize = cur_dims[..ax].iter().product();
@@ -827,7 +847,11 @@ fn cuda_reduce_dims_op_with_ctx(
             .checked_mul(inner)
             .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: outer*inner overflow")))?;
         let next_bytes = checked_byte_len(next_elems, x.dtype, OP)?;
-        let mut next_buf = ctx.alloc_zeroed(next_bytes)?;
+        let mut next_buf = if next_bytes == 0 {
+            ctx.alloc_zeroed(0)?
+        } else {
+            ctx.alloc_uninit(next_bytes)?
+        };
         ctx.launch_reduce_axis(
             cur_ref.as_buf(),
             &mut next_buf,
@@ -964,7 +988,7 @@ pub(crate) fn run_cuda_lp_norm(
     };
     let x_numel = x.shape.checked_numel()?;
     let work_bytes = checked_byte_len(x_numel, DType::F32, OP)?;
-    let mut transformed = ctx.alloc_zeroed(work_bytes)?;
+    let mut transformed = ctx.alloc_uninit(work_bytes)?;
 
     let (unary_op, reduce_op, need_sqrt) = if ord == 2.0 {
         (UnaryOp::Square, CudaReduceOp::Sum, true)
@@ -998,7 +1022,7 @@ pub(crate) fn run_cuda_lp_norm(
         cuda_reduce_dims_op_with_ctx(&ctx, reduce_op, t_view, dims, keepdim)?;
 
     let res_f32 = if need_sqrt {
-        let mut sq = ctx.alloc_zeroed(checked_byte_len(out_numel, DType::F32, OP)?)?;
+        let mut sq = ctx.alloc_uninit(checked_byte_len(out_numel, DType::F32, OP)?)?;
         ctx.launch_unary(&red_buf, &mut sq, 0, out_numel, UnaryOp::Sqrt, DType::F32)?;
         sq
     } else {
@@ -1364,7 +1388,11 @@ pub(crate) fn run_cuda_or_rocm_materialize(view: TensorView<'_>) -> FireResult<S
             Device::Cuda(ord) => {
                 let ctx = cuda::cuda_context_for_ordinal(ord)?;
                 let src = as_cuda_buf(view.buf, "materialize_contiguous")?;
-                let mut out = ctx.alloc_zeroed(need_bytes)?;
+                let mut out = if need_bytes == 0 {
+                    ctx.alloc_zeroed(0)?
+                } else {
+                    ctx.alloc_uninit(need_bytes)?
+                };
                 ctx.copy_device_to_device(src, &mut out)?;
                 record_cuda_op(ord);
                 return Ok(StorageBuffer::Cuda(out));
@@ -1403,7 +1431,11 @@ pub(crate) fn run_cuda_or_rocm_unary(op: UnaryOp, x: TensorView<'_>) -> FireResu
                 let n = x.numel();
                 let bytes = checked_byte_len(n, x.dtype, "unary")?;
                 let (x_ref, x_off) = materialize_cuda_if_needed(&ctx, x, "unary")?;
-                let mut out = ctx.alloc_zeroed(bytes)?;
+                let mut out = if n == 0 {
+                    ctx.alloc_zeroed(0)?
+                } else {
+                    ctx.alloc_uninit(bytes)?
+                };
                 ctx.launch_unary(x_ref.as_buf(), &mut out, x_off, n, op, x.dtype)?;
                 record_cuda_op(ord);
                 return Ok(StorageBuffer::Cuda(out));
@@ -1455,7 +1487,11 @@ pub(crate) fn run_cuda_or_rocm_binary(
                     let bytes = checked_byte_len(n, a.dtype, "binary")?;
                     let a_buf = as_cuda_buf(a.buf, "binary")?;
                     let b_buf = as_cuda_buf(b.buf, "binary")?;
-                    let mut out = ctx.alloc_zeroed(bytes)?;
+                    let mut out = if n == 0 {
+                        ctx.alloc_zeroed(0)?
+                    } else {
+                        ctx.alloc_uninit(bytes)?
+                    };
                     ctx.launch_binary_dense(
                         a_buf, b_buf, &mut out, a.offset, b.offset, n, op, a.dtype,
                     )?;
@@ -1475,7 +1511,11 @@ pub(crate) fn run_cuda_or_rocm_binary(
                     materialize_cuda_expanded(&ctx, b, out_shape, &b_exp, "binary")?;
                 let n = out_shape.checked_numel()?;
                 let bytes = checked_byte_len(n, a.dtype, "binary")?;
-                let mut out = ctx.alloc_zeroed(bytes)?;
+                let mut out = if n == 0 {
+                    ctx.alloc_zeroed(0)?
+                } else {
+                    ctx.alloc_uninit(bytes)?
+                };
                 ctx.launch_binary_dense(
                     a_ref.as_buf(),
                     b_ref.as_buf(),

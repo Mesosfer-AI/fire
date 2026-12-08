@@ -171,6 +171,10 @@ struct Strided1Meta {
     };
 }
 
+pub(crate) use cuda_broadcast2_meta_str;
+pub(crate) use cuda_broadcast3_meta_str;
+pub(crate) use cuda_strided1_meta_str;
+
 macro_rules! cuda_nanochat_int8_helpers_str {
     () => {
         r#"
@@ -876,9 +880,11 @@ extern "C" __global__ void fire_cuda_rms_norm_bwd(
     int has_weight,
     int dtype_code
 ) {
-    __shared__ float s_sq[256];
-    __shared__ float s_dot[256];
+    __shared__ float s_sq[8];
+    __shared__ float s_dot[8];
     unsigned int tid = threadIdx.x;
+    unsigned int lane = tid & 31u;
+    unsigned int warp_id = tid >> 5u;
 
     for (unsigned long long r = (unsigned long long)blockIdx.x;
          r < rows;
@@ -894,21 +900,33 @@ extern "C" __global__ void fire_cuda_rms_norm_bwd(
             local_sq += xv * xv;
             local_dot += dy * wv * xv;
         }
-        s_sq[tid] = local_sq;
-        s_dot[tid] = local_dot;
-        __syncthreads();
-
-        for (unsigned int s = 128u; s > 0u; s >>= 1u) {
-            if (tid < s) {
-                s_sq[tid] += s_sq[tid + s];
-                s_dot[tid] += s_dot[tid + s];
-            }
-            __syncthreads();
+        for (int off = 16; off > 0; off >>= 1) {
+            local_sq += __shfl_down_sync(0xffffffffu, local_sq, off);
+            local_dot += __shfl_down_sync(0xffffffffu, local_dot, off);
         }
-
-        float rstd = rsqrtf(s_sq[0] / (float)dim + eps);
-        float c = s_dot[0] * rstd * rstd / (float)dim;
+        if (lane == 0u) {
+            s_sq[warp_id] = local_sq;
+            s_dot[warp_id] = local_dot;
+        }
         __syncthreads();
+
+        if (warp_id == 0u) {
+            float w_sq = (lane < 8u) ? s_sq[lane] : 0.0f;
+            float w_dot = (lane < 8u) ? s_dot[lane] : 0.0f;
+            for (int off = 4; off > 0; off >>= 1) {
+                w_sq += __shfl_down_sync(0xffffffffu, w_sq, off);
+                w_dot += __shfl_down_sync(0xffffffffu, w_dot, off);
+            }
+            if (lane == 0u) {
+                float rstd_val = rsqrtf(w_sq / (float)dim + eps);
+                s_sq[0] = rstd_val;
+                s_dot[0] = w_dot * rstd_val * rstd_val / (float)dim;
+            }
+        }
+        __syncthreads();
+
+        float rstd = s_sq[0];
+        float c = s_dot[0];
 
         for (unsigned long long j = (unsigned long long)tid; j < dim; j += 256ULL) {
             float xv = fire_load_elem(x, x_off + row_base + j, dtype_code);

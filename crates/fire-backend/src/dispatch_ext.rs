@@ -1998,6 +1998,7 @@ pub fn run_sdpa_ext_backward(
                             scale,
                             0.0,
                             window,
+                            false,
                         )?;
                     return Ok((dq, dk, dv));
                 }

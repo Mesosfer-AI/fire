@@ -2,14 +2,16 @@
 
 use std::sync::Mutex;
 
+use fire::backend::cuda::kernels_wave10::CudaReduceOp;
 use fire::backend::cuda::ops_dispatch::{
-    install_test_cuda_context, new_mock_cuda_context, remove_test_cuda_context,
+    existing_cuda_context, install_test_cuda_context, new_mock_cuda_context,
+    remove_test_cuda_context,
 };
-use fire::backend::{execution_stats, CrossEntropyOpts, ReductionMode, SdpaOpts};
+use fire::backend::{execution_stats, CrossEntropyOpts, ReduceOp, ReductionMode, SdpaOpts};
 use fire::nn::rope_kv::{apply_rotary_emb, KVCache};
 use fire::nn::{Embedding, Linear, RMSNorm};
 use fire::optim::{AdamW, AdamWConfig, Muon, MuonConfig};
-use fire::tensor::{no_grad, Tensor};
+use fire::tensor::{flex_attention_with_lse, no_grad, CompareOp, FlexScoreMod, Tensor};
 use fire::types::{DType, Device, FireResult};
 
 static FULL_NANOCHAT_LOCK: Mutex<()> = Mutex::new(());
@@ -277,5 +279,357 @@ fn full_nanochat_training_step_mock_cuda_zero_fallback_and_cpu_parity() -> FireR
             "manual_rope[{i}] mismatch cpu={a} vs cuda={b}"
         );
     }
+    Ok(())
+}
+
+type AttnRunOut = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>);
+
+struct Wave2Out {
+    bools: Vec<Vec<bool>>,
+    f32_vecs: Vec<Vec<f32>>,
+    i64_vecs: Vec<Vec<i64>>,
+    attn_runs: Vec<AttnRunOut>,
+}
+
+fn cmp_scalar(t: &Tensor, op: CompareOp, val: f64) -> FireResult<Tensor> {
+    match op {
+        CompareOp::Eq => t.eq_scalar(val),
+        CompareOp::Ne => t.ne_scalar(val),
+        CompareOp::Lt => t.lt_scalar(val),
+        CompareOp::Le => t.le_scalar(val),
+        CompareOp::Gt => t.gt_scalar(val),
+        CompareOp::Ge => t.ge_scalar(val),
+    }
+}
+
+fn run_wave2_p2_suite(dev: Device) -> FireResult<Wave2Out> {
+    let mut bools = Vec::new();
+    let mut f32_vecs = Vec::new();
+    let mut i64_vecs = Vec::new();
+    let mut attn_runs = Vec::new();
+
+    // Pre-build host-uploaded test fixtures before snapshotting `cpu_fallback_ops` so we only
+    // verify the Wave 2 on-device ops themselves hit zero CPU fallbacks.
+    let f32_special = Tensor::from_f32(
+        &[
+            -2.0,
+            -0.0,
+            0.0,
+            1.5,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            3.0,
+        ],
+        &[2, 4],
+        dev,
+    )?;
+    let f16_vals = Tensor::from_f32(&[-1.5, -0.25, 0.0, 0.25, 1.0, 2.5], &[2, 3], dev)?
+        .to_dtype(DType::F16)?;
+    let i32_vals = Tensor::from_i32(&[-5, 0, 2, 3, 10, i32::MAX], &[2, 3], dev)?;
+    let u8_vals = Tensor::from_bytes(&[0u8, 1, 2, 3, 254, 255], &[2, 3], DType::U8, dev)?;
+    let i64_vals = Tensor::from_i64(&[i64::MIN, -1, 0, 1, i64::MAX - 1, i64::MAX], &[6], dev)?;
+    let u64_vals = Tensor::from_u64(&[0, 1, 2, (i64::MAX as u64), u64::MAX], &[5], dev)?;
+    let f64_edge = Tensor::from_f64(
+        &[
+            (i64::MAX as f64) - 2048.0,
+            i64::MAX as f64, // 2^63 > i64::MAX!
+            (i64::MIN as f64),
+            f64::NAN,
+            f64::INFINITY,
+            0.0,
+        ],
+        &[6],
+        dev,
+    )?;
+    let red_f32 = Tensor::deterministic_sin(&[2, 64, 128], 11.0, 0.7, dev)?;
+    let red_f16 = red_f32.to_dtype(DType::F16)?;
+    let q_base = Tensor::deterministic_sin(&[1, 4, 36, 16], 13.0, 0.35, dev)?;
+    let k_base = Tensor::deterministic_sin(&[1, 2, 36, 16], 17.0, 0.35, dev)?;
+    let v_base = Tensor::deterministic_sin(&[1, 2, 36, 16], 19.0, 0.35, dev)?;
+    let dy_base = Tensor::deterministic_sin(&[1, 4, 36, 16], 23.0, 0.25, dev)?;
+
+    let mut bias_all_masked_row0 = vec![0.0f32; 36 * 36];
+    for val in bias_all_masked_row0.iter_mut().take(36) {
+        *val = f32::NEG_INFINITY;
+    }
+    for r in 1..36 {
+        for c in 0..36 {
+            if c > r || r - c >= 8 {
+                bias_all_masked_row0[r * 36 + c] = f32::NEG_INFINITY;
+            } else {
+                bias_all_masked_row0[r * 36 + c] = -0.05 * ((r - c) as f32);
+            }
+        }
+    }
+    let bias_2d_f32 = Tensor::from_f32(&bias_all_masked_row0, &[36, 36], dev)?;
+
+    let before = execution_stats();
+
+    // 1. On-device arange / arange_i64 + broadcast sliding-window mask pattern
+    let row = Tensor::arange_i64(0, 8, 1, DType::I64, dev)?.reshape(&[8, 1])?;
+    let col = Tensor::arange_i64(0, 8, 1, DType::I64, dev)?.reshape(&[1, 8])?;
+    let causal_mask = col.compare(CompareOp::Le, &row)?;
+    let diff = row.to_dtype(DType::F32)?.sub(&col.to_dtype(DType::F32)?)?;
+    let win_mask = diff.compare_scalar_i64(CompareOp::Lt, 4)?;
+    let sw_mask = causal_mask.logical_and(&win_mask)?;
+    let inv_sw = sw_mask.logical_not()?;
+    let or_mask = sw_mask.logical_or(&inv_sw)?;
+    bools.push(sw_mask.to_bool_vec()?);
+    bools.push(inv_sw.to_bool_vec()?);
+    bools.push(or_mask.to_bool_vec()?);
+
+    let ar_f32 = Tensor::arange(-1.5, 4.5, 0.75, DType::F32, dev)?;
+    let ar_i64 = Tensor::arange_i64(10, -4, -3, DType::I64, dev)?;
+    f32_vecs.push(ar_f32.to_f32_vec()?);
+    i64_vecs.push(ar_i64.to_i64_vec()?);
+
+    // 2. Scalar & tensor comparisons, NaN/Inf predicates, integer/f64 boundary exactness
+    bools.push(f32_special.isnan()?.to_bool_vec()?);
+    bools.push(f32_special.isinf()?.to_bool_vec()?);
+    bools.push(f32_special.ge_scalar(0.0)?.to_bool_vec()?);
+    bools.push(f32_special.ne_scalar(0.0)?.to_bool_vec()?);
+    bools.push(f32_special.lt_scalar(f64::NAN)?.to_bool_vec()?);
+    bools.push(f32_special.ne_scalar(f64::NAN)?.to_bool_vec()?);
+    bools.push(f16_vals.ge_scalar(0.0)?.to_bool_vec()?);
+    for op in [
+        CompareOp::Eq,
+        CompareOp::Ne,
+        CompareOp::Lt,
+        CompareOp::Le,
+        CompareOp::Gt,
+        CompareOp::Ge,
+    ] {
+        bools.push(cmp_scalar(&i32_vals, op, 2.5)?.to_bool_vec()?);
+        bools.push(cmp_scalar(&u8_vals, op, 2.5)?.to_bool_vec()?);
+        bools.push(i64_vals.compare_scalar_i64(op, i64::MAX)?.to_bool_vec()?);
+        bools.push(u64_vals.compare_scalar_i64(op, -1)?.to_bool_vec()?);
+        bools.push(f64_edge.compare_scalar_i64(op, i64::MAX)?.to_bool_vec()?);
+    }
+
+    // 3. Broadcast where_cond, masked_fill, strided masked_fill_, and self-aliased masked_fill_
+    let zeros_8x8 = Tensor::zeros(&[8, 8], DType::F32, dev)?;
+    let masked_bias = zeros_8x8.masked_fill(&inv_sw, f64::NEG_INFINITY)?;
+    let row_f = Tensor::arange(0.0, 8.0, 1.0, DType::F32, dev)?.reshape(&[8, 1])?;
+    let where_out = Tensor::where_cond(&sw_mask, &row_f, &zeros_8x8)?;
+    f32_vecs.push(masked_bias.to_f32_vec()?);
+    f32_vecs.push(where_out.to_f32_vec()?);
+
+    no_grad(|| -> FireResult<()> {
+        let buf = Tensor::zeros(&[4, 4], DType::F32, dev)?;
+        let strided_view = buf.transpose(0, 1)?;
+        let m4 = Tensor::from_bool(&[true, false, true, false], &[1, 4], dev)?;
+        strided_view.masked_fill_(&m4, 7.5)?;
+        f32_vecs.push(buf.to_f32_vec()?);
+
+        // Self-aliased `masked_fill_` (`mask` shares the exact same storage as `self`).
+        let self_bool = Tensor::from_bool(&[true, false, true, false], &[4], dev)?;
+        let alias_mask = self_bool.reshape(&[4])?;
+        self_bool.masked_fill_(&alias_mask, 0.0)?;
+        bools.push(self_bool.to_bool_vec()?);
+        Ok(())
+    })?;
+
+    // 4. Parallel 2-stage multi-axis & global reductions + contiguous axis coalescing (`axis = 8192`)
+    f32_vecs.push(red_f32.sum_dims(&[-2, -1], true)?.to_f32_vec()?);
+    f32_vecs.push(red_f32.mean_dims(&[-2, -1], false)?.to_f32_vec()?);
+    f32_vecs.push(red_f32.sum_dims(&[], false)?.to_f32_vec()?);
+    f32_vecs.push(red_f32.mean_dims(&[], false)?.to_f32_vec()?);
+    f32_vecs.push(red_f32.vector_norm(2.0, &[-2, -1], true)?.to_f32_vec()?);
+    f32_vecs.push(
+        red_f16
+            .sum_dims(&[-2, -1], true)?
+            .to_dtype(DType::F32)?
+            .to_f32_vec()?,
+    );
+    f32_vecs.push(
+        red_f16
+            .vector_norm(2.0, &[-2, -1], true)?
+            .to_dtype(DType::F32)?
+            .to_f32_vec()?,
+    );
+    let max_f32 = red_f32.with_view(|vx| {
+        let (sh, buf) = fire::backend::run_reduce_dims(ReduceOp::Max, vx, &[1, 2], false)?;
+        Ok(Tensor::from_storage_buffer(buf, sh, DType::F32))
+    })?;
+    f32_vecs.push(max_f32.to_f32_vec()?);
+
+    // 5. FlashAttention-2 P2 forward + backward (multi-tile T=36 > 32, GQA 4/2, F32/F16/BF16,
+    //    Noop/Causal/SlidingWindow/non-diff BiasTensor + all-masked row 0)
+    for dt in [DType::F32, DType::F16, DType::BF16] {
+        let bias_dt = bias_2d_f32.to_dtype(dt)?; // requires_grad == false -> exercises need_dbias == false!
+        let dy_dt = dy_base.to_dtype(dt)?;
+        let modes = [
+            FlexScoreMod::Noop,
+            FlexScoreMod::Causal,
+            FlexScoreMod::SlidingWindow { window: 8 },
+            FlexScoreMod::BiasTensor { bias: bias_dt },
+        ];
+        for sm in &modes {
+            let q = q_base.detach().to_dtype(dt)?.with_requires_grad(true);
+            let k = k_base.detach().to_dtype(dt)?.with_requires_grad(true);
+            let v = v_base.detach().to_dtype(dt)?.with_requires_grad(true);
+            let (out, lse) = flex_attention_with_lse(&q, &k, &v, Some(sm), None, None, true)?;
+            let loss = out.mul(&dy_dt)?.sum_dims(&[], false)?;
+            loss.backward()?;
+            let out_v = out.to_dtype(DType::F32)?.to_f32_vec()?;
+            let lse_v = lse.to_f32_vec()?;
+            let dq_v = q
+                .grad()
+                .expect("q grad")
+                .to_dtype(DType::F32)?
+                .to_f32_vec()?;
+            let dk_v = k
+                .grad()
+                .expect("k grad")
+                .to_dtype(DType::F32)?
+                .to_f32_vec()?;
+            let dv_v = v
+                .grad()
+                .expect("v grad")
+                .to_dtype(DType::F32)?
+                .to_f32_vec()?;
+            attn_runs.push((out_v, lse_v, dq_v, dk_v, dv_v));
+        }
+    }
+
+    let after = execution_stats();
+    if matches!(dev, Device::Cuda(_)) {
+        assert_eq!(
+            after.cpu_fallback_ops - before.cpu_fallback_ops,
+            0,
+            "Wave 2 P2 mock-CUDA suite must hit 0 CPU fallbacks"
+        );
+        assert!(after.cuda_ops > before.cuda_ops);
+    }
+
+    Ok(Wave2Out {
+        bools,
+        f32_vecs,
+        i64_vecs,
+        attn_runs,
+    })
+}
+
+fn assert_f32_close(label: &str, cpu: &[f32], cuda: &[f32], tol: f32) {
+    assert_eq!(cpu.len(), cuda.len(), "{label}: length mismatch");
+    for (i, (&a, &b)) in cpu.iter().zip(cuda).enumerate() {
+        if a.is_infinite() && b.is_infinite() && a.signum() == b.signum() {
+            continue;
+        }
+        assert!(
+            a.is_finite() && b.is_finite() && (a - b).abs() <= tol,
+            "{label}[{i}] mismatch cpu={a} vs cuda={b} (tol={tol})"
+        );
+    }
+}
+
+#[test]
+fn wave2_p2_zero_fallback_compare_reduce_and_flash_attn_parity() -> FireResult<()> {
+    let _lock = FULL_NANOCHAT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let ord = 886;
+    let _guard = MockCudaGuard::install(ord)?;
+    let cuda_dev = Device::Cuda(ord);
+
+    let cpu = run_wave2_p2_suite(Device::Cpu)?;
+    let cuda = run_wave2_p2_suite(cuda_dev)?;
+
+    assert_eq!(cpu.bools, cuda.bools, "Wave 2 bool outputs diverged");
+    assert_eq!(cpu.i64_vecs, cuda.i64_vecs, "Wave 2 i64 outputs diverged");
+    assert_eq!(cpu.f32_vecs.len(), cuda.f32_vecs.len());
+    for (idx, (a, b)) in cpu.f32_vecs.iter().zip(&cuda.f32_vecs).enumerate() {
+        assert_f32_close(&format!("f32_vec[{idx}]"), a, b, 1e-2);
+    }
+
+    assert_eq!(cpu.attn_runs.len(), cuda.attn_runs.len());
+    for (idx, ((co, cl, cdq, cdk, cdv), (go, gl, gdq, gdk, gdv))) in
+        cpu.attn_runs.iter().zip(&cuda.attn_runs).enumerate()
+    {
+        let dtype_idx = idx / 4; // 0=F32, 1=F16, 2=BF16
+        let mode_idx = idx % 4; // 3 = BiasTensor with all-masked row 0
+        let tol = match dtype_idx {
+            0 => 1e-3,
+            1 => 2e-2,
+            _ => 4e-2,
+        };
+        assert_f32_close(&format!("attn[{idx}].out"), co, go, tol);
+        assert_f32_close(&format!("attn[{idx}].lse"), cl, gl, tol);
+        assert_f32_close(&format!("attn[{idx}].dq"), cdq, gdq, tol);
+        assert_f32_close(&format!("attn[{idx}].dk"), cdk, gdk, tol);
+        assert_f32_close(&format!("attn[{idx}].dv"), cdv, gdv, tol);
+        if mode_idx == 3 {
+            // Verify all-masked row 0 has exact zero output and zero dq across all 4 heads (no NaN).
+            for h in 0..4 {
+                let row0 = h * 36 * 16;
+                for d in 0..16 {
+                    assert_eq!(go[row0 + d], 0.0, "attn[{idx}] row0 out must be 0");
+                    assert_eq!(gdq[row0 + d], 0.0, "attn[{idx}] row0 dq must be 0");
+                }
+            }
+        }
+    }
+
+    // Directly verify 2-stage parallel `CudaReduceOp::Min` on `axis = 8192` vs CPU `min_dim`.
+    let red_cpu = Tensor::deterministic_sin(&[2, 8192], 11.0, 0.7, Device::Cpu)?;
+    let (min_cpu, _) = red_cpu.min_dim(-1, false)?;
+    let ctx = existing_cuda_context(ord).expect("mock cuda ctx");
+    let in_buf = ctx.alloc_from_bytes(&red_cpu.to_bytes()?)?;
+    let mut out_buf = ctx.alloc_uninit(2 * 4)?;
+    let _ = ctx.launch_reduce_axis(
+        &in_buf,
+        &mut out_buf,
+        0,
+        2,
+        8192,
+        1,
+        CudaReduceOp::Min,
+        DType::F32,
+    )?;
+    let out_bytes = fire::backend::StorageBuffer::Cuda(out_buf).copy_to_host_bytes()?;
+    let min_cuda: Vec<f32> = out_bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
+        .collect();
+    assert_f32_close(
+        "reduce_axis_min_2stage",
+        &min_cpu.to_f32_vec()?,
+        &min_cuda,
+        1e-6,
+    );
+
+    // Regression H3: Complex64 -> Bool must honor non-zero / NaN imaginary parts with 0 fallbacks.
+    let c64_bytes: Vec<u8> = [0.0f32, 0.0, 0.0, 1.0, 0.0, f32::NAN, 2.0, 0.0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let c64_cuda = Tensor::from_bytes(&c64_bytes, &[4], DType::Complex64, cuda_dev)?;
+    let fb_before = execution_stats().cpu_fallback_ops;
+    let c64_bool = c64_cuda.to_dtype(DType::Bool)?.to_bool_vec()?;
+    assert_eq!(execution_stats().cpu_fallback_ops - fb_before, 0);
+    assert_eq!(c64_bool, vec![false, true, true, true]);
+
+    // Regression M1: NaN bias score in FlashAttention-2 P2 must propagate NaN to out and lse.
+    let q_nan = Tensor::ones(&[1, 1, 2, 4], DType::F32, cuda_dev)?;
+    let k_nan = Tensor::ones(&[1, 1, 2, 4], DType::F32, cuda_dev)?;
+    let v_nan = Tensor::ones(&[1, 1, 2, 4], DType::F32, cuda_dev)?;
+    let b_nan = Tensor::from_f32(
+        &[f32::NAN, f32::NEG_INFINITY, 0.0, f32::NAN],
+        &[2, 2],
+        cuda_dev,
+    )?;
+    let (out_nan, lse_nan) = flex_attention_with_lse(
+        &q_nan,
+        &k_nan,
+        &v_nan,
+        Some(&FlexScoreMod::BiasTensor { bias: b_nan }),
+        None,
+        None,
+        false,
+    )?;
+    assert!(out_nan.to_f32_vec()?.iter().all(|v| v.is_nan()));
+    assert!(lse_nan.to_f32_vec()?.iter().all(|v| v.is_nan()));
+
     Ok(())
 }

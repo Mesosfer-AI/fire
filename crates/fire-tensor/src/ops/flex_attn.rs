@@ -583,8 +583,9 @@ impl GradNode for FlexAttentionBackward {
             i
         });
 
+        let need_dbias = bias_orig.as_ref().is_some_and(Tensor::requires_grad);
         let (dq_buf, dk_buf, dv_buf, db_buf) = Tensor::with_views(&tensors, |views| {
-            dispatch_wave14::run_flex_attention_bwd(
+            dispatch_wave14::run_flex_attention_bwd_with_options(
                 views[0],
                 views[1],
                 views[2],
@@ -599,6 +600,7 @@ impl GradNode for FlexAttentionBackward {
                 self.scale,
                 self.softcap,
                 self.window,
+                need_dbias,
             )
         })?;
 

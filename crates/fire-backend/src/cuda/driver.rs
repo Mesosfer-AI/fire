@@ -246,6 +246,18 @@ pub type FnCuMemcpyDtoHAsync = unsafe extern "system" fn(
     byte_count: usize,
     h_stream: CuStream,
 ) -> CuResult;
+pub type FnCuMemcpyDtoDAsync = unsafe extern "system" fn(
+    dst_device: CuDevicePtr,
+    src_device: CuDevicePtr,
+    byte_count: usize,
+    h_stream: CuStream,
+) -> CuResult;
+pub type FnCuMemsetD8Async = unsafe extern "system" fn(
+    dst_device: CuDevicePtr,
+    uc: u8,
+    n: usize,
+    h_stream: CuStream,
+) -> CuResult;
 
 pub type FnCuStreamBeginCapture =
     unsafe extern "system" fn(h_stream: CuStream, mode: CuStreamCaptureMode) -> CuResult;
@@ -457,6 +469,8 @@ pub struct CudaAsyncSymbols {
     pub cu_mem_free_host: Option<FnCuMemFreeHost>,
     pub cu_memcpy_htod_async: Option<FnCuMemcpyHtoDAsync>,
     pub cu_memcpy_dtoh_async: Option<FnCuMemcpyDtoHAsync>,
+    pub cu_memcpy_dtod_async: Option<FnCuMemcpyDtoDAsync>,
+    pub cu_memset_d8_async: Option<FnCuMemsetD8Async>,
     // CUDA Graphs
     pub cu_stream_begin_capture: Option<FnCuStreamBeginCapture>,
     pub cu_stream_end_capture: Option<FnCuStreamEndCapture>,
@@ -766,6 +780,13 @@ impl LoadedCudaDriver {
                 FnCuMemcpyDtoHAsync
             )
             .or_else(|| load_sym_opt!(lib, b"cuMemcpyDtoHAsync\0", FnCuMemcpyDtoHAsync)),
+            cu_memcpy_dtod_async: load_sym_opt!(
+                lib,
+                b"cuMemcpyDtoDAsync_v2\0",
+                FnCuMemcpyDtoDAsync
+            )
+            .or_else(|| load_sym_opt!(lib, b"cuMemcpyDtoDAsync\0", FnCuMemcpyDtoDAsync)),
+            cu_memset_d8_async: load_sym_opt!(lib, b"cuMemsetD8Async\0", FnCuMemsetD8Async),
             cu_stream_begin_capture: load_sym_opt!(
                 lib,
                 b"cuStreamBeginCapture_v2\0",

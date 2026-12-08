@@ -729,7 +729,7 @@ impl super::CudaContext {
             return Ok(PtxCacheHit::Memory);
         }
 
-        let grid = grid_1d(rows, BLOCK_1D, OP)?;
+        let grid = [checked_u32(rows.clamp(1, 65_535), OP, "grid_x")?, 1, 1];
         let mut x_ptr = x.device_ptr();
         let mut w_ptr = weight.map_or(0u64, CudaBuffer::device_ptr);
         let mut out_ptr = out.device_ptr();
@@ -946,6 +946,11 @@ impl super::CudaContext {
         )?;
         if total_slices == 0 {
             return Ok(PtxCacheHit::Memory);
+        }
+
+        if axis >= 64 && op != CudaReduceOp::Var {
+            return self
+                .launch_reduce_axis_parallel_p2(x, out, x_offset, outer, axis, inner, op, dtype);
         }
 
         let grid = grid_1d(total_slices, BLOCK_1D, OP)?;
@@ -2060,13 +2065,26 @@ impl super::CudaContext {
         self.validate_strided_bounds_cuda(src_buf, &x, OP, "x")?;
         let numel = x.shape.checked_numel()?;
         let out_bytes = checked_elem_bytes(numel, dst_dtype.byte_size(), OP, "out")?;
-        let out = self.pool.alloc_zeroed(out_bytes)?;
         if numel == 0 {
-            return Ok(out);
+            return self.pool.alloc_zeroed(0);
         }
+        let mut out = self.pool.alloc_uninit(out_bytes)?;
 
         let is_contig = x.is_contiguous();
         let rank = x.shape.rank();
+        if rank <= 8 {
+            self.launch_cast_strided_p2(
+                src_buf,
+                &mut out,
+                x.offset,
+                x.shape.dims(),
+                x.strides.as_slice(),
+                is_contig,
+                x.dtype,
+                dst_dtype,
+            )?;
+            return Ok(out);
+        }
         let meta_buf = if is_contig {
             None
         } else {
@@ -2137,16 +2155,27 @@ impl super::CudaContext {
         let numel = x.shape.checked_numel()?;
         let elem_bytes = x.dtype.byte_size();
         let out_bytes = checked_elem_bytes(numel, elem_bytes, OP, "out")?;
-        let mut out = self.pool.alloc_zeroed(out_bytes)?;
         if numel == 0 {
-            return Ok(out);
+            return self.pool.alloc_zeroed(0);
         }
+        let mut out = self.pool.alloc_uninit(out_bytes)?;
         if x.is_dense_zero_offset() && src_buf.len() == out_bytes {
             self.copy_device_to_device(src_buf, &mut out)?;
             return Ok(out);
         }
 
         let rank = x.shape.rank();
+        if rank <= 8 {
+            self.launch_strided_to_dense_p2(
+                src_buf,
+                &mut out,
+                x.offset,
+                x.shape.dims(),
+                x.strides.as_slice(),
+                elem_bytes,
+            )?;
+            return Ok(out);
+        }
         let meta_buf = if rank > 0 {
             let mut meta_bytes = Vec::with_capacity(rank.saturating_mul(16));
             for &d in x.shape.dims() {
@@ -6809,7 +6838,7 @@ mod mock_cuda_runtime {
             _ => {
                 // SAFETY: `params` is a valid CUDA launch parameter array for the kernel named
                 // by `kernel_name`, and `clone_vram`/`write_vram` access the mock VRAM map safely.
-                let _ = unsafe {
+                let handled = unsafe {
                     crate::cuda::ops_dispatch_nanochat::try_eval_mock_nanochat_kernel(
                         kernel_name,
                         params,
@@ -6817,6 +6846,17 @@ mod mock_cuda_runtime {
                         write_vram,
                     )
                 };
+                if !handled {
+                    // SAFETY: Same contract for Wave 2 (`P2`) CUDA kernels.
+                    let _ = unsafe {
+                        crate::cuda::ops_dispatch_p2::try_eval_mock_p2_kernel(
+                            kernel_name,
+                            params,
+                            clone_vram,
+                            write_vram,
+                        )
+                    };
+                }
             }
         }
     }
@@ -7917,7 +7957,13 @@ mod tests {
 
         let launches_after_ctx1 = launch_log().lock().unwrap_or_else(|e| e.into_inner()).len();
         assert_eq!(launches_after_ctx1, 18);
-        assert!(SYNC_COUNTER.load(Ordering::Relaxed) >= 18);
+        let sync_before = SYNC_COUNTER.load(Ordering::Relaxed);
+        assert!(
+            sync_before < 18,
+            "default-stream async launches must not force per-launch cuStreamSynchronize (got {sync_before})"
+        );
+        ctx.synchronize().expect("explicit synchronize");
+        assert_eq!(SYNC_COUNTER.load(Ordering::Relaxed), sync_before + 1);
         assert_eq!(COMPILE_COUNTER.load(Ordering::Relaxed), 16);
 
         // Verify Disk tier PTX cache hit on a brand-new CudaContext sharing the same cache_dir!
