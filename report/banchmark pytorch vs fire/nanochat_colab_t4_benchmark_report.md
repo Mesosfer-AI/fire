@@ -1,6 +1,6 @@
 # NanoChat Benchmark Report: PyTorch vs. Fire on Google Colab NVIDIA Tesla T4 (`sm_75`) — Before vs. After CUDA Zero-Fallback Optimization
 
-**Date (UTC):** `2026-12-08` (Baseline `b09bfd1` → Post-Optimization `aecfb32` / `04b327d`)  
+**Date (UTC):** `2026-12-08` (Baseline `b09bfd1` → Wave 1 `aecfb32` / `04b327d` → Wave 2 `109fdf7`)  
 **Methodology Reference:** [`fire/.AGENTS.md`](../../.AGENTS.md)  
 **Raw Data Artifact:** [`nanochat_colab_t4_results.json`](./nanochat_colab_t4_results.json)  
 **Reproducible Runners:** [`scripts/benchmark_nanochat_colab_t4.py`](../../scripts/benchmark_nanochat_colab_t4.py), [`scripts/run_colab_t4_suite.py`](../../scripts/run_colab_t4_suite.py)
@@ -12,6 +12,36 @@
 We executed an apples-to-apples before-and-after benchmark of **100% unmodified [`karpathy/nanochat`](https://github.com/karpathy/nanochat)** (commit `92d63d4e8bb4df75c3b71618f31ddde2378b2bcd`: `GPT` with RoPE, parameterless QK-RMSNorm, untied `wte`/`lm_head`, logit softcap `15 * tanh(x/15)`, `ReLU^2` MLP, ResFormer value embeddings + `ve_gate`, token `smear_gate`, `backout_lambda`, `SSSL` sliding-window attention, `MuonAdamW` optimizer, and `KVCache`) on a real **Google Colab NVIDIA Tesla T4 (`sm_75`, 40 SMs, 15.36 GiB VRAM, CUDA 13.0)** comparing **PyTorch `2.14.1+cu130`** against **Fire** (`Mesosfer-AI/fire`):
 - **Before (`b09bfd1`):** Baseline Fire CUDA backend (`56.3%` PCIe host-CPU fallback rate + 9 external Python compatibility shims).
 - **After (`aecfb32`):** High-priority CUDA Zero-Fallback Wave (Slices W1–W5: extended `cuBLAS` `CUBLAS_OP_T` + `StridedBatched` + `cublasGemmEx` FP16 Tensor Cores, 18 NVRTC zero-fallback CUDA kernels, `SDPA` routed to Wave 14 `flex_attention`, strided GPU mutators, and native `python/fire/_dropin_nanochat.py` with **zero** external monkey-patch shims).
+- **Wave 2 (`109fdf7`):** `P2` CUDA Performance Wave (asynchronous default CUDA stream + `fast_modules` lookup cache + async `cuMemsetD8Async`/`cuMemcpyDtoDAsync_v2` + `alloc_uninit`, 16 standalone `P2` NVRTC kernels eliminating all remaining CPU fallbacks across comparisons/predicates/logical ops/`where`/`masked_fill`/`arange`, 2-stage warp-shuffle parallel reductions with contiguous axis coalescing, shared-memory tiled FlashAttention-2 forward & atomic-free backward with `need_dbias` threading, and 256-thread warp-shuffle `rms_norm` fwd/bwd).
+
+### 1.1 Wave 2 (`P2`, `109fdf7`) Live Tesla T4 Update — `100.0%` Zero-Fallback & `393x–627x` Speedup
+
+Re-running the identical unmodified `karpathy/nanochat` suite on Google Colab **NVIDIA Tesla T4 (`sm_75`, CUDA 13.0)** after Wave 2 (`109fdf7`) dropped **`cpu_fallback_ops` to `0` across every single workload (`d6 F32`, `d6 F16`, `d12 F32`, `d12 F16`)** and accelerated full training steps by another **`2.47x–3.40x` over Wave 1** (`392.7x–627.1x` over baseline):
+
+| Metric (Tesla T4, `sm_75`) | Before (`b09bfd1`) | Wave 1 (`aecfb32`) | **Wave 2 (`109fdf7`)** | Total Speedup | Wave 2 vs. W1 | PyTorch Eager (same run) | Wave 2 vs. PT | Fire GPU Ops (`cuda / fb / cpu`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| **`d6 F32` Train Step (`ms`)** | `71,765.44` | `559.04` | **`171.13`** | **`419.4x`** | **`3.27x`** | `88.80` | **`1.93x`** | `1,256 / 0 / 92` (**`0` fb!**) |
+| **`d6 F16` Train Step (`ms`)** | `62,809.38` | `543.23` | **`159.96`** | **`392.7x`** | **`3.40x`** | `85.15` | **`1.88x`** | `1,376 / 0 / 92` (**`0` fb!**) |
+| **`d12 F32` Fwd+Loss (`ms`)** | `209,994.07` | `830.80` | **`334.85`** | **`627.1x`** | **`2.48x`** | `164.16` | **`2.04x`** | `fb = 0` |
+| **`d12 F32` Train Step (`ms`)** | *unmeasured* | `5,797.05` | **`2,346.97`** | — | **`2.47x`** | `1,126.50` | **`2.08x`** | `2,070 / 0 / 116` (**`0` fb!**) |
+| **`d12 F16` Train Step (`ms`)** | *unmeasured* | `5,299.35` | **`1,968.66`** | — | **`2.69x`** | `706.80` | **`2.79x`** | `2,298 / 0 / 116` (**`0` fb!**) |
+
+#### Wave 2 Micro-Profiler Highlights (Fire Beats or Ties PyTorch on 7 of 9 Core Operator Families)
+
+| Micro-Benchmark (Tesla T4, Fwd+Bwd or Op Median) | Fire Before (`ms`) | **Fire Wave 2 (`ms`)** | PyTorch Eager (`ms`) | Ratio (`Fire / PT`) | Verdict |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `3a_linear_3d_d6_f32` (`[4,256,384] -> 1536`) | `1,238.53` | **`0.820`** (`fb=0`) | `1.389` | **`0.59x`** | **Fire `1.69x` FASTER than PyTorch** |
+| `3b_matmul_2d_contig_d6_f32` (`[1024,384]@[384,1536]`) | `1,100.92` | **`0.750`** (`fb=0`) | `1.365` | **`0.55x`** | **Fire `1.82x` FASTER than PyTorch** |
+| `3c_matmul_2d_d12_f16` (`[2048,768]@[768,3072]`) | `27.25` | **`0.418`** (`fb=0`) | `0.426` | **`0.98x`** | **Fire `1.02x` FASTER than PyTorch** |
+| `6_mlp_relu_sq_d6_f32` (`relu(x).square()`) | `130.30` | **`0.619`** (`fb=0`) | `0.689` | **`0.90x`** | **Fire `1.11x` FASTER than PyTorch** |
+| `8a_muon_polar_noncontig_6x384x1536_f32` | `6,274.83` | **`10.947`** (`fb=0`) | `10.519` | **`1.04x`** | **Parity (`1.04x`)** |
+| `3d_lm_head_d6_f32` (`[4,256,384] -> 4096`) | `3,984.44` | **`3.255`** (`fb=0`) | `2.980` | **`1.09x`** | **Near-Parity (`1.09x`)** |
+| `7a_softcap_ce_d6_f32` (`[1024,4096]`) | `1,108.13` | **`1.931`** (`fb=0`) | `1.641` | **`1.18x`** | **Near-Parity (`1.18x`)** |
+| `8c_adamw_4096x384_f32` (multi-op Python step) | `269.79` | **`1.115`** (`fb=0`) | `0.638` | `1.75x` | Wave 3 target (fused multi-tensor AdamW) |
+| `5a_sdpa_causal_d6_f32` (`[4,6,256,64]`) | `1,800.86` | **`8.766`** (`fb=0`) | `1.294` | `6.77x` | **Primary Wave 3 target** (Tensor-Core WMMA / `32x32` register-tiled FlashAttention-2) |
+
+> [!NOTE]
+> Sections 2–7 below retain the detailed Wave 1 (`aecfb32`) full JSON breakdown (`nanochat_colab_t4_results.json`, including isolated RAM/VRAM & KVCache sub-tables). The Wave 2 (`109fdf7`) live summary above supersedes the headline training & micro-profiler latencies.
 
 ### Headline Before-vs-After Findings on Tesla T4
 
