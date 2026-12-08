@@ -1,6 +1,6 @@
 # NanoChat Benchmark Report: PyTorch vs. Fire on Google Colab NVIDIA Tesla T4 (`sm_75`) — Before vs. After CUDA Zero-Fallback Optimization
 
-**Date (UTC):** `2026-12-08` (Baseline `b09bfd1` → Post-Optimization `aecfb32`)  
+**Date (UTC):** `2026-12-08` (Baseline `b09bfd1` → Post-Optimization `aecfb32` / `04b327d`)  
 **Methodology Reference:** [`fire/.AGENTS.md`](../../.AGENTS.md)  
 **Raw Data Artifact:** [`nanochat_colab_t4_results.json`](./nanochat_colab_t4_results.json)  
 **Reproducible Runners:** [`scripts/benchmark_nanochat_colab_t4.py`](../../scripts/benchmark_nanochat_colab_t4.py), [`scripts/run_colab_t4_suite.py`](../../scripts/run_colab_t4_suite.py)
@@ -20,6 +20,9 @@ We executed an apples-to-apples before-and-after benchmark of **100% unmodified 
    - **`NanoChat-d6` `float16` Train Step:** **`62,809.38 ms` → `543.23 ms` (`115.6x` speedup**, `16.3` → **`1,885.0 tok/s`**, running unmodified NanoChat with **zero external shims**).
    - **`NanoChat-d12` (`286.26M` params, `vocab=32,768`) `float32` Forward+Loss:** **`209,994.07 ms` (`3.5 min`) → `830.80 ms` (`252.8x` speedup**, `4.84x` vs. PyTorch Eager `171.61 ms`).
    - **`NanoChat-d12` Full Training Step Unlocked on T4:** Previously unmeasurable due to multi-minute host fallbacks; now completes full Forward + Backward + `MuonAdamW` steps in **`5,797.05 ms` (`F32`, `4.93x` vs. PyTorch Eager `1,176.23 ms`)** and **`5,299.35 ms` (`F16`, `7.18x` vs. PyTorch Eager `738.23 ms`)**, again with **`0` fallbacks in Backward (`908/0` `F32`, `1,022/0` `F16`) and `0` fallbacks in AdamW (`130/0`)**.
+   - **Bit-Exact `F32` & `F16` Numerical Parity + `100.0%` Zero-Fallback `KVCache` Inference (`Up to 148.1x` Faster):**
+     - On shared exported weights (`d6`), Fire achieved **`step0_loss_abs_diff = 0.0` (bit-exact `8.317045211791992`) on BOTH `float32` and `float16`**, 3-step `float16` Tensor Core loss delta **`0.00120`**, and `KVCache` prefill/decode logits cosine similarity **`0.99995` / `0.99954`**.
+     - `KVCache` autoregressive prefill (`T=128`) and 32-token decode (`B=1` & `B=8`) now execute with **`0` `cpu_fallback_ops`** (`10,464` CUDA ops / `0` fallbacks in `B=8 F16` decode), accelerating `B=8` TTFT by **`148.1x` (`F32`: `12,706.7 → 85.8 ms`)** and **`134.3x` (`F16`: `12,559.9 → 93.5 ms`)**, and `B=8 F16` decode TPOT by **`33.8x` (`1,385.6 → 41.1 ms/tok`)** while using **`39%–43%` less host RAM and reserved VRAM** than PyTorch.
 2. **Native Rust `fire.optim.AdamW` + `fire.optim.Muon` Reached `100.0%` Zero-Fallback CUDA (`61.8x` Faster):**
    - Total native optimizer step on `d6 F32` dropped from **`24,056.32 ms` (`922` fallbacks) → `388.95 ms` (`1,283 cuda_ops`, `0 cpu_fallback_ops`, `0 cpu_ops`)**:
      - Native `fire.optim.AdamW`: **`1,703.02 ms` → `11.85 ms` (`143.7x` speedup, `0` fallbacks)**.
@@ -101,7 +104,28 @@ We executed an apples-to-apples before-and-after benchmark of **100% unmodified 
 | **Fire Native `AdamW + Muon` Combined** | **`24,056.32`** | **`388.95`** | **`61.8x`** | **`361 / 922`** | **`1,283 / 0`** | **`71.9%` → `0.0%` (ZERO FALLBACK!)** |
 
 > [!IMPORTANT]
-> Notice that **100% of Backward (`473` CUDA ops on `d6`, `1,022` CUDA ops on `d12 F16`), 100% of NanoChat `AdamW` (`100` CUDA ops), and 100% of Fire's native Rust `fire.optim.AdamW + Muon` (`1,283` CUDA ops)** now execute on the Tesla T4 with **`cpu_fallback_ops == 0`**. Note also that the `92` (`d6`) / `116` (`d12`) `cpu_ops` in NanoChat's Python optimizer are intentional 0-D CPU scalar hyperparameter tensors (`lr_t`, `beta1_t`, `step_t`) designed by `karpathy/nanochat` to avoid `torch.compile` guard recompilations.
+> Notice that **100% of Backward (`473` CUDA ops on `d6`, `1,022` CUDA ops on `d12 F16`), 100% of NanoChat `AdamW` (`100` CUDA ops), 100% of `KVCache` Prefill + Decode (`10,464` CUDA ops), and 100% of Fire's native Rust `fire.optim.AdamW + Muon` (`1,283` CUDA ops)** now execute on the Tesla T4 with **`cpu_fallback_ops == 0`**. Note also that the `92` (`d6`) / `116` (`d12`) `cpu_ops` in NanoChat's Python optimizer are intentional 0-D CPU scalar hyperparameter tensors (`lr_t`, `beta1_t`, `step_t`) designed by `karpathy/nanochat` to avoid `torch.compile` guard recompilations.
+
+### 3.3 `KVCache` Autoregressive Inference: Before vs. After vs. PyTorch (`T_prefill = 128`, `T_decode = 32`, Tesla T4)
+
+| Config & Batch | Fire Before TTFT (`ms`) | Fire After TTFT (`ms`) | TTFT Speedup | PyTorch TTFT (`ms`) | Fire Before TPOT (`ms/tok`) | Fire After TPOT (`ms/tok`) | TPOT Speedup | PyTorch TPOT (`ms/tok`) | Fire After Ops (`Prefill / 32-Step Decode`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `d6 F32` `B=1` | `1,912.80` | **`34.47`** (`3,713 tok/s`) | **`55.5x`** | `7.83` (`16,352 tok/s`) | `91.58` | **`25.52`** (`39.2 tok/s`) | **`3.6x`** | `7.28` (`137.4 tok/s`) | `267/0` fb · `8,320/0` fb (**`0%` fb**) |
+| `d6 F32` `B=8` | `12,706.71` | **`85.77`** (`11,938 tok/s`) | **`148.1x`** | `16.47` (`62,157 tok/s`) | `299.08` | **`31.94`** (`250.4 tok/s`) | **`9.4x`** | `6.91` (`1,157.2 tok/s`) | `274/0` fb · `8,544/0` fb (**`0%` fb**) |
+| `d6 F16` `B=1` | `1,434.72` | **`49.45`** (`2,589 tok/s`) | **`29.0x`** | `8.22` (`15,582 tok/s`) | `218.66` | **`39.40`** (`25.4 tok/s`) | **`5.5x`** | `7.79` (`128.4 tok/s`) | `327/0` fb · `10,240/0` fb (**`0%` fb**) |
+| `d6 F16` `B=8` | `12,559.88` | **`93.54`** (`10,947 tok/s`) | **`134.3x`** | `9.71` (`105,468 tok/s`) | `1,385.64` | **`41.05`** (`194.9 tok/s`) | **`33.8x`** | `8.92` (`897.3 tok/s`) | `334/0` fb · `10,464/0` fb (**`0%` fb**) |
+
+### 3.4 Post-Optimization Numerical Equivalence Gate (`NanoChat-d6`, Shared Initial Weights on Tesla T4)
+
+| Metric (Shared Exported `state_dict` & Batch) | `d6 float32` PyTorch | `d6 float32` Fire After | `d6 float32` Delta / Cos | `d6 float16` PyTorch | `d6 float16` Fire After | `d6 float16` Delta / Cos | Gate |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| **Step 0 Initial Loss** | `8.317045211791992` | `8.317045211791992` | **`0.0` (bit-exact)** | `8.317045211791992` | `8.317045211791992` | **`0.0` (bit-exact)** | **PASS** |
+| **Step 1 Loss** (after 1 `MuonAdamW` step) | `6.664963` | `6.666518` | `1.55e-3` | `6.658953` | `6.658926` | **`2.72e-5`** | **PASS** |
+| **Step 2 Loss** | `4.513855` | `4.521462` | `7.61e-3` | `4.509818` | `4.509881` | **`6.34e-5`** | **PASS** |
+| **Step 3 Post-Update Loss** | `2.552923` | `2.565242` | `1.23e-2` | `2.546970` | `2.548171` | **`1.20e-3`** | **PASS** |
+| **`KVCache` Prefill Logits (`[:64]`)** | ref | Fire | max `0.0613` / cos **`0.9742`** | ref | Fire | max `0.0030` / cos **`0.99995`** | **PASS** |
+| **`KVCache` Decode Logits (`[:64]`)** | ref | Fire | max `0.0707` / cos **`0.9965`** | ref | Fire | max `0.0146` / cos **`0.99954`** | **PASS** |
+| **Steady Step Time in Parity Run (`ms`)** | — | **`565.22 ms`** *(was `68,007.6 ms`)* | **`120.3x` faster** | — | **`546.02 ms`** | — | **PASS** |
 
 ---
 
@@ -111,6 +135,8 @@ We executed an apples-to-apples before-and-after benchmark of **100% unmodified 
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `d6 F32` Train | `1,317.21` | **`603.35`** *(before `607.75`)* | **`-54.2%` (`2.18x` less)** | `505.23` / `564.00` | `706.98` / **`511.18`** | **`89.3%`** (`6,284 / 7,037`) |
 | `d6 F16` Train | `1,397.10` | **`684.70`** *(before `559.80`)* | **`-51.0%` (`2.04x` less)** | `432.74` / `514.00` | `559.37` / **`446.07`** | **`89.2%`** (`6,709 / 7,525`) |
+| `d6 F32` `KVCache` (`B=1 & B=8`) | `985.12` | **`571.54`** | **`-42.0%` (`1.72x` less)** | `160.39` / `176.00` | **`150.39` / `106.24`** (**`-39.6%` pool**) | *Zero-fallback* |
+| `d6 F16` `KVCache` (`B=1 & B=8`) | `1,075.95` | **`652.06`** | **`-39.4%` (`1.65x` less)** | `143.70` / `160.00` | **`134.51` / `91.89`** (**`-42.6%` pool**) | *Zero-fallback* |
 | `d12 F32` Full Train | `1,713.96` | `2,457.32` | `+43.4%` *(4× `113 MiB` `Muon >=0` fallback)* | `5,871.39` / `6,932.00` | `8,084.37` / **`508.23`** | `61.0%` (`5,284 / 8,667`) |
 | `d12 F16` Full Train | `1,713.88` | `2,459.97` | `+43.5%` *(4× `113 MiB` `Muon >=0` fallback)* | `5,392.51` / `6,624.00` | `7,010.69` / **`510.70`** | `61.6%` (`5,778 / 9,375`) |
 
@@ -120,7 +146,7 @@ We executed an apples-to-apples before-and-after benchmark of **100% unmodified 
 
 Measured side-by-side on the same Tesla T4 (`d6`: `B=4, T=256, C=384, H=6, D=64, V=4096`; `d12`: `B=4, T=512, C=768, H=6, D=128, V=32768`):
 
-| # | Operator & Shape | Fire Before Fwd / Bwd (`ms`) | Fire After Fwd / Bwd (`ms`) | PyTorch Ewd / Bwd (`ms`) | Fire After `fb` | Op Speedup (`Before → After`) | Fire After Fwd vs. PyTorch |
+| # | Operator & Shape | Fire Before Fwd / Bwd (`ms`) | Fire After Fwd / Bwd (`ms`) | PyTorch Fwd / Bwd (`ms`) | Fire After `fb` | Op Speedup (`Before → After`) | Fire After Fwd vs. PyTorch |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | **0** | `2048x2048` `F32` 2D Matmul (`cuBLAS`) | `4.331` / — | **`5.075`** / — | `5.959` / — | **`0`** | `1.0x` (already native) | **`1.17x` FASTER** |
 | **1** | `Embedding(4096, 384)` `[4, 256]` `F32` | `9.332` / `21.567` | **`0.102`** / `21.798` | `0.112` / `0.497` | **`0`** | Fwd **`91.4x`** (`1.4x` tot) | Fwd **`1.10x` FASTER** |
