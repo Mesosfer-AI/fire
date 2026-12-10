@@ -721,7 +721,7 @@ fn cuda_reduce_dims_op_with_ctx(
     if reduce_count == 0 {
         let mut out = ctx.alloc_zeroed(out_bytes)?;
         match cu_op {
-            CudaReduceOp::Sum => return Ok((out_shape, out)),
+            CudaReduceOp::Sum | CudaReduceOp::SumSquares => return Ok((out_shape, out)),
             CudaReduceOp::Mean | CudaReduceOp::Var => {
                 let flat = Shape::new(&[out_numel]);
                 let st = Strides::contiguous(&flat);
@@ -970,7 +970,7 @@ pub(crate) fn run_cuda_lp_norm(
         )));
     }
     let ctx = cuda::cuda_context_for_ordinal(dev_ord)?;
-    let _ = as_cuda_buf(x.buf, OP)?;
+    let x_buf = as_cuda_buf(x.buf, OP)?;
 
     let out_numel = out_shape.checked_numel()?;
     let out_bytes = checked_byte_len(out_numel, x.dtype, OP)?;
@@ -978,6 +978,31 @@ pub(crate) fn run_cuda_lp_norm(
         let out = ctx.alloc_zeroed(out_bytes)?;
         record_cuda_op(dev_ord);
         return Ok((out_shape, StorageBuffer::Cuda(out)));
+    }
+
+    let first_trailing_axis = x.shape.rank() - dims.len();
+    if ord == 2.0
+        && x.dtype == DType::F32
+        && x.is_contiguous()
+        && (dims.is_empty() || dims.iter().all(|&dim| dim >= first_trailing_axis))
+    {
+        // Use the original reduction partition and order. Square during the load to
+        // avoid materializing and rereading a full F32 buffer (e.g. Muon's batched norms).
+        let mut sums = ctx.alloc_uninit(out_bytes)?;
+        ctx.launch_reduce_axis(
+            x_buf,
+            &mut sums,
+            x.offset,
+            out_numel,
+            reduce_count,
+            1,
+            CudaReduceOp::SumSquares,
+            DType::F32,
+        )?;
+        let mut norms = ctx.alloc_uninit(out_bytes)?;
+        ctx.launch_unary(&sums, &mut norms, 0, out_numel, UnaryOp::Sqrt, DType::F32)?;
+        record_cuda_op(dev_ord);
+        return Ok((out_shape, StorageBuffer::Cuda(norms)));
     }
 
     // Compute in F32 to avoid intermediate F16 squaring overflow and preserve precision.
@@ -3060,6 +3085,65 @@ mod tests {
             .iter()
             .map(|&c| f32::from_le_bytes(c))
             .collect()
+    }
+
+    #[test]
+    fn mock_cuda_f32_trailing_l2_norm_avoids_full_size_temporary() -> FireResult<()> {
+        let ord = 884;
+        let dev = Device::Cuda(ord);
+        let ctx = new_mock_cuda_context(ord)?;
+        let _guard = MockCudaContextGuard::install(ord, ctx.clone());
+        let shape = Shape::new(&[3, 64, 96]);
+        let strides = Strides::contiguous(&shape);
+        let offset = 64 * 96;
+        let values: Vec<f32> = (0..shape.numel() + offset)
+            .map(|i| ((i % 317) as f32 - 158.0) / 159.0)
+            .collect();
+        let buf = upload_to_discrete_gpu(dev, &f32_bytes(&values))?;
+        let view = TensorView {
+            buf: &buf,
+            shape: &shape,
+            strides: &strides,
+            offset,
+            dtype: DType::F32,
+        };
+
+        // Exercise the block-per-row kernel and the two-stage batch-of-matrices kernel.
+        for axes in [&[2][..], &[1, 2][..]] {
+            ctx.reset_peak_memory();
+            let active = ctx.memory_stats().active_bytes;
+            let (out_shape, actual) = run_cuda_lp_norm(ord, view, 2.0, axes, true)?;
+            assert!(
+                ctx.memory_stats().peak_active_bytes - active < shape.numel() * 4,
+                "norm should avoid a full-sized temporary for {axes:?}"
+            );
+            let squares = upload_to_discrete_gpu(
+                dev,
+                &f32_bytes(&values[offset..].iter().map(|x| x * x).collect::<Vec<_>>()),
+            )?;
+            let (ref_shape, sums) = run_cuda_reduce_dims(
+                ord,
+                ReduceOp::Sum,
+                TensorView {
+                    buf: &squares,
+                    offset: 0,
+                    ..view
+                },
+                axes,
+                true,
+            )?;
+            let reference = read_f32s(&sums)
+                .into_iter()
+                .map(f32::sqrt)
+                .collect::<Vec<_>>();
+            assert_eq!(out_shape, ref_shape);
+            assert_eq!(
+                actual.copy_to_host_bytes()?,
+                f32_bytes(&reference),
+                "{axes:?}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

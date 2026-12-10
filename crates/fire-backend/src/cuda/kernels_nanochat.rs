@@ -275,15 +275,20 @@ extern "C" __global__ void fire_cuda_binary_broadcast(
     for (unsigned long long flat = (unsigned long long)blockIdx.x * (unsigned long long)blockDim.x + (unsigned long long)threadIdx.x;
          flat < n;
          flat += step) {
-        unsigned long long rem = flat;
         long long ai = (long long)a_off;
         long long bi = (long long)b_off;
-        for (int d = (int)meta.rank - 1; d >= 0; --d) {
-            unsigned long long dim = meta.dims[d];
-            unsigned long long coord = rem % dim;
-            rem /= dim;
-            ai += (long long)coord * meta.sa[d];
-            bi += (long long)coord * meta.sb[d];
+        if (meta.rank == 1u) {
+            ai += (long long)flat * meta.sa[0];
+            bi += (long long)flat * meta.sb[0];
+        } else {
+            unsigned long long rem = flat;
+            for (int d = (int)meta.rank - 1; d >= 0; --d) {
+                unsigned long long dim = meta.dims[d];
+                unsigned long long coord = rem % dim;
+                rem /= dim;
+                ai += (long long)coord * meta.sa[d];
+                bi += (long long)coord * meta.sb[d];
+            }
         }
         unsigned long long a_idx = (unsigned long long)ai;
         unsigned long long b_idx = (unsigned long long)bi;

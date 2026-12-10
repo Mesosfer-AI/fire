@@ -30,6 +30,7 @@ ADAMW_TRIAL_STATE_ATOL = 2e-6
 ADAMW_TRIAL_PARITY_STEPS = 3
 ADAMW_PARITY_CASES = ("float32", "float16", "d12_float32", "d12_float16")
 ADAMW_INIT_FINGERPRINT = "initialization_sha256"
+D12_KERNEL_PARITY_CASES = ("d12_fp16_softcap_ce", "d12_f32_muon_row_norm", "d12_f32_muon_frobenius")
 POLAR_COEFFS = (
     (8.156554524902461, -22.48329292557795, 15.878769915207462), (4.042929935166739, -2.808917465908714, 0.5000178451051316),
     (3.8916678022926607, -2.772484153217685, 0.5060648178503393), (3.285753657755655, -2.3681294933425376, 0.46449024233003106),
@@ -407,28 +408,41 @@ def worker_native_opt() -> dict[str, Any]:
 
 
 def worker_micro(framework: str) -> dict[str, Any]:
-    mod, sync = _load_mod(framework, "float32")
+    mod, sync = _load_mod(framework, "float16")
     F, is_fire, f32, f16, i64 = mod.nn.functional, framework == "fire", mod.float32, mod.float16, mod.int64
     rn = lambda *sh, dt=f32, g=False: mod.randn(*sh, device="cuda", dtype=dt, requires_grad=g)
-    def _bench(fn: Callable[[], Any], wu: int = 2, it: int = 5) -> dict[str, Any]:
-        for _ in range(wu): fn()
+    def _bench(
+        fn: Callable[[], Any], wu: int = 2, it: int = 5, *, prepare: Callable[[], Any] | None = None,
+    ) -> dict[str, Any]:
+        for _ in range(wu):
+            if prepare is not None:
+                prepare()
+            fn()
         sync(); ts, st = [], None
         for i in range(it):
+            if prepare is not None:
+                prepare()
             if is_fire and i == 0: mod.reset_execution_stats()
             sync(); t0 = time.perf_counter(); fn(); sync(); ts.append((time.perf_counter() - t0) * 1000.0)
             if is_fire and i == 0: st = _exec_stats(mod)
         return {"median_ms": round(statistics.median(ts), 4), "iters": it, **({"exec_stats": st} if st else {})}
-    def _fb(fn: Callable[[], Any], ps: list[Any], wu: int = 2, it: int = 5) -> dict[str, Any]:
+    def _fb(fn: Callable[[], Any], ps: list[Any], wu: int = 2, it: int = 5, *, grad: Any = None) -> dict[str, Any]:
+        def backward(y: Any) -> None:
+            if grad is not None:
+                y.backward(grad)
+            else:
+                (y if y.ndim == 0 else y.sum()).backward()
+
         for _ in range(wu):
             for p in ps: p.grad = None
-            y = fn(); (y if y.ndim == 0 else y.sum()).backward()
+            backward(fn())
         sync(); ft, bt, fs, fbs = [], [], None, None
         for i in range(it):
             for p in ps: p.grad = None
             if is_fire and i == 0: mod.reset_execution_stats()
             sync(); t0 = time.perf_counter(); y = fn(); sync(); t1 = time.perf_counter()
             if is_fire and i == 0: fs = _exec_stats(mod)
-            (y if y.ndim == 0 else y.sum()).backward(); sync(); t2 = time.perf_counter()
+            backward(y); sync(); t2 = time.perf_counter()
             if is_fire and i == 0: fbs = _exec_stats(mod)
             ft.append((t1 - t0) * 1000.0); bt.append((t2 - t1) * 1000.0)
         mf, mb = statistics.median(ft), statistics.median(bt)
@@ -492,6 +506,77 @@ def worker_micro(framework: str) -> dict[str, Any]:
         return _bench(lambda: mod.stack(matrices))
 
     _run("8e_muon_stack_12x768x3072_f32", _stack_muon)
+
+    def _d12_attention(left_window: int) -> dict[str, Any]:
+        from nanochat.flash_attention import flash_attn
+
+        # NanoChat projects into BTHD. The wrapper converts to BHTD for SDPA.
+        shape = (4, 512, 6, 128)
+        q, k, v = (rn(*shape, dt=f16, g=True) for _ in range(3))
+        grad = rn(*shape, dt=f16)
+        return _fb(
+            lambda: flash_attn.flash_attn_func(q, k, v, causal=True, window_size=(left_window, 0)),
+            [q, k, v], grad=grad,
+        )
+
+    def _d12_fp16_softcap_ce() -> dict[str, Any]:
+        logits = rn(4, 512, 32768, dt=f16, g=True)
+        targets = mod.randint(0, 32768, (2048,), device="cuda", dtype=i64)
+
+        def loss() -> Any:
+            capped = 15.0 * mod.tanh(logits.float() / 15.0)
+            return F.cross_entropy(capped.view(-1, 32768), targets, ignore_index=-1)
+
+        result = _fb(loss, [logits])
+        if is_fire:
+            from fire.testing import assert_close
+
+            # Use a strided view to exercise the general CUDA broadcast path.
+            x = rn(2, 3, 16)
+            strided = x.transpose(1, 2)
+            assert_close(x / 15.0, (strided / 15.0).transpose(1, 2), rtol=0.0, atol=0.0)
+            assert_close(15.0 * x, (15.0 * strided).transpose(1, 2), rtol=0.0, atol=0.0)
+            result["exact_reference_passed"] = True
+        return result
+
+    def _d12_muon_norm(dim: int | tuple[int, int]) -> dict[str, Any]:
+        x = rn(12, 3072, 768)
+        result = _bench(lambda: x.norm(dim=dim, keepdim=True))
+        if is_fire:
+            from fire.testing import assert_close
+
+            reference = x.square().sum(dim=dim, keepdim=True).sqrt()
+            assert_close(x.norm(dim=dim, keepdim=True), reference, rtol=0.0, atol=0.0)
+            result["exact_reference_passed"] = True
+        return result
+
+    def _d12_muon(rows: int, cols: int) -> dict[str, Any]:
+        from nanochat.optim import muon_step_fused
+
+        # NanoChat keeps Muon in FP32 on the T4, including during FP16 training.
+        shape = (12, rows, cols)
+        red_dim = -1 if rows >= cols else -2
+        second_shape = (12, rows, 1) if red_dim == -1 else (12, 1, cols)
+        source = rn(*shape)
+        params = rn(*shape)
+        grads = mod.empty_like(source)
+        momentum = mod.zeros(*shape, device="cuda", dtype=f32)
+        second_momentum = mod.zeros(*second_shape, device="cuda", dtype=f32)
+        values = (0.95, 0.02 * max(1.0, rows / cols) ** 0.5, 0.0, 0.9)
+        scalars = [mod.tensor(value, dtype=f32, device="cpu") for value in values]
+        with mod.no_grad():
+            return _bench(
+                lambda: muon_step_fused(grads, params, momentum, second_momentum, *scalars, 5, red_dim),
+                prepare=lambda: grads.copy_(source),
+            )
+
+    _run("d12_fp16_sdpa_short", lambda: _d12_attention(128))
+    _run("d12_fp16_sdpa_full", lambda: _d12_attention(512))
+    _run("d12_fp16_softcap_ce", _d12_fp16_softcap_ce)
+    _run("d12_f32_muon_row_norm", lambda: _d12_muon_norm(-1))
+    _run("d12_f32_muon_frobenius", lambda: _d12_muon_norm((-2, -1)))
+    _run("d12_f32_muon_wide", lambda: _d12_muon(768, 3072))
+    _run("d12_f32_muon_tall", lambda: _d12_muon(3072, 768))
     return out
 
 
@@ -567,6 +652,25 @@ def print_summary(results: dict[str, Any]) -> None:
         fb = (fe.get("fwd_bwd_stats") or fe.get("fwd_stats") or fe.get("exec_stats") or {}).get("cpu_fallback_ops", "?")
         before = f"{BASELINE[k]:8.2f}" if k in BASELINE else f"{'—':>8s}"
         print(f"  {k:38s}: {before} -> {av if isinstance(av, (int, float)) else -1:8.3f} ms (fb={fb}) | PT={pv if isinstance(pv, (int, float)) else -1:7.3f} ms", flush=True)
+
+    probes = {
+        "d12_fp16_sdpa_short": ("FP16 sliding-window SDPA backward", "bwd_ms"),
+        "d12_fp16_sdpa_full": ("FP16 full-context SDPA backward", "bwd_ms"),
+        "d12_fp16_softcap_ce": ("FP16 cast + softcap CE backward", "bwd_ms"),
+        "d12_f32_muon_row_norm": ("FP32 Muon row norm", "median_ms"),
+        "d12_f32_muon_frobenius": ("FP32 Muon Frobenius norm", "median_ms"),
+        "d12_f32_muon_wide": ("FP32 Muon update [12, 768, 3072]", "median_ms"),
+        "d12_f32_muon_tall": ("FP32 Muon update [12, 3072, 768]", "median_ms"),
+    }
+    if any(key in mf or key in mp for key in probes):
+        print("\nd12 FP16 training micro-probes (median ms)", flush=True)
+        for key, (label, metric) in probes.items():
+            fire_probe, pt_probe = mf.get(key, {}), mp.get(key, {})
+            fire_ms, pt_ms = fire_probe.get(metric), pt_probe.get(metric)
+            fire_text = f"{fire_ms:.3f}" if fire_ms is not None else fire_probe.get("error", "—")
+            pt_text = f"{pt_ms:.3f}" if pt_ms is not None else pt_probe.get("error", "—")
+            parity = " | exact reference PASS" if fire_probe.get("exact_reference_passed") else ""
+            print(f"  {label:35s} | Fire {fire_text} | PyTorch {pt_text}{parity}", flush=True)
 
 
 def compare_adamw_trial_timing(eager: dict[str, Any], fused: dict[str, Any]) -> dict[str, Any]:
@@ -812,17 +916,27 @@ def orchestrate(patch_after: bool = False, fused_adamw: bool = False) -> None:
             "comparisons": comparisons,
             "d6_fp16_repeat": run_d6_fp16_adamw_repeat(bench_py, cenv),
         }
+        results["d12_kernel_parity_t4"] = {
+            key: micro["fire"].get(key, {}).get("exact_reference_passed") is True
+            for key in D12_KERNEL_PARITY_CASES
+        }
     OUT_JSON.write_text(json.dumps(results, indent=2), encoding="utf-8")
     print_summary(results)
     if fused_adamw:
         print_adamw_trial(results["fused_adamw_t4"])
+        failed_d12_checks = [key for key, passed in results["d12_kernel_parity_t4"].items() if not passed]
+        verdict = f"FAIL ({', '.join(failed_d12_checks)})" if failed_d12_checks else "PASS"
+        print(f"\nd12 exact CUDA kernel parity gates: {verdict}", flush=True)
     compact = json.dumps(results, separators=(",", ":")).encode("utf-8")
     b64 = base64.b64encode(zlib.compress(compact, level=9)).decode("ascii")
     print(f"\nSaved full JSON to {OUT_JSON} ({len(compact)} bytes -> {len(b64)} b64 chars)\n=== BEGIN_FIRE_T4_JSON_B64 ===", flush=True)
     for ln in textwrap.wrap(b64, 100): print(ln, flush=True)
     print("=== END_FIRE_T4_JSON_B64 ===", flush=True)
-    if fused_adamw and not results["fused_adamw_t4"]["passed"]:
-        sys.exit("Fused AdamW trial did not pass its numerical or coverage gates")
+    if fused_adamw:
+        if not results["fused_adamw_t4"]["passed"]:
+            sys.exit("Fused AdamW trial did not pass its numerical or coverage gates")
+        if failed_d12_checks:
+            sys.exit("The d12 CUDA kernel parity trial did not pass all exact reference checks")
 
 
 def main() -> None:

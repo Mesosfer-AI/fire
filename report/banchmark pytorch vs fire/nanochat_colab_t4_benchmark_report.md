@@ -104,7 +104,22 @@ The subsequent T4 run at `c9873c4` reports **PASS** for all four workloads. Afte
 
 The full JSON for `c9873c4` records d6 FP16 eager samples of `[120.604, 101.657, 102.273]` ms and fused samples of `[131.274, 119.862, 113.582]` ms with one warmup. In the separate synchronized pass, the fused-minus-eager deltas were `+5.576` ms for forward + loss, `+0.251` ms for backward, `-0.595` ms for AdamW, and `+0.557` ms for Muon. Forward + loss had the largest measured increase with identical CUDA operation counts. These phase medians came from a separate set of steps and timings, so they do not account for the full `17.589` ms step difference.
 
-The follow-up trial reports the raw step samples, measures phases in the actual optimizer schedule, and compares d6 FP16 in both orders with four warmups and seven measured steps per process. The packed AdamW path also delegates alias validation to Rust and retains Python alias checks before packing gradients or probing parity. Follow-up T4 timings are unmeasured.
+The follow-up at `d197a109` ran d6 FP16 in both orders with four warmups and seven measured steps per process. Median eager → fused step times were `112.750 → 94.499 ms` when eager ran first and `111.353 → 93.003 ms` when fused ran first. The fused trial passed at both depths and dtypes. The maximum observed absolute difference was zero for the checked losses, parameters, and optimizer moments. d12 exercised all 24 expected large matrix updates in parity and all 16 in timing, at both dtypes.
+
+### d12 FP16 Muon and backward baseline
+
+The `d197a109` Colab T4 run used the `--fused-adamw` trial with one warmup and two timed full steps per d12 worker. Phase medians came from separate synchronized steps.
+
+| Metric | Fire eager (ms) | Fire fused AdamW (ms) | PyTorch eager (ms) |
+| --- | ---: | ---: | ---: |
+| Full step | 1311.934 | 1116.152 | 647.20 |
+| Backward | 295.667 | 279.837 | 83.30 |
+| Muon | 705.510 | 700.304 | 447.24 |
+| AdamW | 211.282 | 24.110 | 75.07 |
+
+The CUDA FP32 norm used by Muon squares values as it loads them into the original reduction, avoiding the full-size squared buffer. CUDA scalar broadcasting over contiguous tensors now uses linear indexing for the multiply and divide in softcap and its backward. The arithmetic and output dtypes are unchanged.
+
+The runner measures full and sliding-window FP16 attention backward with explicit dense upstream gradients, and the FP32 softcap and cross-entropy backward from FP16 logits. The Muon probes measure row norms, Frobenius norms, and the pinned NanoChat update on both `[12, 768, 3072]` and `[12, 3072, 768]` FP32 parameter groups. Outside timing, the Fire norm probes compare against `square().sum().sqrt()` and the softcap probe compares scalar operations against strided broadcasts at zero tolerance. These checks have their own verdict in `--fused-adamw` runs alongside the existing optimizer parity and coverage gates. Updated CUDA timings are unmeasured.
 
 ### Headline Before-vs-After Findings on Tesla T4
 

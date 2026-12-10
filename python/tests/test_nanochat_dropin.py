@@ -16,6 +16,7 @@ import fire.nn as nn
 import fire.nn.functional as F
 from fire._ffi import FireError
 from fire._func_dual import DualTensor
+from fire.testing import assert_close
 
 
 def _ref_sdpa(
@@ -493,6 +494,31 @@ class TestFusedLinearCrossEntropyBiasNone(unittest.TestCase):
         # Missing targets raises FireError (not AttributeError)
         with self.assertRaises(FireError):
             fire.ops.fused_linear_cross_entropy(x0, w0, None, None)
+
+
+class TestMuonNormCuda(unittest.TestCase):
+    @unittest.skipUnless(fire.cuda.is_available(), "requires CUDA")
+    def test_f32_norm_matches_separate_square_and_sum(self) -> None:
+        fire.manual_seed(57)
+        for rows, cols in ((768, 3072), (3072, 768)):
+            # A leading slice preserves the d12 group layout and gives a nonzero storage offset.
+            x = fire.randn(13, rows, cols, dtype=fire.float32, device="cuda")[1:]
+            self.assertTrue(x.is_contiguous())
+            self.assertEqual(x.storage_offset(), rows * cols)
+            squared = x.square()
+            for axes in (-1, (-2, -1), None):
+                with self.subTest(rows=rows, cols=cols, axes=axes):
+                    ref = squared.sum(dim=axes, keepdim=True).sqrt()
+                    assert_close(x.norm(dim=axes, keepdim=True), ref, rtol=0.0, atol=0.0)
+            del x, squared
+
+        specials = fire.zeros(4, 65, dtype=fire.float32, device="cuda")
+        specials[0, 0] = float("nan")
+        specials[1, 0] = float("-inf")
+        specials[2, 0] = -0.0
+        for x in (specials, specials.mT, specials[:, :0]):
+            ref = x.square().sum(dim=-1, keepdim=True).sqrt()
+            assert_close(x.norm(dim=-1, keepdim=True), ref, rtol=0.0, atol=0.0, equal_nan=True)
 
 
 class TestMiniNanoChatEndToEnd(unittest.TestCase):

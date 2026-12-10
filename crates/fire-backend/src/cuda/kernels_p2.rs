@@ -694,7 +694,7 @@ extern "C" __global__ void fire_cuda_arange_p2(
 // ============================================================================
 
 /// Standalone NVRTC block-per-slice warp-shuffle axis reduction kernel (`Sum=0, Mean=1, Max=3,
-/// Min=4`) for `F32`/`F16`/`BF16`, also reused as Stage-2 combiner (`in_dtype_code = F32`,
+/// Min=4, SumSquares=5`) for `F32`/`F16`/`BF16`, also reused as Stage-2 combiner (`in_dtype_code = F32`,
 /// `div_count = full_axis`).
 pub const CUDA_P2_REDUCE_BLOCK_SRC: &str = concat!(
     cuda_dtype_header_str!(),
@@ -743,6 +743,8 @@ extern "C" __global__ void fire_cuda_reduce_axis_block_p2(
         int has_val = 0;
         for (unsigned long long a = (unsigned long long)tid; a < axis; a += 256ULL) {
             float v = fire_load_elem(x, base + a * inner, in_dtype_code);
+            // Match a separate square kernel's F32 rounding before accumulating.
+            if (op_code == 5u) v = __fmul_rn(v, v);
             if (has_val == 0) {
                 acc = v;
                 has_val = 1;
@@ -845,6 +847,7 @@ extern "C" __global__ void fire_cuda_reduce_stage1_p2(
          a < axis;
          a += stride) {
         float v = fire_load_elem(x, base + a, dtype_code);
+        if (op_code == 5u) v = __fmul_rn(v, v);
         if (has_val == 0) {
             acc = v;
             has_val = 1;

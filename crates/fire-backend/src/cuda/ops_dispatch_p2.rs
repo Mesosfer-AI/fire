@@ -1282,7 +1282,11 @@ impl super::CudaContext {
             let mut s2_axis = checked_u64(chunks, OP, "chunks")?;
             let mut s2_inner = 1u64;
             let mut div_count = axis_u64;
-            let mut s2_op = op.code();
+            let mut s2_op = if op == CudaReduceOp::SumSquares {
+                CudaReduceOp::Sum.code()
+            } else {
+                op.code()
+            };
             let mut in_f32_dt = 0i32;
             let mut out_dt = dtype_code;
             let mut s2_args = [
@@ -3643,6 +3647,11 @@ pub(crate) unsafe fn try_eval_mock_p2_kernel(
                     let mut acc = 0.0f32;
                     for a in 0..axis as usize {
                         let v = p2_load_f32(&xb, base + a * (inner as usize), in_dt);
+                        let v = if opc == CudaReduceOp::SumSquares.code() {
+                            v * v
+                        } else {
+                            v
+                        };
                         acc = if a == 0 { v } else { red_combine(acc, v, opc) };
                     }
                     let res = if opc == 1 && div_cnt > 0 {
@@ -3695,6 +3704,11 @@ pub(crate) unsafe fn try_eval_mock_p2_kernel(
                             let mut a = chunk * 256 + tid;
                             while a < axis as usize {
                                 let v = p2_load_f32(&xb, base + a, dt);
+                                let v = if opc == CudaReduceOp::SumSquares.code() {
+                                    v * v
+                                } else {
+                                    v
+                                };
                                 acc = if !has {
                                     has = true;
                                     v

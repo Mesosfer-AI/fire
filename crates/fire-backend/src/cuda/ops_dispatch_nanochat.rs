@@ -537,19 +537,25 @@ impl super::CudaContext {
         let a_st = usize_strides_to_isize(a_exp.as_slice(), OP, "a_strides")?;
         let b_st = usize_strides_to_isize(b_exp.as_slice(), OP, "b_strides")?;
         let numel = out_shape.checked_numel()?;
+        // Keep scalar broadcasts on contiguous tensors linear, including logit softcap
+        // and its gradient. This avoids a division and remainder per axis per element.
+        let flat = [numel];
+        let can_flatten = (2..=MAX_RANK).contains(&out_shape.rank());
+        let (dims, a_st, b_st): (&[usize], &[isize], &[isize]) = if can_flatten
+            && a.shape == out_shape
+            && a.is_contiguous()
+            && b.shape.numel() == 1
+        {
+            (&flat, &[1], &[0])
+        } else if can_flatten && b.shape == out_shape && b.is_contiguous() && a.shape.numel() == 1 {
+            (&flat, &[0], &[1])
+        } else {
+            (out_shape.dims(), &a_st, &b_st)
+        };
         let out_bytes = checked_elem_bytes(numel, a.dtype.byte_size(), OP, "out")?;
         let mut out = self.pool.alloc_uninit(out_bytes)?;
         self.launch_binary_broadcast(
-            a_buf,
-            b_buf,
-            &mut out,
-            a.offset,
-            b.offset,
-            out_shape.dims(),
-            &a_st,
-            &b_st,
-            op,
-            a.dtype,
+            a_buf, b_buf, &mut out, a.offset, b.offset, dims, a_st, b_st, op, a.dtype,
         )?;
         Ok(out)
     }
@@ -3910,6 +3916,77 @@ mod tests {
     fn cuda_adamw_f32_step_real_device_matches_reference_without_allocating() -> FireResult<()> {
         let ctx = crate::cuda::cuda_context_for_ordinal(0)?;
         check_adamw_f32_step(&ctx)
+    }
+
+    fn check_cuda_scalar_broadcast(ctx: &super::super::CudaContext) -> FireResult<()> {
+        let shape = Shape::new(&[2, 1, 3]);
+        let scalar_shape = Shape::new(&[1]);
+        let scalar = StorageBuffer::Cuda(ctx.alloc_from_bytes(&f32_bytes(&[7.0, 15.0]))?);
+        let data = StorageBuffer::Cuda(ctx.alloc_from_bytes(&f32_bytes(&[
+            9.0,
+            -0.0,
+            f32::from_bits(1),
+            -2.0,
+            30.0,
+            1.0,
+            -8.0,
+            12.0,
+        ]))?);
+        let scalar_strides = Strides::contiguous(&scalar_shape);
+        let scalar_view = TensorView {
+            buf: &scalar,
+            shape: &scalar_shape,
+            strides: &scalar_strides,
+            offset: 1,
+            dtype: DType::F32,
+        };
+        for layout in [[3, 3, 1], [4, 3, 1]] {
+            let strides = Strides::new(&layout.map(|s| s as usize));
+            let view = TensorView {
+                buf: &data,
+                shape: &shape,
+                strides: &strides,
+                offset: 1,
+                dtype: DType::F32,
+            };
+            for (a, b, a_strides, b_strides) in [
+                (view, scalar_view, layout, [0; 3]),
+                (scalar_view, view, [0; 3], layout),
+            ] {
+                for op in [BinaryOp::Mul, BinaryOp::Div] {
+                    let actual = ctx.run_binary_broadcast(op, a, b, &shape)?;
+                    let mut generic = ctx.alloc_uninit(6 * 4)?;
+                    ctx.launch_binary_broadcast(
+                        ctx.require_cuda_buf_nc(&a, "scalar broadcast test", "a")?,
+                        ctx.require_cuda_buf_nc(&b, "scalar broadcast test", "b")?,
+                        &mut generic,
+                        a.offset,
+                        b.offset,
+                        shape.dims(),
+                        &a_strides,
+                        &b_strides,
+                        op,
+                        a.dtype,
+                    )?;
+                    ctx.synchronize()?;
+                    assert_eq!(actual.read_to_host_bytes()?, generic.read_to_host_bytes()?);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cuda_scalar_broadcast_matches_generic_indexing() -> FireResult<()> {
+        let ctx = new_mock_cuda_context(0)?;
+        check_cuda_scalar_broadcast(&ctx)
+    }
+
+    #[test]
+    #[ignore = "requires a real CUDA device and NVRTC"]
+    fn cuda_scalar_broadcast_real_device_matches_generic_indexing() -> FireResult<()> {
+        let ctx = crate::cuda::cuda_context_for_ordinal(0)?;
+        check_cuda_scalar_broadcast(&ctx)
     }
 
     #[test]

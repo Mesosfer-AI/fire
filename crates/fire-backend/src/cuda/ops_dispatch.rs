@@ -904,7 +904,7 @@ impl super::CudaContext {
         }
     }
 
-    /// Launches `fire_cuda_reduce_axis` (`Sum`/`Mean`/`Var`/`Max`/`Min`) along `axis`.
+    /// Launches an axis reduction, optionally squaring each input for `SumSquares`.
     #[allow(clippy::too_many_arguments)]
     pub fn launch_reduce_axis(
         &self,
@@ -3286,10 +3286,11 @@ pub(crate) mod mock_math {
                 }
                 let base = o * axis * inner + i;
                 let res = match op_code {
-                    0 | 1 => {
+                    0 | 1 | 5 => {
                         let mut acc = 0.0f32;
                         for a in 0..axis {
-                            acc += load_float_elem(x, x_off + base + a * inner, dtype_code);
+                            let v = load_float_elem(x, x_off + base + a * inner, dtype_code);
+                            acc += if op_code == 5 { v * v } else { v };
                         }
                         if op_code == 1 {
                             acc / (axis as f32)

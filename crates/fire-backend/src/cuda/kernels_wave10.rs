@@ -19,6 +19,7 @@ pub enum CudaReduceOp {
     Var = 2,
     Max = 3,
     Min = 4,
+    SumSquares = 5,
 }
 
 impl CudaReduceOp {
@@ -190,10 +191,11 @@ extern "C" __global__ void fire_cuda_reduce_axis(
     }
 
     float res = 0.0f;
-    if (op_code == 0u || op_code == 1u) {
+    if (op_code == 0u || op_code == 1u || op_code == 5u) {
         float acc = 0.0f;
         for (unsigned long long a = 0ULL; a < axis; ++a) {
-            acc += fire_load_elem(x, x_off + base + a * inner, dtype_code);
+            float v = fire_load_elem(x, x_off + base + a * inner, dtype_code);
+            acc += (op_code == 5u) ? __fmul_rn(v, v) : v;
         }
         res = (op_code == 1u) ? (acc / (float)axis) : acc;
     } else if (op_code == 2u) {
