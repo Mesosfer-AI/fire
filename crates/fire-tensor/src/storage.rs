@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use fire_backend::StorageBuffer;
 use fire_types::{DType, Device, FireError, FireResult};
@@ -165,11 +165,7 @@ impl Storage {
     where
         F: FnOnce(&StorageBuffer) -> FireResult<R>,
     {
-        let guard = self
-            .inner
-            .buf
-            .read()
-            .map_err(|_| FireError::BackendError("Storage read lock poisoned".into()))?;
+        let guard = self.lock_buffer()?;
         f(&guard)
     }
 
@@ -178,13 +174,23 @@ impl Storage {
     where
         F: FnOnce(&mut StorageBuffer) -> FireResult<R>,
     {
+        let mut guard = self.lock_buffer_mut()?;
+        f(&mut guard)
+    }
+
+    pub(crate) fn lock_buffer(&self) -> FireResult<RwLockReadGuard<'_, StorageBuffer>> {
+        self.inner
+            .buf
+            .read()
+            .map_err(|_| FireError::BackendError("Storage read lock poisoned".into()))
+    }
+
+    pub(crate) fn lock_buffer_mut(&self) -> FireResult<RwLockWriteGuard<'_, StorageBuffer>> {
         self.ensure_writable()?;
-        let mut guard = self
-            .inner
+        self.inner
             .buf
             .write()
-            .map_err(|_| FireError::BackendError("Storage write lock poisoned".into()))?;
-        f(&mut guard)
+            .map_err(|_| FireError::BackendError("Storage write lock poisoned".into()))
     }
 
     /// Replaces the backing allocation with a zero-byte `StorageBuffer::Meta`, immediately freeing

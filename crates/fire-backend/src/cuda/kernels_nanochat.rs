@@ -1491,6 +1491,45 @@ extern "C" __global__ void fire_cuda_axpy_strided(
 "#
 );
 
+/// One in-place FP32 AdamW step over dense parameter, gradient, and moment buffers.
+pub const CUDA_NANOCHAT_ADAMW_F32_SRC: &str = r#"
+__device__ __forceinline__ float fire_adamw_lerp(float start, float end, float weight) {
+    float delta = __fsub_rn(end, start);
+    return fabsf(weight) < 0.5f
+        ? fmaf(weight, delta, start)
+        : fmaf(-__fsub_rn(1.0f, weight), delta, end);
+}
+
+extern "C" __global__ void fire_cuda_adamw_f32_step(
+    float* __restrict__ param,
+    const float* __restrict__ grad,
+    float* __restrict__ first,
+    float* __restrict__ second,
+    unsigned long long n,
+    float decay,
+    float first_weight,
+    float second_weight,
+    float bias2,
+    float epsilon,
+    float negative_step_size
+) {
+    unsigned long long stride = (unsigned long long)gridDim.x * blockDim.x;
+    for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+         i < n;
+         i += stride) {
+        // Round at each boundary of the eager kernels. Lerp and the final AXPY use FMA.
+        float g = grad[i];
+        float p = __fmul_rn(param[i], decay);
+        float m = fire_adamw_lerp(first[i], g, first_weight);
+        float v = fire_adamw_lerp(second[i], __fmul_rn(g, g), second_weight);
+        float denom = __fadd_rn(__fsqrt_rn(__fdiv_rn(v, bias2)), epsilon);
+        param[i] = fmaf(negative_step_size, __fdiv_rn(m, denom), p);
+        first[i] = m;
+        second[i] = v;
+    }
+}
+"#;
+
 /// Catalog of standalone NanoChat NVRTC `(entry_symbol_name, cuda_cpp_source)` pairs.
 pub fn nanochat_cuda_kernel_catalog() -> &'static [(&'static str, &'static str)] {
     &[
@@ -1532,6 +1571,7 @@ pub fn nanochat_cuda_kernel_catalog() -> &'static [(&'static str, &'static str)]
             CUDA_NANOCHAT_COPY_INTO_STRIDED_SRC,
         ),
         ("fire_cuda_axpy_strided", CUDA_NANOCHAT_AXPY_STRIDED_SRC),
+        ("fire_cuda_adamw_f32_step", CUDA_NANOCHAT_ADAMW_F32_SRC),
     ]
 }
 
@@ -1597,7 +1637,7 @@ mod tests {
     #[test]
     fn nanochat_cuda_catalog_has_standalone_balanced_kernels() {
         let catalog = nanochat_cuda_kernel_catalog();
-        assert_eq!(catalog.len(), 20);
+        assert_eq!(catalog.len(), 21);
         let mut seen = HashSet::new();
         for &(entry, src) in catalog {
             assert!(seen.insert(entry), "duplicate kernel '{entry}'");

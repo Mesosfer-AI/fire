@@ -54,11 +54,42 @@ The Colab console output from runner `478796d` reports these same-session eager 
 | d12 FP32 | 1816.14 | 1153.79 | 1.57x | 14.14 | 186.40 | 146.16 | 293.04 | 0 |
 | d12 FP16 | 1411.45 | 716.93 | 1.97x | 58.83 | 223.18 | 142.01 | 258.76 | 0 |
 
-The follow-up Colab suite includes isolated softcap plus cross-entropy at `[2048, 32768]`, one AdamW matrix update at `[32768, 768]`, and Muon packing at `[12, 768, 3072]`. The CUDA changes target saved-output `tanh` backward, contiguous scalar `lerp_` for the optimizer, and contiguous batch packing. Their Tesla T4 latencies are unmeasured.
-
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Mesosfer-AI/fire/main/scripts/run_colab_t4_suite.py | python3 -u
 ```
+
+### 1.3 CUDA buffer-traffic optimizations on Tesla T4
+
+The Colab run at `2026-12-08 17:13:45 UTC` used Fire `8756ea0`, the command above, and PyTorch `2.14.1+cu130` on Tesla T4 (`sm_75`, driver `580.82.07`, CUDA `13.0`). The full-step runner used eager mode with one warmup and three measured steps for d6 or two for d12. All four Fire workloads recorded zero CPU fallbacks. The microbenchmarks ran two warmups and five measured iterations per case and backend.
+
+| Workload | Fire step (ms) | PyTorch step (ms) | Fire / PyTorch | Extra forward + loss (ms) | Extra backward (ms) | Extra AdamW (ms) | Extra Muon (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| d6 FP32 | 120.25 | 86.70 | 1.39x | 11.57 | 11.09 | 5.49 | 8.22 |
+| d6 FP16 | 106.73 | 68.56 | 1.56x | 6.79 | 14.07 | 4.74 | 6.71 |
+| d12 FP32 | 1689.99 | 1101.83 | 1.53x | 16.95 | 200.49 | 129.96 | 259.19 |
+| d12 FP16 | 1369.91 | 702.12 | 1.95x | 55.01 | 200.05 | 115.77 | 223.43 |
+
+| d12 FP32 microbenchmark | Fire median (ms) | PyTorch median (ms) | Extra Fire time (ms) | Fire / PyTorch | Fire CPU fallbacks |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Softcap + cross-entropy forward/backward, `[2048, 32768]` | 31.545 | 24.552 | 6.993 | 1.28x | 0 |
+| AdamW update, `[32768, 768]` | 22.074 | 9.432 | 12.642 | 2.34x | 0 |
+| Muon input stack, `[12, 768, 3072]` | 2.095 | 1.006 | 1.089 | 2.08x | 0 |
+
+The d12 FP16 model updates eight FP32 AdamW matrices of shape `[32768, 768]` per step. Those matrices are the token embedding, the language model head, and six value embeddings. Multiplying the single-matrix delta by eight gives a rough estimate of 101 ms against the measured AdamW phase gap of 115.77 ms. The isolated update uses fixed hyperparameters, while the model uses distinct parameter groups. The softcap cross-entropy backward gap is 5.82 ms, and the single Muon input stack gap is 1.09 ms. The full phases also include the rest of model backpropagation and the Muon optimizer computation, respectively. The three d12 microbenchmark baselines for `478796d` are unmeasured.
+
+The d6 parity run matched the initial loss exactly in both dtypes. After three optimizer updates, the absolute loss difference was `0.012474` for FP32 and `0.001120` for FP16.
+
+### 1.4 Opt-in fused FP32 AdamW trial
+
+Pass `--fused-adamw` to compare the candidate with eager Fire using the same model, seed, and inputs. A single CUDA kernel updates the parameter and both FP32 moments for each eligible packed tensor. The trial reports fused matrix coverage, gradient packing, CPU fallback counts, and steady-state training and AdamW medians. The d6 parity run checks loss, AdamW parameters, and both optimizer moments after three updates. The d12 trial checks final loss and requires all eight large AdamW matrices to use the fused kernel in every timed step. A transposed FP32 LM head gradient is packed with the existing contiguous copy before the fused update.
+
+When the branch under test contains the trial runner, run this command in a CUDA Colab session.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Mesosfer-AI/fire/main/scripts/run_colab_t4_suite.py | python3 -u - --fused-adamw
+```
+
+Tesla T4 timings and numerical checks for this candidate are unmeasured.
 
 ### Headline Before-vs-After Findings on Tesla T4
 

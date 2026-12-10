@@ -3,11 +3,15 @@
 
 Run directly inside a Google Colab T4 cell:
     !curl -sSL https://raw.githubusercontent.com/Mesosfer-AI/fire/main/scripts/run_colab_t4_suite.py | python3 -u
+
+Run the optional Fire eager vs. fused AdamW trial:
+    !curl -fsSL https://raw.githubusercontent.com/Mesosfer-AI/fire/main/scripts/run_colab_t4_suite.py | python3 -u - --fused-adamw
 """
 from __future__ import annotations
 
 import argparse, base64, datetime, glob, json, math, os, platform, shutil, site
-import statistics, subprocess, sys, tarfile, textwrap, time, types, urllib.request, zlib
+import statistics, subprocess, sys, tarfile, tempfile, textwrap, time, types, urllib.request, zlib
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable
 
@@ -17,6 +21,11 @@ NANOCHAT_COMMIT = "92d63d4e8bb4df75c3b71618f31ddde2378b2bcd"
 NANOCHAT_TARBALL = f"https://github.com/karpathy/nanochat/archive/{NANOCHAT_COMMIT}.tar.gz"
 FIRE_DIR, NANOCHAT_DIR, OUT_JSON = Path("/content/fire"), Path("/content/nanochat_pkg"), Path("/content/nanochat_colab_t4_after.json")
 JSON_START, JSON_END = "@@JSON_START@@", "@@JSON_END@@"
+ADAMW_TRIAL_SEED = 42
+ADAMW_D12_MATRICES_PER_STEP = 8  # Token embedding, LM head, and six value embeddings.
+ADAMW_TRIAL_RTOL = 1e-4
+ADAMW_TRIAL_LOSS_ATOL = 1e-5
+ADAMW_TRIAL_STATE_ATOL = 2e-6
 POLAR_COEFFS = (
     (8.156554524902461, -22.48329292557795, 15.878769915207462), (4.042929935166739, -2.808917465908714, 0.5000178451051316),
     (3.8916678022926607, -2.772484153217685, 0.5060648178503393), (3.285753657755655, -2.3681294933425376, 0.46449024233003106),
@@ -127,13 +136,57 @@ def worker_cuda_check() -> dict[str, Any]:
     return {"cuda_is_available": avail, "cuda_device_count": int(fire.cuda_device_count()) if avail else 0, "device_name": str(fire.device_name("cuda")) if avail else "unavailable"}
 
 
-def worker_parity(framework: str, dtype: str, npz_path: str) -> dict[str, Any]:
+def compare_adamw_trial_state(reference: Any, actual: dict[str, Any]) -> dict[str, Any]:
+    import numpy as np
+
+    if set(reference) != set(actual):
+        return {
+            "passed": False,
+            "missing": sorted(set(reference) - set(actual)),
+            "unexpected": sorted(set(actual) - set(reference)),
+        }
+    failures = []
+    max_abs_diff: dict[str, float] = {}
+    for name, candidate in actual.items():
+        expected = reference[name]
+        kind = name.split("::", 1)[0]
+        atol = ADAMW_TRIAL_LOSS_ATOL if kind == "losses" else ADAMW_TRIAL_STATE_ATOL
+        if (
+            expected.shape != candidate.shape
+            or expected.dtype != candidate.dtype
+            or not np.isfinite(expected).all()
+            or not np.isfinite(candidate).all()
+        ):
+            failures.append(name)
+            continue
+        diff = float(np.max(np.abs(candidate - expected), initial=0.0))
+        if math.isfinite(diff):
+            max_abs_diff[kind] = max(max_abs_diff.get(kind, 0.0), diff)
+        if not np.allclose(candidate, expected, rtol=ADAMW_TRIAL_RTOL, atol=atol):
+            failures.append(name)
+    checked_tensors = len(actual) - 1
+    return {
+        "passed": not failures and "losses" in actual and checked_tensors > 0,
+        "checked_tensors": checked_tensors,
+        "failures": failures,
+        "max_abs_diff": max_abs_diff,
+        "rtol": ADAMW_TRIAL_RTOL,
+        "loss_atol": ADAMW_TRIAL_LOSS_ATOL,
+        "state_atol": ADAMW_TRIAL_STATE_ATOL,
+    }
+
+
+def worker_parity(
+    framework: str, dtype: str, npz_path: str, *,
+    fused_adamw: bool = False, adamw_snapshot: str | None = None,
+) -> dict[str, Any]:
     import numpy as np
     mod, sync = _load_mod(framework, dtype)
-    from benchmark_nanochat_colab_t4 import make_nanochat_config
+    from benchmark_nanochat_colab_t4 import install_fused_adamw, make_nanochat_config
     from nanochat.common import COMPUTE_DTYPE
     from nanochat.engine import KVCache
     from nanochat.gpt import GPT
+    trial_counts = install_fused_adamw(mod) if fused_adamw else None
     cfg, bsz, seq_len = make_nanochat_config("d6")
     if framework == "pytorch": mod.manual_seed(42); mod.cuda.manual_seed_all(42)
     model = GPT(cfg); model.init_weights(); model.to("cuda")
@@ -147,18 +200,43 @@ def worker_parity(framework: str, dtype: str, npz_path: str) -> dict[str, Any]:
             for k, dst in model.named_parameters(): dst.copy_(mod.from_numpy(np.ascontiguousarray(data[f"w::{k}"])).to(device="cuda", dtype=dst.dtype))
         idx, tgt, pre_idx, dec_idx = (mod.from_numpy(np.ascontiguousarray(data[n])).to(device="cuda", dtype=mod.int64) for n in ("idx", "tgt", "pre_idx", "dec_idx"))
     opt, losses, step_ms, st0 = model.setup_optimizer(), [], [], None
+    trial_fallbacks = 0
     for s in range(3):
         if framework == "fire": mod.reset_execution_stats()
         sync(); t0 = time.perf_counter(); loss = model(idx, targets=tgt); losses.append(float(loss.item()))
         loss.backward(); opt.step(); opt.zero_grad(set_to_none=True); sync(); step_ms.append(round((time.perf_counter() - t0) * 1000.0, 3))
         if framework == "fire" and s == 0: st0 = _exec_stats(mod)
+        if fused_adamw:
+            trial_fallbacks += _exec_stats(mod)["cpu_fallback_ops"]
     with mod.no_grad():
         losses.append(float(model(idx, targets=tgt).item()))
         kv = KVCache(1, cfg.n_kv_head, 64, cfg.n_embd // cfg.n_head, cfg.n_layer, "cuda", COMPUTE_DTYPE)
         pre_l = [float(v) for v in model(pre_idx, kv_cache=kv)[0, -1, :64].float().to(device="cpu").tolist()]
         dec_l = [float(v) for v in model(dec_idx, kv_cache=kv)[0, -1, :64].float().to(device="cpu").tolist()]
     sync()
-    return {"losses": losses, "step_times_ms": step_ms, "pre_logits": pre_l, "dec_logits": dec_l, **({"step0_exec_stats": st0} if st0 else {})}
+    result = {"losses": losses, "step_times_ms": step_ms, "pre_logits": pre_l, "dec_logits": dec_l, **({"step0_exec_stats": st0} if st0 else {})}
+    if adamw_snapshot is not None:
+        names = {id(param): name for name, param in model.named_parameters()}
+        snapshot = {"losses": np.asarray(losses, dtype=np.float32)}
+        for group in opt.param_groups:
+            if group["kind"] != "adamw":
+                continue
+            for param in group["params"]:
+                state = opt.state[param]
+                for kind, tensor in (("parameter", param), ("exp_avg", state["exp_avg"]), ("exp_avg_sq", state["exp_avg_sq"])):
+                    snapshot[f"{kind}::{names[id(param)]}"] = tensor.detach().cpu().numpy()
+        if trial_counts is None:
+            np.savez(adamw_snapshot, **snapshot)
+        else:
+            with np.load(adamw_snapshot, allow_pickle=False) as reference:
+                parity = compare_adamw_trial_state(reference, snapshot)
+            result["fused_adamw_parity"] = {
+                **parity,
+                "passed": parity["passed"] and trial_counts["applied"] > 0 and trial_fallbacks == 0,
+                "updates": trial_counts,
+                "cpu_fallback_ops": trial_fallbacks,
+            }
+    return result
 
 
 def worker_kv_infer(framework: str, dtype: str) -> dict[str, Any]:
@@ -384,7 +462,51 @@ def print_summary(results: dict[str, Any]) -> None:
         print(f"  {k:38s}: {before} -> {av if isinstance(av, (int, float)) else -1:8.3f} ms (fb={fb}) | PT={pv if isinstance(pv, (int, float)) else -1:7.3f} ms", flush=True)
 
 
-def orchestrate(patch_after: bool = False) -> None:
+def compare_adamw_trial_timing(eager: dict[str, Any], fused: dict[str, Any]) -> dict[str, Any]:
+    if "error" in eager or "error" in fused:
+        return {"passed": False, "eager_error": eager.get("error"), "fused_error": fused.get("error")}
+
+    same_workload = eager.get("seed") is not None and all(
+        eager.get(key) == fused.get(key)
+        for key in ("seed", "scale", "dtype", "warmup_steps", "timed_steps")
+    )
+    expected, actual = eager["validation_loss"], fused["validation_loss"]
+    finite_losses = math.isfinite(expected) and math.isfinite(actual)
+    loss_delta = abs(actual - expected) if finite_losses else None
+    loss_passed = finite_losses and abs(actual - expected) <= ADAMW_TRIAL_LOSS_ATOL + ADAMW_TRIAL_RTOL * abs(expected)
+    counts = fused["fused_adamw_timed"]
+    expected_d12 = ADAMW_D12_MATRICES_PER_STEP * fused["timed_steps"] if fused["scale"] == "d12" else None
+    covered = counts["applied"] > 0 and (expected_d12 is None or counts["d12_matrix_updates"] == expected_d12)
+    fallback_ops = fused["fused_adamw_fallback_ops"]
+    adamw_ms = [entry["phases_median_ms"]["optimizer_adamw"] for entry in (eager, fused)]
+    step_ms = [entry["step_median_ms"] for entry in (eager, fused)]
+    return {
+        "passed": same_workload and loss_passed and covered and fallback_ops == 0,
+        "same_workload": same_workload,
+        "coverage_passed": covered,
+        "expected_d12_matrix_updates": expected_d12,
+        "adamw_ms": {"eager": adamw_ms[0], "fused": adamw_ms[1]},
+        "step_ms": {"eager": step_ms[0], "fused": step_ms[1]},
+        "loss_abs_diff": loss_delta,
+        "validation_loss_passed": loss_passed,
+        "updates": counts,
+        "cpu_fallback_ops": fallback_ops,
+    }
+
+
+def print_adamw_trial(trial: dict[str, Any]) -> None:
+    verdict = "PASS" if trial["passed"] else "FAIL"
+    print(f"\nFused AdamW trial gates: {verdict}", flush=True)
+    for dtype, parity in trial["parity"].items():
+        state = parity.get("fused_adamw_parity", {})
+        verdict = "PASS" if state.get("passed") else "FAIL"
+        print(f"  d6 {dtype} losses, parameters and moments: {verdict} {json.dumps(state or parity)}", flush=True)
+    for key, comparison in trial["comparisons"].items():
+        verdict = "PASS" if comparison["passed"] else "FAIL"
+        print(f"  {key}: {verdict} {json.dumps(comparison)}", flush=True)
+
+
+def orchestrate(patch_after: bool = False, fused_adamw: bool = False) -> None:
     import torch
     if not torch.cuda.is_available(): sys.exit("ERROR: CUDA GPU not available! Enable T4 GPU in Colab Runtime -> Change runtime type.")
     props, ld_path = torch.cuda.get_device_properties(0), build_ld_path()
@@ -427,13 +549,17 @@ def orchestrate(patch_after: bool = False) -> None:
     if shutil.which("cargo") is None:
         print("[SETUP] Installing rustup minimal toolchain...", flush=True)
         if run_cmd_stream(["bash", "-lc", "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal"]) != 0: sys.exit("ERROR: rustup failed")
-    fire_sha = "main"
+    fire_ref, fire_tarball = "main", FIRE_TARBALL
     try:
-        with urllib.request.urlopen(urllib.request.Request(FIRE_API_MAIN, headers={"User-Agent": "fire-colab-bench/1.0"}), timeout=8) as r: fire_sha = json.loads(r.read().decode())["sha"][:7]
-    except Exception: pass
-    print(f"[SETUP] Downloading Mesosfer-AI/fire@main ({fire_sha}) -> {FIRE_DIR} ...", flush=True)
-    download_and_extract(FIRE_TARBALL, FIRE_DIR, preserve=("target", ".fire_cache"))
-    env_info.update({"fire_commit": fire_sha, "rustc_version": subprocess.run(["rustc", "--version"], capture_output=True, text=True).stdout.strip(), "cargo_version": subprocess.run(["cargo", "--version"], capture_output=True, text=True).stdout.strip()})
+        request = urllib.request.Request(FIRE_API_MAIN, headers={"User-Agent": "fire-colab-bench/1.0"})
+        with urllib.request.urlopen(request, timeout=8) as response:
+            fire_ref = json.load(response)["sha"]
+            fire_tarball = f"https://github.com/Mesosfer-AI/fire/archive/{fire_ref}.tar.gz"
+    except (OSError, ValueError, KeyError):
+        pass
+    print(f"[SETUP] Downloading Mesosfer-AI/fire@{fire_ref[:7]} -> {FIRE_DIR} ...", flush=True)
+    download_and_extract(fire_tarball, FIRE_DIR, preserve=("target", ".fire_cache"))
+    env_info.update({"fire_commit": fire_ref[:7], "fire_revision": fire_ref, "rustc_version": subprocess.run(["rustc", "--version"], capture_output=True, text=True).stdout.strip(), "cargo_version": subprocess.run(["cargo", "--version"], capture_output=True, text=True).stdout.strip()})
     print("[BUILD] Running `cargo build --release -p fire-ffi` ...", flush=True)
     tb0 = time.perf_counter()
     if run_cmd_stream(["cargo", "build", "--release", "-p", "fire-ffi"], cwd=FIRE_DIR) != 0: sys.exit("ERROR: cargo build failed")
@@ -452,24 +578,48 @@ def orchestrate(patch_after: bool = False) -> None:
     if not cuda_chk.get("cuda_is_available"): sys.exit(f"ERROR: Fire CUDA unavailable: {cuda_chk} | LD_LIBRARY_PATH={ld_path}")
 
     parity: dict[str, Any] = {}
-    for dt in ("float32", "float16"):
-        npz = f"/tmp/shared_init_d6_{dt}.npz"
-        pt_p = wk("parity_pt", f"Suite A Parity PyTorch d6 {dt}", ("--dtype", dt, "--init-npz", npz), 180)
-        fr_p = wk("parity_fire", f"Suite A Parity Fire d6 {dt}", ("--dtype", dt, "--init-npz", npz), 240)
-        e: dict[str, Any] = {"pytorch": pt_p, "fire": fr_p}
-        if "losses" in pt_p and "losses" in fr_p:
-            e.update({"step0_loss_abs_diff": abs(pt_p["losses"][0] - fr_p["losses"][0]), "step3_loss_abs_diff": abs(pt_p["losses"][-1] - fr_p["losses"][-1]), "pre_logits_max_abs_diff": max(abs(a - b) for a, b in zip(pt_p["pre_logits"], fr_p["pre_logits"])), "pre_logits_cos_sim": _cos_sim(pt_p["pre_logits"], fr_p["pre_logits"]), "dec_logits_max_abs_diff": max(abs(a - b) for a, b in zip(pt_p["dec_logits"], fr_p["dec_logits"])), "dec_logits_cos_sim": _cos_sim(pt_p["dec_logits"], fr_p["dec_logits"])})
-        parity[f"d6_{dt}"] = e
+    trial_parity: dict[str, Any] = {}
+    with (tempfile.TemporaryDirectory(prefix="fire-adamw-parity-") if fused_adamw else nullcontext()) as trial_dir:
+        for dt in ("float32", "float16"):
+            npz = f"/tmp/shared_init_d6_{dt}.npz"
+            args = ("--dtype", dt, "--init-npz", npz)
+            snapshot = ("--adamw-snapshot", str(Path(trial_dir) / f"{dt}.npz")) if trial_dir else ()
+            pt_p = wk("parity_pt", f"Suite A Parity PyTorch d6 {dt}", args, 180)
+            fr_p = wk("parity_fire", f"Suite A Parity Fire d6 {dt}", args + snapshot, 240)
+            if fused_adamw:
+                if "error" in pt_p or "error" in fr_p:
+                    trial_parity[dt] = {"error": "missing eager parity reference"}
+                else:
+                    trial_parity[dt] = wk(
+                        "parity_fire", f"Suite A Parity Fire fused AdamW d6 {dt}",
+                        args + snapshot + ("--fused-adamw",), 240,
+                    )
+            e: dict[str, Any] = {"pytorch": pt_p, "fire": fr_p}
+            if "losses" in pt_p and "losses" in fr_p:
+                e.update({"step0_loss_abs_diff": abs(pt_p["losses"][0] - fr_p["losses"][0]), "step3_loss_abs_diff": abs(pt_p["losses"][-1] - fr_p["losses"][-1]), "pre_logits_max_abs_diff": max(abs(a - b) for a, b in zip(pt_p["pre_logits"], fr_p["pre_logits"])), "pre_logits_cos_sim": _cos_sim(pt_p["pre_logits"], fr_p["pre_logits"]), "dec_logits_max_abs_diff": max(abs(a - b) for a, b in zip(pt_p["dec_logits"], fr_p["dec_logits"])), "dec_logits_cos_sim": _cos_sim(pt_p["dec_logits"], fr_p["dec_logits"])})
+            parity[f"d6_{dt}"] = e
 
-    training = {
-        key: run_child([sys.executable, "-u", bench_py, "--framework", fw, "--scale", sc, "--dtype", dt, "--warmup", str(wu), "--steps", str(st), "--nanochat-dir", str(NANOCHAT_DIR), "--fire-python-dir", str(FIRE_DIR / "python")], cenv, f"Suite B Train {key}", marker=False, timeout_s=tmo)
-        for key, fw, sc, dt, wu, st, tmo in (
-            ("fire_d6_float32", "fire", "d6", "float32", 1, 3, 240), ("fire_d6_float16", "fire", "d6", "float16", 1, 3, 240),
-            ("fire_d12_float32", "fire", "d12", "float32", 1, 2, 420), ("fire_d12_float16", "fire", "d12", "float16", 1, 2, 420),
-            ("pytorch_d6_float32_eager", "pytorch", "d6", "float32", 1, 3, 180), ("pytorch_d6_float16_eager", "pytorch", "d6", "float16", 1, 3, 180),
-            ("pytorch_d12_float32_eager", "pytorch", "d12", "float32", 1, 2, 240), ("pytorch_d12_float16_eager", "pytorch", "d12", "float16", 1, 2, 240),
-        )
-    }
+    training_specs = (
+        ("fire_d6_float32", "fire", "d6", "float32", 1, 3, 240), ("fire_d6_float16", "fire", "d6", "float16", 1, 3, 240),
+        ("fire_d12_float32", "fire", "d12", "float32", 1, 2, 420), ("fire_d12_float16", "fire", "d12", "float16", 1, 2, 420),
+        ("pytorch_d6_float32_eager", "pytorch", "d6", "float32", 1, 3, 180), ("pytorch_d6_float16_eager", "pytorch", "d6", "float16", 1, 3, 180),
+        ("pytorch_d12_float32_eager", "pytorch", "d12", "float32", 1, 2, 240), ("pytorch_d12_float16_eager", "pytorch", "d12", "float16", 1, 2, 240),
+    )
+    training, fused_training = {}, {}
+    for key, fw, sc, dt, wu, st, tmo in training_specs:
+        cmd = [
+            sys.executable, "-u", bench_py, "--framework", fw, "--scale", sc, "--dtype", dt,
+            "--warmup", str(wu), "--steps", str(st),
+            "--nanochat-dir", str(NANOCHAT_DIR), "--fire-python-dir", str(FIRE_DIR / "python"),
+        ]
+        if fused_adamw and fw == "fire":
+            cmd.extend(("--seed", str(ADAMW_TRIAL_SEED)))
+        training[key] = run_child(cmd, cenv, f"Suite B Train {key}", marker=False, timeout_s=tmo)
+        if fused_adamw and fw == "fire":
+            fused_training[key] = run_child(
+                cmd + ["--fused-adamw"], cenv, f"Suite B Train {key} fused AdamW",
+                marker=False, timeout_s=tmo,
+            )
     kv_infer = {f"{fw}_d6_{dt}": wk("kv_infer", f"Suite B KVCache {fw} d6 {dt}", ("--framework", fw, "--dtype", dt), 240) for fw in ("fire", "pytorch") for dt in ("float32", "float16")}
     native_opt = wk("native_opt", "Suite B Native Rust fire.optim d6 f32", tmo=240)
     d6_fb = training.get("fire_d6_float32", {}).get("step_execution_stats", {}).get("cpu_fallback_ops", 0)
@@ -482,13 +632,28 @@ def orchestrate(patch_after: bool = False) -> None:
         "cuda_check": cuda_chk, "parity_t4": parity, "training_t4": training,
         "kv_infer_t4": kv_infer, "native_opt_t4": native_opt, "fallback_diag_t4": fb_diag, "micro_profiler_t4": micro,
     }
+    if fused_adamw:
+        comparisons = {key: compare_adamw_trial_timing(training[key], candidate) for key, candidate in fused_training.items()}
+        results["fused_adamw_t4"] = {
+            "passed": (
+                all(result.get("fused_adamw_parity", {}).get("passed", False) for result in trial_parity.values())
+                and all(result["passed"] for result in comparisons.values())
+            ),
+            "parity": trial_parity,
+            "timings": fused_training,
+            "comparisons": comparisons,
+        }
     OUT_JSON.write_text(json.dumps(results, indent=2), encoding="utf-8")
     print_summary(results)
+    if fused_adamw:
+        print_adamw_trial(results["fused_adamw_t4"])
     compact = json.dumps(results, separators=(",", ":")).encode("utf-8")
     b64 = base64.b64encode(zlib.compress(compact, level=9)).decode("ascii")
     print(f"\nSaved full JSON to {OUT_JSON} ({len(compact)} bytes -> {len(b64)} b64 chars)\n=== BEGIN_FIRE_T4_JSON_B64 ===", flush=True)
     for ln in textwrap.wrap(b64, 100): print(ln, flush=True)
     print("=== END_FIRE_T4_JSON_B64 ===", flush=True)
+    if fused_adamw and not results["fused_adamw_t4"]["passed"]:
+        sys.exit("Fused AdamW trial did not pass its numerical or coverage gates")
 
 
 def main() -> None:
@@ -498,14 +663,23 @@ def main() -> None:
     ap.add_argument("--dtype", choices=["float32", "float16"], default="float32")
     ap.add_argument("--init-npz", default="/tmp/shared_init_d6_float32.npz")
     ap.add_argument("--patch-after", action="store_true")
+    ap.add_argument("--fused-adamw", action="store_true", help="run the opt-in Fire eager vs. fused AdamW trial")
+    ap.add_argument("--adamw-snapshot", help=argparse.SUPPRESS)
     a = ap.parse_args()
+    if a.fused_adamw and a.patch_after:
+        ap.error("--fused-adamw requires a regular run")
+    if a.fused_adamw and a.worker is not None and (a.worker != "parity_fire" or not a.adamw_snapshot):
+        ap.error("--fused-adamw parity workers need --worker parity_fire and --adamw-snapshot")
+    if a.adamw_snapshot and a.worker != "parity_fire":
+        ap.error("--adamw-snapshot is only used by the Fire parity worker")
     dispatch = {
         "cuda_check": worker_cuda_check, "parity_pt": lambda: worker_parity("pytorch", a.dtype, a.init_npz),
-        "parity_fire": lambda: worker_parity("fire", a.dtype, a.init_npz), "kv_infer": lambda: worker_kv_infer(a.framework, a.dtype),
+        "parity_fire": lambda: worker_parity("fire", a.dtype, a.init_npz, fused_adamw=a.fused_adamw, adamw_snapshot=a.adamw_snapshot),
+        "kv_infer": lambda: worker_kv_infer(a.framework, a.dtype),
         "native_opt": worker_native_opt, "micro_fire": lambda: worker_micro("fire"),
         "micro_pt": lambda: worker_micro("pytorch"), "fallback_diag": worker_fallback_diag,
     }
-    if a.worker is None: orchestrate(patch_after=bool(a.patch_after))
+    if a.worker is None: orchestrate(patch_after=a.patch_after, fused_adamw=a.fused_adamw)
     else: print(f"{JSON_START}\n{json.dumps(dispatch[a.worker]())}\n{JSON_END}", flush=True)
 
 

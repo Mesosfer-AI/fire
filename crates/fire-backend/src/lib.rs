@@ -1764,6 +1764,42 @@ pub fn run_lerp_scalar_inplace_cuda(
     Ok(())
 }
 
+/// Runs a single in-place AdamW update on separate dense FP32 CUDA buffers.
+/// Coefficients are `[decay, first_weight, second_weight, bias_correction2, epsilon, negative_step_size]`.
+pub fn run_adamw_f32_cuda(
+    param: &mut StorageBuffer,
+    grad: &StorageBuffer,
+    first: &mut StorageBuffer,
+    second: &mut StorageBuffer,
+    numel: usize,
+    coefficients: [f32; 6],
+) -> FireResult<()> {
+    let (
+        StorageBuffer::Cuda(param),
+        StorageBuffer::Cuda(grad),
+        StorageBuffer::Cuda(first),
+        StorageBuffer::Cuda(second),
+    ) = (param, grad, first, second)
+    else {
+        return Err(FireError::DeviceMismatch(
+            "run_adamw_f32_cuda requires CUDA buffers".into(),
+        ));
+    };
+    let ordinal = param.ordinal();
+    cuda::cuda_context_for_ordinal(ordinal)?.launch_adamw_f32_step(
+        param,
+        grad,
+        first,
+        second,
+        numel,
+        coefficients,
+    )?;
+    if numel != 0 {
+        record_cuda_op(ordinal);
+    }
+    Ok(())
+}
+
 /// Executes in-place strided `dst[i] = dst[i] + alpha * rhs[i]` accumulating in `f32`
 /// (`F32`/`F16`/`BF16`) natively on `Device::Cuda(_)` with zero host fallback.
 #[allow(clippy::too_many_arguments)]

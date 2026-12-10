@@ -18,6 +18,7 @@ Usage (on Google Colab T4 or any Linux NVIDIA CUDA host with `/content/fire` and
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 from pathlib import Path
@@ -92,6 +93,56 @@ def install_fire_torch_compat(fire_python_dir: str, compile_mode: str = "eager")
     return fire
 
 
+def install_fused_adamw(fire: Any) -> dict[str, int]:
+    """Enable the experimental CUDA update for NanoChat's packed FP32 AdamW tensors."""
+    from nanochat import optim
+
+    ffi = fire._ffi
+    native = getattr(ffi.get_lib(), "fire_adamw_f32_cuda_step", None)
+    if native is None:
+        raise RuntimeError("fused AdamW requires rebuilding and loading the updated fire-ffi library")
+    eager = optim.adamw_step_fused
+    counts = {"applied": 0, "skipped": 0, "d12_matrix_updates": 0, "gradient_packs": 0}
+
+    @functools.wraps(eager)
+    def step(p, grad, exp_avg, exp_avg_sq, step_t, lr_t, beta1_t, beta2_t, eps_t, wd_t):
+        tensors = (p, grad, exp_avg, exp_avg_sq)
+        scalars = (step_t, lr_t, beta1_t, beta2_t, eps_t, wd_t)
+        if (
+            str(p.device).split(":", 1)[0] == "cuda"
+            and all(t.dtype == fire.float32 and t.device == p.device for t in tensors)
+            and all(t.dtype == fire.float32 and t.ndim == 0 and str(t.device) == "cpu" for t in scalars)
+            and len({t.storage_id for t in tensors}) == len(tensors)
+        ):
+            # Retain NanoChat's original FP32 scalar intermediates and evaluation order.
+            decay = 1 - lr_t * wd_t
+            weight1, weight2 = 1 - beta1_t, 1 - beta2_t
+            bias1, bias2 = 1 - beta1_t ** step_t, 1 - beta2_t ** step_t
+            neg_step = -(lr_t / bias1)
+            coeffs = (decay, weight1, weight2, bias2, eps_t, neg_step)
+            native_grad = grad
+            if grad.shape == p.shape and not grad.is_contiguous():
+                # A transposed linear weight gradient needs a packed read buffer.
+                native_grad = grad.contiguous()
+                counts["gradient_packs"] += 1
+            status = ffi.check_nonneg(native(
+                p._handle, native_grad._handle, exp_avg._handle, exp_avg_sq._handle,
+                *(float(t.item()) for t in coeffs),
+            ))
+            if status == 1:
+                counts["applied"] += 1
+                if tuple(p.shape) == (32768, 768):
+                    counts["d12_matrix_updates"] += 1
+                return
+            if status != 0:
+                raise RuntimeError(f"Unexpected fused AdamW status {status}")
+        counts["skipped"] += 1
+        eager(*tensors, *scalars)
+
+    optim.adamw_step_fused = step
+    return counts
+
+
 def make_nanochat_config(scale: str) -> tuple[Any, int, int]:
     """Return `(GPTConfig, batch_size, seq_len)` for `d6` or `d12`."""
     from nanochat.gpt import GPTConfig
@@ -103,10 +154,16 @@ def make_nanochat_config(scale: str) -> tuple[Any, int, int]:
     raise ValueError(f"Unknown scale '{scale}' (expected 'd6' or 'd12')")
 
 
-def run_train_step_benchmark(framework: str, scale: str, dtype: str, compile_enabled: bool, warmup: int, steps: int, nanochat_dir: str, fire_python_dir: str) -> dict[str, Any]:
+def run_train_step_benchmark(
+    framework: str, scale: str, dtype: str, compile_enabled: bool, warmup: int,
+    steps: int, nanochat_dir: str, fire_python_dir: str, *,
+    fused_adamw: bool = False, seed: int | None = None,
+) -> dict[str, Any]:
     """Measure isolated single-process training step phases, RAM, and discrete GPU VRAM."""
     if warmup < 0 or steps < 1:
         raise ValueError("warmup must be nonnegative and steps must be positive")
+    if fused_adamw and framework != "fire":
+        raise ValueError("fused AdamW is available only with --framework fire")
     compile_enabled = framework == "pytorch" and compile_enabled
     os.environ["NANOCHAT_DTYPE"] = dtype
     if nanochat_dir not in sys.path:
@@ -127,6 +184,10 @@ def run_train_step_benchmark(framework: str, scale: str, dtype: str, compile_ena
 
     from nanochat.gpt import GPT
 
+    trial_counts = install_fused_adamw(mod) if fused_adamw else None
+    if seed is not None:
+        mod.manual_seed(seed)
+        mod.cuda.manual_seed_all(seed)
     cfg, bsz, seq_len = make_nanochat_config(scale)
     model = GPT(cfg)
     model.init_weights()
@@ -146,11 +207,13 @@ def run_train_step_benchmark(framework: str, scale: str, dtype: str, compile_ena
     for _ in range(warmup):
         train_step()
     sync()
+    warmup_counts = trial_counts.copy() if trial_counts is not None else {}
 
     step_ms: list[float] = []
     step_stats: dict[str, Any] = {}
+    timed_fallback_ops = 0
     for i in range(steps):
-        collect_stats = framework == "fire" and i == steps - 1
+        collect_stats = framework == "fire" and (i == steps - 1 or trial_counts is not None)
         if collect_stats:
             mod.reset_execution_stats()
         start = time.perf_counter()
@@ -160,6 +223,16 @@ def run_train_step_benchmark(framework: str, scale: str, dtype: str, compile_ena
         if collect_stats:
             counts = mod.execution_stats()
             step_stats = {key: counts[key] for key in ("cuda_ops", "cpu_ops", "cpu_fallback_ops")}
+            if trial_counts is not None:
+                timed_fallback_ops += step_stats["cpu_fallback_ops"]
+    timed_counts = (
+        {key: count - warmup_counts[key] for key, count in trial_counts.items()}
+        if trial_counts is not None else None
+    )
+    if timed_counts is not None and timed_counts["applied"] == 0:
+        raise RuntimeError("fused AdamW was requested but timed steps used no fused updates")
+    if timed_counts is not None and scale == "d12" and timed_counts["d12_matrix_updates"] == 0:
+        raise RuntimeError("fused AdamW never handled a d12 [32768, 768] parameter in timed steps")
 
     med = statistics.median(step_ms)
     vm_hwm, vm_peak = get_peak_cpu_mib()
@@ -176,6 +249,11 @@ def run_train_step_benchmark(framework: str, scale: str, dtype: str, compile_ena
             "peak_active_mib": round(mod.cuda.max_memory_allocated() / (1024 * 1024), 3),
             "reserved_pooled_mib": round(mod.cuda.max_memory_reserved() / (1024 * 1024), 3),
         }
+
+    validation_loss = None
+    if seed is not None:
+        with mod.no_grad():
+            validation_loss = float(run_model(idx, targets=tgt).item())
 
     # Synchronization exposes individual phase costs. Keep it out of step_median_ms.
     fwd_ms: list[float] = []
@@ -241,6 +319,9 @@ def run_train_step_benchmark(framework: str, scale: str, dtype: str, compile_ena
         "scale": scale,
         "dtype": dtype,
         "compile": compile_enabled,
+        **({"seed": seed, "validation_loss": validation_loss} if seed is not None else {}),
+        **({"fused_adamw_timed": timed_counts, "fused_adamw_fallback_ops": timed_fallback_ops}
+           if timed_counts is not None else {}),
         "tokens_per_step": bsz * seq_len,
         "warmup_steps": warmup,
         "timed_steps": steps,
@@ -270,11 +351,14 @@ def main() -> None:
     ap.add_argument("--compile", action="store_true")
     ap.add_argument("--warmup", type=int, default=1)
     ap.add_argument("--steps", type=int, default=3)
+    ap.add_argument("--seed", type=int, help="share the initialization and input seed across trial runs")
+    ap.add_argument("--fused-adamw", action="store_true", help="trial Fire's fused CUDA AdamW update")
     ap.add_argument("--nanochat-dir", default=str(Path(__file__).resolve().parents[2] / "nanochat"))
     ap.add_argument("--fire-python-dir", default=str(Path(__file__).resolve().parents[1] / "python"))
     args = ap.parse_args()
     res = run_train_step_benchmark(
-        args.framework, args.scale, args.dtype, args.compile, args.warmup, args.steps, args.nanochat_dir, args.fire_python_dir
+        args.framework, args.scale, args.dtype, args.compile, args.warmup, args.steps, args.nanochat_dir, args.fire_python_dir,
+        fused_adamw=args.fused_adamw, seed=args.seed,
     )
     print(json.dumps(res, indent=2))
 

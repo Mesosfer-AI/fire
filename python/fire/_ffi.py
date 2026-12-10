@@ -178,6 +178,8 @@ def _configure_signatures(lib: CDLL) -> CDLL:
     reg(["fire_tensor_set_requires_grad", "fire_op_any_all", "fire_backward_ext"], [U, I], I)
     reg(["fire_tensor_unsqueeze", "fire_tensor_squeeze_dim", "fire_op_triu", "fire_op_tril"], [U, S], U)
     reg(["fire_adamw_set_lr", "fire_sgd_set_lr", "fire_muon_set_lr"], [U, F], I)
+    if hasattr(lib, "fire_adamw_f32_cuda_step"):
+        reg(["fire_adamw_f32_cuda_step"], [U, U, U, U, F, F, F, F, F, F], I)
 
     specs: list[tuple[str, list[Any], Any]] = [
         ("fire_tensor_from_f32", [PF, Z, PZ, Z, I], U),

@@ -276,6 +276,39 @@ pub extern "C" fn fire_adamw_step(handle: u64) -> i32 {
     catch_status(|| with_adamw_mut(handle, |opt| opt.step()))
 }
 
+/// Attempts the packed CUDA FP32 AdamW update used in the NanoChat trial.
+/// Returns 1 on update, 0 if ineligible, and -1 on error.
+#[no_mangle]
+pub extern "C" fn fire_adamw_f32_cuda_step(
+    param: u64,
+    grad: u64,
+    first: u64,
+    second: u64,
+    decay_multiplier: f32,
+    first_lerp_weight: f32,
+    second_lerp_weight: f32,
+    bias_correction2: f32,
+    epsilon: f32,
+    negative_step_size: f32,
+) -> i32 {
+    catch_i32(|| {
+        let applied = get_tensor(param)?.try_adamw_f32_cuda_(
+            &get_tensor(grad)?,
+            &get_tensor(first)?,
+            &get_tensor(second)?,
+            [
+                decay_multiplier,
+                first_lerp_weight,
+                second_lerp_weight,
+                bias_correction2,
+                epsilon,
+                negative_step_size,
+            ],
+        )?;
+        Ok(i32::from(applied))
+    })
+}
+
 /// Clears gradients on all parameters tracked by an `AdamW` optimizer.
 #[no_mangle]
 pub extern "C" fn fire_adamw_zero_grad(handle: u64) -> i32 {

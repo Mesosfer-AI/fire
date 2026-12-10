@@ -35,6 +35,78 @@ impl Drop for MockCudaGuard {
 }
 
 #[test]
+fn cuda_fused_adamw_matches_eager_moments_and_parameter_updates() -> FireResult<()> {
+    let ordinal = 886;
+    let _cuda = MockCudaGuard::install(ordinal)?;
+    let device = Device::Cuda(ordinal);
+    let context = existing_cuda_context(ordinal).expect("installed CUDA context");
+    let param = Tensor::from_f32(&[-1., 0.25, 2., -0.25], &[4], device)?;
+    let first = Tensor::zeros(&[4], DType::F32, device)?;
+    let second = Tensor::zeros(&[4], DType::F32, device)?;
+    let eager_p = param.clone_tensor()?;
+    let eager_m = first.clone_tensor()?;
+    let eager_v = second.clone_tensor()?;
+
+    no_grad(|| -> FireResult<()> {
+        for (step, lerp) in [0.2f32, 0.75, 0.5].into_iter().enumerate() {
+            let grad = Tensor::from_f32(&[-0.5, 0., 2.0 - step as f32, 0.125], &[4], device)?;
+            let c = [
+                0.9999f32,
+                lerp,
+                0.04,
+                0.08 + step as f32 * 0.02,
+                1e-8,
+                -0.01,
+            ];
+            let calls = context.memory_stats().alloc_calls;
+            let versions = [
+                param.storage_version(),
+                first.storage_version(),
+                second.storage_version(),
+            ];
+            assert!(param.try_adamw_f32_cuda_(&grad, &first, &second, c)?);
+            assert_eq!(context.memory_stats().alloc_calls, calls);
+            assert_eq!(grad.storage_version(), 0);
+            assert_eq!(
+                [
+                    param.storage_version(),
+                    first.storage_version(),
+                    second.storage_version()
+                ],
+                versions.map(|v| v + 1)
+            );
+
+            eager_p.mul_scalar_(f64::from(c[0]))?;
+            eager_m.lerp_scalar_(&grad, f64::from(c[1]))?;
+            eager_v.lerp_scalar_(&grad.square()?, f64::from(c[2]))?;
+            let denom = eager_v
+                .div(&Tensor::full(&[], c[3], device)?)?
+                .sqrt()?
+                .add(&Tensor::full(&[], c[4], device)?)?;
+            eager_p.add_scaled_(&eager_m.div(&denom)?, c[5])?;
+            for (actual, reference) in [(&param, &eager_p), (&first, &eager_m), (&second, &eager_v)]
+            {
+                for (a, b) in actual
+                    .to_f32_vec()?
+                    .into_iter()
+                    .zip(reference.to_f32_vec()?)
+                {
+                    assert!((a - b).abs() <= 2e-7, "step {step}: {a} vs {b}");
+                }
+            }
+        }
+
+        let grad = Tensor::ones(&[4], DType::F32, device)?;
+        let version = param.storage_version();
+        let c = [1., 0.2, 0.04, 0.04, 1e-8, -0.01];
+        assert!(!param.try_adamw_f32_cuda_(&grad, &param, &second, c)?);
+        assert!(!param.try_adamw_f32_cuda_(&grad, &first, &second, [f32::NAN; 6])?);
+        assert_eq!(param.storage_version(), version);
+        Ok(())
+    })
+}
+
+#[test]
 fn cuda_lerp_scalar_inplace_updates_contiguous_views_without_allocating() -> FireResult<()> {
     let ordinal = 884;
     let _cuda = MockCudaGuard::install(ordinal)?;

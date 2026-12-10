@@ -13,6 +13,79 @@ use crate::tensor::factories::{encode_scalar, encode_scalar_i64};
 use crate::tensor::{checked_byte_len, Tensor};
 
 impl Tensor {
+    /// Attempts a fused NanoChat AdamW step on four distinct packed CUDA FP32 tensors.
+    ///
+    /// The coefficients are the decay multiplier, first and second interpolation weights,
+    /// second bias correction, epsilon, and negative bias-corrected step size. A return value
+    /// of `false` leaves all buffers intact so the caller can use its original optimizer step.
+    pub fn try_adamw_f32_cuda_(
+        &self,
+        grad: &Tensor,
+        first: &Tensor,
+        second: &Tensor,
+        coefficients: [f32; 6],
+    ) -> FireResult<bool> {
+        let device = self.device();
+        if is_grad_enabled()
+            || !matches!(device, Device::Cuda(_))
+            || self.numel() == 0
+            || coefficients.iter().any(|value| !value.is_finite())
+            || coefficients[3] <= 0.0
+            || coefficients[4] < 0.0
+            || [self, first, second, grad].iter().any(|tensor| {
+                tensor.device() != device
+                    || tensor.dtype() != DType::F32
+                    || tensor.shape() != self.shape()
+                    || !tensor.is_dense_packed()
+            })
+        {
+            return Ok(false);
+        }
+
+        let targets = [self, first, second];
+        let storages = [
+            self.storage(),
+            first.storage(),
+            second.storage(),
+            grad.storage(),
+        ];
+        let mut order = [0, 1, 2, 3];
+        order.sort_unstable_by_key(|&i| storages[i].storage_id());
+        if order
+            .windows(2)
+            .any(|pair| storages[pair[0]].storage_id() == storages[pair[1]].storage_id())
+        {
+            return Ok(false);
+        }
+        for target in targets {
+            target.ensure_inplace_allowed("adamw_f32_cuda_")?;
+        }
+
+        // Match the storage ID order used by other tensor operations to avoid lock inversion.
+        let mut writes = [None, None, None];
+        let mut read = None;
+        for i in order {
+            if i == 3 {
+                read = Some(storages[i].lock_buffer()?);
+            } else {
+                writes[i] = Some(storages[i].lock_buffer_mut()?);
+            }
+        }
+        let [param_buf, first_buf, second_buf] = &mut writes;
+        fire_backend::run_adamw_f32_cuda(
+            param_buf.as_deref_mut().expect("parameter lock"),
+            read.as_deref().expect("gradient lock"),
+            first_buf.as_deref_mut().expect("first moment lock"),
+            second_buf.as_deref_mut().expect("second moment lock"),
+            self.numel(),
+            coefficients,
+        )?;
+        for storage in &storages[..3] {
+            storage.bump_version();
+        }
+        Ok(true)
+    }
+
     /// In-place scaled addition `self += alpha * other`, bumping the shared storage version.
     ///
     /// Any `SavedTensor` referencing this storage (or any view of it) will fail with

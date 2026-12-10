@@ -32,14 +32,15 @@ use crate::cpu::write_float_at;
 use crate::cuda::kernels::{cuda_binary_op_code, cuda_unary_op_code};
 use crate::cuda::kernels_nanochat::{
     cuda_nanochat_binary_dtype_code, cuda_nanochat_float_dtype_code, encode_fill_pattern_16,
-    Broadcast2Meta, Broadcast3Meta, Strided1Meta, CUDA_NANOCHAT_APPLY_ROPE_BWD_SRC,
-    CUDA_NANOCHAT_APPLY_ROPE_FWD_SRC, CUDA_NANOCHAT_AXPY_STRIDED_SRC,
-    CUDA_NANOCHAT_BINARY_BROADCAST_SRC, CUDA_NANOCHAT_CE_EXT_FWD_SRC,
-    CUDA_NANOCHAT_CE_REDUCE_FINALIZE_SRC, CUDA_NANOCHAT_CLAMP_BWD_SRC, CUDA_NANOCHAT_CLAMP_SRC,
-    CUDA_NANOCHAT_COPY_INTO_STRIDED_SRC, CUDA_NANOCHAT_COUNT_VALID_TARGETS_SRC,
-    CUDA_NANOCHAT_EMBEDDING_BWD_SRC, CUDA_NANOCHAT_EMBEDDING_FWD_SRC,
-    CUDA_NANOCHAT_FILL_STRIDED_SRC, CUDA_NANOCHAT_LERP_SCALAR_SRC, CUDA_NANOCHAT_LERP_TENSOR_SRC,
-    CUDA_NANOCHAT_RMS_NORM_BWD_SRC, CUDA_NANOCHAT_TANH_BWD_SRC, CUDA_NANOCHAT_UNARY_BWD_SRC,
+    Broadcast2Meta, Broadcast3Meta, Strided1Meta, CUDA_NANOCHAT_ADAMW_F32_SRC,
+    CUDA_NANOCHAT_APPLY_ROPE_BWD_SRC, CUDA_NANOCHAT_APPLY_ROPE_FWD_SRC,
+    CUDA_NANOCHAT_AXPY_STRIDED_SRC, CUDA_NANOCHAT_BINARY_BROADCAST_SRC,
+    CUDA_NANOCHAT_CE_EXT_FWD_SRC, CUDA_NANOCHAT_CE_REDUCE_FINALIZE_SRC,
+    CUDA_NANOCHAT_CLAMP_BWD_SRC, CUDA_NANOCHAT_CLAMP_SRC, CUDA_NANOCHAT_COPY_INTO_STRIDED_SRC,
+    CUDA_NANOCHAT_COUNT_VALID_TARGETS_SRC, CUDA_NANOCHAT_EMBEDDING_BWD_SRC,
+    CUDA_NANOCHAT_EMBEDDING_FWD_SRC, CUDA_NANOCHAT_FILL_STRIDED_SRC, CUDA_NANOCHAT_LERP_SCALAR_SRC,
+    CUDA_NANOCHAT_LERP_TENSOR_SRC, CUDA_NANOCHAT_RMS_NORM_BWD_SRC, CUDA_NANOCHAT_TANH_BWD_SRC,
+    CUDA_NANOCHAT_UNARY_BWD_SRC,
 };
 use crate::cuda::nvrtc::PtxCacheHit;
 use crate::cuda::ops_dispatch::mock_math::{
@@ -744,6 +745,83 @@ impl super::CudaContext {
                 CUDA_NANOCHAT_LERP_SCALAR_SRC,
                 &[],
                 grid,
+                [BLOCK_1D, 1, 1],
+                0,
+                &mut args,
+            )
+        }
+    }
+
+    /// Updates separate dense CUDA FP32 parameter and moment buffers in a single kernel.
+    pub(crate) fn launch_adamw_f32_step(
+        &self,
+        param: &mut CudaBuffer,
+        grad: &CudaBuffer,
+        first: &mut CudaBuffer,
+        second: &mut CudaBuffer,
+        numel: usize,
+        coefficients: [f32; 6],
+    ) -> FireResult<PtxCacheHit> {
+        const OP: &str = "CudaContext::launch_adamw_f32_step";
+        let required = checked_elem_bytes(numel, DType::F32.byte_size(), OP, "numel")?;
+        for (buf, label) in [
+            (&*param, "param"),
+            (grad, "grad"),
+            (&*first, "first"),
+            (&*second, "second"),
+        ] {
+            self.ensure_pool_nc(buf, OP, label)?;
+            ensure_buf_capacity(buf, required, OP, label)?;
+        }
+        if coefficients.iter().any(|x| !x.is_finite())
+            || coefficients[3] <= 0.0
+            || coefficients[4] < 0.0
+        {
+            return Err(FireError::InvalidArgument(format!(
+                "{OP}: coefficients must be finite, with positive bias correction and nonnegative epsilon"
+            )));
+        }
+        if numel == 0 {
+            return Ok(PtxCacheHit::Memory);
+        }
+        let ptrs = [
+            param.device_ptr(),
+            grad.device_ptr(),
+            first.device_ptr(),
+            second.device_ptr(),
+        ];
+        let mut sorted = ptrs;
+        sorted.sort_unstable();
+        if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(FireError::InvalidArgument(format!(
+                "{OP}: buffers must be distinct"
+            )));
+        }
+        let [mut param_ptr, mut grad_ptr, mut first_ptr, mut second_ptr] = ptrs;
+        let mut n = checked_u64(numel, OP, "numel")?;
+        let [mut decay, mut first_weight, mut second_weight, mut bias2, mut epsilon, mut negative_step_size] =
+            coefficients;
+        let mut args = [
+            arg_ptr(&mut param_ptr),
+            arg_ptr(&mut grad_ptr),
+            arg_ptr(&mut first_ptr),
+            arg_ptr(&mut second_ptr),
+            arg_ptr(&mut n),
+            arg_ptr(&mut decay),
+            arg_ptr(&mut first_weight),
+            arg_ptr(&mut second_weight),
+            arg_ptr(&mut bias2),
+            arg_ptr(&mut epsilon),
+            arg_ptr(&mut negative_step_size),
+        ];
+        // SAFETY: The four disjoint buffers belong to this pool and hold `numel` FP32 values.
+        // Arguments match `fire_cuda_adamw_f32_step`.
+        unsafe {
+            self.launch_cached_kernel(
+                "fire_cuda_adamw_f32_step",
+                CUDA_NANOCHAT_ADAMW_F32_SRC,
+                &[],
+                grid_1d_strided(numel, OP)?,
                 [BLOCK_1D, 1, 1],
                 0,
                 &mut args,
@@ -3629,6 +3707,48 @@ pub(crate) unsafe fn try_eval_mock_nanochat_kernel(
             }
             true
         }
+        "fire_cuda_adamw_f32_step" => {
+            // SAFETY: Matches the four pointers, element count, and six FP32 scalars in the ABI.
+            let [Some(param), Some(grad), Some(first), Some(second), Some(n)] =
+                [0, 1, 2, 3, 4].map(|i| unsafe { read_arg::<u64>(params, i) })
+            else {
+                return true;
+            };
+            let [Some(decay), Some(m_weight), Some(v_weight), Some(bias2), Some(eps), Some(step)] =
+                [5, 6, 7, 8, 9, 10].map(|i| unsafe { read_arg::<f32>(params, i) })
+            else {
+                return true;
+            };
+            if let (Some(mut p), Some(g), Some(mut m), Some(mut v)) = (
+                clone_vram(param),
+                clone_vram(grad),
+                clone_vram(first),
+                clone_vram(second),
+            ) {
+                let lerp = |start: f32, end: f32, weight: f32| {
+                    let delta = end - start;
+                    if weight.abs() < 0.5 {
+                        weight.mul_add(delta, start)
+                    } else {
+                        (weight - 1.0).mul_add(delta, end)
+                    }
+                };
+                for i in 0..n as usize {
+                    let g = read_f32_le(&g, i);
+                    let decayed = read_f32_le(&p, i) * decay;
+                    let m_new = lerp(read_f32_le(&m, i), g, m_weight);
+                    let v_new = lerp(read_f32_le(&v, i), g * g, v_weight);
+                    let denom = (v_new / bias2).sqrt() + eps;
+                    write_f32_le(&mut p, i, step.mul_add(m_new / denom, decayed));
+                    write_f32_le(&mut m, i, m_new);
+                    write_f32_le(&mut v, i, v_new);
+                }
+                write_vram(param, &p);
+                write_vram(first, &m);
+                write_vram(second, &v);
+            }
+            true
+        }
         "fire_cuda_axpy_strided" => {
             // SAFETY: Matches `CudaContext::launch_axpy_strided` 8-arg ABI.
             let (
@@ -3673,7 +3793,7 @@ pub(crate) unsafe fn try_eval_mock_nanochat_kernel(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cuda::ops_dispatch::new_mock_cuda_context;
+    use crate::cuda::ops_dispatch::{new_mock_cuda_context, MockCudaContextGuard};
 
     fn f32_bytes(vals: &[f32]) -> Vec<u8> {
         vals.iter().flat_map(|v| v.to_le_bytes()).collect()
@@ -3687,6 +3807,108 @@ mod tests {
             .iter()
             .map(|c| f32::from_le_bytes(*c))
             .collect()
+    }
+
+    fn check_adamw_f32_step(ctx: &super::super::CudaContext) -> FireResult<()> {
+        let values: Vec<f32> = (0..259).map(|i| (i as f32 - 129.0) / 16.0).collect();
+        let gradients: Vec<f32> = (0..259).map(|i| (i % 13 - 6) as f32 / 11.0).collect();
+        let upload = |data: &[f32]| {
+            ctx.alloc_from_bytes(&f32_bytes(data))
+                .map(StorageBuffer::Cuda)
+        };
+        let read = |buf: &StorageBuffer| match buf {
+            StorageBuffer::Cuda(buf) => read_f32s(buf),
+            _ => unreachable!("CUDA fixture"),
+        };
+        let mut param = upload(&values)?;
+        let grad = upload(&gradients)?;
+        let mut first = upload(&vec![0.0; values.len()])?;
+        let mut second = upload(&vec![0.0; values.len()])?;
+        let alloc_calls = ctx.memory_stats().alloc_calls;
+
+        assert!(matches!(
+            crate::run_adamw_f32_cuda(
+                &mut param,
+                &grad,
+                &mut first,
+                &mut second,
+                values.len() + 1,
+                [1.0, 0.2, 0.01, 1.0, 1e-8, -0.01]
+            ),
+            Err(FireError::ShapeMismatch(_))
+        ));
+        assert!(matches!(
+            crate::run_adamw_f32_cuda(
+                &mut param,
+                &grad,
+                &mut first,
+                &mut second,
+                values.len(),
+                [1.0, 0.2, 0.01, 0.0, 1e-8, -0.01]
+            ),
+            Err(FireError::InvalidArgument(_))
+        ));
+        assert_eq!(read(&param), values);
+        assert_eq!(read(&first), vec![0.0; values.len()]);
+        assert_eq!(read(&second), vec![0.0; values.len()]);
+
+        let mut expected_param = values;
+        let mut expected_first = vec![0.0_f32; expected_param.len()];
+        let mut expected_second = vec![0.0_f32; expected_param.len()];
+        // The second step uses different coefficients and exercises the other lerp branch.
+        for coefficients in [
+            [0.998, 0.2, 0.01, 0.01, 1e-8, -0.01],
+            [0.999, 0.7, 0.05, 0.09, 1e-8, -0.02],
+        ] {
+            crate::run_adamw_f32_cuda(
+                &mut param,
+                &grad,
+                &mut first,
+                &mut second,
+                expected_param.len(),
+                coefficients,
+            )?;
+            ctx.synchronize()?;
+            let [decay, first_weight, second_weight, bias2, eps, step] = coefficients;
+            for (i, &g) in gradients.iter().enumerate() {
+                expected_first[i] = (1.0 - first_weight) * expected_first[i] + first_weight * g;
+                expected_second[i] =
+                    (1.0 - second_weight) * expected_second[i] + second_weight * (g * g);
+                let denom = (expected_second[i] / bias2).sqrt() + eps;
+                expected_param[i] = expected_param[i] * decay + step * (expected_first[i] / denom);
+            }
+            for (buf, expected) in [
+                (&param, &expected_param),
+                (&first, &expected_first),
+                (&second, &expected_second),
+            ] {
+                for (got, &expected) in read(buf).iter().zip(expected) {
+                    assert!(
+                        (got - expected).abs() <= 1e-6 * expected.abs().max(1.0),
+                        "{got} vs {expected}"
+                    );
+                }
+            }
+            assert_eq!(read(&grad), gradients);
+        }
+
+        assert_eq!(ctx.memory_stats().alloc_calls, alloc_calls);
+        Ok(())
+    }
+
+    #[test]
+    fn cuda_adamw_f32_step_matches_reference_without_allocating() -> FireResult<()> {
+        let ordinal = 917;
+        let ctx = new_mock_cuda_context(ordinal)?;
+        let _guard = MockCudaContextGuard::install(ordinal, ctx.clone());
+        check_adamw_f32_step(&ctx)
+    }
+
+    #[test]
+    #[ignore = "requires a real CUDA device and NVRTC"]
+    fn cuda_adamw_f32_step_real_device_matches_reference_without_allocating() -> FireResult<()> {
+        let ctx = crate::cuda::cuda_context_for_ordinal(0)?;
+        check_adamw_f32_step(&ctx)
     }
 
     #[test]
