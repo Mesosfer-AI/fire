@@ -587,6 +587,16 @@ def compare_adamw_trial_timing(eager: dict[str, Any], fused: dict[str, Any]) -> 
     fallback_ops = fused["fused_adamw_fallback_ops"]
     adamw_ms = [entry["phases_median_ms"]["optimizer_adamw"] for entry in (eager, fused)]
     step_ms = [entry["step_median_ms"] for entry in (eager, fused)]
+    eager_phases, fused_phases = (entry["phases_median_ms"] for entry in (eager, fused))
+    phases = {
+        phase: {
+            "eager": eager_phases[phase],
+            "fused": fused_phases[phase],
+            "delta": round(fused_phases[phase] - eager_phases[phase], 3),
+        }
+        for phase in ("forward_loss", "backward", "optimizer_adamw", "optimizer_muon")
+        if phase in eager_phases and phase in fused_phases
+    }
     return {
         "passed": same_workload and loss_passed and covered and fallback_ops == 0,
         "same_workload": same_workload,
@@ -594,11 +604,35 @@ def compare_adamw_trial_timing(eager: dict[str, Any], fused: dict[str, Any]) -> 
         "expected_d12_matrix_updates": expected_d12,
         "adamw_ms": {"eager": adamw_ms[0], "fused": adamw_ms[1]},
         "step_ms": {"eager": step_ms[0], "fused": step_ms[1]},
+        "step_samples_ms": {"eager": eager.get("step_samples_ms", []), "fused": fused.get("step_samples_ms", [])},
+        "phases_median_ms": phases,
         "loss_abs_diff": loss_delta,
         "validation_loss_passed": loss_passed,
         "updates": counts,
         "cpu_fallback_ops": fallback_ops,
     }
+
+
+def train_benchmark_command(bench_py: str, framework: str, scale: str, dtype: str, warmup: int, steps: int) -> list[str]:
+    return [
+        sys.executable, "-u", bench_py, "--framework", framework, "--scale", scale, "--dtype", dtype,
+        "--warmup", str(warmup), "--steps", str(steps),
+        "--nanochat-dir", str(NANOCHAT_DIR), "--fire-python-dir", str(FIRE_DIR / "python"),
+    ]
+
+
+def run_d6_fp16_adamw_repeat(bench_py: str, env: dict[str, str]) -> dict[str, Any]:
+    warmup, steps = 4, 7
+    cmd = train_benchmark_command(bench_py, "fire", "d6", "float16", warmup, steps)
+    cmd.extend(("--seed", str(ADAMW_TRIAL_SEED)))
+    pairs = []
+    for i, order in enumerate((("eager", "fused"), ("fused", "eager")), start=1):
+        runs = {}
+        for mode in order:
+            worker_cmd = cmd + ["--fused-adamw"] if mode == "fused" else cmd
+            runs[mode] = run_child(worker_cmd, env, f"d6 FP16 AdamW repeat {i} {mode}", marker=False, timeout_s=240)
+        pairs.append({"order": order, "comparison": compare_adamw_trial_timing(runs["eager"], runs["fused"])})
+    return {"warmup_steps": warmup, "timed_steps": steps, "pairs": pairs}
 
 
 def print_adamw_trial(trial: dict[str, Any]) -> None:
@@ -612,6 +646,14 @@ def print_adamw_trial(trial: dict[str, Any]) -> None:
     for key, comparison in trial["comparisons"].items():
         verdict = "PASS" if comparison["passed"] else "FAIL"
         print(f"  {key}: {verdict} {json.dumps(comparison)}", flush=True)
+    if repeat := trial.get("d6_fp16_repeat"):
+        print(
+            f"\nd6 FP16 balanced repeat with {repeat['warmup_steps']} warmup and {repeat['timed_steps']} timed steps per worker",
+            flush=True,
+        )
+        print("Phase medians use separate synchronized runs. Step samples use the end-to-end path.", flush=True)
+        for pair in repeat["pairs"]:
+            print(f"  {' then '.join(pair['order'])} {json.dumps(pair['comparison'])}", flush=True)
 
 
 def orchestrate(patch_after: bool = False, fused_adamw: bool = False) -> None:
@@ -737,11 +779,7 @@ def orchestrate(patch_after: bool = False, fused_adamw: bool = False) -> None:
     )
     training, fused_training = {}, {}
     for key, fw, sc, dt, wu, st, tmo in training_specs:
-        cmd = [
-            sys.executable, "-u", bench_py, "--framework", fw, "--scale", sc, "--dtype", dt,
-            "--warmup", str(wu), "--steps", str(st),
-            "--nanochat-dir", str(NANOCHAT_DIR), "--fire-python-dir", str(FIRE_DIR / "python"),
-        ]
+        cmd = train_benchmark_command(bench_py, fw, sc, dt, wu, st)
         if fused_adamw and fw == "fire":
             cmd.extend(("--seed", str(ADAMW_TRIAL_SEED)))
         training[key] = run_child(cmd, cenv, f"Suite B Train {key}", marker=False, timeout_s=tmo)
@@ -772,6 +810,7 @@ def orchestrate(patch_after: bool = False, fused_adamw: bool = False) -> None:
             "parity": trial_parity,
             "timings": fused_training,
             "comparisons": comparisons,
+            "d6_fp16_repeat": run_d6_fp16_adamw_repeat(bench_py, cenv),
         }
     OUT_JSON.write_text(json.dumps(results, indent=2), encoding="utf-8")
     print_summary(results)

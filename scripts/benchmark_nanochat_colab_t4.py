@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+from contextlib import ExitStack
 import functools
 import json
 import os
@@ -111,12 +112,17 @@ def install_fused_adamw(
     def step(p, grad, exp_avg, exp_avg_sq, step_t, lr_t, beta1_t, beta2_t, eps_t, wd_t):
         tensors = (p, grad, exp_avg, exp_avg_sq)
         scalars = (step_t, lr_t, beta1_t, beta2_t, eps_t, wd_t)
+        device = p.device
         if (
-            str(p.device).split(":", 1)[0] == "cuda"
-            and all(t.dtype == fire.float32 and t.device == p.device for t in tensors)
+            (device == "cuda" or device.startswith("cuda:"))
+            and p.dtype == fire.float32
+            and all(t.dtype == fire.float32 and t.device == device for t in (grad, exp_avg, exp_avg_sq))
             and all(t.dtype == fire.float32 and t.ndim == 0 and str(t.device) == "cpu" for t in scalars)
-            and len({t.storage_id for t in tensors}) == len(tensors)
         ):
+            pack_grad = not grad.is_contiguous() and grad.shape == p.shape
+            if (pack_grad or parity_observer is not None) and len({t.storage_id for t in tensors}) != len(tensors):
+                counts["skipped"] += 1
+                return eager(*tensors, *scalars)
             # Retain NanoChat's original FP32 scalar intermediates and evaluation order.
             decay = 1 - lr_t * wd_t
             weight1, weight2 = 1 - beta1_t, 1 - beta2_t
@@ -124,7 +130,7 @@ def install_fused_adamw(
             neg_step = -(lr_t / bias1)
             coeffs = (decay, weight1, weight2, bias2, eps_t, neg_step)
             native_grad = grad
-            if grad.shape == p.shape and not grad.is_contiguous():
+            if pack_grad:
                 # A transposed linear weight gradient needs a packed read buffer.
                 native_grad = grad.contiguous()
                 counts["gradient_packs"] += 1
@@ -158,6 +164,57 @@ def make_nanochat_config(scale: str) -> tuple[Any, int, int]:
     if scale == "d12":
         return GPTConfig(sequence_len=512, vocab_size=32768, n_layer=12, n_head=6, n_kv_head=6, n_embd=768, window_pattern="SSSL"), 4, 512
     raise ValueError(f"Unknown scale '{scale}' (expected 'd6' or 'd12')")
+
+
+def measure_optimizer_phases(
+    optimizer: Any, sync: Callable[[], None], read_stats: Callable[[], dict[str, Any]] | None,
+) -> tuple[dict[str, float], dict[str, dict[str, int]]]:
+    """Time AdamW and Muon regions in the real optimizer step with synchronized boundaries."""
+    elapsed = {"optimizer_adamw": 0.0, "optimizer_muon": 0.0}
+    keys = ("cuda_ops", "cpu_ops", "cpu_fallback_ops")
+    stats = {phase: dict.fromkeys(keys, 0) for phase in elapsed} if read_stats is not None else {}
+    previous = read_stats() if read_stats is not None else {}
+    active: str | None = None
+    start = 0.0
+
+    def finish_region() -> None:
+        nonlocal previous
+        if active is None:
+            return
+        sync()
+        elapsed[active] += (time.perf_counter() - start) * 1000.0
+        if read_stats is not None:
+            current = read_stats()
+            for key in keys:
+                stats[active][key] += current[key] - previous[key]
+            previous = current
+
+    def timed(method: Callable[..., Any], phase: str) -> Callable[..., Any]:
+        def call(*args: Any, **kwargs: Any) -> Any:
+            nonlocal active, start
+            if active != phase:
+                finish_region()
+                active = phase
+                start = time.perf_counter()
+            return method(*args, **kwargs)
+        return call
+
+    with ExitStack() as restore:
+        for method, phase in (
+            ("_reduce_adamw", "optimizer_adamw"), ("_compute_adamw", "optimizer_adamw"),
+            ("_reduce_muon", "optimizer_muon"), ("_compute_muon", "optimizer_muon"),
+            ("_finish_gathers", "optimizer_muon"),
+        ):
+            original = getattr(optimizer, method)
+            if method in vars(optimizer):
+                restore.callback(setattr, optimizer, method, original)
+            else:
+                restore.callback(delattr, optimizer, method)
+            setattr(optimizer, method, timed(original, phase))
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+        finish_region()
+    return elapsed, stats
 
 
 def run_train_step_benchmark(
@@ -219,7 +276,7 @@ def run_train_step_benchmark(
     step_stats: dict[str, Any] = {}
     timed_fallback_ops = 0
     for i in range(steps):
-        collect_stats = framework == "fire" and (i == steps - 1 or trial_counts is not None)
+        collect_stats = framework == "fire" and (i == steps - 1 or seed is not None or trial_counts is not None)
         if collect_stats:
             mod.reset_execution_stats()
         start = time.perf_counter()
@@ -287,37 +344,18 @@ def run_train_step_benchmark(
         if collect_stats:
             st_b = mod.execution_stats()
 
-        with mod.no_grad():
-            start = time.perf_counter()
-            gathers: list[dict[str, Any]] = []
-            for grp in opt.param_groups:
-                if grp["kind"] == "adamw":
-                    info = opt._reduce_adamw(grp, 1)
-                    opt._compute_adamw(grp, info, gathers, 0, 1)
-            sync()
-            adamw_ms.append((time.perf_counter() - start) * 1000.0)
-            if collect_stats:
-                st_a = mod.execution_stats()
-            start = time.perf_counter()
-            for grp in opt.param_groups:
-                if grp["kind"] == "muon":
-                    info = opt._reduce_muon(grp, 1)
-                    opt._compute_muon(grp, info, gathers, 0)
-            opt._finish_gathers(gathers)
-            opt.zero_grad(set_to_none=True)
-            sync()
-            muon_ms.append((time.perf_counter() - start) * 1000.0)
-            if collect_stats:
-                st_m = mod.execution_stats()
+        opt_ms, opt_stats = measure_optimizer_phases(opt, sync, mod.execution_stats if collect_stats else None)
+        adamw_ms.append(opt_ms["optimizer_adamw"])
+        muon_ms.append(opt_ms["optimizer_muon"])
 
         if collect_stats:
+            st_end = mod.execution_stats()
             delta = lambda a, b: {k: b[k] - a[k] for k in ("cuda_ops", "cpu_ops", "cpu_fallback_ops")}
             phase_stats = {
                 "forward_loss": delta(st0, st_f),
                 "backward": delta(st_f, st_b),
-                "optimizer_adamw": delta(st_b, st_a),
-                "optimizer_muon": delta(st_a, st_m),
-                "total_step": delta(st0, st_m),
+                **opt_stats,
+                "total_step": delta(st0, st_end),
             }
 
     return {
@@ -332,6 +370,7 @@ def run_train_step_benchmark(
         "warmup_steps": warmup,
         "timed_steps": steps,
         "step_timing": "end_to_end_opt_step",
+        "phase_timing": "synchronized_opt_step_regions",
         "step_median_ms": round(med, 3),
         "step_samples_ms": [round(elapsed, 3) for elapsed in step_ms],
         "step_execution_stats": step_stats,

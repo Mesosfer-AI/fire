@@ -91,7 +91,20 @@ curl -fsSL https://raw.githubusercontent.com/Mesosfer-AI/fire/main/scripts/run_c
 
 The T4 run of `6f61bfa` fused all 16 target matrix updates in each d12 workload and recorded zero CPU fallbacks. The d12 final-loss checks passed. AdamW latency went from `195.525` to `29.666` ms in FP32 and from `198.503` to `27.346` ms in FP16. Whole-step latency fell from `1654.223` to `1520.354` ms and from `1332.264` to `1144.577` ms, respectively. The overall trial failed state parity on d6. Four FP32 tensors and fifteen FP16 tensors exceeded tolerance, with a maximum FP16-mode parameter difference of `0.2990204`. These d12 runs had final-loss and coverage measurements only.
 
-The follow-up corrects the final parameter update to round the scaled update before adding it, matching NanoChat's eager `Tensor.add_(alpha=...)`. The correction retains the single CUDA launch and the existing tolerance. The Colab trial checks d12 AdamW parameters and both moments after three updates and compares eager and fused updates on samples of the same first-step gradients outside the timed runs. The corrected candidate's T4 latency and parity are unmeasured.
+The follow-up corrects the final parameter update to round the scaled update before adding it, matching NanoChat's eager `Tensor.add_(alpha=...)`. The correction retains the single CUDA launch and the existing tolerances (`rtol=1e-4`, loss `atol=1e-5`, state `atol=2e-6`).
+
+The subsequent T4 run at `c9873c4` reports **PASS** for all four workloads. After three updates the maximum absolute difference between eager and fused Fire was zero for loss, AdamW parameters, and both moments. The comparison covered 30 state tensors for each d6 dtype and 39 for each d12 dtype. Each d12 case fused 24 of 24 expected matrix updates in the parity run and 16 of 16 in the timed run. The sampled same-gradient checks also passed, and every candidate run recorded zero CPU fallbacks.
+
+| Workload | Eager AdamW (ms) | Fused AdamW (ms) | AdamW speedup | Eager step (ms) | Fused step (ms) | Step latency change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| d6 FP32 | 8.846 | 4.921 | 1.80x | 123.688 | 119.295 | -3.55% |
+| d6 FP16 | 8.734 | 8.139 | 1.07x | 102.273 | 119.862 | +17.20% |
+| d12 FP32 | 194.573 | 29.742 | 6.54x | 1736.075 | 1532.923 | -11.70% |
+| d12 FP16 | 210.074 | 27.383 | 7.67x | 1406.797 | 1181.392 | -16.02% |
+
+The full JSON for `c9873c4` records d6 FP16 eager samples of `[120.604, 101.657, 102.273]` ms and fused samples of `[131.274, 119.862, 113.582]` ms with one warmup. In the separate synchronized pass, the fused-minus-eager deltas were `+5.576` ms for forward + loss, `+0.251` ms for backward, `-0.595` ms for AdamW, and `+0.557` ms for Muon. Forward + loss had the largest measured increase with identical CUDA operation counts. These phase medians came from a separate set of steps and timings, so they do not account for the full `17.589` ms step difference.
+
+The follow-up trial reports the raw step samples, measures phases in the actual optimizer schedule, and compares d6 FP16 in both orders with four warmups and seven measured steps per process. The packed AdamW path also delegates alias validation to Rust and retains Python alias checks before packing gradients or probing parity. Follow-up T4 timings are unmeasured.
 
 ### Headline Before-vs-After Findings on Tesla T4
 
