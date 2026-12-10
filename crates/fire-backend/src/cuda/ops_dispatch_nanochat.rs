@@ -3739,7 +3739,8 @@ pub(crate) unsafe fn try_eval_mock_nanochat_kernel(
                     let m_new = lerp(read_f32_le(&m, i), g, m_weight);
                     let v_new = lerp(read_f32_le(&v, i), g * g, v_weight);
                     let denom = (v_new / bias2).sqrt() + eps;
-                    write_f32_le(&mut p, i, step.mul_add(m_new / denom, decayed));
+                    let update = step * (m_new / denom);
+                    write_f32_le(&mut p, i, decayed + update);
                     write_f32_le(&mut m, i, m_new);
                     write_f32_le(&mut v, i, v_new);
                 }

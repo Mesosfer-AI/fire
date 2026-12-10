@@ -89,7 +89,9 @@ When the branch under test contains the trial runner, run this command in a CUDA
 curl -fsSL https://raw.githubusercontent.com/Mesosfer-AI/fire/main/scripts/run_colab_t4_suite.py | python3 -u - --fused-adamw
 ```
 
-Tesla T4 timings and numerical checks for this candidate are unmeasured.
+The T4 run of `6f61bfa` fused all 16 target matrix updates in each d12 workload and recorded zero CPU fallbacks. The d12 final-loss checks passed. AdamW latency went from `195.525` to `29.666` ms in FP32 and from `198.503` to `27.346` ms in FP16. Whole-step latency fell from `1654.223` to `1520.354` ms and from `1332.264` to `1144.577` ms, respectively. The overall trial failed state parity on d6. Four FP32 tensors and fifteen FP16 tensors exceeded tolerance, with a maximum FP16-mode parameter difference of `0.2990204`. These d12 runs had final-loss and coverage measurements only.
+
+The follow-up corrects the final parameter update to round the scaled update before adding it, matching NanoChat's eager `Tensor.add_(alpha=...)`. The correction retains the single CUDA launch and the existing tolerance. The Colab trial checks d12 AdamW parameters and both moments after three updates and compares eager and fused updates on samples of the same first-step gradients outside the timed runs. The corrected candidate's T4 latency and parity are unmeasured.
 
 ### Headline Before-vs-After Findings on Tesla T4
 

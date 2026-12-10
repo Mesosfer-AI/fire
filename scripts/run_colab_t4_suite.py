@@ -9,11 +9,12 @@ Run the optional Fire eager vs. fused AdamW trial:
 """
 from __future__ import annotations
 
-import argparse, base64, datetime, glob, json, math, os, platform, shutil, site
+import argparse, base64, datetime, glob, hashlib, json, math, os, platform, shutil, site
 import statistics, subprocess, sys, tarfile, tempfile, textwrap, time, types, urllib.request, zlib
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable
+from zipfile import ZipFile
 
 FIRE_TARBALL = "https://github.com/Mesosfer-AI/fire/archive/refs/heads/main.tar.gz"
 FIRE_API_MAIN = "https://api.github.com/repos/Mesosfer-AI/fire/commits/main"
@@ -26,6 +27,9 @@ ADAMW_D12_MATRICES_PER_STEP = 8  # Token embedding, LM head, and six value embed
 ADAMW_TRIAL_RTOL = 1e-4
 ADAMW_TRIAL_LOSS_ATOL = 1e-5
 ADAMW_TRIAL_STATE_ATOL = 2e-6
+ADAMW_TRIAL_PARITY_STEPS = 3
+ADAMW_PARITY_CASES = ("float32", "float16", "d12_float32", "d12_float16")
+ADAMW_INIT_FINGERPRINT = "initialization_sha256"
 POLAR_COEFFS = (
     (8.156554524902461, -22.48329292557795, 15.878769915207462), (4.042929935166739, -2.808917465908714, 0.5000178451051316),
     (3.8916678022926607, -2.772484153217685, 0.5060648178503393), (3.285753657755655, -2.3681294933425376, 0.46449024233003106),
@@ -136,6 +140,33 @@ def worker_cuda_check() -> dict[str, Any]:
     return {"cuda_is_available": avail, "cuda_device_count": int(fire.cuda_device_count()) if avail else 0, "device_name": str(fire.device_name("cuda")) if avail else "unavailable"}
 
 
+def _adamw_snapshot_array(value: Any) -> Any:
+    import numpy as np
+
+    return value if isinstance(value, np.ndarray) else value.detach().cpu().numpy()
+
+
+def write_adamw_trial_snapshot(path: str | Path, state: dict[str, Any]) -> None:
+    import numpy as np
+
+    # Write NumPy's NPZ container one tensor at a time. A d12 AdamW snapshot is over 2 GiB.
+    with ZipFile(path, "w") as archive:
+        for name, tensor in state.items():
+            with archive.open(f"{name}.npy", "w", force_zip64=True) as record:
+                np.save(record, _adamw_snapshot_array(tensor), allow_pickle=False)
+
+
+def _adamw_initialization_fingerprint(model: Any, idx: Any, tgt: Any) -> Any:
+    import numpy as np
+
+    digest = hashlib.sha256()
+    for name, tensor in (*model.named_parameters(), ("idx", idx), ("targets", tgt)):
+        array = np.ascontiguousarray(_adamw_snapshot_array(tensor))
+        digest.update(repr((name, array.shape, array.dtype.str)).encode("utf-8"))
+        digest.update(memoryview(array).cast("B"))
+    return np.frombuffer(digest.digest(), dtype=np.uint8)
+
+
 def compare_adamw_trial_state(reference: Any, actual: dict[str, Any]) -> dict[str, Any]:
     import numpy as np
 
@@ -145,9 +176,18 @@ def compare_adamw_trial_state(reference: Any, actual: dict[str, Any]) -> dict[st
             "missing": sorted(set(reference) - set(actual)),
             "unexpected": sorted(set(actual) - set(reference)),
         }
+    names = set(actual) - {ADAMW_INIT_FINGERPRINT}
+    same_initialization = ADAMW_INIT_FINGERPRINT not in actual or np.array_equal(
+        reference[ADAMW_INIT_FINGERPRINT], actual[ADAMW_INIT_FINGERPRINT]
+    )
+    if not same_initialization:
+        return {"passed": False, "same_initialization": False, "checked_tensors": 0}
     failures = []
     max_abs_diff: dict[str, float] = {}
-    for name, candidate in actual.items():
+    for name in actual:
+        if name not in names:
+            continue
+        candidate = _adamw_snapshot_array(actual[name])
         expected = reference[name]
         kind = name.split("::", 1)[0]
         atol = ADAMW_TRIAL_LOSS_ATOL if kind == "losses" else ADAMW_TRIAL_STATE_ATOL
@@ -164,9 +204,10 @@ def compare_adamw_trial_state(reference: Any, actual: dict[str, Any]) -> dict[st
             max_abs_diff[kind] = max(max_abs_diff.get(kind, 0.0), diff)
         if not np.allclose(candidate, expected, rtol=ADAMW_TRIAL_RTOL, atol=atol):
             failures.append(name)
-    checked_tensors = len(actual) - 1
+    checked_tensors = len(names - {"losses"})
     return {
         "passed": not failures and "losses" in actual and checked_tensors > 0,
+        "same_initialization": same_initialization,
         "checked_tensors": checked_tensors,
         "failures": failures,
         "max_abs_diff": max_abs_diff,
@@ -176,9 +217,48 @@ def compare_adamw_trial_state(reference: Any, actual: dict[str, Any]) -> dict[st
     }
 
 
+def _adamw_same_gradient_probe(model: Any) -> tuple[Callable[..., Any], dict[str, Any]]:
+    import numpy as np
+
+    named_params = {id(param): name for name, param in model.named_parameters()}
+    summary: dict[str, Any] = {"checked_updates": 0, "failures": [], "max_abs_diff": {}}
+
+    def observe(eager: Callable[..., Any], tensors: tuple[Any, ...], scalars: tuple[Any, ...]) -> Any:
+        if scalars[0].item() != 1:
+            return None
+
+        # Sample rows while keeping the model's gradient, hyperparameters and incoming states fixed.
+        param, grad, first, second = (tensor[:64] if tensor.ndim and tensor.shape[0] > 64 else tensor for tensor in tensors)
+        eager_param, eager_first, eager_second = (tensor.detach().clone() for tensor in (param, first, second))
+        eager(eager_param, grad, eager_first, eager_second, *scalars)
+        name = named_params[id(tensors[0])]
+
+        def compare() -> None:
+            summary["checked_updates"] += 1
+            for kind, expected, actual in (
+                ("parameter", eager_param, param),
+                ("exp_avg", eager_first, first),
+                ("exp_avg_sq", eager_second, second),
+            ):
+                expected_cpu, actual_cpu = (_adamw_snapshot_array(tensor) for tensor in (expected, actual))
+                diff = float(np.max(np.abs(actual_cpu - expected_cpu), initial=0.0))
+                if math.isfinite(diff):
+                    summary["max_abs_diff"][kind] = max(summary["max_abs_diff"].get(kind, 0.0), diff)
+                if not (
+                    np.isfinite(expected_cpu).all() and np.isfinite(actual_cpu).all()
+                    and np.allclose(actual_cpu, expected_cpu, rtol=ADAMW_TRIAL_RTOL, atol=ADAMW_TRIAL_STATE_ATOL)
+                ):
+                    summary["failures"].append(f"{kind}::{name}")
+
+        return compare
+
+    return observe, summary
+
+
 def worker_parity(
     framework: str, dtype: str, npz_path: str, *,
-    fused_adamw: bool = False, adamw_snapshot: str | None = None,
+    fused_adamw: bool = False, adamw_snapshot: str | None = None, scale: str = "d6",
+    compare_eager_snapshot: bool = False,
 ) -> dict[str, Any]:
     import numpy as np
     mod, sync = _load_mod(framework, dtype)
@@ -186,53 +266,80 @@ def worker_parity(
     from nanochat.common import COMPUTE_DTYPE
     from nanochat.engine import KVCache
     from nanochat.gpt import GPT
-    trial_counts = install_fused_adamw(mod) if fused_adamw else None
-    cfg, bsz, seq_len = make_nanochat_config("d6")
-    if framework == "pytorch": mod.manual_seed(42); mod.cuda.manual_seed_all(42)
+    cfg, bsz, seq_len = make_nanochat_config(scale)
+    if framework == "pytorch" or scale == "d12":
+        mod.manual_seed(ADAMW_TRIAL_SEED)
+        mod.cuda.manual_seed_all(ADAMW_TRIAL_SEED)
     model = GPT(cfg); model.init_weights(); model.to("cuda")
-    if framework == "pytorch":
+    initial_fingerprint = None
+    if scale == "d12":
+        idx = mod.randint(0, cfg.vocab_size, (bsz, seq_len), device="cuda", dtype=mod.int64)
+        tgt = mod.randint(0, cfg.vocab_size, (bsz, seq_len), device="cuda", dtype=mod.int64)
+        initial_fingerprint = _adamw_initialization_fingerprint(model, idx, tgt)
+    elif framework == "pytorch":
         idx, tgt = mod.randint(0, cfg.vocab_size, (bsz, seq_len), device="cuda", dtype=mod.int64), mod.randint(0, cfg.vocab_size, (bsz, seq_len), device="cuda", dtype=mod.int64)
         pre_idx, dec_idx = mod.randint(0, cfg.vocab_size, (1, 32), device="cuda", dtype=mod.int64), mod.randint(0, cfg.vocab_size, (1, 1), device="cuda", dtype=mod.int64)
         np.savez(npz_path, **{f"w::{k}": v.detach().cpu().numpy() for k, v in model.named_parameters()}, idx=idx.cpu().numpy(), tgt=tgt.cpu().numpy(), pre_idx=pre_idx.cpu().numpy(), dec_idx=dec_idx.cpu().numpy())
     else:
-        data = np.load(npz_path)
-        with mod.no_grad():
-            for k, dst in model.named_parameters(): dst.copy_(mod.from_numpy(np.ascontiguousarray(data[f"w::{k}"])).to(device="cuda", dtype=dst.dtype))
-        idx, tgt, pre_idx, dec_idx = (mod.from_numpy(np.ascontiguousarray(data[n])).to(device="cuda", dtype=mod.int64) for n in ("idx", "tgt", "pre_idx", "dec_idx"))
+        with np.load(npz_path, allow_pickle=False) as data:
+            with mod.no_grad():
+                for k, dst in model.named_parameters(): dst.copy_(mod.from_numpy(np.ascontiguousarray(data[f"w::{k}"])).to(device="cuda", dtype=dst.dtype))
+            idx, tgt, pre_idx, dec_idx = (mod.from_numpy(np.ascontiguousarray(data[n])).to(device="cuda", dtype=mod.int64) for n in ("idx", "tgt", "pre_idx", "dec_idx"))
+    trial_counts = probe_summary = None
+    if fused_adamw:
+        observer, probe_summary = _adamw_same_gradient_probe(model)
+        trial_counts = install_fused_adamw(mod, parity_observer=observer)
     opt, losses, step_ms, st0 = model.setup_optimizer(), [], [], None
     trial_fallbacks = 0
-    for s in range(3):
+    for s in range(ADAMW_TRIAL_PARITY_STEPS):
         if framework == "fire": mod.reset_execution_stats()
         sync(); t0 = time.perf_counter(); loss = model(idx, targets=tgt); losses.append(float(loss.item()))
         loss.backward(); opt.step(); opt.zero_grad(set_to_none=True); sync(); step_ms.append(round((time.perf_counter() - t0) * 1000.0, 3))
         if framework == "fire" and s == 0: st0 = _exec_stats(mod)
         if fused_adamw:
             trial_fallbacks += _exec_stats(mod)["cpu_fallback_ops"]
+    logits = {}
     with mod.no_grad():
         losses.append(float(model(idx, targets=tgt).item()))
-        kv = KVCache(1, cfg.n_kv_head, 64, cfg.n_embd // cfg.n_head, cfg.n_layer, "cuda", COMPUTE_DTYPE)
-        pre_l = [float(v) for v in model(pre_idx, kv_cache=kv)[0, -1, :64].float().to(device="cpu").tolist()]
-        dec_l = [float(v) for v in model(dec_idx, kv_cache=kv)[0, -1, :64].float().to(device="cpu").tolist()]
+        if scale == "d6":
+            kv = KVCache(1, cfg.n_kv_head, 64, cfg.n_embd // cfg.n_head, cfg.n_layer, "cuda", COMPUTE_DTYPE)
+            logits["pre_logits"] = [float(v) for v in model(pre_idx, kv_cache=kv)[0, -1, :64].float().to(device="cpu").tolist()]
+            logits["dec_logits"] = [float(v) for v in model(dec_idx, kv_cache=kv)[0, -1, :64].float().to(device="cpu").tolist()]
     sync()
-    result = {"losses": losses, "step_times_ms": step_ms, "pre_logits": pre_l, "dec_logits": dec_l, **({"step0_exec_stats": st0} if st0 else {})}
+    result = {"losses": losses, "step_times_ms": step_ms, **logits, **({"step0_exec_stats": st0} if st0 else {})}
     if adamw_snapshot is not None:
         names = {id(param): name for name, param in model.named_parameters()}
-        snapshot = {"losses": np.asarray(losses, dtype=np.float32)}
+        snapshot: dict[str, Any] = {"losses": np.asarray(losses, dtype=np.float32)}
+        if initial_fingerprint is not None:
+            snapshot[ADAMW_INIT_FINGERPRINT] = initial_fingerprint
         for group in opt.param_groups:
             if group["kind"] != "adamw":
                 continue
             for param in group["params"]:
                 state = opt.state[param]
                 for kind, tensor in (("parameter", param), ("exp_avg", state["exp_avg"]), ("exp_avg_sq", state["exp_avg_sq"])):
-                    snapshot[f"{kind}::{names[id(param)]}"] = tensor.detach().cpu().numpy()
-        if trial_counts is None:
-            np.savez(adamw_snapshot, **snapshot)
+                    snapshot[f"{kind}::{names[id(param)]}"] = tensor
+        if trial_counts is None and not compare_eager_snapshot:
+            write_adamw_trial_snapshot(adamw_snapshot, snapshot)
         else:
             with np.load(adamw_snapshot, allow_pickle=False) as reference:
                 parity = compare_adamw_trial_state(reference, snapshot)
+            if compare_eager_snapshot:
+                result["eager_repeat_parity"] = parity
+                return result
+            assert trial_counts is not None
+            expected_d12 = ADAMW_D12_MATRICES_PER_STEP * ADAMW_TRIAL_PARITY_STEPS if scale == "d12" else None
+            covered = trial_counts["applied"] > 0 and (
+                expected_d12 is None or trial_counts["d12_matrix_updates"] == expected_d12
+            )
+            probe_passed = probe_summary is not None and probe_summary["checked_updates"] > 0 and not probe_summary["failures"]
             result["fused_adamw_parity"] = {
                 **parity,
-                "passed": parity["passed"] and trial_counts["applied"] > 0 and trial_fallbacks == 0,
+                "passed": parity["passed"] and covered and probe_passed and trial_fallbacks == 0,
+                "state_passed": parity["passed"],
+                "coverage_passed": covered,
+                "expected_d12_matrix_updates": expected_d12,
+                "same_gradient_update": {"passed": probe_passed, **(probe_summary or {})},
                 "updates": trial_counts,
                 "cpu_fallback_ops": trial_fallbacks,
             }
@@ -497,10 +604,11 @@ def compare_adamw_trial_timing(eager: dict[str, Any], fused: dict[str, Any]) -> 
 def print_adamw_trial(trial: dict[str, Any]) -> None:
     verdict = "PASS" if trial["passed"] else "FAIL"
     print(f"\nFused AdamW trial gates: {verdict}", flush=True)
-    for dtype, parity in trial["parity"].items():
+    for case, parity in trial["parity"].items():
         state = parity.get("fused_adamw_parity", {})
         verdict = "PASS" if state.get("passed") else "FAIL"
-        print(f"  d6 {dtype} losses, parameters and moments: {verdict} {json.dumps(state or parity)}", flush=True)
+        workload = case.replace("_", " ", 1) if case.startswith("d12_") else f"d6 {case}"
+        print(f"  {workload} losses, parameters and moments: {verdict} {json.dumps(state or parity)}", flush=True)
     for key, comparison in trial["comparisons"].items():
         verdict = "PASS" if comparison["passed"] else "FAIL"
         print(f"  {key}: {verdict} {json.dumps(comparison)}", flush=True)
@@ -587,17 +695,39 @@ def orchestrate(patch_after: bool = False, fused_adamw: bool = False) -> None:
             pt_p = wk("parity_pt", f"Suite A Parity PyTorch d6 {dt}", args, 180)
             fr_p = wk("parity_fire", f"Suite A Parity Fire d6 {dt}", args + snapshot, 240)
             if fused_adamw:
+                case = dt
                 if "error" in pt_p or "error" in fr_p:
-                    trial_parity[dt] = {"error": "missing eager parity reference"}
+                    trial_parity[case] = {"error": "missing eager parity reference"}
                 else:
-                    trial_parity[dt] = wk(
+                    trial_parity[case] = wk(
                         "parity_fire", f"Suite A Parity Fire fused AdamW d6 {dt}",
                         args + snapshot + ("--fused-adamw",), 240,
                     )
+                    state = trial_parity[case].get("fused_adamw_parity", {})
+                    if state.get("state_passed") is False:
+                        repeat = wk(
+                            "parity_fire", f"Suite A Parity Fire eager repeat d6 {dt}",
+                            args + snapshot + ("--compare-eager-snapshot",), 240,
+                        )
+                        state["eager_repeat"] = repeat.get("eager_repeat_parity", repeat)
             e: dict[str, Any] = {"pytorch": pt_p, "fire": fr_p}
             if "losses" in pt_p and "losses" in fr_p:
                 e.update({"step0_loss_abs_diff": abs(pt_p["losses"][0] - fr_p["losses"][0]), "step3_loss_abs_diff": abs(pt_p["losses"][-1] - fr_p["losses"][-1]), "pre_logits_max_abs_diff": max(abs(a - b) for a, b in zip(pt_p["pre_logits"], fr_p["pre_logits"])), "pre_logits_cos_sim": _cos_sim(pt_p["pre_logits"], fr_p["pre_logits"]), "dec_logits_max_abs_diff": max(abs(a - b) for a, b in zip(pt_p["dec_logits"], fr_p["dec_logits"])), "dec_logits_cos_sim": _cos_sim(pt_p["dec_logits"], fr_p["dec_logits"])})
             parity[f"d6_{dt}"] = e
+        if fused_adamw:
+            for dt in ("float32", "float16"):
+                # Release each ~2 GiB eager snapshot before writing the next dtype.
+                with tempfile.TemporaryDirectory(prefix="d12-", dir=trial_dir) as d12_dir:
+                    case = f"d12_{dt}"
+                    args = ("--scale", "d12", "--dtype", dt, "--adamw-snapshot", str(Path(d12_dir) / "reference.npz"))
+                    eager = wk("parity_fire", f"Suite A Parity Fire eager d12 {dt}", args, 420)
+                    if "error" in eager:
+                        trial_parity[case] = {"error": "missing eager parity reference", "eager": eager}
+                    else:
+                        trial_parity[case] = wk(
+                            "parity_fire", f"Suite A Parity Fire fused AdamW d12 {dt}",
+                            args + ("--fused-adamw",), 420,
+                        )
 
     training_specs = (
         ("fire_d6_float32", "fire", "d6", "float32", 1, 3, 240), ("fire_d6_float16", "fire", "d6", "float16", 1, 3, 240),
@@ -636,7 +766,7 @@ def orchestrate(patch_after: bool = False, fused_adamw: bool = False) -> None:
         comparisons = {key: compare_adamw_trial_timing(training[key], candidate) for key, candidate in fused_training.items()}
         results["fused_adamw_t4"] = {
             "passed": (
-                all(result.get("fused_adamw_parity", {}).get("passed", False) for result in trial_parity.values())
+                all(trial_parity.get(case, {}).get("fused_adamw_parity", {}).get("passed", False) for case in ADAMW_PARITY_CASES)
                 and all(result["passed"] for result in comparisons.values())
             ),
             "parity": trial_parity,
@@ -661,10 +791,12 @@ def main() -> None:
     ap.add_argument("--worker", choices=["cuda_check", "parity_pt", "parity_fire", "kv_infer", "native_opt", "micro_fire", "micro_pt", "fallback_diag"])
     ap.add_argument("--framework", choices=["fire", "pytorch"], default="fire")
     ap.add_argument("--dtype", choices=["float32", "float16"], default="float32")
+    ap.add_argument("--scale", choices=["d6", "d12"], default="d6", help=argparse.SUPPRESS)
     ap.add_argument("--init-npz", default="/tmp/shared_init_d6_float32.npz")
     ap.add_argument("--patch-after", action="store_true")
     ap.add_argument("--fused-adamw", action="store_true", help="run the opt-in Fire eager vs. fused AdamW trial")
     ap.add_argument("--adamw-snapshot", help=argparse.SUPPRESS)
+    ap.add_argument("--compare-eager-snapshot", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
     if a.fused_adamw and a.patch_after:
         ap.error("--fused-adamw requires a regular run")
@@ -672,9 +804,13 @@ def main() -> None:
         ap.error("--fused-adamw parity workers need --worker parity_fire and --adamw-snapshot")
     if a.adamw_snapshot and a.worker != "parity_fire":
         ap.error("--adamw-snapshot is only used by the Fire parity worker")
+    if a.scale == "d12" and (a.worker != "parity_fire" or not a.adamw_snapshot):
+        ap.error("--scale d12 is only used by the Fire AdamW parity worker")
+    if a.compare_eager_snapshot and (a.worker != "parity_fire" or not a.adamw_snapshot or a.fused_adamw or a.scale != "d6"):
+        ap.error("--compare-eager-snapshot requires a d6 eager Fire parity worker and a reference snapshot")
     dispatch = {
         "cuda_check": worker_cuda_check, "parity_pt": lambda: worker_parity("pytorch", a.dtype, a.init_npz),
-        "parity_fire": lambda: worker_parity("fire", a.dtype, a.init_npz, fused_adamw=a.fused_adamw, adamw_snapshot=a.adamw_snapshot),
+        "parity_fire": lambda: worker_parity("fire", a.dtype, a.init_npz, fused_adamw=a.fused_adamw, adamw_snapshot=a.adamw_snapshot, scale=a.scale, compare_eager_snapshot=a.compare_eager_snapshot),
         "kv_infer": lambda: worker_kv_infer(a.framework, a.dtype),
         "native_opt": worker_native_opt, "micro_fire": lambda: worker_micro("fire"),
         "micro_pt": lambda: worker_micro("pytorch"), "fallback_diag": worker_fallback_diag,

@@ -83,7 +83,7 @@ fn cuda_fused_adamw_matches_eager_moments_and_parameter_updates() -> FireResult<
                 .div(&Tensor::full(&[], c[3], device)?)?
                 .sqrt()?
                 .add(&Tensor::full(&[], c[4], device)?)?;
-            eager_p.add_scaled_(&eager_m.div(&denom)?, c[5])?;
+            eager_p.add_(&eager_m.div(&denom)?, f64::from(c[5]))?;
             for (actual, reference) in [(&param, &eager_p), (&first, &eager_m), (&second, &eager_v)]
             {
                 for (a, b) in actual
@@ -102,6 +102,57 @@ fn cuda_fused_adamw_matches_eager_moments_and_parameter_updates() -> FireResult<
         assert!(!param.try_adamw_f32_cuda_(&grad, &param, &second, c)?);
         assert!(!param.try_adamw_f32_cuda_(&grad, &first, &second, [f32::NAN; 6])?);
         assert_eq!(param.storage_version(), version);
+        Ok(())
+    })
+}
+
+#[test]
+fn cuda_fused_adamw_rounds_the_update_like_python_add_inplace() -> FireResult<()> {
+    let ordinal = 887;
+    let _cuda = MockCudaGuard::install(ordinal)?;
+    check_cuda_fused_adamw_rounding(Device::Cuda(ordinal))
+}
+
+#[test]
+#[ignore = "requires a physical CUDA device and NVRTC"]
+fn cuda_fused_adamw_rounds_the_update_on_real_device() -> FireResult<()> {
+    check_cuda_fused_adamw_rounding(Device::Cuda(0))
+}
+
+fn check_cuda_fused_adamw_rounding(device: Device) -> FireResult<()> {
+    no_grad(|| -> FireResult<()> {
+        let c = [1.0, 0.2, 0.05, 0.05, 1e-10, -0.1];
+        let grad = Tensor::from_f32(&[2.0f32.powi(-24); 2], &[2], device)?;
+        let first = Tensor::zeros(&[2], DType::F32, device)?;
+        let second = Tensor::zeros(&[2], DType::F32, device)?;
+        let eager_m = first.clone_tensor()?;
+        let eager_v = second.clone_tensor()?;
+        eager_m.lerp_scalar_(&grad, f64::from(c[1]))?;
+        eager_v.lerp_scalar_(&grad.square()?, f64::from(c[2]))?;
+        let denom = eager_v
+            .div(&Tensor::full(&[], c[3], device)?)?
+            .sqrt()?
+            .add(&Tensor::full(&[], c[4], device)?)?;
+        let update = eager_m.div(&denom)?;
+        // The first element cancels the rounded multiply. The second lands at an
+        // FP16 midpoint when rounded like eager, but just above it with FMA.
+        let cancellation = -update
+            .mul(&Tensor::full(&[], c[5], device)?)?
+            .to_f32_vec()?[0];
+        let param = Tensor::from_f32(&[cancellation, f32::from_bits(0x3da8f433)], &[2], device)?;
+        let eager_param = param.clone_tensor()?;
+        eager_param.add_(&update, f64::from(c[5]))?;
+        assert_eq!(eager_param.to_f32_vec()?[0], 0.0);
+        assert_eq!(
+            eager_param.to_dtype(DType::F16)?.to_f32_vec()?,
+            [0.0, 0.0625]
+        );
+
+        assert!(param.try_adamw_f32_cuda_(&grad, &first, &second, c)?);
+        assert_eq!(param.to_f32_vec()?, eager_param.to_f32_vec()?);
+        assert_eq!(param.to_dtype(DType::F16)?.to_f32_vec()?, [0.0, 0.0625]);
+        assert_eq!(first.to_f32_vec()?, eager_m.to_f32_vec()?);
+        assert_eq!(second.to_f32_vec()?, eager_v.to_f32_vec()?);
         Ok(())
     })
 }

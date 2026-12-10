@@ -1517,13 +1517,15 @@ extern "C" __global__ void fire_cuda_adamw_f32_step(
     for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
          i < n;
          i += stride) {
-        // Round at each boundary of the eager kernels. Lerp and the final AXPY use FMA.
+        // Lerp contracts inside the eager kernel. Tensor.add_(alpha=...) rounds the
+        // scaled update before adding it to the parameter, using two eager kernels.
         float g = grad[i];
         float p = __fmul_rn(param[i], decay);
         float m = fire_adamw_lerp(first[i], g, first_weight);
         float v = fire_adamw_lerp(second[i], __fmul_rn(g, g), second_weight);
         float denom = __fadd_rn(__fsqrt_rn(__fdiv_rn(v, bias2)), epsilon);
-        param[i] = fmaf(negative_step_size, __fdiv_rn(m, denom), p);
+        float update = __fmul_rn(negative_step_size, __fdiv_rn(m, denom));
+        param[i] = __fadd_rn(p, update);
         first[i] = m;
         second[i] = v;
     }

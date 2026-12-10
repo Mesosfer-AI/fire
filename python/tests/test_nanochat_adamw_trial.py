@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -14,7 +15,10 @@ import torch
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 import benchmark_nanochat_colab_t4 as benchmark
-from run_colab_t4_suite import compare_adamw_trial_state, compare_adamw_trial_timing
+from run_colab_t4_suite import (
+    _adamw_same_gradient_probe, compare_adamw_trial_state, compare_adamw_trial_timing,
+    write_adamw_trial_snapshot,
+)
 
 
 @dataclass
@@ -144,6 +148,61 @@ class FusedAdamWTrialGateTests(unittest.TestCase):
         for candidate in bad_candidates:
             with self.subTest(candidate=candidate):
                 self.assertFalse(compare_adamw_trial_state(eager, candidate)["passed"])
+
+    def test_snapshot_streams_named_state_and_checks_exact_initialization(self):
+        materialized = []
+
+        def tensor(name, value):
+            host = Mock()
+            host.detach.return_value.cpu.return_value.numpy.side_effect = lambda: (
+                materialized.append(name) or np.array([value], dtype=np.float32)
+            )
+            return host
+
+        eager = {
+            "initialization_sha256": np.arange(32, dtype=np.uint8),
+            "losses": np.array([1.0], dtype=np.float32),
+            "parameter::lm_head.weight": tensor("parameter", 0.1),
+            "exp_avg::lm_head.weight": tensor("exp_avg", 1e-3),
+            "exp_avg_sq::lm_head.weight": tensor("exp_avg_sq", 2e-6),
+        }
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "states.npz"
+            write_adamw_trial_snapshot(path, eager)
+            self.assertEqual(materialized, ["parameter", "exp_avg", "exp_avg_sq"])
+            materialized.clear()
+            with np.load(path, allow_pickle=False) as reference:
+                parity = compare_adamw_trial_state(reference, eager)
+                self.assertTrue(parity["passed"])
+                self.assertEqual(parity["checked_tensors"], 3)
+                self.assertEqual(materialized, ["parameter", "exp_avg", "exp_avg_sq"])
+                materialized.clear()
+                changed = {**eager, "initialization_sha256": np.zeros(32, dtype=np.uint8)}
+                self.assertFalse(compare_adamw_trial_state(reference, changed)["passed"])
+                self.assertEqual(materialized, [])
+
+    def test_same_gradient_probe_attributes_first_step_moment_difference(self):
+        param = torch.ones((70, 2), dtype=torch.float32)
+        grad = torch.full_like(param, 0.125)
+        first, second = torch.zeros_like(param), torch.zeros_like(param)
+        tensors = (param, grad, first, second)
+        model = SimpleNamespace(named_parameters=lambda: [("lm_head.weight", param)])
+        observe, result = _adamw_same_gradient_probe(model)
+
+        def eager(p, g, m, v, *scalars):
+            p.add_(g)
+            m.add_(g * 0.5)
+            v.add_(g.square())
+
+        self.assertIsNone(observe(eager, tensors, (torch.tensor(2.0),)))
+        check = observe(eager, tensors, (torch.tensor(1.0),))
+        self.assertTrue(torch.equal(param, torch.ones_like(param)))
+        eager(*tensors)
+        second[0, 0] = 0.1
+        check()
+        self.assertEqual(result["checked_updates"], 1)
+        self.assertEqual(result["failures"], ["exp_avg_sq::lm_head.weight"])
+        self.assertEqual(result["max_abs_diff"]["parameter"], 0.0)
 
 
 if __name__ == "__main__":

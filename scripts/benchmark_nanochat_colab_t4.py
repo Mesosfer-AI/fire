@@ -18,6 +18,7 @@ Usage (on Google Colab T4 or any Linux NVIDIA CUDA host with `/content/fire` and
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import functools
 import json
 import os
@@ -93,7 +94,9 @@ def install_fire_torch_compat(fire_python_dir: str, compile_mode: str = "eager")
     return fire
 
 
-def install_fused_adamw(fire: Any) -> dict[str, int]:
+def install_fused_adamw(
+    fire: Any, *, parity_observer: Callable[..., Callable[[], None] | None] | None = None,
+) -> dict[str, int]:
     """Enable the experimental CUDA update for NanoChat's packed FP32 AdamW tensors."""
     from nanochat import optim
 
@@ -125,6 +128,7 @@ def install_fused_adamw(fire: Any) -> dict[str, int]:
                 # A transposed linear weight gradient needs a packed read buffer.
                 native_grad = grad.contiguous()
                 counts["gradient_packs"] += 1
+            compare = parity_observer(eager, tensors, scalars) if parity_observer is not None else None
             status = ffi.check_nonneg(native(
                 p._handle, native_grad._handle, exp_avg._handle, exp_avg_sq._handle,
                 *(float(t.item()) for t in coeffs),
@@ -133,6 +137,8 @@ def install_fused_adamw(fire: Any) -> dict[str, int]:
                 counts["applied"] += 1
                 if tuple(p.shape) == (32768, 768):
                     counts["d12_matrix_updates"] += 1
+                if compare is not None:
+                    compare()
                 return
             if status != 0:
                 raise RuntimeError(f"Unexpected fused AdamW status {status}")
