@@ -1,0 +1,90 @@
+name: Fire wheel regression
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      gpu:
+        description: Run the trusted self-hosted CUDA matrix
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  wheel:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - name: Fetch exact revision (including SHA-256 repositories)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          format=sha1
+          if [[ ${#GITHUB_SHA} == 64 ]]; then format=sha256; fi
+          git init --object-format="$format" .
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::$auth"
+          git -c "http.extraheader=AUTHORIZATION: basic $auth" -c protocol.version=2 fetch --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - run: python -m pip wheel --no-deps -w dist .
+      - name: Test installed wheel
+        shell: bash
+        run: |
+          python -m venv clean
+          py=clean/bin/python
+          if [[ "$RUNNER_OS" == Windows ]]; then py=clean/Scripts/python.exe; fi
+          "$py" -m pip install --no-index --no-deps dist/*.whl
+          "$py" -m pip check
+          "$py" -I scripts/release_smoke.py
+          "$py" -I scripts/release_recovery.py --steps 5000
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.os }}
+          path: |
+            dist/*.whl
+            scripts/release_*.py
+          if-no-files-found: error
+
+  cuda:
+    needs: wheel
+    if: github.event_name == 'workflow_dispatch' && inputs.gpu && github.ref_name == github.event.repository.default_branch
+    strategy:
+      fail-fast: false
+      matrix:
+        gpu: [T4, A100, L4]
+        cuda: ['12', '13']
+    runs-on: [self-hosted, linux, x64, "${{ matrix.gpu }}", "cuda-${{ matrix.cuda }}"]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel-ubuntu-22.04
+          path: ${{ runner.temp }}/fire-wheel
+      - name: Verify installed wheel, GPU, libraries and gradients
+        shell: bash
+        working-directory: ${{ runner.temp }}/fire-wheel
+        run: |
+          unset FIRE_FFI_LIB PYTHONPATH
+          python3 -m venv clean
+          py=clean/bin/python
+          "$py" -m pip install --no-index --no-deps dist/*.whl
+          "$py" -I scripts/release_smoke.py
+          "$py" -m pip install numpy
+          "$py" -I scripts/release_gpu.py --expect-gpu ${{ matrix.gpu }} --expect-cuda ${{ matrix.cuda }} --out gpu.json
+          "$py" -I scripts/release_recovery.py --steps 5000 --device cuda | tee recovery.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-${{ matrix.gpu }}-cuda${{ matrix.cuda }}
+          path: ${{ runner.temp }}/fire-wheel/*.json

@@ -1,0 +1,489 @@
+{
+  "wheel": "fire_ml-0.2.0-py3-none-linux_x86_64.whl",
+  "sha256": "c4bceca26a54d91487eec3e02f00ab6517fe82d6c52b843652e07d816bcdf9e5",
+  "batch_sha256": "102d4bbb38d2098f30c878e96fc796eaf441e9c6f2f3cefbbb3c57ea49968e1e",
+  "lr_scale": 1,
+  "planned_updates": 1000,
+  "runs": [
+    {
+      "seed": 73,
+      "best": {
+        "framework": "fire",
+        "seed": 73,
+        "updates": 450,
+        "train20": 6.604685759544372,
+        "validation": 6.793400287628174
+      },
+      "last": {
+        "framework": "fire",
+        "seed": 73,
+        "updates": 550,
+        "train20": 6.7382752895355225,
+        "validation": 6.9385263323783875
+      },
+      "validation": [
+        {
+          "framework": "fire",
+          "seed": 73,
+          "updates": 50,
+          "train20": 7.234938311576843,
+          "validation": 7.457693517208099
+        },
+        {
+          "framework": "fire",
+          "seed": 73,
+          "updates": 100,
+          "train20": 6.899432563781739,
+          "validation": 7.414967238903046
+        },
+        {
+          "framework": "fire",
+          "seed": 73,
+          "updates": 150,
+          "train20": 6.650745534896851,
+          "validation": 7.01385372877121
+        },
+        {
+          "framework": "fire",
+          "seed": 73,
+          "updates": 200,
+          "train20": 6.801523303985595,
+          "validation": 6.930176675319672
+        },
+        {
+          "framework": "fire",
+          "seed": 73,
+          "updates": 250,
+          "train20": 6.405877161026001,
+          "validation": 7.016455233097076
+        },
+        {
+          "framework": "fire",
+          "seed": 73,
+          "updates": 300,
+          "train20": 6.492997074127198,
+          "validation": 6.905590832233429
+        },
+        {
+          "framework": "fire",
+          "seed": 73,
+          "updates": 350,
+          "train20": 6.6824907779693605,
+          "validation": 6.836440622806549
+        },
+        {
+          "framework": "fire",
+          "seed": 73,
+          "updates": 400,
+          "train20": 6.669496846199036,
+          "validation": 6.831928789615631
+        },
+        {
+          "framework": "fire",
+          "seed": 73,
+          "updates": 450,
+          "train20": 6.604685759544372,
+          "validation": 6.793400287628174
+        },
+        {
+          "framework": "fire",
+          "seed": 73,
+          "updates": 500,
+          "train20": 6.739722537994385,
+          "validation": 6.919111371040344
+        },
+        {
+          "framework": "fire",
+          "seed": 73,
+          "updates": 550,
+          "train20": 6.7382752895355225,
+          "validation": 6.9385263323783875
+        }
+      ],
+      "completed": 587,
+      "first_bad": {
+        "step": 588,
+        "phase": "forward",
+        "name": "h.11.mlp.c_proj.out",
+        "dtype": "f16",
+        "shape": [
+          4,
+          512,
+          768
+        ],
+        "peak": 65472.0,
+        "nonfinite": 13,
+        "nan": 0,
+        "first": [
+          0,
+          26,
+          1
+        ]
+      },
+      "probe": [
+        {
+          "step": 588,
+          "phase": "fp32_reference",
+          "name": "h.11.mlp.c_proj",
+          "peak": 65991.6328125,
+          "rounded_overflow": 12,
+          "observed": 13,
+          "same_locations": false,
+          "affected_values": [
+            -65640.765625,
+            -65927.328125,
+            -65599.46875,
+            -65991.6328125,
+            -65750.65625,
+            -65723.0,
+            -65881.1953125,
+            -65781.4296875,
+            -65700.125,
+            -65827.8671875,
+            -65935.2421875,
+            -65512.91796875,
+            -65965.453125
+          ]
+        },
+        {
+          "step": 588,
+          "phase": "fp32_replay",
+          "loss": 6.7999396324157715
+        }
+      ]
+    },
+    {
+      "seed": 42,
+      "best": {
+        "framework": "fire",
+        "seed": 42,
+        "updates": 450,
+        "train20": 6.602288222312927,
+        "validation": 6.801712512969971
+      },
+      "last": {
+        "framework": "fire",
+        "seed": 42,
+        "updates": 750,
+        "train20": 7.152246141433716,
+        "validation": 7.440053284168243
+      },
+      "validation": [
+        {
+          "framework": "fire",
+          "seed": 42,
+          "updates": 50,
+          "train20": 7.2338563203811646,
+          "validation": 7.452930510044098
+        },
+        {
+          "framework": "fire",
+          "seed": 42,
+          "updates": 100,
+          "train20": 6.913168907165527,
+          "validation": 7.398965954780579
+        },
+        {
+          "framework": "fire",
+          "seed": 42,
+          "updates": 150,
+          "train20": 6.664970517158508,
+          "validation": 7.044810652732849
+        },
+        {
+          "framework": "fire",
+          "seed": 42,
+          "updates": 200,
+          "train20": 6.809476828575134,
+          "validation": 6.924716949462891
+        },
+        {
+          "framework": "fire",
+          "seed": 42,
+          "updates": 250,
+          "train20": 6.4073676586151125,
+          "validation": 7.030723929405212
+        },
+        {
+          "framework": "fire",
+          "seed": 42,
+          "updates": 300,
+          "train20": 6.497443008422851,
+          "validation": 6.907824814319611
+        },
+        {
+          "framework": "fire",
+          "seed": 42,
+          "updates": 350,
+          "train20": 6.710930895805359,
+          "validation": 6.829586923122406
+        },
+        {
+          "framework": "fire",
+          "seed": 42,
+          "updates": 400,
+          "train20": 6.650291705131531,
+          "validation": 6.841760873794556
+        },
+        {
+          "framework": "fire",
+          "seed": 42,
+          "updates": 450,
+          "train20": 6.602288222312927,
+          "validation": 6.801712512969971
+        },
+        {
+          "framework": "fire",
+          "seed": 42,
+          "updates": 500,
+          "train20": 6.706622529029846,
+          "validation": 6.8516804575920105
+        },
+        {
+          "framework": "fire",
+          "seed": 42,
+          "updates": 550,
+          "train20": 6.710389280319214,
+          "validation": 6.917518258094788
+        },
+        {
+          "framework": "fire",
+          "seed": 42,
+          "updates": 600,
+          "train20": 6.858497166633606,
+          "validation": 6.9958043694496155
+        },
+        {
+          "framework": "fire",
+          "seed": 42,
+          "updates": 650,
+          "train20": 6.770774960517883,
+          "validation": 7.07567286491394
+        },
+        {
+          "framework": "fire",
+          "seed": 42,
+          "updates": 700,
+          "train20": 7.027086853981018,
+          "validation": 7.20722234249115
+        },
+        {
+          "framework": "fire",
+          "seed": 42,
+          "updates": 750,
+          "train20": 7.152246141433716,
+          "validation": 7.440053284168243
+        }
+      ],
+      "completed": 784,
+      "first_bad": {
+        "step": 785,
+        "phase": "forward",
+        "name": "h.9.mlp.c_proj.out",
+        "dtype": "f16",
+        "shape": [
+          4,
+          512,
+          768
+        ],
+        "peak": 62976.0,
+        "nonfinite": 1,
+        "nan": 0,
+        "first": [
+          2,
+          179,
+          87
+        ]
+      },
+      "probe": [
+        {
+          "step": 785,
+          "phase": "fp32_reference",
+          "name": "h.9.mlp.c_proj",
+          "peak": 65736.09375,
+          "rounded_overflow": 1,
+          "observed": 1,
+          "same_locations": true,
+          "affected_values": [
+            65736.09375
+          ]
+        },
+        {
+          "step": 785,
+          "phase": "fp32_replay",
+          "loss": 7.724605560302734
+        }
+      ]
+    },
+    {
+      "seed": 123,
+      "best": {
+        "framework": "fire",
+        "seed": 123,
+        "updates": 450,
+        "train20": 6.505867457389831,
+        "validation": 6.701678156852722
+      },
+      "last": {
+        "framework": "fire",
+        "seed": 123,
+        "updates": 500,
+        "train20": 6.618898797035217,
+        "validation": 6.8051300048828125
+      },
+      "validation": [
+        {
+          "framework": "fire",
+          "seed": 123,
+          "updates": 50,
+          "train20": 7.185193681716919,
+          "validation": 7.4155508279800415
+        },
+        {
+          "framework": "fire",
+          "seed": 123,
+          "updates": 100,
+          "train20": 6.886402225494384,
+          "validation": 7.379680693149567
+        },
+        {
+          "framework": "fire",
+          "seed": 123,
+          "updates": 150,
+          "train20": 6.612853288650513,
+          "validation": 6.969136893749237
+        },
+        {
+          "framework": "fire",
+          "seed": 123,
+          "updates": 200,
+          "train20": 6.765614080429077,
+          "validation": 6.881337940692902
+        },
+        {
+          "framework": "fire",
+          "seed": 123,
+          "updates": 250,
+          "train20": 6.359460020065308,
+          "validation": 6.969587624073029
+        },
+        {
+          "framework": "fire",
+          "seed": 123,
+          "updates": 300,
+          "train20": 6.438340663909912,
+          "validation": 6.864413499832153
+        },
+        {
+          "framework": "fire",
+          "seed": 123,
+          "updates": 350,
+          "train20": 6.659066510200501,
+          "validation": 6.79649293422699
+        },
+        {
+          "framework": "fire",
+          "seed": 123,
+          "updates": 400,
+          "train20": 6.5789402484893795,
+          "validation": 6.7596999406814575
+        },
+        {
+          "framework": "fire",
+          "seed": 123,
+          "updates": 450,
+          "train20": 6.505867457389831,
+          "validation": 6.701678156852722
+        },
+        {
+          "framework": "fire",
+          "seed": 123,
+          "updates": 500,
+          "train20": 6.618898797035217,
+          "validation": 6.8051300048828125
+        }
+      ],
+      "completed": 506,
+      "first_bad": {
+        "step": 507,
+        "phase": "forward",
+        "name": "h.7.mlp.c_proj.out",
+        "dtype": "f16",
+        "shape": [
+          4,
+          512,
+          768
+        ],
+        "peak": 64768.0,
+        "nonfinite": 1,
+        "nan": 0,
+        "first": [
+          1,
+          13,
+          472
+        ]
+      },
+      "probe": [
+        {
+          "step": 507,
+          "phase": "fp32_reference",
+          "name": "h.7.mlp.c_proj",
+          "peak": 65564.28125,
+          "rounded_overflow": 1,
+          "observed": 1,
+          "same_locations": true,
+          "affected_values": [
+            65564.28125
+          ]
+        },
+        {
+          "step": 507,
+          "phase": "fp32_replay",
+          "loss": 6.40542459487915
+        }
+      ]
+    }
+  ],
+  "groups": [
+    [
+      "adamw",
+      0.004
+    ],
+    [
+      "adamw",
+      0.2
+    ],
+    [
+      "adamw",
+      0.1
+    ],
+    [
+      "adamw",
+      0.005
+    ],
+    [
+      "adamw",
+      0.5
+    ],
+    [
+      "adamw",
+      0.2
+    ],
+    [
+      "muon",
+      0.02
+    ],
+    [
+      "muon",
+      0.02
+    ],
+    [
+      "muon",
+      0.02
+    ],
+    [
+      "muon",
+      0.02
+    ]
+  ]
+}

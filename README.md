@@ -7,6 +7,10 @@
 
 **Fire** is a fast-compiling, memory-efficient deep learning framework written in Rust with a PyTorch-compatible Python SDK and native CPU, CUDA, ROCm, and OpenCL 3.0 iGPU backends.
 
+See the [Python wheel and API guide](docs/python-release.md) for installation,
+examples, GPU requirements and regression checks. The [recovery guide](docs/recovery.md)
+describes which training state is tested.
+
 ## Architecture
 
 Fire is organized as a modular Cargo workspace with strict separation between metadata, memory management, compute backends, autograd, graph compilation, and language bindings:

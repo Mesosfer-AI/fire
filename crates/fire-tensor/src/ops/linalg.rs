@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use fire_types::{FireError, FireResult, Shape};
+use fire_types::{DType, Device, FireError, FireResult, Shape};
 
 use crate::autograd::{is_grad_enabled, reduce_grad_to_shape, GradNode, SavedSlot, SavedTensor};
 use crate::ops::amp::autocast_low_precision;
@@ -238,7 +238,36 @@ impl GradNode for MatmulBackward {
                     None
                 };
 
-                let gb = if need_b {
+                let gb = if !need_b {
+                    None
+                } else if ra > 2
+                    && rb == 2
+                    && matches!(a.device(), Device::Cuda(_))
+                    && matches!(a.dtype(), DType::F16 | DType::F32 | DType::BF16)
+                    && a.is_contiguous()
+                    && go_p.is_contiguous()
+                    && a.numel() > 0
+                    && go_p.numel() > 0
+                    && !is_grad_enabled()
+                {
+                    // Shared projection: contract all tokens at once instead of creating
+                    // [..., K, N] gradients and summing the leading batch dimensions.
+                    // Views preserve nonzero storage offsets. Leave higher-order AD on
+                    // the general path to retain the original differentiable graph.
+                    let x = saved_a.check_and_get()?;
+                    let (k, n) = (b.dims()[0], b.dims()[1]);
+                    let tokens = x.numel() / k;
+                    let x2 = x.view(&[tokens, k])?;
+                    let dy = go_p.view(&[tokens, n])?;
+                    let dw = if b.strides().as_slice() == [1, k] {
+                        // Linear uses W.T. Produce [N,K] so the transpose adjoint
+                        // hands the optimizer contiguous storage without a pack.
+                        dy.transpose(0, 1)?.matmul(&x2)?.transpose(0, 1)?
+                    } else {
+                        x2.transpose(0, 1)?.matmul(&dy)?
+                    };
+                    Some(dw)
+                } else {
                     let a_val = saved_a.check_and_get()?;
                     let a_p = if ra == 1 {
                         a_val.unsqueeze(0)?
@@ -257,8 +286,6 @@ impl GradNode for MatmulBackward {
                     } else {
                         db_reduced
                     })
-                } else {
-                    None
                 };
 
                 Ok(vec![ga, gb])

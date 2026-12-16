@@ -309,6 +309,64 @@ impl GradNode for NanToNumBackward {
     }
 }
 
+struct Softcap15Backward(SavedSlot<(Tensor, SavedTensor)>);
+
+impl GradNode for Softcap15Backward {
+    fn inputs(&self) -> Vec<Tensor> {
+        self.0.with_ref(|(x, _)| vec![x.clone()]).unwrap_or_default()
+    }
+
+    fn backward(&self, grad: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
+        let (inp, saved) = self.0.get()?;
+        let x = saved.check_and_get()?;
+        if is_grad_enabled() {
+            let logits = inp.to_dtype(DType::F32)?;
+            let cap = scalar_const_like(15.0, &logits)?;
+            let y = logits.div(&cap)?.tanh()?;
+            let one = scalar_const_like(1.0, &y)?;
+            let dx = grad.mul(&cap)?.mul(&one.sub(&y.square()?)?)?.div(&cap)?;
+            return Ok(vec![Some(dx.to_dtype(DType::F16)?)]);
+        }
+        let buf = Tensor::with_two_views(x, grad, |vx, vg| {
+            fire_backend::run_softcap15_cuda(vx, Some(vg))
+        })?;
+        Ok(vec![Some(Tensor::from_storage_buffer(buf, x.shape().clone(), DType::F16))])
+    }
+
+    fn release_variables(&self) {
+        self.0.release();
+    }
+}
+
+struct ScaledRelu2Backward(SavedSlot<(Tensor, SavedTensor)>);
+
+impl GradNode for ScaledRelu2Backward {
+    fn inputs(&self) -> Vec<Tensor> {
+        self.0.with_ref(|(x, _)| vec![x.clone()]).unwrap_or_default()
+    }
+
+    fn backward(&self, grad: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
+        let (inp, saved) = self.0.get()?;
+        let x = saved.check_and_get()?;
+        if is_grad_enabled() {
+            let half = scalar_const_like(0.5, &inp)?;
+            return Ok(vec![Some(grad.mul(&inp.relu()?.mul(&half)?)?)]);
+        }
+        let buf = Tensor::with_two_views(x, grad, |vx, vg| {
+            fire_backend::run_scaled_relu2_cuda(vx, Some(vg))
+        })?;
+        Ok(vec![Some(Tensor::from_storage_buffer(
+            buf,
+            x.shape().clone(),
+            x.dtype(),
+        ))])
+    }
+
+    fn release_variables(&self) {
+        self.0.release();
+    }
+}
+
 struct ClampBackward {
     state: SavedSlot<(Tensor, SavedTensor)>,
     min: Option<f64>,
@@ -757,6 +815,28 @@ impl Tensor {
     /// Elementwise cosine `cos(self)`.
     pub fn cos(&self) -> FireResult<Self> {
         self.unary_op(UnaryOp::Cos, "cos")
+    }
+
+    /// Convert CUDA FP16 logits to FP32 and apply 15 * tanh(x / 15).
+    pub fn softcap15(&self) -> FireResult<Self> {
+        let buf = self.with_view(|vx| fire_backend::run_softcap15_cuda(vx, None))?;
+        let out = Self::from_storage_buffer(buf, self.shape().clone(), DType::F32);
+        if !is_grad_enabled() || !self.requires_grad() {
+            return Ok(out);
+        }
+        let state = SavedSlot::new((self.clone(), SavedTensor::save(self)?));
+        Ok(out.attach_grad_fn(Arc::new(Softcap15Backward(state))))
+    }
+
+    /// CUDA FP16 (ReLU(x) / 2)^2 with FP32 arithmetic and a single output cast.
+    pub fn scaled_relu2(&self) -> FireResult<Self> {
+        let buf = self.with_view(|vx| fire_backend::run_scaled_relu2_cuda(vx, None))?;
+        let out = Self::from_storage_buffer(buf, self.shape().clone(), self.dtype());
+        if !is_grad_enabled() || !self.requires_grad() {
+            return Ok(out);
+        }
+        let state = SavedSlot::new((self.clone(), SavedTensor::save(self)?));
+        Ok(out.attach_grad_fn(Arc::new(ScaledRelu2Backward(state))))
     }
 
     /// Elementwise square `self * self`.

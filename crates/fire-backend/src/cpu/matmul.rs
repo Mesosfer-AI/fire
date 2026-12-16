@@ -1,6 +1,10 @@
 //! Cache-tiled 2D, 3D, and N-D broadcasting CPU matrix multiplication, `addmm`, and `outer`.
+//!
+//! Set `FIRE_NUM_THREADS` or `OMP_NUM_THREADS` before the first GEMM to cap CPU
+//! parallelism. `FIRE_CPU_GEMM_WORKERS=persistent` enables bounded panel packing
+//! and process-local worker reuse for the parallel FP32 kernel.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use fire_alloc::{CpuSlabPool, PooledCpuBuffer};
 use fire_types::{DType, FireError, FireResult, Shape, Strides};
@@ -15,6 +19,37 @@ const BM: usize = 32;
 const BN: usize = 32;
 const BK: usize = 64;
 const PARALLEL_FLOP_THRESHOLD: usize = 262_144;
+
+mod workers;
+
+struct GemmConfig {
+    threads: usize,
+    persistent: bool,
+}
+
+fn parse_threads(value: &str) -> Option<usize> {
+    value.trim().parse().ok().filter(|&count| count > 0)
+}
+
+fn thread_limit(fire: Option<&str>, omp: Option<&str>, available: usize) -> usize {
+    fire.and_then(parse_threads)
+        .or_else(|| omp.and_then(|value| parse_threads(value.split(',').next().unwrap_or(""))))
+        .unwrap_or(available.min(8))
+        .min(available)
+}
+
+fn gemm_config() -> &'static GemmConfig {
+    static CONFIG: OnceLock<GemmConfig> = OnceLock::new();
+    CONFIG.get_or_init(|| {
+        let available = std::thread::available_parallelism().map_or(1, |count| count.get());
+        let fire = std::env::var("FIRE_NUM_THREADS").ok();
+        let omp = std::env::var("OMP_NUM_THREADS").ok();
+        GemmConfig {
+            threads: thread_limit(fire.as_deref(), omp.as_deref(), available),
+            persistent: std::env::var("FIRE_CPU_GEMM_WORKERS").as_deref() == Ok("persistent"),
+        }
+    })
+}
 
 /// Strided descriptor for a 2D or 3D matrix multiplication operand.
 #[derive(Clone, Copy)]
@@ -71,6 +106,30 @@ impl MatrixLayout {
     }
 }
 
+#[derive(Clone, Copy)]
+struct GemmOperand<'a> {
+    values: &'a [f32],
+    layout: MatrixLayout,
+    batch: Option<(&'a Shape, &'a Strides)>,
+}
+
+impl<'a> GemmOperand<'a> {
+    fn regular(values: &'a [f32], layout: MatrixLayout) -> Self {
+        Self {
+            values,
+            layout,
+            batch: None,
+        }
+    }
+
+    fn batch_base(&self, batch: usize) -> usize {
+        self.batch.map_or_else(
+            || self.layout.offset + batch * self.layout.batch_stride,
+            |(shape, strides)| strides.offset_for_flat(shape, self.layout.offset, batch),
+        )
+    }
+}
+
 /// Executes cache-tiled 2D (`[M, K] @ [K, N]`) or 3D batched (`[B, M, K] @ [B, K, N]`) matmul.
 pub(crate) fn run_matmul(
     pool: &Arc<CpuSlabPool>,
@@ -114,7 +173,15 @@ pub(crate) fn run_matmul(
         let b_s = b_buf.as_f32_slice();
         la.validate_bounds(batch, m, k, a_s.len(), "LHS")?;
         lb.validate_bounds(batch, k, n, b_s.len(), "RHS")?;
-        gemm_dispatch(a_s, la, b_s, lb, out.as_f32_mut_slice(), batch, m, n, k);
+        gemm_dispatch(
+            GemmOperand::regular(a_s, la),
+            GemmOperand::regular(b_s, lb),
+            out.as_f32_mut_slice(),
+            batch,
+            m,
+            n,
+            k,
+        );
         return Ok((out_shape, out));
     }
 
@@ -179,10 +246,8 @@ pub(crate) fn run_matmul(
     };
     let mut out_f32 = vec![0.0f32; out_numel];
     gemm_dispatch(
-        &a_f32,
-        dense_la,
-        &b_f32,
-        dense_lb,
+        GemmOperand::regular(&a_f32, dense_la),
+        GemmOperand::regular(&b_f32, dense_lb),
         &mut out_f32,
         batch,
         m,
@@ -193,12 +258,9 @@ pub(crate) fn run_matmul(
     Ok((out_shape, converted))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn gemm_dispatch(
-    a: &[f32],
-    la: MatrixLayout,
-    b: &[f32],
-    lb: MatrixLayout,
+    a: GemmOperand<'_>,
+    b: GemmOperand<'_>,
     c: &mut [f32],
     batch: usize,
     m: usize,
@@ -207,28 +269,37 @@ fn gemm_dispatch(
 ) {
     let flops = batch.saturating_mul(m).saturating_mul(n).saturating_mul(k);
     let total_rows = batch * m;
-    let threads = if flops >= PARALLEL_FLOP_THRESHOLD && total_rows > 1 {
-        std::thread::available_parallelism()
-            .map(|p| p.get())
-            .unwrap_or(1)
-            .clamp(1, 8)
-            .min(total_rows)
+    let config = gemm_config();
+    let threads = if flops >= PARALLEL_FLOP_THRESHOLD {
+        config.threads.min(total_rows)
     } else {
         1
     };
 
     if threads <= 1 {
-        gemm_row_range(a, la, b, lb, c, 0, total_rows, m, n, k);
+        gemm_row_range(a, b, c, 0, total_rows, m, n, k);
         return;
     }
 
-    let rows_per_chunk = total_rows.div_ceil(threads);
+    if config.persistent && workers::try_gemm(a, b, c, batch, m, n, k, threads) {
+        return;
+    }
+
+    let rows_per_chunk = if a.batch.is_some() {
+        batch.div_ceil(threads) * m
+    } else {
+        total_rows.div_ceil(threads)
+    };
+    if rows_per_chunk == total_rows {
+        gemm_row_range(a, b, c, 0, total_rows, m, n, k);
+        return;
+    }
     std::thread::scope(|s| {
         for (chunk_idx, c_chunk) in c.chunks_mut(rows_per_chunk * n).enumerate() {
             let start_row = chunk_idx * rows_per_chunk;
             let row_count = c_chunk.len() / n;
             s.spawn(move || {
-                gemm_row_range(a, la, b, lb, c_chunk, start_row, row_count, m, n, k);
+                gemm_row_range(a, b, c_chunk, start_row, row_count, m, n, k);
             });
         }
     });
@@ -236,10 +307,8 @@ fn gemm_dispatch(
 
 #[allow(clippy::too_many_arguments)]
 fn gemm_row_range(
-    a: &[f32],
-    la: MatrixLayout,
-    b: &[f32],
-    lb: MatrixLayout,
+    a: GemmOperand<'_>,
+    b: GemmOperand<'_>,
     c_chunk: &mut [f32],
     start_global_row: usize,
     row_count: usize,
@@ -255,19 +324,19 @@ fn gemm_row_range(
         let max_in_batch = (m - r_start).min(row_count - processed);
         let tile_m = max_in_batch.min(BM);
 
-        let a_batch_base = la.offset + b_idx * la.batch_stride;
-        let b_batch_base = lb.offset + b_idx * lb.batch_stride;
+        let a_batch_base = a.batch_base(b_idx);
+        let b_batch_base = b.batch_base(b_idx);
         let c_tile = &mut c_chunk[processed * n..(processed + tile_m) * n];
 
         compute_tiled_block(
-            a,
+            a.values,
             a_batch_base,
-            la.row_stride,
-            la.col_stride,
-            b,
+            a.layout.row_stride,
+            a.layout.col_stride,
+            b.values,
             b_batch_base,
-            lb.row_stride,
-            lb.col_stride,
+            b.layout.row_stride,
+            b.layout.col_stride,
             c_tile,
             r_start,
             tile_m,
@@ -566,68 +635,36 @@ pub(crate) fn run_matmul_nd(
             "RHS",
         )?;
 
-        let mut out = pool.alloc_zeroed(out_numel * DType::F32.byte_size())?;
-        let out_slice = out.as_f32_mut_slice();
-        let mn = m * n;
-        let flops = batch_total
-            .saturating_mul(m)
-            .saturating_mul(n)
-            .saturating_mul(k);
-        let threads = if flops >= PARALLEL_FLOP_THRESHOLD && batch_total > 1 {
-            std::thread::available_parallelism()
-                .map(|p| p.get())
-                .unwrap_or(1)
-                .clamp(1, 8)
-                .min(batch_total)
-        } else {
-            1
+        let a_operand = GemmOperand {
+            values: a_slice,
+            layout: MatrixLayout {
+                offset: a.offset,
+                batch_stride: 0,
+                row_stride: sa_r,
+                col_stride: sa_c,
+            },
+            batch: Some((&plan.batch_shape, &a_bstrides)),
         };
-
-        if threads <= 1 {
-            for bi in 0..batch_total {
-                let a_base = a_bstrides.offset_for_flat(&plan.batch_shape, a.offset, bi);
-                let b_base = b_bstrides.offset_for_flat(&plan.batch_shape, b.offset, bi);
-                let c_batch = &mut out_slice[bi * mn..(bi + 1) * mn];
-                for r_start in (0..m).step_by(BM) {
-                    let tile_m = (m - r_start).min(BM);
-                    let c_tile = &mut c_batch[r_start * n..(r_start + tile_m) * n];
-                    compute_tiled_block(
-                        a_slice, a_base, sa_r, sa_c, b_slice, b_base, sb_r, sb_c, c_tile, r_start,
-                        tile_m, n, k,
-                    );
-                }
-            }
-        } else {
-            let batches_per_chunk = batch_total.div_ceil(threads);
-            let batch_shape_ref = &plan.batch_shape;
-            let a_bs_ref = &a_bstrides;
-            let b_bs_ref = &b_bstrides;
-            let a_offset = a.offset;
-            let b_offset = b.offset;
-            std::thread::scope(|s| {
-                for (chunk_idx, c_chunk) in out_slice.chunks_mut(batches_per_chunk * mn).enumerate()
-                {
-                    let start_b = chunk_idx * batches_per_chunk;
-                    let b_count = c_chunk.len() / mn;
-                    s.spawn(move || {
-                        for local_b in 0..b_count {
-                            let bi = start_b + local_b;
-                            let a_base = a_bs_ref.offset_for_flat(batch_shape_ref, a_offset, bi);
-                            let b_base = b_bs_ref.offset_for_flat(batch_shape_ref, b_offset, bi);
-                            let c_batch = &mut c_chunk[local_b * mn..(local_b + 1) * mn];
-                            for r_start in (0..m).step_by(BM) {
-                                let tile_m = (m - r_start).min(BM);
-                                let c_tile = &mut c_batch[r_start * n..(r_start + tile_m) * n];
-                                compute_tiled_block(
-                                    a_slice, a_base, sa_r, sa_c, b_slice, b_base, sb_r, sb_c,
-                                    c_tile, r_start, tile_m, n, k,
-                                );
-                            }
-                        }
-                    });
-                }
-            });
-        }
+        let b_operand = GemmOperand {
+            values: b_slice,
+            layout: MatrixLayout {
+                offset: b.offset,
+                batch_stride: 0,
+                row_stride: sb_r,
+                col_stride: sb_c,
+            },
+            batch: Some((&plan.batch_shape, &b_bstrides)),
+        };
+        let mut out = pool.alloc_zeroed(out_numel * DType::F32.byte_size())?;
+        gemm_dispatch(
+            a_operand,
+            b_operand,
+            out.as_f32_mut_slice(),
+            batch_total,
+            m,
+            n,
+            k,
+        );
         return Ok((plan.out_shape, out));
     }
 
@@ -820,7 +857,15 @@ pub(crate) fn run_addmm(
 
         let mut out = pool.alloc_zeroed(out_numel * DType::F32.byte_size())?;
         let out_s = out.as_f32_mut_slice();
-        gemm_dispatch(a_s, la, b_s, lb, out_s, 1, m, n, k);
+        gemm_dispatch(
+            GemmOperand::regular(a_s, la),
+            GemmOperand::regular(b_s, lb),
+            out_s,
+            1,
+            m,
+            n,
+            k,
+        );
 
         if beta == 0.0 {
             if alpha != 1.0 {
@@ -905,7 +950,15 @@ pub(crate) fn run_addmm(
         col_stride: 1,
     };
     let mut mm_f32 = vec![0.0f32; out_numel];
-    gemm_dispatch(&a_f32, dense_la, &b_f32, dense_lb, &mut mm_f32, 1, m, n, k);
+    gemm_dispatch(
+        GemmOperand::regular(&a_f32, dense_la),
+        GemmOperand::regular(&b_f32, dense_lb),
+        &mut mm_f32,
+        1,
+        m,
+        n,
+        k,
+    );
 
     let mut out = pool.alloc_zeroed(out_numel * dtype.byte_size())?;
     let out_bytes = out.as_mut_slice();
@@ -1007,4 +1060,19 @@ pub(crate) fn run_outer(
         }
     }
     Ok((out_shape, out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::thread_limit;
+
+    #[test]
+    fn gemm_thread_limit_precedence_and_default() {
+        assert_eq!(thread_limit(None, None, 16), 8);
+        assert_eq!(thread_limit(Some("1"), Some("4"), 16), 1);
+        assert_eq!(thread_limit(Some("12"), Some("4"), 16), 12);
+        assert_eq!(thread_limit(Some("0"), Some(" 3 , 4"), 16), 3);
+        assert_eq!(thread_limit(Some("bad"), Some("9"), 4), 4);
+        assert_eq!(thread_limit(None, Some("bad"), 2), 2);
+    }
 }

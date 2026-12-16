@@ -23,7 +23,7 @@ use crate::cuda::kernels::cuda_dtype_header_str;
 
 /// By-value 2-operand broadcast descriptor passed to NVRTC kernels (`rank <= 8`).
 ///
-/// Exact C ABI layout: `200` bytes, `8`-byte aligned (`dims[8]`, `sa[8]`, `sb[8]`, `rank`, `_pad`).
+/// Exact C ABI layout: `200` bytes, `8`-byte aligned. The last word selects a scale layout.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Broadcast2Meta {
@@ -31,7 +31,7 @@ pub struct Broadcast2Meta {
     pub sa: [i64; 8],
     pub sb: [i64; 8],
     pub rank: u32,
-    pub _pad: u32,
+    pub scale_layout: u32,
 }
 
 /// By-value 3-operand broadcast descriptor passed to NVRTC kernels (`rank <= 8`).
@@ -137,7 +137,7 @@ struct Broadcast2Meta {
     long long sa[8];
     long long sb[8];
     unsigned int rank;
-    unsigned int _pad;
+    unsigned int scale_layout;
 };
 "#
     };
@@ -272,6 +272,25 @@ extern "C" __global__ void fire_cuda_binary_broadcast(
     int is_flt = (dt17 == 0 || dt17 == 1 || dt17 == 2) ? 1 : 0;
     int is_u = fire_nc_is_unsigned_int(dt17);
 
+    // FP32 [batch, rows, cols] with dense per-matrix, row or column scales.
+    // Only the relative index is 32-bit. Both views may have large offsets.
+    if (meta.scale_layout != 0u) {
+        const unsigned int cols = (unsigned int)meta.dims[2];
+        const unsigned int plane = (unsigned int)meta.dims[1] * cols;
+        const float* x = (const float*)a + a_off;
+        const float* scales = (const float*)b + b_off;
+        for (unsigned long long flat = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+             flat < n; flat += step) {
+            unsigned int i = (unsigned int)flat;
+            unsigned int j;
+            if (meta.scale_layout == 1u) j = i / plane;
+            else if (meta.scale_layout == 2u) j = i / cols;
+            else j = (i / plane) * cols + i % cols;
+            ((float*)out)[i] = fire_nc_apply_binary_f32(op_code, x[i], scales[j]);
+        }
+        return;
+    }
+
     for (unsigned long long flat = (unsigned long long)blockIdx.x * (unsigned long long)blockDim.x + (unsigned long long)threadIdx.x;
          flat < n;
          flat += step) {
@@ -280,6 +299,21 @@ extern "C" __global__ void fire_cuda_binary_broadcast(
         if (meta.rank == 1u) {
             ai += (long long)flat * meta.sa[0];
             bi += (long long)flat * meta.sb[0];
+#if defined(__CUDA_ARCH__) && !defined(FIRE_SOFT_FP16)
+        } else if (dt17 == 1 && n <= 0xffffffffULL && meta.rank > 1u) {
+            // Each dimension is bounded by the nonempty output. Keep signed
+            // strides and storage offsets wide, and skip division on axis 0.
+            unsigned int rem = (unsigned int)flat;
+            for (int d = (int)meta.rank - 1; d > 0; --d) {
+                unsigned int dim = (unsigned int)meta.dims[d];
+                unsigned int coord = rem % dim;
+                rem /= dim;
+                ai += (long long)coord * meta.sa[d];
+                bi += (long long)coord * meta.sb[d];
+            }
+            ai += (long long)rem * meta.sa[0];
+            bi += (long long)rem * meta.sb[0];
+#endif
         } else {
             unsigned long long rem = flat;
             for (int d = (int)meta.rank - 1; d >= 0; --d) {
@@ -891,6 +925,59 @@ extern "C" __global__ void fire_cuda_count_valid_targets(
 pub const CUDA_NANOCHAT_RMS_NORM_BWD_SRC: &str = concat!(
     cuda_dtype_header_str!(),
     r#"
+__device__ __forceinline__ float4 fire_rms128_load(const unsigned char* p,
+                                                    unsigned long long i, int dt) {
+    if (dt == 0) return ((const float4*)p)[i];
+    ushort4 h = ((const ushort4*)p)[i];
+    return float4{fire_f16_to_f32(h.x), fire_f16_to_f32(h.y),
+                  fire_f16_to_f32(h.z), fire_f16_to_f32(h.w)};
+}
+
+// Keep the scalar kernel's FP32 tree: first add columns 16, 8, 4
+// apart across lanes, then 2, 1 within a lane, then 64, 32 across
+// the four groups of eight lanes. Only lane 0's final sum is used.
+__device__ __forceinline__ float fire_rms128_sum(float4 v) {
+    #pragma unroll
+    for (int d = 4; d > 0; d >>= 1) {
+        v.x += __shfl_down_sync(0xffffffffu, v.x, d);
+        v.y += __shfl_down_sync(0xffffffffu, v.y, d);
+        v.z += __shfl_down_sync(0xffffffffu, v.z, d);
+        v.w += __shfl_down_sync(0xffffffffu, v.w, d);
+    }
+    float s = (v.x + v.z) + (v.y + v.w);
+    s += __shfl_down_sync(0xffffffffu, s, 16);
+    s += __shfl_down_sync(0xffffffffu, s, 8);
+    return __shfl_sync(0xffffffffu, s, 0);
+}
+
+extern "C" __global__ void fire_cuda_rms_norm_bwd128(
+    const unsigned char* __restrict__ grad_out, const unsigned char* __restrict__ x,
+    const unsigned char* weight, unsigned char* __restrict__ grad_x, float* grad_w_f32,
+    unsigned long long go_off, unsigned long long x_off, unsigned long long w_off,
+    unsigned long long rows, unsigned long long dim, float eps, int has_weight, int dt
+) {
+    unsigned lane = threadIdx.x & 31u;
+    unsigned warps = blockDim.x >> 5;
+    for (unsigned long long row = blockIdx.x * warps + (threadIdx.x >> 5);
+         row < rows; row += gridDim.x * warps) {
+        unsigned long long i = row * 32 + lane;
+        float4 a = fire_rms128_load(x, (x_off >> 2) + i, dt);
+        float4 g = fire_rms128_load(grad_out, (go_off >> 2) + i, dt);
+        float sq = fire_rms128_sum(float4{a.x*a.x, a.y*a.y, a.z*a.z, a.w*a.w});
+        float dot = fire_rms128_sum(float4{g.x*a.x, g.y*a.y, g.z*a.z, g.w*a.w});
+        float r = rsqrtf(sq / 128.0f + eps);
+        float c = dot * r * r / 128.0f;
+        float4 dx = {r * (g.x - a.x*c), r * (g.y - a.y*c),
+                     r * (g.z - a.z*c), r * (g.w - a.w*c)};
+        if (dt == 0) {
+            ((float4*)grad_x)[i] = dx;
+        } else {
+            ((ushort4*)grad_x)[i] = ushort4{fire_f32_to_f16(dx.x), fire_f32_to_f16(dx.y),
+                                           fire_f32_to_f16(dx.z), fire_f32_to_f16(dx.w)};
+        }
+    }
+}
+
 extern "C" __global__ void fire_cuda_rms_norm_bwd(
     const unsigned char* __restrict__ grad_out,
     const unsigned char* __restrict__ x,
@@ -973,6 +1060,90 @@ extern "C" __global__ void fire_cuda_rms_norm_bwd(
 // ============================================================================
 // 6. Analytical Unary Backward (`fire_cuda_unary_bwd`)
 // ============================================================================
+
+/// D12: three columns per thread, matching the reduction order of fire_cuda_rms_norm.
+pub const CUDA_RESIDUAL_RMS768_SRC: &str = concat!(
+    cuda_dtype_header_str!(),
+    r#"
+extern "C" __global__ void fire_residual_rms768(
+    const float* x, const unsigned char* branch, float* residual, unsigned char* normalized,
+    unsigned long long xo, unsigned long long bo, unsigned long long rows, int branch_dtype,
+    float eps, const float* sx, const float* sb) {
+    __shared__ float sums[8];
+    unsigned int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    for (unsigned long long row = blockIdx.x; row < rows; row += gridDim.x) {
+        float v[3], ss = 0.f;
+        #pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            unsigned long long i = row * 768 + t + j * 256;
+            float a = x[xo + i], b = fire_load_elem(branch, bo + i, branch_dtype);
+            // Match the two eager FP32 products. Do not contract into FMA.
+            v[j] = sx ? __fadd_rn(__fmul_rn(a, *sx), __fmul_rn(b, *sb)) : a + b;
+            residual[i] = v[j];
+            ss += v[j] * v[j];
+        }
+        for (int d = 16; d; d >>= 1)
+            ss += __shfl_down_sync(0xffffffffu, ss, d);
+        if (!lane) sums[warp] = ss;
+        __syncthreads();
+        if (!warp) {
+            float s = lane < 8 ? sums[lane] : 0.f;
+            for (int d = 4; d; d >>= 1)
+                s += __shfl_down_sync(0xffffffffu, s, d);
+            if (!lane) sums[0] = rsqrtf(s / 768.f + eps);
+        }
+        __syncthreads();
+        float inv = sums[0];
+        #pragma unroll
+        for (int j = 0; j < 3; ++j)
+            fire_store_elem(normalized, row * 768 + t + j * 256, 1, v[j] * inv);
+        __syncthreads();
+    }
+}
+"#
+);
+
+/// Restore the scaled MLP projection in FP32. Null projection selects dProjection.
+pub const CUDA_MLP_RESIDUAL_SRC: &str = concat!(
+    cuda_dtype_header_str!(),
+    r#"
+extern "C" __global__ void fire_mlp_residual4(
+    const float* stream, const unsigned char* projection, unsigned char* out,
+    unsigned long long so, unsigned long long po, unsigned long long n) {
+    unsigned long long stride = (unsigned long long)blockDim.x * gridDim.x;
+    for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+         i < n; i += stride) {
+        float x = stream[so + i];
+        if (projection) {
+            float v = fire_load_elem(projection, po + i, 1);
+            ((float*)out)[i] = __fadd_rn(x, __fmul_rn(v, 4.f));
+        } else {
+            fire_store_elem(out, i, 1, __fmul_rn(x, 4.f));
+        }
+    }
+}
+"#
+);
+
+/// FP16 storage, FP32 intermediates. A null gradient selects the forward pass.
+pub const CUDA_SCALED_RELU2_SRC: &str = concat!(
+    cuda_dtype_header_str!(),
+    r#"
+extern "C" __global__ void fire_scaled_relu2(
+    const unsigned char* x, const unsigned char* grad, unsigned char* out,
+    unsigned long long xo, unsigned long long go, unsigned long long n) {
+    const unsigned long long stride = (unsigned long long)blockDim.x * gridDim.x;
+    for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+         i < n; i += stride) {
+        float v = fire_load_elem(x, xo + i, 1);
+        // Preserve NaNs. d/dx (relu(x)/2)^2 = relu(x)/2.
+        float h = v <= 0.f ? 0.f : v * 0.5f;
+        float y = grad ? h * fire_load_elem(grad, go + i, 1) : h * h;
+        fire_store_elem(out, i, 1, y);
+    }
+}
+"#
+);
 
 /// Standalone NVRTC analytical unary backward kernel (`fire_cuda_unary_bwd`) covering all 32
 /// [`crate::UnaryOp`] variants keyed by [`crate::cuda::kernels::cuda_unary_op_code`] across
@@ -1479,7 +1650,10 @@ extern "C" __global__ void fire_cuda_axpy_strided(
         unsigned long long rem = flat;
         long long di = (long long)dst_off;
         long long ri = (long long)rhs_off;
-        for (int d = (int)meta.rank - 1; d >= 0; --d) {
+        if (meta.rank == 1u) {
+            di += (long long)flat * meta.sa[0];
+            ri += (long long)flat * meta.sb[0];
+        } else for (int d = (int)meta.rank - 1; d >= 0; --d) {
             unsigned long long dim = meta.dims[d];
             unsigned long long coord = rem % dim;
             rem /= dim;
@@ -1563,6 +1737,7 @@ pub fn nanochat_cuda_kernel_catalog() -> &'static [(&'static str, &'static str)]
             CUDA_NANOCHAT_COUNT_VALID_TARGETS_SRC,
         ),
         ("fire_cuda_rms_norm_bwd", CUDA_NANOCHAT_RMS_NORM_BWD_SRC),
+        ("fire_cuda_rms_norm_bwd128", CUDA_NANOCHAT_RMS_NORM_BWD_SRC),
         ("fire_cuda_unary_bwd", CUDA_NANOCHAT_UNARY_BWD_SRC),
         (
             "fire_cuda_tanh_bwd_from_output_f32",
@@ -1644,7 +1819,7 @@ mod tests {
     #[test]
     fn nanochat_cuda_catalog_has_standalone_balanced_kernels() {
         let catalog = nanochat_cuda_kernel_catalog();
-        assert_eq!(catalog.len(), 21);
+        assert_eq!(catalog.len(), 22);
         let mut seen = HashSet::new();
         for &(entry, src) in catalog {
             assert!(seen.insert(entry), "duplicate kernel '{entry}'");

@@ -128,6 +128,11 @@ def _configure_signatures(lib: CDLL) -> CDLL:
             fn.argtypes = argtypes
             fn.restype = restype
 
+    if hasattr(lib, "fire_softcap15"):
+        reg(["fire_softcap15"], [U], U)
+    if hasattr(lib, "fire_mix_rms768"):
+        reg(["fire_mix_rms768"], [U, U, U, U, F, PU], U)
+        reg(["fire_mlp_residual4"], [U, U], U)
     reg(["fire_last_error", "fire_last_error_code"], [], CP)
     reg([
         "fire_is_grad_enabled", "fire_igpu_is_available", "fire_clear_kernel_cache",
@@ -142,7 +147,7 @@ def _configure_signatures(lib: CDLL) -> CDLL:
         "fire_tensor_clone", "fire_tensor_detach", "fire_tensor_contiguous", "fire_tensor_squeeze",
         "fire_tensor_grad", "fire_op_isnan", "fire_op_isinf", "fire_op_logical_not",
         "fire_generator_new", "fire_generator_initial_seed", "fire_generator_get_state",
-        "fire_sin", "fire_cos", "fire_square", "fire_reciprocal",
+        "fire_sin", "fire_cos", "fire_scaled_relu2", "fire_square", "fire_reciprocal",
     ], [U], U)
     reg([
         "fire_tensor_free", "fire_tensor_is_view", "fire_tensor_is_contiguous", "fire_tensor_dtype",
@@ -167,6 +172,8 @@ def _configure_signatures(lib: CDLL) -> CDLL:
     reg(["fire_compiled_report_json", "fire_joint_graph_report_json"], [U], P)
     reg(["fire_set_grad_enabled", "fire_reset_peak_memory", "fire_empty_cache", "fire_synchronize"], [I], I)
     reg(["fire_device_name_json", "fire_memory_stats_json"], [I], P)
+    if hasattr(lib, "fire_cuda_training_plan_json"):
+        reg(["fire_cuda_training_plan_json"], [I], P)
     reg([
         "fire_op_matmul", "fire_op_cross_entropy", "fire_op_embedding",
         "fire_op_logical_and", "fire_op_logical_or", "fire_op_masked_select",
@@ -254,6 +261,7 @@ def _configure_signatures(lib: CDLL) -> CDLL:
         ("fire_sum_dims", [U, PS, Z, I], U),
         ("fire_mean_dims", [U, PS, Z, I], U),
         ("fire_var_ext", [U, PS, Z, Z, I], U),
+        ("fire_residual_rms768", [U, U, F, PU], U),
         ("fire_min_dim", [U, S, I, PU], U),
         ("fire_argmin", [U, S, I], U),
         ("fire_vector_norm", [U, D, PS, Z, I], U),

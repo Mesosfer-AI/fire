@@ -13,6 +13,55 @@ use crate::tensor::Tensor;
 type RmsNormSavedState = (Tensor, Option<Tensor>, SavedTensor, Option<SavedTensor>);
 type LayerNormSavedState = (Tensor, Tensor, Tensor, SavedTensor, SavedTensor);
 
+// Keep the two graph edges: gradients from the skip path and RMSNorm must
+// accumulate in FP32 before casting the branch gradient back to its input dtype.
+struct ResidualAddBackward(SavedSlot<(Tensor, Tensor)>);
+
+impl GradNode for ResidualAddBackward {
+    fn inputs(&self) -> Vec<Tensor> {
+        self.0
+            .with_ref(|(x, b)| vec![x.clone(), b.clone()])
+            .unwrap_or_default()
+    }
+
+    fn backward(&self, grad: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
+        let (x, branch) = self.0.get()?;
+        let gx = x.requires_grad().then(|| grad.clone());
+        let gb = branch.requires_grad().then(|| grad.to_dtype(branch.dtype())).transpose()?;
+        Ok(vec![gx, gb])
+    }
+
+    fn release_variables(&self) {
+        self.0.release();
+    }
+}
+
+struct MlpResidualBackward(SavedSlot<(Tensor, Tensor)>);
+
+impl GradNode for MlpResidualBackward {
+    fn inputs(&self) -> Vec<Tensor> {
+        self.0.with_ref(|(x, p)| vec![x.clone(), p.clone()]).unwrap_or_default()
+    }
+
+    fn backward(&self, grad: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
+        let (x, projection) = self.0.get()?;
+        let dp = if !projection.requires_grad() {
+            None
+        } else if is_grad_enabled() {
+            let scale = super::scalar_const_like(4., grad)?;
+            Some(grad.mul(&scale)?.to_dtype(projection.dtype())?)
+        } else {
+            let buf = grad.with_view(|g| fire_backend::run_mlp_residual4_cuda(g, None))?;
+            Some(Tensor::from_storage_buffer(buf, projection.shape().clone(), projection.dtype()))
+        };
+        Ok(vec![x.requires_grad().then(|| grad.clone()), dp])
+    }
+
+    fn release_variables(&self) {
+        self.0.release();
+    }
+}
+
 struct RmsNormBackward {
     state: SavedSlot<RmsNormSavedState>,
     eps: f32,
@@ -63,6 +112,14 @@ impl GradNode for RmsNormBackward {
                 Ok(vec![gx, gw])
             }
             (None, None) => {
+                // The fused residual path stores the normalized output in FP16.
+                let promoted;
+                let grad_output = if grad_output.dtype() != x.dtype() {
+                    promoted = grad_output.to_dtype(x.dtype())?;
+                    &promoted
+                } else {
+                    grad_output
+                };
                 let (gx_buf, _) = Tensor::with_views(&[grad_output, x], |views| {
                     fire_backend::run_rms_norm_backward(views[0], views[1], None, self.eps)
                 })?;
@@ -119,6 +176,69 @@ impl GradNode for LayerNormBackward {
 }
 
 impl Tensor {
+    /// CUDA D12 residual addition and unweighted RMSNorm with FP16 branch output.
+    pub fn residual_rms768(&self, branch: &Tensor, eps: f32) -> FireResult<(Self, Self)> {
+        self.residual_rms_impl(branch, eps, None)
+    }
+
+    /// Mix two FP32 streams using device scalar weights, then normalize to FP16.
+    pub fn mix_rms768(&self, branch: &Tensor, a: &Tensor, b: &Tensor, eps: f32) -> FireResult<(Self, Self)> {
+        self.residual_rms_impl(branch, eps, Some((a, b)))
+    }
+
+    fn residual_rms_impl(&self, branch: &Tensor, eps: f32, scales: Option<(&Tensor, &Tensor)>) -> FireResult<(Self, Self)> {
+        use fire_types::DType;
+        let (sum, norm) = if let Some((a, b)) = scales {
+            Self::with_views(&[self, branch, a, b], |v| {
+                fire_backend::run_weighted_residual_rms768_cuda(v[0], v[1], eps, Some([v[2], v[3]]))
+            })?
+        } else {
+            Self::with_two_views(self, branch, |x, b| fire_backend::run_residual_rms768_cuda(x, b, eps))?
+        };
+        let mut stream = Self::from_storage_buffer(sum, self.shape().clone(), DType::F32);
+        let mut y = Self::from_storage_buffer(norm, self.shape().clone(), DType::F16);
+        let train_weights = scales.is_some_and(|(a,b)| a.requires_grad() || b.requires_grad());
+        if is_grad_enabled() && (self.requires_grad() || branch.requires_grad() || train_weights) {
+            // Keep independent multiply edges in the same order as eager.
+            // In particular the shared embedding receives its contributions
+            // in topological order, not when each residual addition executes.
+            // These private handles only route gradients. Neither backward
+            // reads their values, so they can share the input storage.
+            let edge = |scale: &Tensor, input: &Tensor| -> FireResult<Tensor> {
+                if !scale.requires_grad() && !input.requires_grad() {
+                    return Ok(input.clone());
+                }
+                let mul = super::binary::MulBackward::saved(scale, input)?;
+                Ok(input.attach_grad_fn(Arc::new(mul)))
+            };
+            let inputs = match scales {
+                Some((a, b)) => (edge(a, self)?, edge(b, branch)?),
+                None => (self.clone(), branch.clone()),
+            };
+            stream = stream.attach_grad_fn(Arc::new(ResidualAddBackward(SavedSlot::new(inputs))));
+            let saved = SavedTensor::save(&stream)?;
+            y = y.attach_grad_fn(Arc::new(RmsNormBackward {
+                state: SavedSlot::new((stream.clone(), None, saved, None)),
+                eps,
+            }));
+        }
+        Ok((stream, y))
+    }
+
+    /// Restore scaled ReLU² projection and add it directly to the FP32 stream.
+    pub fn mlp_residual4(&self, projection: &Tensor) -> FireResult<Self> {
+        let buf = Self::with_two_views(self, projection, |s, p| {
+            fire_backend::run_mlp_residual4_cuda(s, Some(p))
+        })?;
+        let y = Self::from_storage_buffer(buf, self.shape().clone(), self.dtype());
+        if is_grad_enabled() && (self.requires_grad() || projection.requires_grad()) {
+            let state = SavedSlot::new((self.clone(), projection.clone()));
+            Ok(y.attach_grad_fn(Arc::new(MlpResidualBackward(state))))
+        } else {
+            Ok(y)
+        }
+    }
+
     /// Root Mean Square normalization `x * rsqrt(mean(x^2, -1) + eps) * weight`.
     pub fn rms_norm(&self, weight: &Tensor, eps: f32) -> FireResult<Self> {
         self.rms_norm_opt(Some(weight), eps)

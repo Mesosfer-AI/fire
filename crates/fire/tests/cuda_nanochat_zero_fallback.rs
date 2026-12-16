@@ -16,6 +16,205 @@ use fire::types::{DType, Device, FireResult};
 
 static FULL_NANOCHAT_LOCK: Mutex<()> = Mutex::new(());
 
+#[test]
+fn cuda_muon_subtract_reuses_parameter_storage() -> FireResult<()> {
+    let ordinal = 982;
+    let _guard = MockCudaGuard::install(ordinal)?;
+    let ctx = existing_cuda_context(ordinal).unwrap();
+    let dev = Device::Cuda(ordinal);
+    let p = Tensor::deterministic_sin(&[4, 13, 16], 7., 1., dev)?;
+    let delta = Tensor::deterministic_sin(&[4, 13, 16], 5., 0.1, dev)?;
+    let expected = p.sub(&delta)?.to_f32_vec()?;
+    let version = p.storage_version();
+    let before = ctx.memory_stats().alloc_calls;
+    no_grad(|| p.sub_(&delta, 1.0))?;
+    assert_eq!(ctx.memory_stats().alloc_calls, before);
+    assert_eq!(p.storage_version(), version + 1);
+    assert_eq!(p.to_f32_vec()?, expected);
+    Ok(())
+}
+
+#[test]
+fn cuda_attention_pack_preserves_offsets_and_head_order() -> FireResult<()> {
+    let ordinal = 981;
+    let _guard = MockCudaGuard::install(ordinal)?;
+    for dtype in [DType::F16, DType::F32] {
+        for d in [63, 64, 128] {
+            let run = |dev| -> FireResult<Vec<u8>> {
+                Tensor::deterministic_sin(&[3, 17, 6, d], 17., 0.5, dev)?
+                    .to_dtype(dtype)?
+                    .narrow(0, 1, 2)?
+                    .transpose(1, 2)?
+                    .contiguous()?
+                    .to_bytes()
+            };
+            assert_eq!(run(Device::Cuda(ordinal))?, run(Device::Cpu)?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn cuda_projection_backward_avoids_per_batch_weight_gradients() -> FireResult<()> {
+    let _lock = FULL_NANOCHAT_LOCK.lock().unwrap();
+    let ordinal = 984;
+    let _guard = MockCudaGuard::install(ordinal)?;
+    let ctx = existing_cuda_context(ordinal).unwrap();
+    for dtype in [DType::F32, DType::F16] {
+        for transposed in [false, true] {
+            let run = |dev| -> FireResult<(Vec<f32>, Vec<f32>)> {
+                let x = Tensor::deterministic_sin(&[5, 3, 16], 7., 0.2, dev)?
+                    .to_dtype(dtype)?
+                    .narrow(0, 1, 4)?
+                    .detach()
+                    .with_requires_grad(true);
+                let shape = if transposed { [32, 16] } else { [16, 32] };
+                let w = Tensor::deterministic_sin(&shape, 11., 0.3, dev)?
+                    .to_dtype(dtype)?
+                    .with_requires_grad(true);
+                let rhs = if transposed {
+                    w.transpose(0, 1)?
+                } else {
+                    w.clone()
+                };
+                let y = x.matmul(&rhs)?;
+                let dy = Tensor::deterministic_sin(&[4, 3, 32], 31., 0.15, dev)?.to_dtype(dtype)?;
+                ctx.reset_peak_memory();
+                let base = ctx.memory_stats().active_bytes;
+                y.backward_with_grad(dy)?;
+                let dx = x.grad().unwrap();
+                let dw = w.grad().unwrap();
+                if dev == Device::Cuda(ordinal) {
+                    let extra = ctx.memory_stats().peak_active_bytes - base;
+                    assert!(
+                        extra < 4 * 16 * 32 * dtype.byte_size(),
+                        "projection used {extra} bytes"
+                    );
+                    assert!(dw.is_contiguous());
+                }
+                Ok((
+                    dx.to_dtype(DType::F32)?.to_f32_vec()?,
+                    dw.to_dtype(DType::F32)?.to_f32_vec()?,
+                ))
+            };
+            let (dx, dw) = run(Device::Cpu)?;
+            let (gx, gw) = run(Device::Cuda(ordinal))?;
+            let tol = if dtype == DType::F32 { 1e-6 } else { 0.001 };
+            assert_f32_close("projection input", &dx, &gx, tol);
+            assert_f32_close("projection weight", &dw, &gw, tol);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fp16_query_tiles_preserve_lse_and_accumulate_key_gradients() -> FireResult<()> {
+    let _lock = FULL_NANOCHAT_LOCK.lock().unwrap();
+    let ordinal = 986;
+    let _cuda = MockCudaGuard::install(ordinal)?;
+    let ctx = existing_cuda_context(ordinal).unwrap();
+    let tiled =
+        std::env::var_os("FIRE_CUDA_TILED_ATTN").as_deref() == Some(std::ffi::OsStr::new("1"));
+    for (len, mask) in [
+        (512, FlexScoreMod::Causal),
+        (273, FlexScoreMod::SlidingWindow { window: 37 }),
+        (265, FlexScoreMod::Noop),
+    ] {
+        let run = |dev| -> FireResult<Vec<Vec<f32>>> {
+            let make = |seed| -> FireResult<Tensor> {
+                Ok(Tensor::deterministic_sin(&[1, 2, len, 4], seed, 0.4, dev)?
+                    .to_dtype(DType::F16)?
+                    .with_requires_grad(true))
+            };
+            let (q, k, v) = (make(3.)?, make(7.)?, make(11.)?);
+            let bias;
+            let score = if matches!(mask, FlexScoreMod::Noop) {
+                bias = FlexScoreMod::BiasTensor {
+                    bias: Tensor::deterministic_sin(&[len, len], 31., 0.8, dev)?
+                        .to_dtype(DType::F16)?,
+                };
+                &bias
+            } else {
+                &mask
+            };
+            let (out, lse) = flex_attention_with_lse(&q, &k, &v, Some(score), None, None, false)?;
+            let go = Tensor::deterministic_sin(&[1, 2, len, 4], 13., 0.25, dev)?;
+            let loss = out.to_dtype(DType::F32)?.mul(&go)?.sum_dims(&[], false)?;
+            ctx.reset_peak_memory();
+            let base = ctx.memory_stats().active_bytes;
+            loss.backward()?;
+            if dev == Device::Cuda(ordinal) && tiled && len == 512 {
+                let extra = ctx.memory_stats().peak_active_bytes - base;
+                assert!(
+                    extra < 3 * 1024 * 1024,
+                    "expected tiled scratch, got {extra}"
+                );
+            }
+            [
+                out,
+                lse,
+                q.grad().unwrap(),
+                k.grad().unwrap(),
+                v.grad().unwrap(),
+            ]
+            .iter()
+            .map(|x| x.to_dtype(DType::F32)?.to_f32_vec())
+            .collect()
+        };
+        let cpu = run(Device::Cpu)?;
+        let before = execution_stats().cpu_fallback_ops;
+        let gpu = run(Device::Cuda(ordinal))?;
+        assert_eq!(execution_stats().cpu_fallback_ops, before);
+        for (name, (expected, got)) in ["out", "lse", "dq", "dk", "dv"]
+            .iter()
+            .zip(cpu.iter().zip(&gpu))
+        {
+            assert_f32_close(name, expected, got, 0.002);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fp16_attention_reuses_dp_for_probabilities_across_tiles() -> FireResult<()> {
+    let _lock = FULL_NANOCHAT_LOCK.lock().unwrap();
+    let ordinal = 985;
+    let _cuda = MockCudaGuard::install(ordinal)?;
+    let ctx = existing_cuda_context(ordinal).unwrap();
+    // Odd sequence length, multiple KV heads and GQA exercise both row and batch pitches.
+    let run = |device| -> FireResult<Vec<Vec<f32>>> {
+        let make = |heads, seed| -> FireResult<Tensor> {
+            Ok(
+                Tensor::deterministic_sin(&[1, heads, 257, 4], seed, 0.4, device)?
+                    .to_dtype(DType::F16)?
+                    .with_requires_grad(true),
+            )
+        };
+        let (q, k, v) = (make(4, 3.)?, make(2, 5.)?, make(2, 7.)?);
+        let (out, _) =
+            flex_attention_with_lse(&q, &k, &v, Some(&FlexScoreMod::Causal), None, None, true)?;
+        let loss = out.to_dtype(DType::F32)?.sum_dims(&[], false)?;
+        ctx.reset_peak_memory();
+        let base = ctx.memory_stats().active_bytes;
+        loss.backward()?;
+        if device == Device::Cuda(ordinal) {
+            let extra = ctx.memory_stats().peak_active_bytes - base;
+            // Two FP32 score matrices plus linear-sized casts and outputs.
+            assert!(extra < 9 * 4 * 257 * 257, "backward scratch {extra} bytes");
+        }
+        [&q, &k, &v]
+            .iter()
+            .map(|x| x.grad().unwrap().to_dtype(DType::F32)?.to_f32_vec())
+            .collect()
+    };
+    let reference = run(Device::Cpu)?;
+    let actual = run(Device::Cuda(ordinal))?;
+    for (expected, got) in reference.iter().zip(&actual) {
+        assert_f32_close("fp16 GQA backward", expected, got, 0.005);
+    }
+    Ok(())
+}
+
 struct MockCudaGuard {
     ordinal: usize,
 }
@@ -155,6 +354,38 @@ fn check_cuda_fused_adamw_rounding(device: Device) -> FireResult<()> {
         assert_eq!(second.to_f32_vec()?, eager_v.to_f32_vec()?);
         Ok(())
     })
+}
+
+#[test]
+fn cuda_copy_stacked_slices_without_temporary() -> FireResult<()> {
+    let ordinal = 983;
+    let _guard = MockCudaGuard::install(ordinal)?;
+    let dev = Device::Cuda(ordinal);
+    let ctx = existing_cuda_context(ordinal).unwrap();
+    for dtype in [DType::F32, DType::F16, DType::BF16] {
+        let stack = Tensor::from_f32(&[1., 2., 3., 4., 5., 6.], &[3, 2], dev)?.to_dtype(dtype)?;
+        let dst = Tensor::zeros(&[2], dtype, dev)?;
+        let version = dst.storage_version();
+        let before = ctx.memory_stats().alloc_calls;
+        for i in 0..3 {
+            let slice = stack.narrow(0, i, 1)?.view(&[2])?;
+            dst.copy_(&slice)?;
+        }
+        assert_eq!(ctx.memory_stats().alloc_calls, before);
+        assert_eq!(dst.storage_version(), version + 3);
+        assert_eq!(dst.to_dtype(DType::F32)?.to_f32_vec()?, [5., 6.]);
+        stack.narrow(0, 1, 1)?.copy_(&dst.view(&[1, 2])?)?;
+        assert_eq!(
+            stack.to_dtype(DType::F32)?.to_f32_vec()?,
+            [1., 2., 5., 6., 5., 6.]
+        );
+        stack.narrow(0, 1, 2)?.copy_(&stack.narrow(0, 0, 2)?)?;
+        assert_eq!(
+            stack.to_dtype(DType::F32)?.to_f32_vec()?,
+            [1., 2., 1., 2., 5., 6.]
+        );
+    }
+    Ok(())
 }
 
 #[test]

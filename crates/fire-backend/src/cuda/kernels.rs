@@ -77,6 +77,16 @@ macro_rules! cuda_dtype_header_str {
     () => {
         r#"
 __device__ __forceinline__ float fire_f16_to_f32(unsigned short bits) {
+#if defined(__CUDA_ARCH__) && !defined(FIRE_SOFT_FP16)
+    // PTX canonicalizes NaNs. Preserve the sign and quieted payload used by Fire.
+    if ((bits & 0x7fffu) > 0x7c00u) {
+        return __uint_as_float((((unsigned int)bits & 0x8000u) << 16u) |
+                               0x7fc00000u | (((unsigned int)bits & 0x03ffu) << 13u));
+    }
+    float out;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(out) : "h"(bits));
+    return out;
+#else
     unsigned int sign = ((unsigned int)(bits & 0x8000u)) << 16u;
     unsigned int exp = (unsigned int)((bits >> 10u) & 0x1Fu);
     unsigned int frac = (unsigned int)(bits & 0x03FFu);
@@ -104,6 +114,7 @@ __device__ __forceinline__ float fire_f16_to_f32(unsigned short bits) {
         out_bits = sign | ((exp + 112u) << 23u) | (frac << 13u);
     }
     return __uint_as_float(out_bits);
+#endif
 }
 
 __device__ __forceinline__ unsigned short fire_f32_to_f16(float v) {
@@ -115,6 +126,11 @@ __device__ __forceinline__ unsigned short fire_f32_to_f16(float v) {
         if (frac == 0u) return (unsigned short)(sign | 0x7C00u);
         return (unsigned short)(sign | 0x7E00u | (unsigned short)(frac >> 13u));
     }
+#if defined(__CUDA_ARCH__) && !defined(FIRE_SOFT_FP16)
+    unsigned short out;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(out) : "f"(v));
+    return out;
+#else
     int new_exp = exp - 127 + 15;
     if (new_exp >= 31) return (unsigned short)(sign | 0x7C00u);
     if (new_exp <= 0) {
@@ -134,6 +150,7 @@ __device__ __forceinline__ unsigned short fire_f32_to_f16(float v) {
         return (unsigned short)(sign | (unsigned short)(((unsigned int)bumped) << 10u));
     }
     return (unsigned short)(sign | (unsigned short)(((unsigned int)new_exp) << 10u) | (unsigned short)(rounded >> 13u));
+#endif
 }
 
 __device__ __forceinline__ float fire_bf16_to_f32(unsigned short bits) {

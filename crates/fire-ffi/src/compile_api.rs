@@ -413,6 +413,18 @@ pub extern "C" fn fire_memory_stats_json(device: i32) -> *mut c_char {
     })
 }
 
+/// Experimental single-thread CUDA:0 training arena. Returns allocator counters.
+#[no_mangle]
+pub extern "C" fn fire_cuda_training_plan_json(command: i32) -> *mut c_char {
+    catch_cstring(|| {
+        let [bytes, slots, requests, hits, misses, steps] =
+            fire_backend::cuda::pool::plan::training_plan(command)?;
+        Ok(json!({"bytes":bytes,"slots":slots,"requests":requests,
+            "hits":hits,"misses":misses,"steps":steps})
+        .to_string())
+    })
+}
+
 /// Resets the tracked peak active memory watermark for `device`.
 #[no_mangle]
 pub extern "C" fn fire_reset_peak_memory(device: i32) -> i32 {

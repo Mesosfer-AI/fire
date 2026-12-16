@@ -512,48 +512,98 @@ pub fn reduce_grad_to_shape(grad: &Tensor, target_shape: &Shape) -> FireResult<T
     Ok(cur)
 }
 
-/// Consumed single-node record using a weak `GradNode` handle and sorted ancestor tensor IDs
+/// Consumed single-node record using a weak `GradNode` handle and shared ancestor tensor IDs
 /// (pure `u64`s — zero strong `Arc` pinning of upstream nodes or storage).
 struct ConsumedEntry {
     weak: Weak<dyn GradNode>,
-    ancestor_ids: Vec<u64>,
+    ancestor_ids: AncestorIds,
 }
 
 /// Consumed multi-output group record keyed by `group_id`, kept alive only while at least one
 /// sibling output holds the shared liveness token (`Weak<()>`).
 struct ConsumedGroupEntry {
     liveness: Weak<()>,
-    ancestor_ids: Vec<u64>,
+    ancestor_ids: AncestorIds,
 }
 
 struct ExecutedConsumedNode {
     id: u64,
     weak: Weak<dyn GradNode>,
-    ancestor_ids: Vec<u64>,
+    ancestor_ids: AncestorIds,
 }
 
 struct ExecutedConsumedGroup {
     group_id: u64,
     liveness: Weak<()>,
-    ancestor_ids: Vec<u64>,
+    ancestor_ids: AncestorIds,
 }
 
-fn merge_sorted_ids(dst: &mut Vec<u64>, src: Vec<u64>) {
-    if src.is_empty() {
-        return;
+/// Immutable adjacency snapshot. Edges contain only IDs, so holding a consumed
+/// output never pins its inputs or their buffers. Traversal is deferred to
+/// partial grad() queries through already-consumed graphs.
+#[derive(Default)]
+struct AncestorGraph {
+    inputs: HashMap<u64, Vec<u64>>,
+    // IDs from older snapshots are terminals, not edges in this graph.
+    inherited: HashMap<u64, Vec<u64>>,
+}
+
+#[derive(Clone)]
+struct AncestorIds {
+    root: u64,
+    graph: Arc<AncestorGraph>,
+}
+
+impl AncestorGraph {
+    fn at(self: &Arc<Self>, root: u64) -> AncestorIds {
+        AncestorIds {
+            root,
+            graph: Arc::clone(self),
+        }
     }
-    dst.extend(src);
-    dst.sort_unstable();
-    dst.dedup();
 }
 
-fn any_id_matches(sorted_ancestors: &[u64], target_ids: &HashSet<u64>) -> bool {
-    if target_ids.len() < sorted_ancestors.len() {
-        target_ids
-            .iter()
-            .any(|id| sorted_ancestors.binary_search(id).is_ok())
-    } else {
-        sorted_ancestors.iter().any(|id| target_ids.contains(id))
+impl AncestorIds {
+    /// Visit strict ancestors iteratively, expanding each live node at most once.
+    fn any(&self, mut matches: impl FnMut(&u64) -> bool) -> bool {
+        let mut stack = vec![self.root];
+        let mut seen = HashSet::new();
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Some(old) = self.graph.inherited.get(&id) {
+                if old.iter().any(&mut matches) {
+                    return true;
+                }
+            }
+            if let Some(inputs) = self.graph.inputs.get(&id) {
+                if inputs.iter().any(&mut matches) {
+                    return true;
+                }
+                stack.extend(inputs);
+            }
+        }
+        false
+    }
+
+    fn extend_set(&self, ids: &mut HashSet<u64>) {
+        self.any(|id| {
+            ids.insert(*id);
+            false
+        });
+    }
+
+    fn merge(&mut self, other: Self) {
+        // Rare collision (e.g. a shared output group). Flatten to avoid
+        // retaining an unbounded chain of previous snapshots.
+        let mut ids = HashSet::new();
+        self.extend_set(&mut ids);
+        other.extend_set(&mut ids);
+        self.graph = Arc::new(AncestorGraph {
+            inputs: HashMap::new(),
+            inherited: HashMap::from([(self.root, ids.into_iter().collect())]),
+        });
     }
 }
 
@@ -586,18 +636,18 @@ impl ConsumedGraphTracker {
             .is_some_and(|entry| entry.liveness.strong_count() > 0)
     }
 
-    fn live_node_ancestors(&self, id: u64) -> Option<&[u64]> {
+    fn live_node_ancestors(&self, id: u64) -> Option<&AncestorIds> {
         self.nodes
             .get(&id)
             .filter(|entry| entry.weak.strong_count() > 0)
-            .map(|entry| entry.ancestor_ids.as_slice())
+            .map(|entry| &entry.ancestor_ids)
     }
 
-    fn live_group_ancestors(&self, gid: u64) -> Option<&[u64]> {
+    fn live_group_ancestors(&self, gid: u64) -> Option<&AncestorIds> {
         self.groups
             .get(&gid)
             .filter(|entry| entry.liveness.strong_count() > 0)
-            .map(|entry| entry.ancestor_ids.as_slice())
+            .map(|entry| &entry.ancestor_ids)
     }
 
     fn gc_dead(&mut self) -> (Vec<ConsumedEntry>, Vec<ConsumedGroupEntry>) {
@@ -637,7 +687,7 @@ impl ConsumedGraphTracker {
             match self.nodes.get_mut(&node.id) {
                 Some(existing) if existing.weak.strong_count() > 0 => {
                     existing.weak = node.weak;
-                    merge_sorted_ids(&mut existing.ancestor_ids, node.ancestor_ids);
+                    existing.ancestor_ids.merge(node.ancestor_ids);
                 }
                 _ => {
                     self.nodes.insert(
@@ -654,7 +704,7 @@ impl ConsumedGraphTracker {
             match self.groups.get_mut(&group.group_id) {
                 Some(existing) if existing.liveness.strong_count() > 0 => {
                     existing.liveness = group.liveness;
-                    merge_sorted_ids(&mut existing.ancestor_ids, group.ancestor_ids);
+                    existing.ancestor_ids.merge(group.ancestor_ids);
                 }
                 _ => {
                     self.groups.insert(
@@ -758,81 +808,60 @@ fn consumed_node_reaches_any(
     target_ids: &HashSet<u64>,
 ) -> bool {
     let tracker = consumed_graphs().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(ancestors) = tracker.live_node_ancestors(node_id) {
-        if any_id_matches(ancestors, target_ids) {
-            return true;
-        }
-    }
-    if let Some(gid) = group_id {
-        if let Some(ancestors) = tracker.live_group_ancestors(gid) {
-            if any_id_matches(ancestors, target_ids) {
-                return true;
-            }
-        }
-    }
-    false
+    let node = tracker.live_node_ancestors(node_id).cloned();
+    let group = group_id.and_then(|gid| tracker.live_group_ancestors(gid).cloned());
+    drop(tracker);
+    node.iter()
+        .chain(group.iter())
+        .any(|ids| ids.any(|id| target_ids.contains(id)))
 }
 
-/// Precomputes sorted `requires_grad` ancestor tensor IDs for every non-leaf node in `topo`
-/// before any `release_variables()` calls mutate `GradNode::inputs()`.
-///
-/// Combines live `grad_fn.inputs()` edges with any already-recorded consumed node/group
-/// ancestor IDs so transitive reachability survives even after unconsumed intermediates drop.
-fn precompute_topo_ancestors(topo: &[Tensor]) -> HashMap<u64, Vec<u64>> {
-    let mut live_edges: Vec<(u64, Option<u64>, Vec<u64>)> = Vec::with_capacity(topo.len());
+/// Capture direct edges before release_variables() mutates GradNode::inputs().
+/// For a fresh graph this takes O(nodes + edges) time and space. Only partial
+/// gradients through older consumed branches need to import historical IDs.
+fn precompute_topo_ancestors(topo: &[Tensor]) -> Arc<AncestorGraph> {
+    let mut inputs = HashMap::with_capacity(topo.len());
+    let mut groups = Vec::new();
     for node in topo {
         let Some(grad_fn) = node.grad_fn() else {
             continue;
         };
-        let gid = grad_fn.multi_output_info().map(|(g, _, _)| g);
-        let inp_ids: Vec<u64> = grad_fn
+        if let Some((gid, _, _)) = grad_fn.multi_output_info() {
+            groups.push((node.id(), gid));
+        }
+        let inp_ids = grad_fn
             .inputs()
             .into_iter()
             .filter(Tensor::requires_grad)
             .map(|t| t.id())
             .collect();
-        live_edges.push((node.id(), gid, inp_ids));
+        inputs.insert(node.id(), inp_ids);
     }
 
-    let consumed_seeds: HashMap<u64, Vec<u64>> = {
+    let mut seeds = Vec::new();
+    {
         let tracker = consumed_graphs().lock().unwrap_or_else(|e| e.into_inner());
-        let mut seeds = HashMap::new();
-        for &(id, gid, _) in &live_edges {
-            let mut merged = Vec::new();
+        for &id in inputs.keys() {
             if let Some(anc) = tracker.live_node_ancestors(id) {
-                merged.extend_from_slice(anc);
-            }
-            if let Some(g) = gid {
-                if let Some(anc) = tracker.live_group_ancestors(g) {
-                    merged.extend_from_slice(anc);
-                }
-            }
-            if !merged.is_empty() {
-                seeds.insert(id, merged);
+                seeds.push((id, anc.clone()));
             }
         }
-        seeds
-    };
-
-    let mut ancestors: HashMap<u64, Vec<u64>> = HashMap::with_capacity(live_edges.len());
-    for (id, _, inp_ids) in live_edges {
-        let mut set: HashSet<u64> = HashSet::new();
-        if let Some(seed) = consumed_seeds.get(&id) {
-            set.extend(seed.iter().copied());
-        }
-        for inp_id in inp_ids {
-            set.insert(inp_id);
-            if let Some(inp_anc) = ancestors.get(&inp_id) {
-                set.extend(inp_anc.iter().copied());
+        for (id, gid) in groups {
+            if let Some(anc) = tracker.live_group_ancestors(gid) {
+                seeds.push((id, anc.clone()));
             }
-        }
-        if !set.is_empty() {
-            let mut vec: Vec<u64> = set.into_iter().collect();
-            vec.sort_unstable();
-            ancestors.insert(id, vec);
         }
     }
-    ancestors
+
+    let mut merged = HashMap::new();
+    for (id, anc) in seeds {
+        anc.extend_set(merged.entry(id).or_default());
+    }
+    let inherited = merged
+        .into_iter()
+        .map(|(id, ids)| (id, ids.into_iter().collect()))
+        .collect();
+    Arc::new(AncestorGraph { inputs, inherited })
 }
 
 /// Builds a post-order topological sort of all `requires_grad` ancestors reachable from `roots`.
@@ -1135,7 +1164,7 @@ fn grad_impl(
     )?;
 
     let topo_ancestors = if effective_retain {
-        HashMap::new()
+        Arc::default()
     } else {
         precompute_topo_ancestors(&topo)
     };
@@ -1231,13 +1260,13 @@ fn grad_impl(
                 };
 
             if !effective_retain {
-                let group_ancestors = topo_ancestors.get(&tensor_id).cloned().unwrap_or_default();
+                let group_ancestors = topo_ancestors.at(tensor_id);
                 let multi_group = grad_fn
                     .multi_output_info()
                     .and_then(|(gid, _, _)| grad_fn.multi_output_liveness().map(|l| (gid, l)));
                 grad_fn.release_variables();
                 for (tid, gf) in consumed_targets {
-                    let node_ancestors = topo_ancestors.get(&tid).cloned().unwrap_or_default();
+                    let node_ancestors = topo_ancestors.at(tid);
                     executed_nodes.push(ExecutedConsumedNode {
                         id: tid,
                         weak: Arc::downgrade(&gf),
@@ -1420,7 +1449,7 @@ impl Tensor {
         check_nodes_not_consumed(check_targets)?;
 
         let topo_ancestors = if effective_retain {
-            HashMap::new()
+            Arc::default()
         } else {
             precompute_topo_ancestors(&topo)
         };
@@ -1494,15 +1523,13 @@ impl Tensor {
                         };
 
                     if !effective_retain {
-                        let group_ancestors =
-                            topo_ancestors.get(&tensor_id).cloned().unwrap_or_default();
+                        let group_ancestors = topo_ancestors.at(tensor_id);
                         let multi_group = grad_fn.multi_output_info().and_then(|(gid, _, _)| {
                             grad_fn.multi_output_liveness().map(|l| (gid, l))
                         });
                         grad_fn.release_variables();
                         for (tid, gf) in consumed_targets {
-                            let node_ancestors =
-                                topo_ancestors.get(&tid).cloned().unwrap_or_default();
+                            let node_ancestors = topo_ancestors.at(tid);
                             executed_nodes.push(ExecutedConsumedNode {
                                 id: tid,
                                 weak: Arc::downgrade(&gf),
@@ -1564,6 +1591,50 @@ mod higher_order_tests {
     use fire_types::{DType, Device, FireError, FireResult};
 
     use super::*;
+
+    #[test]
+    fn ancestor_snapshot_keeps_branches_and_historical_ids_separate() {
+        let graph = Arc::new(AncestorGraph {
+            inputs: HashMap::from([
+                (2, vec![1]),
+                (3, vec![2]),
+                (4, vec![2]),
+                (5, vec![3, 4]),
+                (6, vec![7]),
+            ]),
+            inherited: HashMap::from([(2, vec![6])]),
+        });
+        let mut reached = HashSet::new();
+        graph.at(5).extend_set(&mut reached);
+        assert_eq!(reached, HashSet::from([1, 2, 3, 4, 6]));
+        assert!(!graph.at(3).any(|id| *id == 4));
+        let mut merged = graph.at(5);
+        merged.merge(graph.at(6));
+        reached.clear();
+        merged.extend_set(&mut reached);
+        assert_eq!(reached, HashSet::from([1, 2, 3, 4, 6, 7]));
+    }
+
+    #[test]
+    fn ancestor_snapshot_stores_only_direct_edges_in_long_chain() -> FireResult<()> {
+        let x = Tensor::from_f32(&[1.0], &[1], Device::Cpu)?.with_requires_grad(true);
+        let mut y = x.clone();
+        for _ in 0..938 {
+            y = y.add(&x)?;
+        }
+        let topo = build_topo_order_multi(&[&y]);
+        let graph = precompute_topo_ancestors(&topo);
+        assert_eq!(graph.inputs.len(), 938);
+        assert_eq!(graph.inputs.values().map(Vec::len).sum::<usize>(), 1876);
+        assert!(graph.inherited.is_empty());
+        let mut reached = HashSet::new();
+        graph.at(y.id()).extend_set(&mut reached);
+        assert_eq!(reached.len(), 938);
+        assert!(reached.contains(&x.id()));
+        assert!(!reached.contains(&y.id()));
+        y.backward()?;
+        Ok(())
+    }
 
     fn deterministic_sin_weight(
         shape: &[usize],

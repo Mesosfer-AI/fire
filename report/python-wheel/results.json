@@ -1,0 +1,289 @@
+{
+  "wheels": {
+    "fire_ml-0.2.0-py3-none-linux_x86_64.whl": {
+      "sha256": "c4bceca26a54d91487eec3e02f00ab6517fe82d6c52b843652e07d816bcdf9e5",
+      "native": "fire/libfire_ffi.so"
+    },
+    "fire_ml-0.2.0-py3-none-win_amd64.whl": {
+      "sha256": "9f515442c4bd6dfd6fea91dea3698b74ffafb9948cb5c9639cfdc76f8c13997b",
+      "native": "fire/fire_ffi.dll"
+    }
+  },
+  "gpu": {
+    "12": {
+      "probe": {
+        "passed": true,
+        "python": "3.13.18",
+        "numpy": "2.5.5",
+        "library": "/content/fire-clean/lib/python3.13/site-packages/fire/libfire_ffi.so",
+        "gpu": "Tesla T4",
+        "driver": "580.82.07",
+        "matmul": {
+          "cuda_ops": 1,
+          "cpu_ops": 0,
+          "cpu_fallback_ops": 0
+        },
+        "matmul_error": 0.01560211181640625,
+        "shape": [
+          4,
+          6,
+          512,
+          128
+        ],
+        "forward": {
+          "cuda_ops": 1,
+          "cpu_ops": 0,
+          "cpu_fallback_ops": 0
+        },
+        "backward": {
+          "cuda_ops": 1,
+          "cpu_ops": 0,
+          "cpu_fallback_ops": 0
+        },
+        "nvrtc": "12.9",
+        "nvrtc_path": "/usr/local/lib/python3.13/dist-packages/nvidia/cuda_nvrtc/lib/libnvrtc.so.12",
+        "cublas": "12.9.3",
+        "cublas_path": "/usr/local/lib/python3.13/dist-packages/nvidia/cublas/lib/libcublas.so.12",
+        "max_abs_error": {
+          "output": 0.001577615737915039,
+          "dq": 0.0015486478805541992,
+          "dk": 0.0019516944885253906,
+          "dv": 0.0021767616271972656
+        }
+      },
+      "recovery": {
+        "device": "cuda",
+        "steps": 5000,
+        "checkpoint": 2500,
+        "matched_losses": 2500,
+        "first_loss": 2.3201048374176025,
+        "final_loss": 6.031722430549502e-13,
+        "weight": "a6610f52195064d86fa1496e0a18201a8102feb9b204cc13b0d28f062c00aa9e",
+        "momentum": "439cee4805aa88f944af6fcd45b7b87bf8c7aa6003c51c2fc08762eb5e146d81",
+        "stats": {
+          "cpu_fallback_ops": 0,
+          "cpu_ops": 0,
+          "cuda_ops": 85001,
+          "igpu_ops": 0,
+          "last_kernel_cache_hit": false,
+          "last_kernel_compile_us": 0,
+          "meta_ops": 0,
+          "rocm_ops": 0
+        },
+        "resume_stats": {
+          "cpu_fallback_ops": 0,
+          "cpu_ops": 0,
+          "cuda_ops": 42500,
+          "igpu_ops": 0,
+          "last_kernel_cache_hit": false,
+          "last_kernel_compile_us": 0,
+          "meta_ops": 0,
+          "rocm_ops": 0
+        }
+      }
+    },
+    "13": {
+      "probe": {
+        "passed": true,
+        "python": "3.13.18",
+        "numpy": "2.5.5",
+        "library": "/content/fire-clean/lib/python3.13/site-packages/fire/libfire_ffi.so",
+        "gpu": "Tesla T4",
+        "driver": "580.82.07",
+        "matmul": {
+          "cuda_ops": 1,
+          "cpu_ops": 0,
+          "cpu_fallback_ops": 0
+        },
+        "matmul_error": 0.01560211181640625,
+        "shape": [
+          4,
+          6,
+          512,
+          128
+        ],
+        "forward": {
+          "cuda_ops": 1,
+          "cpu_ops": 0,
+          "cpu_fallback_ops": 0
+        },
+        "backward": {
+          "cuda_ops": 1,
+          "cpu_ops": 0,
+          "cpu_fallback_ops": 0
+        },
+        "nvrtc": "13.0",
+        "nvrtc_path": "/usr/local/lib/python3.13/dist-packages/nvidia/cu13/lib/libnvrtc.so.13",
+        "cublas": "13.1.1",
+        "cublas_path": "/usr/local/lib/python3.13/dist-packages/nvidia/cu13/lib/libcublas.so.13",
+        "max_abs_error": {
+          "output": 0.001577615737915039,
+          "dq": 0.0015486478805541992,
+          "dk": 0.0019516944885253906,
+          "dv": 0.0021767616271972656
+        }
+      },
+      "recovery": {
+        "device": "cuda",
+        "steps": 5000,
+        "checkpoint": 2500,
+        "matched_losses": 2500,
+        "first_loss": 2.3201048374176025,
+        "final_loss": 6.031722430549502e-13,
+        "weight": "a6610f52195064d86fa1496e0a18201a8102feb9b204cc13b0d28f062c00aa9e",
+        "momentum": "439cee4805aa88f944af6fcd45b7b87bf8c7aa6003c51c2fc08762eb5e146d81",
+        "stats": {
+          "cpu_fallback_ops": 0,
+          "cpu_ops": 0,
+          "cuda_ops": 85001,
+          "igpu_ops": 0,
+          "last_kernel_cache_hit": false,
+          "last_kernel_compile_us": 0,
+          "meta_ops": 0,
+          "rocm_ops": 0
+        },
+        "resume_stats": {
+          "cpu_fallback_ops": 0,
+          "cpu_ops": 0,
+          "cuda_ops": 42500,
+          "igpu_ops": 0,
+          "last_kernel_cache_hit": false,
+          "last_kernel_compile_us": 0,
+          "meta_ops": 0,
+          "rocm_ops": 0
+        }
+      }
+    }
+  },
+  "cpu": {
+    "windows": {
+      "device": "cpu",
+      "steps": 10000,
+      "checkpoint": 5000,
+      "matched_losses": 5000,
+      "first_loss": 2.3201048374176025,
+      "final_loss": 5.224822853013011e-13,
+      "weight": "a57c8751ed433267e0a1934c14f8c63d96462ded701d5b7f7e92012672bae3ae",
+      "momentum": "6b561cf9f2a919c08846d483964dcd687434625e4d6f4c47b1b969083cc3ac19",
+      "stats": {
+        "cpu_fallback_ops": 0,
+        "cpu_ops": 130001,
+        "cuda_ops": 0,
+        "igpu_ops": 0,
+        "last_kernel_cache_hit": false,
+        "last_kernel_compile_us": 0,
+        "meta_ops": 0,
+        "rocm_ops": 0
+      },
+      "resume_stats": {
+        "cpu_fallback_ops": 0,
+        "cpu_ops": 65000,
+        "cuda_ops": 0,
+        "igpu_ops": 0,
+        "last_kernel_cache_hit": false,
+        "last_kernel_compile_us": 0,
+        "meta_ops": 0,
+        "rocm_ops": 0
+      }
+    },
+    "linux": {
+      "device": "cpu",
+      "steps": 10000,
+      "checkpoint": 5000,
+      "matched_losses": 5000,
+      "first_loss": 2.3201048374176025,
+      "final_loss": 5.231456001904278e-13,
+      "weight": "b4c1aaf5314db07aa41e5533ade3ebc750788fd44fd68c9ecbd09e27c97019da",
+      "momentum": "ca9381bbecbc98d2ce3b2b48a788d04416f6e6c61d33d714565bcaf84ced90c3",
+      "stats": {
+        "cpu_fallback_ops": 0,
+        "cpu_ops": 130001,
+        "cuda_ops": 0,
+        "igpu_ops": 0,
+        "last_kernel_cache_hit": false,
+        "last_kernel_compile_us": 0,
+        "meta_ops": 0,
+        "rocm_ops": 0
+      },
+      "resume_stats": {
+        "cpu_fallback_ops": 0,
+        "cpu_ops": 65000,
+        "cuda_ops": 0,
+        "igpu_ops": 0,
+        "last_kernel_cache_hit": false,
+        "last_kernel_compile_us": 0,
+        "meta_ops": 0,
+        "rocm_ops": 0
+      }
+    }
+  },
+  "data": {
+    "dataset": "https://huggingface.co/datasets/karpathy/climbmix-400b-shuffle/resolve/main",
+    "train": "shard_00000.parquet",
+    "validation": "shard_06542.parquet",
+    "tokenizer": "ByteLevel BPE",
+    "vocab": 32768,
+    "tokenizer_docs": 2691,
+    "train_docs": 3079,
+    "val_docs": 33,
+    "train_tokens": 2048000,
+    "validation_tokens": 16384,
+    "unique_batches": 1000,
+    "sha256": {
+      "shard_00000.parquet": "054ddbd98abf30d773c54de578fc9d579bafeb6c14e04e97bd36aa90e825bf9b",
+      "shard_06542.parquet": "769fe59d108dfd2cfa186c63173b83fbfb90a7adb3519519ba6eaa6ca9889f94",
+      "bpe.json": "4e927d5834255a487813592c3d46db3a4dfedc68198e90e45f746b4a37fbbab7"
+    },
+    "batch_sha256": "102d4bbb38d2098f30c878e96fc796eaf441e9c6f2f3cefbbb3c57ea49968e1e"
+  },
+  "nonfinite_after_updates": {
+    "1.0": 587,
+    "0.5": 706
+  },
+  "short": {
+    "seed": 73,
+    "lr_scale": 1.0,
+    "steps": 150,
+    "split": 100,
+    "matched_losses": 50,
+    "validation": {
+      "0": 10.397605299949646,
+      "50": 7.457693517208099,
+      "100": 7.414967238903046,
+      "150": 7.01385372877121
+    },
+    "final_sha256": "3c4acecb0e229cae1ace4afbf798abeebe49463da318fee6b1d630a7227540e6"
+  },
+  "long": {
+    "seed": 73,
+    "lr_scale": 0.1,
+    "steps": 1000,
+    "split": 500,
+    "matched_losses": 500,
+    "validation": {
+      "0": 10.397605299949646,
+      "50": 7.6151344776153564,
+      "100": 7.270122170448303,
+      "150": 7.052003979682922,
+      "200": 6.931021809577942,
+      "250": 6.921868562698364,
+      "300": 6.800787270069122,
+      "350": 6.785806894302368,
+      "400": 6.741398334503174,
+      "450": 6.667742311954498,
+      "500": 6.647262334823608,
+      "550": 6.6403040289878845,
+      "600": 6.6004758477211,
+      "650": 6.581013739109039,
+      "700": 6.579956293106079,
+      "750": 6.584220588207245,
+      "800": 6.595942199230194,
+      "850": 6.597349226474762,
+      "900": 6.645265519618988,
+      "950": 6.713943183422089,
+      "1000": 6.722689151763916
+    },
+    "final_sha256": "c47e385cd0e6cce87ebd4c29842f900fb44780fc71a519b3a9e5212c0d694094"
+  },
+  "previous_run_equal": true
+}

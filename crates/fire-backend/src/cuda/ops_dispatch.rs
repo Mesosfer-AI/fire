@@ -5301,7 +5301,15 @@ mod mock_cuda_runtime {
         if dptr.is_null() || bytesize == 0 {
             return 1;
         }
-        let addr = NEXT_VRAM_ADDR.fetch_add(0x10_0000, Ordering::Relaxed);
+        // Interior pointers must identify only one allocation, even for large stacks.
+        let Some(span) = (bytesize as u64).checked_next_multiple_of(0x10_0000) else {
+            return 1;
+        };
+        let Ok(addr) = NEXT_VRAM_ADDR.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |a| {
+            a.checked_add(span)
+        }) else {
+            return 1;
+        };
         vram_table()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -5378,19 +5386,21 @@ mod mock_cuda_runtime {
         byte_count: usize,
     ) -> CuResult {
         let mut table = vram_table().lock().unwrap_or_else(|e| e.into_inner());
-        let Some(src_copy) = table
-            .get(&src_device)
-            .and_then(|s| s.get(..byte_count).map(|sl| sl.to_vec()))
-        else {
+        let locate = |ptr: CuDevicePtr| {
+            table.iter().find_map(|(&base, bytes)| {
+                let start = usize::try_from(ptr.checked_sub(base)?).ok()?;
+                let end = start.checked_add(byte_count)?;
+                (end <= bytes.len()).then_some((base, start..end))
+            })
+        };
+        let Some((src, from)) = locate(src_device) else {
             return 1;
         };
-        let Some(dst_buf) = table.get_mut(&dst_device) else {
+        let Some((dst, to)) = locate(dst_device) else {
             return 1;
         };
-        if byte_count > dst_buf.len() {
-            return 1;
-        }
-        dst_buf[..byte_count].copy_from_slice(&src_copy);
+        let src_copy = table[&src][from].to_vec();
+        table.get_mut(&dst).unwrap()[to].copy_from_slice(&src_copy);
         CUDA_SUCCESS
     }
 

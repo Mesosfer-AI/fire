@@ -455,6 +455,39 @@ impl Tensor {
 
         // Zero-host-fallback device-to-device copy when on the same device & dtype.
         if self.device() == aligned_src.device() && self.dtype() == aligned_src.dtype() {
+            // Unbinding a stacked optimizer update gives contiguous views into a
+            // larger allocation. Copy their logical ranges directly, keeping the
+            // snapshot path below for overlapping views of the same storage.
+            if matches!(self.device(), Device::Cuda(_))
+                && self.storage_id() != aligned_src.storage_id()
+                && self.is_contiguous()
+                && aligned_src.is_contiguous()
+                && (!self.is_dense_packed() || !aligned_src.is_dense_packed())
+            {
+                use fire_backend::StorageBuffer;
+                let dst_off = checked_byte_len(self.storage_offset(), self.dtype())?;
+                let src_off = checked_byte_len(aligned_src.storage_offset(), self.dtype())?;
+                let len = checked_byte_len(self.numel(), self.dtype())?;
+                let copy = |dst: &mut StorageBuffer, src: &StorageBuffer| match (dst, src) {
+                    (StorageBuffer::Cuda(d), StorageBuffer::Cuda(s)) => {
+                        d.copy_from_device_range(dst_off, s, src_off, len)
+                    }
+                    _ => Err(FireError::DeviceMismatch(
+                        "copy_ expected CUDA buffers".into(),
+                    )),
+                };
+                if aligned_src.storage_id() < self.storage_id() {
+                    aligned_src
+                        .storage()
+                        .with_buffer(|src| self.storage().with_buffer_mut(|dst| copy(dst, src)))?;
+                } else {
+                    self.storage().with_buffer_mut(|dst| {
+                        aligned_src.storage().with_buffer(|src| copy(dst, src))
+                    })?;
+                }
+                self.storage().bump_version();
+                return Ok(());
+            }
             if self.is_dense_packed() {
                 let src_dense = if aligned_src.is_dense_packed() {
                     if self.storage_id() == aligned_src.storage_id() {

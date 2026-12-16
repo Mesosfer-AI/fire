@@ -980,29 +980,32 @@ pub(crate) fn run_cuda_lp_norm(
         return Ok((out_shape, StorageBuffer::Cuda(out)));
     }
 
-    let first_trailing_axis = x.shape.rank() - dims.len();
-    if ord == 2.0
-        && x.dtype == DType::F32
-        && x.is_contiguous()
-        && (dims.is_empty() || dims.iter().all(|&dim| dim >= first_trailing_axis))
-    {
-        // Use the original reduction partition and order. Square during the load to
-        // avoid materializing and rereading a full F32 buffer (e.g. Muon's batched norms).
-        let mut sums = ctx.alloc_uninit(out_bytes)?;
-        ctx.launch_reduce_axis(
-            x_buf,
-            &mut sums,
-            x.offset,
-            out_numel,
-            reduce_count,
-            1,
-            CudaReduceOp::SumSquares,
-            DType::F32,
-        )?;
-        let mut norms = ctx.alloc_uninit(out_bytes)?;
-        ctx.launch_unary(&sums, &mut norms, 0, out_numel, UnaryOp::Sqrt, DType::F32)?;
-        record_cuda_op(dev_ord);
-        return Ok((out_shape, StorageBuffer::Cuda(norms)));
+    if ord == 2.0 && x.dtype == DType::F32 && x.is_contiguous() {
+        let first_trailing_axis = x.shape.rank() - dims.len();
+        let inner = match dims {
+            [axis] => Some(x.shape.dims()[*axis + 1..].iter().product()),
+            _ if dims.is_empty() || dims.iter().all(|&dim| dim >= first_trailing_axis) => Some(1),
+            _ => None,
+        };
+        if let Some(inner) = inner {
+            // Square during the load, preserving the original reduction order without
+            // materializing a full F32 buffer (e.g. Muon's batched column norms).
+            let mut sums = ctx.alloc_uninit(out_bytes)?;
+            ctx.launch_reduce_axis(
+                x_buf,
+                &mut sums,
+                x.offset,
+                out_numel / inner,
+                reduce_count,
+                inner,
+                CudaReduceOp::SumSquares,
+                DType::F32,
+            )?;
+            let mut norms = ctx.alloc_uninit(out_bytes)?;
+            ctx.launch_unary(&sums, &mut norms, 0, out_numel, UnaryOp::Sqrt, DType::F32)?;
+            record_cuda_op(dev_ord);
+            return Ok((out_shape, StorageBuffer::Cuda(norms)));
+        }
     }
 
     // Compute in F32 to avoid intermediate F16 squaring overflow and preserve precision.
@@ -3144,6 +3147,91 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    fn assert_cuda_f32_strided_l2_norm(ord: usize) -> FireResult<()> {
+        let ctx = cuda::cuda_context_for_ordinal(ord)?;
+        let dev = Device::Cuda(ord);
+        // Cover the serial cutoff, narrow columns, both tile tails, and uneven stride-256 loops.
+        for (axis, inner) in [
+            (63, 19),
+            (64, 89),
+            (159, 7),
+            (159, 89),
+            (257, 91),
+            (768, 96),
+        ] {
+            let shape = Shape::new(&[3, axis, inner]);
+            let strides = Strides::contiguous(&shape);
+            let offset = 3;
+            let values: Vec<f32> = (0..shape.numel() + offset)
+                .map(|i| {
+                    let shift = (i % 23) as i32 - 12;
+                    ((i % 317) as f32 - 158.0) * 2.0f32.powi(shift)
+                })
+                .collect();
+            let buf = upload_to_discrete_gpu(dev, &f32_bytes(&values))?;
+            let view = TensorView {
+                buf: &buf,
+                shape: &shape,
+                strides: &strides,
+                offset,
+                dtype: DType::F32,
+            };
+            for keepdim in [false, true] {
+                ctx.reset_peak_memory();
+                let active = ctx.memory_stats().active_bytes;
+                let (actual_shape, actual) = crate::run_lp_norm(view, 2.0, &[1], keepdim)?;
+                assert!(
+                    ctx.memory_stats().peak_active_bytes - active < shape.numel() * 4,
+                    "norm should avoid a full-sized temporary for {shape}"
+                );
+
+                let squares = run_unary(UnaryOp::Square, view)?;
+                let (expected_shape, sums) = run_cuda_reduce_dims(
+                    ord,
+                    ReduceOp::Sum,
+                    TensorView {
+                        buf: &squares,
+                        offset: 0,
+                        ..view
+                    },
+                    &[1],
+                    keepdim,
+                )?;
+                let expected_strides = Strides::contiguous(&expected_shape);
+                let expected = run_unary(
+                    UnaryOp::Sqrt,
+                    TensorView {
+                        buf: &sums,
+                        shape: &expected_shape,
+                        strides: &expected_strides,
+                        offset: 0,
+                        dtype: DType::F32,
+                    },
+                )?;
+                assert_eq!(actual_shape, expected_shape);
+                assert_eq!(
+                    actual.copy_to_host_bytes()?,
+                    expected.copy_to_host_bytes()?,
+                    "{shape}, keepdim={keepdim}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mock_cuda_f32_strided_l2_norm_avoids_full_size_temporary() -> FireResult<()> {
+        let ord = 885;
+        let _guard = MockCudaContextGuard::install(ord, new_mock_cuda_context(ord)?);
+        assert_cuda_f32_strided_l2_norm(ord)
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device and NVRTC"]
+    fn cuda_f32_strided_l2_norm_matches_separate_square_and_sum() -> FireResult<()> {
+        assert_cuda_f32_strided_l2_norm(0)
     }
 
     #[test]

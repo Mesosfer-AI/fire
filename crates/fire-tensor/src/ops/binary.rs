@@ -52,8 +52,18 @@ impl GradNode for AddSubBackward {
     }
 }
 
-struct MulBackward {
+pub(super) struct MulBackward {
     state: SavedSlot<(Tensor, Tensor, SavedTensor, SavedTensor)>,
+}
+
+impl MulBackward {
+    pub(super) fn saved(a: &Tensor, b: &Tensor) -> FireResult<Self> {
+        Ok(Self {
+            state: SavedSlot::new((
+                a.clone(), b.clone(), SavedTensor::save(a)?, SavedTensor::save(b)?,
+            )),
+        })
+    }
 }
 
 impl GradNode for MulBackward {
@@ -467,14 +477,7 @@ impl Tensor {
                         state: SavedSlot::new((lhs.clone(), rhs.clone())),
                         is_sub: true,
                     })),
-                    BinaryOp::Mul => Some(Arc::new(MulBackward {
-                        state: SavedSlot::new((
-                            lhs.clone(),
-                            rhs.clone(),
-                            SavedTensor::save(&lhs)?,
-                            SavedTensor::save(&rhs)?,
-                        )),
-                    })),
+                    BinaryOp::Mul => Some(Arc::new(MulBackward::saved(&lhs, &rhs)?)),
                     BinaryOp::Div => Some(Arc::new(DivBackward {
                         state: SavedSlot::new((
                             lhs.clone(),

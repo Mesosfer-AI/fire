@@ -1,0 +1,327 @@
+// NVRTC SM75, BHTD FP16 inputs, D=128. Only whole 32-row tiles.
+// Each warp produces a 16x8 score block, then a 16x32 gradient block.
+// MMA fragment layout: lane 4*r+c owns columns 2*c:{2*c+1}, rows r,r+8.
+typedef unsigned short HalfBits;
+typedef unsigned long long Index;
+struct Frag { float x[4]; };
+
+__device__ __forceinline__ unsigned pair16(HalfBits a, HalfBits b) {
+    return (unsigned)a | ((unsigned)b << 16);
+}
+
+__device__ __forceinline__ void mma8(Frag &d, unsigned a0, unsigned a1, unsigned b) {
+    asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+        : "+f"(d.x[0]), "+f"(d.x[1]), "+f"(d.x[2]), "+f"(d.x[3])
+        : "r"(a0), "r"(a1), "r"(b));
+}
+
+__device__ __forceinline__ unsigned load2(const HalfBits* p) {
+    return pair16(p[0], p[1]);
+}
+
+__device__ __forceinline__ unsigned shared_addr(const HalfBits* p) {
+    return (unsigned)__cvta_generic_to_shared(p);
+}
+
+// Each consecutive group of 8 rows routes a logical 16-byte vector to
+// distinct groups of four banks. Keep all 8 halfs within the vector in order.
+__device__ __forceinline__ int swizzle(int row, int col) {
+    return row*128 + (col ^ ((row & 7)*8));
+}
+
+__device__ __forceinline__ void stage(HalfBits* dst, const HalfBits* src) {
+    int col = (threadIdx.x%16)*8;
+    #pragma unroll
+    for (int row=threadIdx.x/16; row<32; row+=16) {
+        const HalfBits* in=src+row*128+col;
+        HalfBits* out=dst+swizzle(row,col);
+        if (((Index)src & 15)==0) {
+            unsigned a,b,c,d;
+            asm("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];"
+                : "=r"(a),"=r"(b),"=r"(c),"=r"(d) : "l"(in) : "memory");
+            asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};"
+                :: "r"(shared_addr(out)), "r"(a),"r"(b),"r"(c),"r"(d) : "memory");
+        } else {
+            // Tensor views may start at an odd FP16 element.
+            #pragma unroll
+            for (int i=0; i<8; ++i) out[i]=in[i];
+        }
+    }
+}
+
+// SM75 needs valid row addresses even in the upper lanes of x1 and x2.
+// Callers repeat the address group every 8 or 16 lanes respectively.
+template<bool Transpose>
+__device__ __forceinline__ unsigned matrix1(const HalfBits* ptr) {
+    unsigned a;
+    if (Transpose)
+        asm volatile("ldmatrix.sync.aligned.m8n8.x1.trans.shared.b16 {%0}, [%1];"
+                     : "=r"(a) : "r"(shared_addr(ptr)) : "memory");
+    else
+        asm volatile("ldmatrix.sync.aligned.m8n8.x1.shared.b16 {%0}, [%1];"
+                     : "=r"(a) : "r"(shared_addr(ptr)) : "memory");
+    return a;
+}
+
+template<bool Transpose>
+__device__ __forceinline__ void matrix2(const HalfBits* ptr, unsigned& a, unsigned& b) {
+    if (Transpose)
+        asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
+                     : "=r"(a),"=r"(b) : "r"(shared_addr(ptr)) : "memory");
+    else
+        asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+                     : "=r"(a),"=r"(b) : "r"(shared_addr(ptr)) : "memory");
+}
+
+// Same reduction order as P3's four nonzero warp sums for a 128-element row.
+__device__ __forceinline__ void row_delta(float* delta, const HalfBits* go, const HalfBits* out) {
+    int lane=threadIdx.x%32;
+    for (int r=threadIdx.x/32; r<32; r+=8) {
+        float parts[4];
+        #pragma unroll
+        for (int j=0; j<4; ++j) {
+            int i=r*128+j*32+lane;
+            parts[j]=fire_p2_warp_sum(fire_f16_to_f32(go[i])*fire_f16_to_f32(out[i]));
+        }
+        if (lane==0) delta[r]=(parts[0]+parts[2])+(parts[1]+parts[3]);
+    }
+}
+
+#ifdef FIRE_ATTN_REUSE
+// Delta depends only on the query row. Compute it once, preserving the
+// reference reduction order, before the independent K/V CTAs consume it.
+extern "C" __global__ void fire_attention_sm75_delta(
+    const HalfBits* go, const HalfBits* out, float* delta) {
+    Index base = (Index)blockIdx.x * 32;
+    row_delta(delta + base, go + base*128, out + base*128);
+}
+#endif
+
+// Two 256-thread CTAs fit in the 64 KiB shared memory of a T4 SM.
+struct __align__(16) SharedTile {
+    HalfBits q[32*128], k[32*128], go[32*128];
+    // Five 16-byte vectors per row rotate successive rows through all 8 groups.
+    HalfBits high[32*40], low[32*40], p[32*40];
+    float delta[32];
+};
+static_assert(sizeof(SharedTile)<=32768, "SM75 shared memory budget");
+
+// Four dS values per lane in m16n8k8 operand order, high then residual.
+struct __align__(16) DsFragment { unsigned h0,h1,l0,l1; };
+
+extern "C" __global__ __launch_bounds__(256,2) void fire_attention_sm75_bwd(
+    const HalfBits* q, const HalfBits* k, const HalfBits* v, const HalfBits* go,
+#ifdef FIRE_ATTN_REUSE
+    const float* delta,
+#else
+    const HalfBits* out,
+#endif
+    const float* lse, const unsigned char* bias,
+    float* dq, HalfBits* dk, HalfBits* dv, unsigned heads, int length,
+    float scale, int mask, unsigned window, int bias_type,
+    Index stride_b, Index stride_h, Index stride_q, Index stride_k) {
+    __shared__ SharedTile sm;
+    Index bh=blockIdx.y, off=bh*length*128;
+    if (bias) bias += ((bh/heads)*stride_b+(bh%heads)*stride_h)*
+                      (bias_type==0 ? 4 : 2);
+    q+=off; k+=off; v+=off; go+=off; lse+=bh*length;
+#ifdef FIRE_ATTN_REUSE
+    delta+=bh*length;
+#else
+    out+=off;
+#endif
+#ifdef FIRE_DQ_TILES
+    DsFragment* tiles=reinterpret_cast<DsFragment*>(dq)+bh*length*length/4;
+#else
+    dq+=off;
+#endif
+    dk+=off; dv+=off;
+    int ki=blockIdx.x*32;
+    int warp=threadIdx.x/32, r=(threadIdx.x%32)/4, c=(threadIdx.x%4)*2;
+    int row=(warp/4)*16+r, col=(warp%4)*8;
+    int lane8=threadIdx.x%8, lane16=threadIdx.x%16, row0=(warp/4)*16;
+    Frag high[4]={}, low[4]={}, val[4]={};
+    stage(sm.k,k+ki*128);
+#ifdef FIRE_ATTN_REUSE
+    // V is invariant across query tiles. Borrow the Q staging area until
+    // every warp has loaded its 8x128 V fragment in MMA operand order.
+    stage(sm.q,v+ki*128);
+    __syncthreads();
+    unsigned vf[16];
+    #pragma unroll
+    for (int j=0; j<16; ++j)
+        vf[j]=matrix1<false>(sm.q+swizzle(col+lane8,j*8));
+    __syncthreads();
+#endif
+    int start=(mask==1 || mask==2) ? ki : 0;
+    for (int qi=start; qi<length; qi+=32) {
+        if (mask==2 && window && qi>ki && (unsigned)(qi-ki-31)>=window) break;
+        stage(sm.q,q+qi*128);
+        stage(sm.go,go+qi*128);
+#ifdef FIRE_ATTN_REUSE
+        if (threadIdx.x<32) sm.delta[threadIdx.x]=delta[qi+threadIdx.x];
+#else
+        row_delta(sm.delta,go+qi*128,out+qi*128);
+#endif
+        __syncthreads();
+        Frag score={}, dp={};
+#ifdef FIRE_ATTN_REUSE
+        #pragma unroll
+#else
+        #pragma unroll 4
+#endif
+        for (int j=0; j<128; j+=8) {
+            int a=swizzle(row0+lane16,j);
+            unsigned q0,q1,g0,g1;
+            matrix2<false>(sm.q+a,q0,q1);
+            matrix2<false>(sm.go+a,g0,g1);
+            mma8(score,q0,q1,matrix1<false>(sm.k+swizzle(col+lane8,j)));
+#ifdef FIRE_ATTN_REUSE
+            mma8(dp,g0,g1,vf[j/8]);
+#else
+            mma8(dp,g0,g1,load2(v+(ki+col+r)*128+j+c));
+#endif
+        }
+#ifdef FIRE_DQ_TILES
+        HalfBits hi[4], lo[4];
+#endif
+        #pragma unroll
+        for (int j=0; j<4; ++j) {
+            int i=row+(j/2)*8, t=col+c+(j%2);
+            int u=qi+i, w=ki+t;
+            float p=0.f;
+            if (fire_p2_flash_unmasked(u,w,mask,window) && lse[u]!=fire_p2_neg_inf()) {
+                float b=bias ? fire_load_elem(bias,u*stride_q+w*stride_k,bias_type) : 0.f;
+                if (b!=fire_p2_neg_inf()) p=expf((__fmul_rn(score.x[j],scale)+b)-lse[u]);
+            }
+            int pos=t*40+i;
+            sm.p[pos]=fire_f32_to_f16(p);
+            float ds=p*(dp.x[j]-sm.delta[i]);
+            HalfBits h=fire_f32_to_f16(ds);
+            sm.high[pos]=h;
+            HalfBits l=fire_f32_to_f16((ds-fire_f16_to_f32(h))*32768.f);
+            sm.low[pos]=l;
+#ifdef FIRE_DQ_TILES
+            hi[j]=h;
+            lo[j]=l;
+#endif
+        }
+#ifdef FIRE_DQ_TILES
+        tiles[(qi*length+ki*32)/4+threadIdx.x] =
+            DsFragment{pair16(hi[0],hi[1]),pair16(hi[2],hi[3]),
+                       pair16(lo[0],lo[1]),pair16(lo[2],lo[3])};
+#endif
+        __syncthreads();
+#ifdef FIRE_ATTN_REUSE
+        // All four feature fragments use the same dS and P. Keep the
+        // reduction order for every accumulator while sharing those loads.
+        #pragma unroll
+        for (int j=0; j<32; j+=8) {
+            int a=(row0+lane16)*40+j;
+            unsigned h0,h1,l0,l1,p0,p1;
+            matrix2<false>(sm.high+a,h0,h1);
+            matrix2<false>(sm.low+a,l0,l1);
+            matrix2<false>(sm.p+a,p0,p1);
+            #pragma unroll
+            for (int b=0; b<4; ++b) {
+                int ix=swizzle(j+lane8,col*4+b*8);
+                unsigned x=matrix1<true>(sm.q+ix);
+                mma8(high[b],h0,h1,x);
+                mma8(low[b],l0,l1,x);
+                mma8(val[b],p0,p1,matrix1<true>(sm.go+ix));
+            }
+        }
+#else
+        // Longer sequences keep linear scratch by reducing dQ with atomics.
+        #pragma unroll
+        for (int b=0; b<4; ++b) {
+#ifndef FIRE_DQ_TILES
+            Frag qh={}, ql={};
+#endif
+            int d=col*4+b*8;
+            #pragma unroll
+            for (int j=0; j<32; j+=8) {
+                int a=(row0+lane16)*40+j;
+                int ix=swizzle(j+lane8,d);
+                unsigned x=matrix1<true>(sm.q+ix);
+                unsigned left,right;
+                matrix2<false>(sm.high+a,left,right);
+                mma8(high[b],left,right,x);
+                matrix2<false>(sm.low+a,left,right);
+                mma8(low[b],left,right,x);
+                matrix2<false>(sm.p+a,left,right);
+                mma8(val[b],left,right,matrix1<true>(sm.go+ix));
+#ifndef FIRE_DQ_TILES
+                int at=(j+lane8)*40+row0+(lane16&8);
+                unsigned y=matrix1<true>(sm.k+ix);
+                matrix2<true>(sm.high+at,left,right);
+                mma8(qh,left,right,y);
+                matrix2<true>(sm.low+at,left,right);
+                mma8(ql,left,right,y);
+#endif
+            }
+#ifndef FIRE_DQ_TILES
+            #pragma unroll
+            for (int j=0; j<4; ++j) {
+                int ix=(qi+row+8*(j/2))*128+d+c+(j%2);
+                atomicAdd(dq+ix,scale*(qh.x[j]+ql.x[j]*(1.f/32768.f)));
+            }
+#endif
+        }
+#endif
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int b=0; b<4; ++b) {
+        #pragma unroll
+        for (int j=0; j<4; ++j) {
+            int ix=(ki+row+8*(j/2))*128+col*4+8*b+c+(j%2);
+            dk[ix]=fire_f32_to_f16(scale*(high[b].x[j]+low[b].x[j]*(1.f/32768.f)));
+            dv[ix]=fire_f32_to_f16(val[b].x[j]);
+        }
+    }
+}
+
+#ifdef FIRE_DQ_TILES
+// Each block owns dQ for 32 queries. Match the producer's tile skips exactly:
+// masked-out tiles do not have initialized fragments in the workspace.
+extern "C" __global__ void fire_attention_sm75_dq(
+    const DsFragment* tiles, const HalfBits* k, HalfBits* dq, int length,
+    float scale, int mask, unsigned window) {
+    __shared__ __align__(16) HalfBits sk[32*128];
+    Index bh=blockIdx.y;
+    int qi=blockIdx.x*32;
+    tiles+=(bh*length+qi)*length/4;
+    k+=bh*length*128;
+    dq+=(bh*length+qi)*128;
+    int warp=threadIdx.x/32, lane=threadIdx.x%32;
+    int row=(warp/4)*16+lane/4, col=(warp%4)*32;
+    Frag high[4]={}, low[4]={};
+    for (int ki=0; ki<length; ki+=32) {
+        if ((mask==1 || mask==2) && ki>qi) break;
+        if (mask==2 && window && qi>ki && (unsigned)(qi-ki-31)>=window) continue;
+        stage(sk,k+ki*128);
+        __syncthreads();
+        #pragma unroll
+        for (int j=0; j<32; j+=8) {
+            DsFragment ds=tiles[ki*8+(warp/4)*128+j*4+lane];
+            #pragma unroll
+            for (int b=0; b<4; ++b) {
+                unsigned x=matrix1<true>(sk+swizzle(j+lane%8,col+b*8));
+                mma8(high[b],ds.h0,ds.h1,x);
+                mma8(low[b],ds.l0,ds.l1,x);
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int b=0; b<4; ++b) {
+        #pragma unroll
+        for (int j=0; j<4; ++j) {
+            int ix=(row+8*(j/2))*128+col+8*b+2*(lane%4)+(j%2);
+            dq[ix]=fire_f32_to_f16(scale*(high[b].x[j]+low[b].x[j]*(1.f/32768.f)));
+        }
+    }
+}
+#endif

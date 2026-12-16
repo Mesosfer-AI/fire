@@ -30,6 +30,9 @@ import time
 from typing import Any
 
 
+EXECUTION_COUNT_KEYS = ("cuda_ops", "cpu_ops", "cpu_fallback_ops")
+
+
 def get_peak_cpu_mib() -> tuple[float, float]:
     """Read Linux `/proc/self/status` `VmHWM` and `VmPeak` in MiB."""
     vm_hwm = vm_peak = 0.0
@@ -155,6 +158,118 @@ def install_fused_adamw(
     return counts
 
 
+def install_scaled_mlp(model: Any, mod: Any, *, fused: bool = False, restore_fp32: bool = False) -> None:
+    """Keep the pinned NanoChat FP16 squared ReLU finite for peaks up to 511."""
+    def forward(fc, proj, x, *, residual=None):
+        hidden = fc(x)
+        squared = hidden.scaled_relu2() if fused else (mod.nn.functional.relu(hidden) * 0.5).square()
+        projected = proj(squared)
+        if residual is not None:
+            return residual.mlp_residual4(projected)
+        return (projected.float() if restore_fp32 else projected) * 4.0
+
+    for block in model.transformer.h:
+        mlp = block.mlp
+        if getattr(mlp.c_proj, "bias", None) is not None:
+            raise ValueError("Restoring the scale after projection requires a bias-free MLP")
+        mlp.forward = functools.partial(forward, mlp.c_fc, mlp.c_proj)
+
+
+def fp32_residual_block(block, norm, x, ve, cos_sin, window_size, kv_cache):
+    """Normalize in FP32 and round only the input to each FP16 branch."""
+    attn = block.attn(norm(x).half(), ve, cos_sin, window_size, kv_cache)
+    x = x + attn.float()
+    return x + block.mlp(norm(x).half()).float()
+
+
+def fused_residual_block(block, x, ve, cos_sin, window_size, kv_cache, *, skip, mix=False):
+    if mix:
+        x, attn_in = x.mix_rms768(*skip)
+    else:
+        x, attn_in = x.residual_rms768(skip)
+    attn = block.attn(attn_in, ve, cos_sin, window_size, kv_cache)
+    x, mlp_in = x.residual_rms768(attn)
+    if mix:
+        return block.mlp(mlp_in, residual=x)
+    return x + block.mlp(mlp_in).float()
+
+
+def install_fp32_backout(model: Any, *, full_stream: bool = False, fused_norm: bool = False,
+                         fused_softcap: bool = False, mix: bool = False) -> None:
+    """Use FP32 for the final residual, optionally starting before block zero."""
+    import inspect
+    import textwrap
+
+    # The subtraction is inline in GPT.forward, with no module boundary for a hook.
+    # Patch this instance only, and fail closed if the pinned source changes.
+    original = model.forward.__func__
+    source = textwrap.dedent(inspect.getsource(original))
+    old = "x = x - self.backout_lambda.to(x.dtype) * x_backout\n    x = norm(x)"
+    new = ("x = x.float() - self.backout_lambda.float() * x_backout.float()\n"
+           "    x = norm(x).to(x0.dtype)")
+    if source.count(old) != 1:
+        raise RuntimeError("Unexpected NanoChat GPT.forward backout expression")
+    if full_stream:
+        replacements = [
+            ("x0 = x  # save initial normalized embedding", "x = x.float()\n    x0 = x  # save initial normalized embedding"),
+            ("self.value_embeds[str(i)](idx).to(x.dtype)", "self.value_embeds[str(i)](idx).half()"),
+            (old, old + ".half()"),
+        ]
+        if fused_softcap:
+            replacements.extend([
+                ("logits = logits.float() # switch to fp32 for logit softcap and loss computation",
+                 "logits = logits.softcap15()"),
+                ("logits = softcap * torch.tanh(logits / softcap)", ""),
+            ])
+        if fused_norm:
+            # Keep both learned coefficients on the GPU, including their gradients.
+            replacements.extend([
+                ("x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0",
+                 "skip = (x0, self.resid_lambdas[i], self.x0_lambdas[i])" if mix else
+                 "x, skip = self.resid_lambdas[i] * x, self.x0_lambdas[i] * x0"),
+                ("block(x, ve, cos_sin, self.window_sizes[i], kv_cache)",
+                 "block(x, ve, cos_sin, self.window_sizes[i], kv_cache, skip=skip)"),
+            ])
+        for pattern, replacement in replacements:
+            if source.count(pattern) != 1:
+                raise RuntimeError("Unexpected NanoChat GPT.forward residual expression")
+            source = source.replace(pattern, replacement)
+        norm = original.__globals__["norm"]
+        for block in model.transformer.h:
+            block.forward = (functools.partial(fused_residual_block, block, mix=mix) if fused_norm
+                             else functools.partial(fp32_residual_block, block, norm))
+    else:
+        source = source.replace(old, new)
+    scope = {}
+    exec(compile(source, "<nanochat-fp32-backout>", "exec"),
+         original.__globals__, scope)
+    model.forward = scope["forward"].__get__(model)
+
+
+def residual_mix_enabled(scaled_mlp: bool) -> bool:
+    return (scaled_mlp and os.environ.get("FIRE_NANOCHAT_SCALE_MLP") == "fused"
+            and os.environ.get("FIRE_NANOCHAT_FP32_RESIDUAL") == "1"
+            and os.environ.get("FIRE_NANOCHAT_FP32_RESTORE", "1") == "1"
+            and os.environ.get("FIRE_NANOCHAT_FUSED_RMS") == "1"
+            and os.environ.get("FIRE_NANOCHAT_RESIDUAL_MIX", "1") == "1")
+
+
+def configure_fp16_mlp(model: Any, mod: Any, framework: str, dtype: str, scale: str) -> bool:
+    mode = os.environ.get("FIRE_NANOCHAT_SCALE_MLP", "0")
+    enabled = (framework == "fire" and dtype == "float16" and scale == "d12"
+               and mode in ("1", "fused"))
+    if enabled:
+        full_stream = os.environ.get("FIRE_NANOCHAT_FP32_RESIDUAL") == "1"
+        restore = full_stream and os.environ.get("FIRE_NANOCHAT_FP32_RESTORE", "1") == "1"
+        install_scaled_mlp(model, mod, fused=mode == "fused", restore_fp32=restore)
+        if full_stream or os.environ.get("FIRE_NANOCHAT_FP32_BACKOUT") == "1":
+            install_fp32_backout(model, full_stream=full_stream,
+                                 mix=residual_mix_enabled(enabled),
+                                 fused_norm=os.environ.get("FIRE_NANOCHAT_FUSED_RMS") == "1",
+                                 fused_softcap=os.environ.get("FIRE_NANOCHAT_SOFTCAP", "1") == "1")
+    return enabled
+
+
 def make_nanochat_config(scale: str) -> tuple[Any, int, int]:
     """Return `(GPTConfig, batch_size, seq_len)` for `d6` or `d12`."""
     from nanochat.gpt import GPTConfig
@@ -171,7 +286,7 @@ def measure_optimizer_phases(
 ) -> tuple[dict[str, float], dict[str, dict[str, int]]]:
     """Time AdamW and Muon regions in the real optimizer step with synchronized boundaries."""
     elapsed = {"optimizer_adamw": 0.0, "optimizer_muon": 0.0}
-    keys = ("cuda_ops", "cpu_ops", "cpu_fallback_ops")
+    keys = EXECUTION_COUNT_KEYS
     stats = {phase: dict.fromkeys(keys, 0) for phase in elapsed} if read_stats is not None else {}
     previous = read_stats() if read_stats is not None else {}
     active: str | None = None
@@ -220,7 +335,7 @@ def measure_optimizer_phases(
 def run_train_step_benchmark(
     framework: str, scale: str, dtype: str, compile_enabled: bool, warmup: int,
     steps: int, nanochat_dir: str, fire_python_dir: str, *,
-    fused_adamw: bool = False, seed: int | None = None,
+    fused_adamw: bool = False, seed: int | None = None, muon_mode: str = "legacy",
 ) -> dict[str, Any]:
     """Measure isolated single-process training step phases, RAM, and discrete GPU VRAM."""
     if warmup < 0 or steps < 1:
@@ -255,8 +370,15 @@ def run_train_step_benchmark(
     model = GPT(cfg)
     model.init_weights()
     model.to("cuda")
+    scaled_mlp = configure_fp16_mlp(model, mod, framework, dtype, scale)
     run_model = mod.compile(model) if compile_enabled else model
     opt = model.setup_optimizer()
+    native_stats = None
+    if muon_mode != "legacy":
+        if framework != "fire" or muon_mode not in ("native", "gram"):
+            raise ValueError(muon_mode)
+        import native_muon
+        native_stats = native_muon.install(mod, opt, muon_mode)
 
     idx = mod.randint(0, cfg.vocab_size, (bsz, seq_len), device="cuda", dtype=mod.int64)
     tgt = mod.randint(0, cfg.vocab_size, (bsz, seq_len), device="cuda", dtype=mod.int64)
@@ -267,27 +389,46 @@ def run_train_step_benchmark(
         opt.step()
         opt.zero_grad(set_to_none=True)
 
-    for _ in range(warmup):
+    planned = framework == "fire" and os.getenv("FIRE_STATIC_STEP") == "1"
+    def plan(action):
+        return mod._ffi.take_json_string(mod._ffi.get_lib().fire_cuda_training_plan_json(action))
+
+    if planned and warmup < 3:
+        raise ValueError("Static steps need at least three warmups")
+    for j in range(warmup):
+        if planned and j == warmup-2:
+            plan(1)
+        if planned and j == warmup-1:
+            plan(3)
         train_step()
+        if planned and j == warmup-2:
+            sync()
+            plan(2)
+        if planned and j == warmup-1:
+            plan(4)
     sync()
     warmup_counts = trial_counts.copy() if trial_counts is not None else {}
 
     step_ms: list[float] = []
-    step_stats: dict[str, Any] = {}
-    timed_fallback_ops = 0
-    for i in range(steps):
-        collect_stats = framework == "fire" and (i == steps - 1 or seed is not None or trial_counts is not None)
-        if collect_stats:
+    timed_step_stats: list[dict[str, int]] = []
+    collect_step_stats = framework == "fire"
+    for _ in range(steps):
+        if collect_step_stats:
             mod.reset_execution_stats()
         start = time.perf_counter()
+        if planned:
+            plan(3)
         train_step()
+        if planned:
+            plan(4)
         sync()
         step_ms.append((time.perf_counter() - start) * 1000.0)
-        if collect_stats:
+        if collect_step_stats:
             counts = mod.execution_stats()
-            step_stats = {key: counts[key] for key in ("cuda_ops", "cpu_ops", "cpu_fallback_ops")}
-            if trial_counts is not None:
-                timed_fallback_ops += step_stats["cpu_fallback_ops"]
+            timed_step_stats.append({key: counts[key] for key in EXECUTION_COUNT_KEYS})
+    timed_stats = {
+        key: sum(sample[key] for sample in timed_step_stats) for key in EXECUTION_COUNT_KEYS
+    } if collect_step_stats else {}
     timed_counts = (
         {key: count - warmup_counts[key] for key, count in trial_counts.items()}
         if trial_counts is not None else None
@@ -313,6 +454,9 @@ def run_train_step_benchmark(
             "reserved_pooled_mib": round(mod.cuda.max_memory_reserved() / (1024 * 1024), 3),
         }
 
+    plan_stats = plan(5) if planned else None
+    if planned and (not plan_stats["hits"] or plan_stats["steps"] != steps+1):
+        raise RuntimeError(f"Plan replay failed: {plan_stats}")
     validation_loss = None
     if seed is not None:
         with mod.no_grad():
@@ -332,6 +476,8 @@ def run_train_step_benchmark(
             st0 = mod.execution_stats()
         sync()
         start = time.perf_counter()
+        if planned:
+            plan(3)
         loss = run_model(idx, targets=tgt)
         sync()
         fwd_ms.append((time.perf_counter() - start) * 1000.0)
@@ -345,12 +491,15 @@ def run_train_step_benchmark(
             st_b = mod.execution_stats()
 
         opt_ms, opt_stats = measure_optimizer_phases(opt, sync, mod.execution_stats if collect_stats else None)
+        if planned:
+            del loss
+            plan(4)
         adamw_ms.append(opt_ms["optimizer_adamw"])
         muon_ms.append(opt_ms["optimizer_muon"])
 
         if collect_stats:
             st_end = mod.execution_stats()
-            delta = lambda a, b: {k: b[k] - a[k] for k in ("cuda_ops", "cpu_ops", "cpu_fallback_ops")}
+            delta = lambda a, b: {k: b[k] - a[k] for k in EXECUTION_COUNT_KEYS}
             phase_stats = {
                 "forward_loss": delta(st0, st_f),
                 "backward": delta(st_f, st_b),
@@ -358,13 +507,17 @@ def run_train_step_benchmark(
                 "total_step": delta(st0, st_end),
             }
 
+    if planned:
+        plan(0)
     return {
+        "static_plan": plan_stats,
+        "native_muon": native_stats,
         "framework": framework,
         "scale": scale,
         "dtype": dtype,
         "compile": compile_enabled,
         **({"seed": seed, "validation_loss": validation_loss} if seed is not None else {}),
-        **({"fused_adamw_timed": timed_counts, "fused_adamw_fallback_ops": timed_fallback_ops}
+        **({"fused_adamw_timed": timed_counts, "fused_adamw_fallback_ops": timed_stats["cpu_fallback_ops"]}
            if timed_counts is not None else {}),
         "tokens_per_step": bsz * seq_len,
         "warmup_steps": warmup,
@@ -372,8 +525,20 @@ def run_train_step_benchmark(
         "step_timing": "end_to_end_opt_step",
         "phase_timing": "synchronized_opt_step_regions",
         "step_median_ms": round(med, 3),
+        "scaled_fp16_mlp": scaled_mlp,
+        "residual_mix": residual_mix_enabled(scaled_mlp),
+        "fused_fp16_mlp": scaled_mlp and os.environ.get("FIRE_NANOCHAT_SCALE_MLP") == "fused",
+        "fp32_backout": scaled_mlp and (os.environ.get("FIRE_NANOCHAT_FP32_BACKOUT") == "1"
+                                       or os.environ.get("FIRE_NANOCHAT_FP32_RESIDUAL") == "1"),
+        "fp32_residual": scaled_mlp and os.environ.get("FIRE_NANOCHAT_FP32_RESIDUAL") == "1",
+        "fp32_restore": (scaled_mlp and os.environ.get("FIRE_NANOCHAT_FP32_RESIDUAL") == "1"
+                         and os.environ.get("FIRE_NANOCHAT_FP32_RESTORE", "1") == "1"),
+        "fused_residual_rms": (scaled_mlp and os.environ.get("FIRE_NANOCHAT_FP32_RESIDUAL") == "1"
+                               and os.environ.get("FIRE_NANOCHAT_FUSED_RMS") == "1"),
         "step_samples_ms": [round(elapsed, 3) for elapsed in step_ms],
-        "step_execution_stats": step_stats,
+        "step_execution_stats": timed_step_stats[-1] if timed_step_stats else {},
+        "timed_execution_stats": timed_stats,
+        "timed_step_execution_stats": timed_step_stats,
         "tok_per_s": round((bsz * seq_len) / (med / 1000.0), 2),
         "phases_median_ms": {
             "forward_loss": round(statistics.median(fwd_ms), 3),

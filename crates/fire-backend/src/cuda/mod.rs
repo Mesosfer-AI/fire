@@ -982,6 +982,20 @@ impl CudaContext {
         let (func, tier) = if let Some(func) = fast_hit {
             (func, PtxCacheHit::Memory)
         } else {
+            // A/B control is fixed for the process. Include the define in the
+            // PTX cache key without disabling the hot module lookup.
+            static SOFT_FP16: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let mut control;
+            let options = if *SOFT_FP16.get_or_init(|| {
+                std::env::var_os("FIRE_CUDA_NATIVE_FP16").as_deref()
+                    == Some(std::ffi::OsStr::new("0"))
+            }) {
+                control = options.to_vec();
+                control.push("-DFIRE_SOFT_FP16=1");
+                &control[..]
+            } else {
+                options
+            };
             let ptx_hash = {
                 let cache = self.ptx_cache.lock().unwrap_or_else(|e| e.into_inner());
                 cache.cache_key(kernel_name, source, options)

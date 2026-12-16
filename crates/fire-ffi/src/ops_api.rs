@@ -507,6 +507,75 @@ pub extern "C" fn fire_cos(x: u64) -> u64 {
     catch_handle(|| insert_tensor(get_tensor(x)?.cos()?))
 }
 
+/// Return the FP32 residual handle and write the normalized FP16 handle.
+///
+/// # Safety
+/// `out_norm` must point to a writable u64.
+#[no_mangle]
+pub unsafe extern "C" fn fire_residual_rms768(
+    x: u64,
+    branch: u64,
+    eps: f32,
+    out_norm: *mut u64,
+) -> u64 {
+    catch_handle(|| {
+        let slot = write_slice(out_norm, 1, "out_norm")?;
+        let (sum, norm) = get_tensor(x)?.residual_rms768(&get_tensor(branch)?, eps)?;
+        let handle = insert_tensor(sum)?;
+        match insert_tensor(norm) {
+            Ok(h) => slot[0] = h,
+            Err(err) => {
+                let _ = remove_tensor(handle);
+                return Err(err);
+            }
+        }
+        Ok(handle)
+    })
+}
+
+/// Mix FP32 residual streams and write the normalized FP16 handle.
+///
+/// # Safety
+/// `out_norm` must point to one writable u64.
+#[no_mangle]
+pub unsafe extern "C" fn fire_mix_rms768(
+    x: u64, branch: u64, a: u64, b: u64, eps: f32, out_norm: *mut u64,
+) -> u64 {
+    catch_handle(|| {
+        let slot = write_slice(out_norm, 1, "out_norm")?;
+        let (sum, norm) = get_tensor(x)?.mix_rms768(
+            &get_tensor(branch)?, &get_tensor(a)?, &get_tensor(b)?, eps,
+        )?;
+        let handle = insert_tensor(sum)?;
+        match insert_tensor(norm) {
+            Ok(h) => slot[0] = h,
+            Err(err) => {
+                let _ = remove_tensor(handle);
+                return Err(err);
+            }
+        }
+        Ok(handle)
+    })
+}
+
+/// Restore the MLP projection at scale four while adding the residual.
+#[no_mangle]
+pub extern "C" fn fire_mlp_residual4(x: u64, projection: u64) -> u64 {
+    catch_handle(|| insert_tensor(get_tensor(x)?.mlp_residual4(&get_tensor(projection)?)?))
+}
+
+/// Fused cast and NanoChat softcap on CUDA FP16 logits.
+#[no_mangle]
+pub extern "C" fn fire_softcap15(x: u64) -> u64 {
+    catch_handle(|| insert_tensor(get_tensor(x)?.softcap15()?))
+}
+
+/// Computes (ReLU(x) / 2)^2 on CUDA FP16 tensors.
+#[no_mangle]
+pub extern "C" fn fire_scaled_relu2(x: u64) -> u64 {
+    catch_handle(|| insert_tensor(get_tensor(x)?.scaled_relu2()?))
+}
+
 /// Computes elementwise `x * x`.
 #[no_mangle]
 pub extern "C" fn fire_square(x: u64) -> u64 {

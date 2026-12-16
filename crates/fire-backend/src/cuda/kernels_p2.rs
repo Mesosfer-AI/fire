@@ -7,7 +7,8 @@
 //!    `fire_cuda_float_pred_p2`, `fire_cuda_where_broadcast_p2`,
 //!    `fire_cuda_masked_fill_strided_p2`, `fire_cuda_arange_p2`).
 //! 3. Warp-shuffle parallel block & two-stage multi-block axis reductions
-//!    (`fire_cuda_reduce_axis_block_p2`, `fire_cuda_reduce_stage1_p2`).
+//!    (`fire_cuda_reduce_axis_block_p2`, `fire_cuda_reduce_sum_squares_strided_p2`,
+//!    `fire_cuda_reduce_stage1_p2`).
 //! 4. Shared-memory tiled FlashAttention-2 forward & atomic-free backward
 //!    (`fire_cuda_flash_attn_fwd_p2`, `fire_cuda_flash_attn_bwd_prep_p2`,
 //!    `fire_cuda_flash_attn_bwd_dkv_p2`, `fire_cuda_flash_attn_bwd_dq_p2`) with direct
@@ -126,6 +127,24 @@ pub const CUDA_P2_STRIDED_TO_DENSE_SRC: &str = concat!(
     cuda_strided1_meta_str!(),
     cuda_p2_copy_elem_str!(),
     r#"
+// The launcher has already divided offsets and outer strides by four
+// FP16 elements. Each half warp transfers one aligned 128-element head.
+extern "C" __global__ void fire_cuda_pack_head128(
+    const unsigned char* __restrict__ src, unsigned char* __restrict__ dst,
+    unsigned long long src_off, unsigned long long n, Strided1Meta meta,
+    unsigned int elem_bytes
+) {
+    const unsigned int d1 = meta.dims[1], d2 = meta.dims[2];
+    const unsigned int step = gridDim.x * blockDim.x;
+    for (unsigned long long i = blockIdx.x * blockDim.x + threadIdx.x; i < n/2; i += step) {
+        unsigned int row = (unsigned int)(i >> 4);
+        unsigned int plane = row / d2;
+        unsigned long long off = src_off + (plane / d1) * meta.strides[0]
+            + (plane % d1) * meta.strides[1] + (row % d2) * meta.strides[2];
+        ((uint4*)dst)[i] = ((const uint4*)src)[(off >> 1) + (i & 15)];
+    }
+}
+
 extern "C" __global__ void fire_cuda_strided_to_dense_p2(
     const unsigned char* __restrict__ src,
     unsigned char* __restrict__ dst,
@@ -190,6 +209,17 @@ extern "C" __global__ void fire_cuda_cast_strided_p2(
             }
             s_idx = (unsigned long long)acc;
         }
+#if defined(__CUDA_ARCH__) && !defined(FIRE_SOFT_FP16)
+        // FP16 <-> FP32 needs no double-precision intermediate.
+        if (src_dt == 1 && dst_dt == 0) {
+            ((float*)dst)[gid] = fire_f16_to_f32(((const unsigned short*)src)[s_idx]);
+            continue;
+        }
+        if (src_dt == 0 && dst_dt == 1) {
+            ((unsigned short*)dst)[gid] = fire_f32_to_f16(((const float*)src)[s_idx]);
+            continue;
+        }
+#endif
         if (dst_cplx != 0) {
             double re = fire_dt17_load_real_f64(src, s_idx, src_dt);
             double im = (src_cplx != 0) ? fire_dt17_load_imag_f64(src, s_idx, src_dt) : 0.0;
@@ -325,12 +355,16 @@ extern "C" __global__ void fire_cuda_compare_scalar_p2(
             continue;
         }
         long long ia = (long long)a_off;
-        unsigned long long rem = gid;
-        for (int d = (int)meta.rank - 1; d >= 0; --d) {
-            unsigned long long dim_d = meta.dims[d];
-            unsigned long long coord = rem % dim_d;
-            rem /= dim_d;
-            ia += (long long)coord * meta.strides[d];
+        if (meta.rank == 1u) {
+            ia += (long long)gid * meta.strides[0];
+        } else {
+            unsigned long long rem = gid;
+            for (int d = (int)meta.rank - 1; d >= 0; --d) {
+                unsigned long long dim_d = meta.dims[d];
+                unsigned long long coord = rem % dim_d;
+                rem /= dim_d;
+                ia += (long long)coord * meta.strides[d];
+            }
         }
         int res = 0;
         if (mode == 0u) {
@@ -799,6 +833,81 @@ extern "C" __global__ void fire_cuda_reduce_axis_block_p2(
 }
 "#
 );
+
+/// F32 sum of squares across a non-trailing axis. Each warp reads four rows by eight neighboring
+/// columns while preserving the block-per-slice kernel's 256 logical lanes and reduction tree.
+pub const CUDA_P2_REDUCE_SUM_SQUARES_STRIDED_SRC: &str = r#"
+extern "C" __global__ void fire_cuda_reduce_sum_squares_strided_p2(
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    unsigned long long x_off,
+    unsigned long long axis,
+    unsigned long long inner,
+    unsigned long long tiles_per_outer,
+    unsigned long long total_tiles
+) {
+    __shared__ float warp_sums[8][8];
+    const unsigned int warp = threadIdx.x >> 5u;
+    const unsigned int col = threadIdx.x & 7u;
+    const unsigned int row = (threadIdx.x & 31u) >> 3u;
+    const unsigned int lane_base = warp * 32u + row;
+
+    for (unsigned long long tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
+        const unsigned long long outer_idx = tile / tiles_per_outer;
+        const unsigned long long i = (tile % tiles_per_outer) * 8ULL + col;
+        float sum[8] = {};
+        if (i < inner) {
+            const unsigned long long base = x_off + outer_idx * axis * inner + i;
+            // Keep each original lane's stride-256 accumulation in its own register.
+            #pragma unroll
+            for (unsigned int j = 0; j < 8u; ++j) {
+                unsigned long long a = lane_base + j * 4u;
+                if (a < axis) {
+                    float v = x[base + a * inner];
+                    sum[j] = __fmul_rn(v, v);
+                    for (a += 256ULL; a < axis; a += 256ULL) {
+                        v = x[base + a * inner];
+                        sum[j] += __fmul_rn(v, v);
+                    }
+                }
+            }
+
+            // The old warp's offsets 16, 8 and 4 pair registers in this layout.
+            #pragma unroll
+            for (unsigned int j = 0; j < 4u; ++j) {
+                if (lane_base + j * 4u + 16u < axis) sum[j] += sum[j + 4u];
+            }
+            if (lane_base + 8u < axis) sum[0] += sum[2];
+            if (lane_base + 12u < axis) sum[1] += sum[3];
+            if (lane_base + 4u < axis) sum[0] += sum[1];
+        }
+        // Logical offsets 2 and 1 move by 16 and 8 physical lanes, respectively.
+        float value = sum[0];
+        float other = __shfl_down_sync(0xffffffffu, value, 16);
+        if (row < 2u && lane_base + 2u < axis) value += other;
+        other = __shfl_down_sync(0xffffffffu, value, 8);
+        if (row == 0u) {
+            if (lane_base + 1u < axis) value += other;
+            warp_sums[warp][col] = value;
+        }
+        __syncthreads();
+
+        if (warp == 0u) {
+            // The second level combines old warp sums at offsets 4, 2 and 1.
+            value = warp_sums[row][col];
+            if ((row + 4u) * 32u < axis) value += warp_sums[row + 4u][col];
+            other = __shfl_down_sync(0xffffffffu, value, 16);
+            if (row < 2u && (row + 2u) * 32u < axis) value += other;
+            other = __shfl_down_sync(0xffffffffu, value, 8);
+            if (row == 0u && i < inner) {
+                if (32u < axis) value += other;
+                out[outer_idx * inner + i] = value;
+            }
+        }
+        __syncthreads();
+    }
+}
+"#;
 
 /// Standalone NVRTC Stage-1 multi-block coalesced axis reduction (`inner == 1`) writing `[slices,
 /// chunks]` `F32` partials so large reductions saturate all SMs.
@@ -1494,6 +1603,78 @@ __device__ __forceinline__ float fire_p3_max_nan(float a, float b) {
     return (b > a) ? b : a;
 }
 
+// Exact D12 specialization. Keep the reference pairing t,t+256 and both
+// levels of its FP32 reduction tree. Invalid entries never participate.
+extern "C" __global__ void fire_cuda_attn_softmax512(
+    const float* __restrict__ scores, unsigned short* __restrict__ probs,
+    const unsigned char* __restrict__ bias, float* __restrict__ lse,
+    unsigned long long bias_off, unsigned int batch, unsigned int num_heads,
+    unsigned int seq_q, unsigned int seq_k, unsigned int mask, unsigned int window_size,
+    int has_bias, int scores_dtype_code, int probs_dtype_code, int bias_dtype_code,
+    unsigned long long bs, unsigned long long hs, unsigned long long qs,
+    unsigned long long ks, unsigned int query_start, unsigned int full_seq_q
+) {
+    __shared__ float maxima[8], sums[8];
+    const unsigned t = threadIdx.x, warp = t >> 5, lane = t & 31;
+    const unsigned row = blockIdx.x, q = row & 511, head = row >> 9;
+    const unsigned long long offset = (unsigned long long)row * 512 + t;
+    unsigned long long base = 0;
+    if (has_bias)
+        base = bias_off + (head / num_heads)*bs + (head % num_heads)*hs + q*qs;
+    float s[2];
+    bool valid[2];
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        unsigned col = t + j*256;
+        float v = fire_p2_neg_inf();
+        if (fire_p2_flash_unmasked(q, col, mask, window_size)) {
+            if (has_bias) {
+                float b = fire_load_elem(bias, base + col*ks, bias_dtype_code);
+                if (b != fire_p2_neg_inf()) v = scores[offset + j*256] + b;
+            } else {
+                v = scores[offset + j*256];
+            }
+        }
+        s[j] = v;
+        valid[j] = v != fire_p2_neg_inf();
+    }
+    float mx = fire_p3_max_nan(s[0], s[1]);
+    #pragma unroll
+    for (int d = 16; d; d >>= 1)
+        mx = fire_p3_max_nan(mx, __shfl_down_sync(0xffffffffu, mx, d));
+    if (!lane) maxima[warp] = mx;
+    __syncthreads();
+    if (!warp) {
+        mx = lane < 8 ? maxima[lane] : fire_p2_neg_inf();
+        #pragma unroll
+        for (int d = 4; d; d >>= 1)
+            mx = fire_p3_max_nan(mx, __shfl_down_sync(0xffffffffu, mx, d));
+        if (!lane) maxima[0] = mx;
+    }
+    __syncthreads();
+    mx = maxima[0];
+    float a = valid[0] ? expf(s[0]-mx) : 0.f;
+    float b = valid[1] ? expf(s[1]-mx) : 0.f;
+    float sum = a+b;
+    #pragma unroll
+    for (int d = 16; d; d >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, d);
+    if (!lane) sums[warp] = sum;
+    __syncthreads();
+    if (!warp) {
+        sum = lane < 8 ? sums[lane] : 0.f;
+        #pragma unroll
+        for (int d = 4; d; d >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, d);
+        if (!lane) sums[0] = sum;
+    }
+    __syncthreads();
+    sum = sums[0];
+    const bool empty = mx == fire_p2_neg_inf();
+    const float inv = empty ? 0.f : 1.f/sum;
+    if (!t) lse[row] = empty ? fire_p2_neg_inf() : mx + logf(sum);
+    probs[offset] = fire_f32_to_f16(valid[0] ? a*inv : 0.f);
+    probs[offset+256] = fire_f32_to_f16(valid[1] ? b*inv : 0.f);
+}
+
 extern "C" __global__ void fire_cuda_attn_softmax_fwd_p3(
     const unsigned char* scores,
     unsigned char* probs,
@@ -1513,7 +1694,9 @@ extern "C" __global__ void fire_cuda_attn_softmax_fwd_p3(
     unsigned long long bias_b_stride,
     unsigned long long bias_h_stride,
     unsigned long long bias_q_stride,
-    unsigned long long bias_k_stride
+    unsigned long long bias_k_stride,
+    unsigned int query_start,
+    unsigned int full_seq_q
 ) {
     __shared__ float s_val[8];
     __shared__ float s_sum[8];
@@ -1528,7 +1711,9 @@ extern "C" __global__ void fire_cuda_attn_softmax_fwd_p3(
     for (unsigned long long row = (unsigned long long)blockIdx.x;
          row < total_rows;
          row += (unsigned long long)gridDim.x) {
-        unsigned int q_idx = (unsigned int)(row % (unsigned long long)seq_q);
+        // Scores are compact. O, dO and logsumexp retain their full head pitch.
+        const unsigned long long full_row = (row / seq_q) * full_seq_q + query_start + row % seq_q;
+        unsigned int q_idx = query_start + (unsigned int)(row % (unsigned long long)seq_q);
         unsigned long long tmp = row / (unsigned long long)seq_q;
         unsigned int h = (unsigned int)(tmp % (unsigned long long)num_heads);
         unsigned int b = (unsigned int)(tmp / (unsigned long long)num_heads);
@@ -1634,7 +1819,7 @@ extern "C" __global__ void fire_cuda_attn_softmax_fwd_p3(
                 fire_store_elem(probs, row_base + (unsigned long long)kv_idx, probs_dtype_code, 0.0f);
             }
             if (tid == 0u) {
-                lse[row] = fire_p2_neg_inf();
+                lse[full_row] = fire_p2_neg_inf();
             }
             __syncthreads();
             continue;
@@ -1701,7 +1886,7 @@ extern "C" __global__ void fire_cuda_attn_softmax_fwd_p3(
         int valid_out = (sum_exp > 0.0f || isnan(sum_exp) || isnan(row_max)) ? 1 : 0;
         float inv_sum = (valid_out != 0) ? (1.0f / sum_exp) : 0.0f;
         if (tid == 0u) {
-            lse[row] = (valid_out != 0) ? (row_max + logf(sum_exp)) : fire_p2_neg_inf();
+            lse[full_row] = (valid_out != 0) ? (row_max + logf(sum_exp)) : fire_p2_neg_inf();
         }
 
         if (seq_k <= 1024u) {
@@ -1743,6 +1928,13 @@ extern "C" __global__ void fire_cuda_attn_softmax_fwd_p3(
 "#
 );
 
+/// Opt-in Turing MMA backward. Built only on a compatible live device.
+pub(crate) const CUDA_SM75_ATTN_BWD_SRC: &str = concat!(
+    cuda_dtype_header_str!(),
+    cuda_p2_flash_helpers_str!(),
+    include_str!("attention_sm75.cu")
+);
+
 /// Standalone NVRTC fused attention backward softmax kernel (`fire_cuda_attn_softmax_bwd_p3`)
 /// computing `delta = dot(dO, O)` per row in registers and overwriting `dP -> P` and
 /// `S -> dS_unscaled = P * (dP - delta)` in a single pass (`scale` applied in `cuBLAS` `alpha`).
@@ -1776,7 +1968,12 @@ extern "C" __global__ void fire_cuda_attn_softmax_bwd_p3(
     unsigned long long bias_b_stride,
     unsigned long long bias_h_stride,
     unsigned long long bias_q_stride,
-    unsigned long long bias_k_stride
+    unsigned long long bias_k_stride,
+    unsigned int query_start,
+    unsigned int full_seq_q,
+    const unsigned short* q_half, const unsigned short* k_half,
+    float* q_float, float* k_float,
+    unsigned long long q_off, unsigned long long k_off
 ) {
     __shared__ float s_delta[8];
 
@@ -1789,7 +1986,18 @@ extern "C" __global__ void fire_cuda_attn_softmax_bwd_p3(
     for (unsigned long long row = (unsigned long long)blockIdx.x;
          row < total_rows;
          row += (unsigned long long)gridDim.x) {
-        unsigned long long o_row_base = row * (unsigned long long)head_dim;
+        // Scores are compact. O, dO and logsumexp retain their full head pitch.
+        const unsigned long long full_row = (row / seq_q) * full_seq_q + query_start + row % seq_q;
+        unsigned long long o_row_base = full_row * (unsigned long long)head_dim;
+        // Untiled MHA has one CTA per Q and K row. Pack both FP32 GEMM
+        // operands before mask handling, including entirely masked rows.
+        if (q_float != nullptr) {
+            for (unsigned int d=tid; d<head_dim; d+=256u) {
+                unsigned long long i=o_row_base+d;
+                q_float[i]=fire_f16_to_f32(q_half[q_off+i]);
+                k_float[i]=fire_f16_to_f32(k_half[k_off+i]);
+            }
+        }
         float local_dot = 0.0f;
         for (unsigned int d = tid; d < head_dim; d += 256u) {
             float g = fire_load_elem(grad_out, go_off + o_row_base + (unsigned long long)d, q_dtype_code);
@@ -1816,19 +2024,23 @@ extern "C" __global__ void fire_cuda_attn_softmax_bwd_p3(
         __syncthreads();
 
         float delta = s_delta[0];
-        float lse_q = lse[lse_off + row];
+        float lse_q = lse[lse_off + full_row];
         unsigned long long row_base = row * (unsigned long long)seq_k;
+        // Each CTA owns an entire dP row. FP16 P occupies the first half of
+        // that FP32 row, so different CTAs never touch the same storage.
+        const bool pack = q_dtype_code != scores_dtype_code;
+        const unsigned long long p_base = pack ? 2ULL * row_base : row_base;
 
         if (isinf(lse_q) && lse_q < 0.0f) {
             for (unsigned int kv_idx = tid; kv_idx < seq_k; kv_idx += 256u) {
-                fire_store_elem(p_out, row_base + (unsigned long long)kv_idx, q_dtype_code, 0.0f);
+                fire_store_elem(p_out, p_base + kv_idx, q_dtype_code, 0.0f);
                 fire_store_elem(s_and_ds, row_base + (unsigned long long)kv_idx, scores_dtype_code, 0.0f);
             }
             __syncthreads();
             continue;
         }
 
-        unsigned int q_idx = (unsigned int)(row % (unsigned long long)seq_q);
+        unsigned int q_idx = query_start + (unsigned int)(row % (unsigned long long)seq_q);
         unsigned long long tmp = row / (unsigned long long)seq_q;
         unsigned int h = (unsigned int)(tmp % (unsigned long long)num_heads);
         unsigned int b = (unsigned int)(tmp / (unsigned long long)num_heads);
@@ -1839,10 +2051,11 @@ extern "C" __global__ void fire_cuda_attn_softmax_bwd_p3(
                 + (unsigned long long)q_idx * bias_q_stride)
             : 0ULL;
 
-        for (unsigned int kv_idx = tid; kv_idx < seq_k; kv_idx += 256u) {
+        for (unsigned long long tile = 0; tile < seq_k; tile += 256ULL) {
+            unsigned int kv_idx = (unsigned int)(tile + tid);
             float p = 0.0f;
             float ds = 0.0f;
-            if (fire_p2_flash_unmasked(q_idx, kv_idx, score_mod_code, window_size) != 0) {
+            if (kv_idx < seq_k && fire_p2_flash_unmasked(q_idx, kv_idx, score_mod_code, window_size) != 0) {
                 int ok = 1;
                 float bv = 0.0f;
                 if (has_bias != 0) {
@@ -1864,7 +2077,11 @@ extern "C" __global__ void fire_cuda_attn_softmax_bwd_p3(
                     }
                 }
             }
-            fire_store_elem(p_out, row_base + (unsigned long long)kv_idx, q_dtype_code, p);
+            // Only tile zero can overwrite dP in its own tile. Every later
+            // packed write lands in a previous tile, so fence all reads first.
+            if (pack) __syncthreads();
+            if (kv_idx >= seq_k) continue;
+            fire_store_elem(p_out, p_base + kv_idx, q_dtype_code, p);
             fire_store_elem(s_and_ds, row_base + (unsigned long long)kv_idx, scores_dtype_code, ds);
         }
         __syncthreads();
@@ -2007,7 +2224,7 @@ extern "C" __global__ void fire_cuda_ce_ext_bwd_p3(
 "#
 );
 
-/// Returns all 19 Wave 2/3 (`P2`/`P3`) standalone NVRTC `(entry_name, source)` pairs (not added to
+/// Returns Wave 2/3 (`P2`/`P3`) standalone NVRTC `(entry_name, source)` pairs (not added to
 /// `cuda_full_kernel_catalog()` so the 80-kernel catalog invariant remains unchanged).
 pub fn p2_cuda_kernel_catalog() -> Vec<(&'static str, &'static str)> {
     vec![
@@ -2016,6 +2233,8 @@ pub fn p2_cuda_kernel_catalog() -> Vec<(&'static str, &'static str)> {
             CUDA_P2_STRIDED_TO_DENSE_SRC,
         ),
         ("fire_cuda_cast_strided_p2", CUDA_P2_CAST_STRIDED_SRC),
+        ("fire_cuda_pack_head128", CUDA_P2_STRIDED_TO_DENSE_SRC),
+        ("fire_cuda_attn_softmax512", CUDA_P3_ATTN_SOFTMAX_FWD_SRC),
         (
             "fire_cuda_compare_broadcast_p2",
             CUDA_P2_COMPARE_BROADCAST_SRC,
@@ -2031,6 +2250,10 @@ pub fn p2_cuda_kernel_catalog() -> Vec<(&'static str, &'static str)> {
         ),
         ("fire_cuda_arange_p2", CUDA_P2_ARANGE_SRC),
         ("fire_cuda_reduce_axis_block_p2", CUDA_P2_REDUCE_BLOCK_SRC),
+        (
+            "fire_cuda_reduce_sum_squares_strided_p2",
+            CUDA_P2_REDUCE_SUM_SQUARES_STRIDED_SRC,
+        ),
         ("fire_cuda_reduce_stage1_p2", CUDA_P2_REDUCE_STAGE1_SRC),
         ("fire_cuda_flash_attn_fwd_p2", CUDA_P2_FLASH_ATTN_FWD_SRC),
         (
@@ -2119,9 +2342,9 @@ mod tests {
     }
 
     #[test]
-    fn p2_cuda_catalog_has_19_unique_standalone_balanced_kernels() {
+    fn p2_cuda_catalog_has_22_unique_standalone_balanced_kernels() {
         let cat = p2_cuda_kernel_catalog();
-        assert_eq!(cat.len(), 19);
+        assert_eq!(cat.len(), 22);
         let mut seen = HashSet::new();
         for &(entry, src) in &cat {
             assert!(seen.insert(entry), "duplicate P2 kernel '{entry}'");

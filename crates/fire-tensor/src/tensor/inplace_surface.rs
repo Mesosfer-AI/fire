@@ -545,6 +545,22 @@ impl Tensor {
         validate_same_dtype("sub_", self, other)?;
         check_inplace_broadcast_shape("sub_", self.shape(), other.shape())?;
 
+        // Muon's final parameter update already has a dense FP32 delta. Avoid
+        // allocating a second full stack and copying the subtraction back.
+        if alpha == 1.0
+            && !is_grad_enabled()
+            && matches!(self.device(), Device::Cuda(_))
+            && self.dtype() == DType::F32
+            && self.rank() <= 8
+            && self.shape() == other.shape()
+            && self.is_contiguous()
+            && other.is_contiguous()
+            && self.storage_id() != other.storage_id()
+        {
+            self.add_scaled_(other, -1.0)?;
+            return Ok(self.clone());
+        }
+
         if self.dtype().is_integer() {
             let a = validate_int_scalar_f64("sub_", alpha, self.dtype())?;
             if let Device::Cuda(ord) = self.device() {

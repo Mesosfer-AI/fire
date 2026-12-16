@@ -2360,6 +2360,87 @@ pub fn run_tanh_backward_from_output_cuda(
     Ok(StorageBuffer::Cuda(grad_in))
 }
 
+/// Add a branch to the FP32 stream and produce its unweighted FP16 RMSNorm.
+pub fn run_residual_rms768_cuda(
+    x: TensorView<'_>,
+    branch: TensorView<'_>,
+    eps: f32,
+) -> FireResult<(StorageBuffer, StorageBuffer)> {
+    run_weighted_residual_rms768_cuda(x, branch, eps, None)
+}
+
+/// Optional trainable scalar coefficients remain on the device.
+pub fn run_weighted_residual_rms768_cuda(
+    x: TensorView<'_>,
+    branch: TensorView<'_>,
+    eps: f32,
+    scales: Option<[TensorView<'_>; 2]>,
+) -> FireResult<(StorageBuffer, StorageBuffer)> {
+    ensure_same_device(x.device(), branch.device(), "residual_rms768")?;
+    if let Some(pair) = scales {
+        for s in pair {
+            ensure_same_device(x.device(), s.device(), "residual_rms768")?;
+        }
+    }
+    let Device::Cuda(ordinal) = x.device() else {
+        return Err(FireError::DeviceMismatch("residual_rms768 expects CUDA".into()));
+    };
+    let ctx = cuda::cuda_context_for_ordinal(ordinal)?;
+    let (sum, norm) = ctx.run_residual_rms768(x, branch, eps, scales)?;
+    record_cuda_op(ordinal);
+    Ok((StorageBuffer::Cuda(sum), StorageBuffer::Cuda(norm)))
+}
+
+/// Add a restored FP16 projection or return its FP16 gradient.
+pub fn run_mlp_residual4_cuda(
+    stream: TensorView<'_>,
+    projection: Option<TensorView<'_>>,
+) -> FireResult<StorageBuffer> {
+    let Device::Cuda(ordinal) = stream.device() else {
+        return Err(FireError::DeviceMismatch("mlp_residual4 expects CUDA".into()));
+    };
+    if let Some(p) = projection {
+        ensure_same_device(stream.device(), p.device(), "mlp_residual4")?;
+    }
+    let out = cuda::cuda_context_for_ordinal(ordinal)?.run_mlp_residual4(stream, projection)?;
+    record_cuda_op(ordinal);
+    Ok(StorageBuffer::Cuda(out))
+}
+
+/// CUDA FP16 logit softcap, or its gradient with FP32 upstream.
+pub fn run_softcap15_cuda(
+    x: TensorView<'_>,
+    grad: Option<TensorView<'_>>,
+) -> FireResult<StorageBuffer> {
+    let Device::Cuda(ordinal) = x.device() else {
+        return Err(FireError::DeviceMismatch("softcap15 expects CUDA".into()));
+    };
+    if let Some(g) = grad {
+        ensure_same_device(x.device(), g.device(), "softcap15")?;
+    }
+    let ctx = cuda::cuda_context_for_ordinal(ordinal)?;
+    let out = ctx.run_softcap15(x, grad)?;
+    record_cuda_op(ordinal);
+    Ok(StorageBuffer::Cuda(out))
+}
+
+/// Fused scaled squared ReLU, or its vector-Jacobian product when grad is supplied.
+pub fn run_scaled_relu2_cuda(
+    x: TensorView<'_>,
+    grad: Option<TensorView<'_>>,
+) -> FireResult<StorageBuffer> {
+    let Device::Cuda(ordinal) = x.device() else {
+        return Err(FireError::DeviceMismatch("scaled_relu2 expects CUDA".into()));
+    };
+    if let Some(g) = grad {
+        ensure_same_device(x.device(), g.device(), "scaled_relu2")?;
+    }
+    let ctx = cuda::cuda_context_for_ordinal(ordinal)?;
+    let out = ctx.run_scaled_relu2(x, grad)?;
+    record_cuda_op(ordinal);
+    Ok(StorageBuffer::Cuda(out))
+}
+
 /// Fills a strided view in-place on `Device::Igpu` with zero host fallback.
 pub fn run_fill_strided_igpu(
     dst: &mut StorageBuffer,

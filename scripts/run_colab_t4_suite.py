@@ -30,7 +30,8 @@ ADAMW_TRIAL_STATE_ATOL = 2e-6
 ADAMW_TRIAL_PARITY_STEPS = 3
 ADAMW_PARITY_CASES = ("float32", "float16", "d12_float32", "d12_float16")
 ADAMW_INIT_FINGERPRINT = "initialization_sha256"
-D12_KERNEL_PARITY_CASES = ("d12_fp16_softcap_ce", "d12_f32_muon_row_norm", "d12_f32_muon_frobenius")
+D12_KERNEL_PARITY_CASES = ("d12_fp16_softcap_ce", "d12_f32_muon_row_norm",
+                           "d12_f32_muon_column_norm", "d12_f32_muon_frobenius")
 POLAR_COEFFS = (
     (8.156554524902461, -22.48329292557795, 15.878769915207462), (4.042929935166739, -2.808917465908714, 0.5000178451051316),
     (3.8916678022926607, -2.772484153217685, 0.5060648178503393), (3.285753657755655, -2.3681294933425376, 0.46449024233003106),
@@ -263,7 +264,7 @@ def worker_parity(
 ) -> dict[str, Any]:
     import numpy as np
     mod, sync = _load_mod(framework, dtype)
-    from benchmark_nanochat_colab_t4 import install_fused_adamw, make_nanochat_config
+    from benchmark_nanochat_colab_t4 import configure_fp16_mlp, install_fused_adamw, make_nanochat_config
     from nanochat.common import COMPUTE_DTYPE
     from nanochat.engine import KVCache
     from nanochat.gpt import GPT
@@ -272,6 +273,7 @@ def worker_parity(
         mod.manual_seed(ADAMW_TRIAL_SEED)
         mod.cuda.manual_seed_all(ADAMW_TRIAL_SEED)
     model = GPT(cfg); model.init_weights(); model.to("cuda")
+    configure_fp16_mlp(model, mod, framework, dtype, scale)
     initial_fingerprint = None
     if scale == "d12":
         idx = mod.randint(0, cfg.vocab_size, (bsz, seq_len), device="cuda", dtype=mod.int64)
@@ -442,9 +444,10 @@ def worker_micro(framework: str) -> dict[str, Any]:
             if is_fire and i == 0: mod.reset_execution_stats()
             sync(); t0 = time.perf_counter(); y = fn(); sync(); t1 = time.perf_counter()
             if is_fire and i == 0: fs = _exec_stats(mod)
+            backward_start = time.perf_counter()
             backward(y); sync(); t2 = time.perf_counter()
             if is_fire and i == 0: fbs = _exec_stats(mod)
-            ft.append((t1 - t0) * 1000.0); bt.append((t2 - t1) * 1000.0)
+            ft.append((t1 - t0) * 1000.0); bt.append((t2 - backward_start) * 1000.0)
         mf, mb = statistics.median(ft), statistics.median(bt)
         return {"fwd_ms": round(mf, 4), "bwd_ms": round(mb, 4), "fwd_bwd_ms": round(mf + mb, 4), **({"fwd_stats": fs, "fwd_bwd_stats": fbs} if fs else {})}
     out: dict[str, Any] = {}
@@ -540,7 +543,7 @@ def worker_micro(framework: str) -> dict[str, Any]:
         return result
 
     def _d12_muon_norm(dim: int | tuple[int, int]) -> dict[str, Any]:
-        x = rn(12, 3072, 768)
+        x = rn(12, 768, 3072) if dim == -2 else rn(12, 3072, 768)
         result = _bench(lambda: x.norm(dim=dim, keepdim=True))
         if is_fire:
             from fire.testing import assert_close
@@ -574,6 +577,7 @@ def worker_micro(framework: str) -> dict[str, Any]:
     _run("d12_fp16_sdpa_full", lambda: _d12_attention(512))
     _run("d12_fp16_softcap_ce", _d12_fp16_softcap_ce)
     _run("d12_f32_muon_row_norm", lambda: _d12_muon_norm(-1))
+    _run("d12_f32_muon_column_norm", lambda: _d12_muon_norm(-2))
     _run("d12_f32_muon_frobenius", lambda: _d12_muon_norm((-2, -1)))
     _run("d12_f32_muon_wide", lambda: _d12_muon(768, 3072))
     _run("d12_f32_muon_tall", lambda: _d12_muon(3072, 768))
@@ -636,7 +640,7 @@ def print_summary(results: dict[str, Any]) -> None:
                 delta = f"{fr_ms - pt_ms:+.2f}" if fr_ms is not None and pt_ms is not None else "—"
                 fallback = counts.get(phase, {}).get("cpu_fallback_ops", "—")
                 print(f"{scale + ' ' + short:<9} | {phase.removeprefix('optimizer_'):<16} | {fr_text:>9} | {pt_text:>9} | {delta:>9} | {fallback:>9}", flush=True)
-            step_stats = fire.get("step_execution_stats", {})
+            step_stats = fire.get("timed_execution_stats", fire.get("step_execution_stats", {}))
             if step_stats:
                 print(f"  Fire step ops -> cuda={step_stats['cuda_ops']}, fallback={step_stats['cpu_fallback_ops']}, cpu={step_stats['cpu_ops']}", flush=True)
     mf, mp = results.get("micro_profiler_t4", {}).get("fire", {}), results.get("micro_profiler_t4", {}).get("pytorch", {})
@@ -658,6 +662,7 @@ def print_summary(results: dict[str, Any]) -> None:
         "d12_fp16_sdpa_full": ("FP16 full-context SDPA backward", "bwd_ms"),
         "d12_fp16_softcap_ce": ("FP16 cast + softcap CE backward", "bwd_ms"),
         "d12_f32_muon_row_norm": ("FP32 Muon row norm", "median_ms"),
+        "d12_f32_muon_column_norm": ("FP32 Muon column norm", "median_ms"),
         "d12_f32_muon_frobenius": ("FP32 Muon Frobenius norm", "median_ms"),
         "d12_f32_muon_wide": ("FP32 Muon update [12, 768, 3072]", "median_ms"),
         "d12_f32_muon_tall": ("FP32 Muon update [12, 3072, 768]", "median_ms"),
@@ -894,7 +899,8 @@ def orchestrate(patch_after: bool = False, fused_adamw: bool = False) -> None:
             )
     kv_infer = {f"{fw}_d6_{dt}": wk("kv_infer", f"Suite B KVCache {fw} d6 {dt}", ("--framework", fw, "--dtype", dt), 240) for fw in ("fire", "pytorch") for dt in ("float32", "float16")}
     native_opt = wk("native_opt", "Suite B Native Rust fire.optim d6 f32", tmo=240)
-    d6_fb = training.get("fire_d6_float32", {}).get("step_execution_stats", {}).get("cpu_fallback_ops", 0)
+    d6_run = training.get("fire_d6_float32", {})
+    d6_fb = d6_run.get("timed_execution_stats", d6_run.get("step_execution_stats", {})).get("cpu_fallback_ops", 0)
     fb_diag = wk("fallback_diag", f"Fallback Diagnostic (residual fb={d6_fb})", tmo=180) if (isinstance(d6_fb, int) and d6_fb > 0) else None
     micro = {"fire": wk("micro_fire", "Suite C Micro-Profiler Fire (8 families)", tmo=360), "pytorch": wk("micro_pt", "Suite C Micro-Profiler PyTorch (8 families)", tmo=240)}
 

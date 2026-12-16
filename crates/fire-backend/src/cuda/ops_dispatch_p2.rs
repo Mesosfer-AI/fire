@@ -6,24 +6,24 @@ use std::ptr;
 
 use fire_types::{DType, FireError, FireResult, Shape, Strides};
 
+use crate::cuda::CublasGemmParams;
 use crate::cuda::kernels::cuda_float_dtype_code;
 use crate::cuda::kernels_nanochat::{
-    cuda_nanochat_float_dtype_code, Broadcast2Meta, Broadcast3Meta, Strided1Meta,
+    Broadcast2Meta, Broadcast3Meta, Strided1Meta, cuda_nanochat_float_dtype_code,
 };
 use crate::cuda::kernels_p2::{
     CUDA_P2_ARANGE_SRC, CUDA_P2_CAST_STRIDED_SRC, CUDA_P2_COMPARE_BROADCAST_SRC,
     CUDA_P2_COMPARE_SCALAR_SRC, CUDA_P2_FLASH_ATTN_BWD_DKV_SRC, CUDA_P2_FLASH_ATTN_BWD_DQ_SRC,
     CUDA_P2_FLASH_ATTN_BWD_PREP_SRC, CUDA_P2_FLASH_ATTN_FWD_SRC, CUDA_P2_FLOAT_PRED_SRC,
     CUDA_P2_LOGICAL_BINARY_SRC, CUDA_P2_LOGICAL_UNARY_SRC, CUDA_P2_MASKED_FILL_STRIDED_SRC,
-    CUDA_P2_REDUCE_BLOCK_SRC, CUDA_P2_REDUCE_STAGE1_SRC, CUDA_P2_STRIDED_TO_DENSE_SRC,
-    CUDA_P2_WHERE_BROADCAST_SRC, CUDA_P3_ATTN_SOFTMAX_BWD_SRC, CUDA_P3_ATTN_SOFTMAX_FWD_SRC,
-    CUDA_P3_CE_EXT_BWD_SRC,
+    CUDA_P2_REDUCE_BLOCK_SRC, CUDA_P2_REDUCE_STAGE1_SRC, CUDA_P2_REDUCE_SUM_SQUARES_STRIDED_SRC,
+    CUDA_P2_STRIDED_TO_DENSE_SRC, CUDA_P2_WHERE_BROADCAST_SRC, CUDA_P3_ATTN_SOFTMAX_BWD_SRC,
+    CUDA_P3_ATTN_SOFTMAX_FWD_SRC, CUDA_P3_CE_EXT_BWD_SRC,
 };
 use crate::cuda::kernels_wave10::CudaReduceOp;
 use crate::cuda::kernels_wave13::cuda_wave13_dtype17_code;
 use crate::cuda::nvrtc::PtxCacheHit;
 use crate::cuda::pool::CudaBuffer;
-use crate::cuda::CublasGemmParams;
 use crate::{StorageBuffer, TensorView};
 
 const BLOCK_1D: u32 = 256;
@@ -209,20 +209,8 @@ fn resolve_scalar_f64_cmp(dtype: DType, cmp_code: u32, val: f64) -> (u32, u32, f
     }
     // Always-false (3) vs Always-true (4) helper from ordering sign:
     // ord_gt_rhs: every element x > val; ord_lt_rhs: every element x < val.
-    let always_from_gt = |c: u32| -> u32 {
-        if matches!(c, 1 | 4 | 5) {
-            4
-        } else {
-            3
-        }
-    };
-    let always_from_lt = |c: u32| -> u32 {
-        if matches!(c, 1..=3) {
-            4
-        } else {
-            3
-        }
-    };
+    let always_from_gt = |c: u32| -> u32 { if matches!(c, 1 | 4 | 5) { 4 } else { 3 } };
+    let always_from_lt = |c: u32| -> u32 { if matches!(c, 1..=3) { 4 } else { 3 } };
     if val.is_nan() {
         return (cmp_code, if cmp_code == 1 { 4 } else { 3 }, val, 0, 0);
     }
@@ -337,6 +325,22 @@ fn resolve_scalar_i64_cmp(dtype: DType, cmp_code: u32, val: i64) -> (u32, u32, f
     }
 }
 
+// Opt in for finite FP16 self-attention. GQA packs multiple heads per GEMM
+// and cannot advance a single query block across all of them.
+fn attention_query_tile(dtype: DType, ratio: usize, q: usize, k: usize, mask: u32) -> usize {
+    if dtype == DType::F16
+        && ratio == 1
+        && q == k
+        && q > 256
+        && matches!(mask, 1 | 2 | 7)
+        && std::env::var_os("FIRE_CUDA_TILED_ATTN").as_deref() == Some(std::ffi::OsStr::new("1"))
+    {
+        256
+    } else {
+        q
+    }
+}
+
 enum CudaBufRefP2<'a> {
     Borrowed(&'a CudaBuffer),
     Owned(CudaBuffer),
@@ -445,7 +449,39 @@ impl super::CudaContext {
             return Ok(PtxCacheHit::Memory);
         }
         let mut meta = pack_strided1_u(dims, strides, OP)?;
-        let grid = grid_1d_strided(numel, OP)?;
+        // BTHD -> BHTD copies in attention have unit stride across the head.
+        // Address aligned rows in 8-byte words so each index calculation
+        // transfers four FP16 or two FP32 values. Bounds were checked in bytes.
+        let mut src_offset = src_offset;
+        let mut numel = numel;
+        let mut elem_bytes = elem_bytes;
+        if let ([_, _, _, width], [sb, sh, st, 1], 2 | 4) = (dims, strides, elem_bytes) {
+            let lanes = 8 / elem_bytes;
+            if [src_offset, *width, *sb, *sh, *st]
+                .iter()
+                .all(|v| v.is_multiple_of(lanes))
+                && src.device_ptr().is_multiple_of(8)
+                && dst.device_ptr().is_multiple_of(8)
+            {
+                meta.dims[3] /= lanes as u64;
+                for stride in &mut meta.strides[..3] {
+                    *stride /= lanes as i64;
+                }
+                src_offset /= lanes;
+                numel /= lanes;
+                elem_bytes = 8;
+            }
+        }
+        let pack_head = matches!(dims, [_, _, _, 128])
+            && meta.dims[3] == 32
+            && elem_bytes == 8
+            && numel / 32 <= u32::MAX as usize
+            && src_offset.is_multiple_of(2)
+            && meta.strides[..3].iter().all(|s| s % 2 == 0)
+            && src.device_ptr().is_multiple_of(16)
+            && dst.device_ptr().is_multiple_of(16)
+            && std::env::var_os("FIRE_CUDA_HEAD128_PACK").as_deref() != Some(std::ffi::OsStr::new("0"));
+        let grid = grid_1d_strided(if pack_head { numel / 2 } else { numel }, OP)?;
         let mut src_ptr = src.device_ptr();
         let mut dst_ptr = dst.device_ptr();
         let mut src_off = checked_u64(src_offset, OP, "src_offset")?;
@@ -463,7 +499,7 @@ impl super::CudaContext {
         // `fire_cuda_strided_to_dense_p2` ABI exactly.
         unsafe {
             self.launch_cached_kernel(
-                "fire_cuda_strided_to_dense_p2",
+                if pack_head { "fire_cuda_pack_head128" } else { "fire_cuda_strided_to_dense_p2" },
                 CUDA_P2_STRIDED_TO_DENSE_SRC,
                 &[],
                 grid,
@@ -668,7 +704,16 @@ impl super::CudaContext {
             OP,
             "a",
         )?;
-        let mut meta = pack_strided1_u(a.shape.dims(), a.strides.as_slice(), OP)?;
+        // A dense cautious-decay mask needs one linear read per parameter.
+        let mut meta = if a.dtype == DType::F32
+            && a.shape.rank() == 3
+            && a.is_contiguous()
+            && super::ops_dispatch_nanochat::fast_stack_indexing()
+        {
+            pack_strided1_u(&[numel], &[1], OP)?
+        } else {
+            pack_strided1_u(a.shape.dims(), a.strides.as_slice(), OP)?
+        };
         let out = self.pool.alloc_uninit(numel)?;
         let grid = grid_1d_strided(numel, OP)?;
         let mut a_ptr = a_buf.device_ptr();
@@ -1230,6 +1275,52 @@ impl super::CudaContext {
             .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: outer*inner overflow")))?;
         if total_slices == 0 || axis == 0 {
             return Ok(PtxCacheHit::Memory);
+        }
+
+        // Matches fire_cuda_reduce_sum_squares_strided_p2.
+        const TILE_COLS: usize = 8;
+        // Keep one block per slice for small output grids where tiling would limit parallelism.
+        if op == CudaReduceOp::SumSquares
+            && dtype == DType::F32
+            && inner >= TILE_COLS
+            && total_slices >= BLOCK_1D as usize
+        {
+            let tiles_per_outer = inner.div_ceil(TILE_COLS);
+            // At most as many tiles as the already-checked number of output slices.
+            let total_tiles = outer * tiles_per_outer;
+            let grid = [
+                checked_u32(total_tiles.min(MAX_GRID_X), OP, "grid_x")?,
+                1,
+                1,
+            ];
+            let mut x_ptr = x.device_ptr();
+            let mut out_ptr = out.device_ptr();
+            let mut x_off = checked_u64(x_offset, OP, "x_offset")?;
+            let mut axis = checked_u64(axis, OP, "axis")?;
+            let mut inner = checked_u64(inner, OP, "inner")?;
+            let mut tiles_per_outer = checked_u64(tiles_per_outer, OP, "tiles_per_outer")?;
+            let mut total_tiles = checked_u64(total_tiles, OP, "total_tiles")?;
+            let mut args = [
+                arg_ptr(&mut x_ptr),
+                arg_ptr(&mut out_ptr),
+                arg_ptr(&mut x_off),
+                arg_ptr(&mut axis),
+                arg_ptr(&mut inner),
+                arg_ptr(&mut tiles_per_outer),
+                arg_ptr(&mut total_tiles),
+            ];
+            // SAFETY: The caller validated the input range, output capacity and buffer ownership.
+            return unsafe {
+                self.launch_cached_kernel(
+                    "fire_cuda_reduce_sum_squares_strided_p2",
+                    CUDA_P2_REDUCE_SUM_SQUARES_STRIDED_SRC,
+                    &[],
+                    grid,
+                    [BLOCK_1D, 1, 1],
+                    0,
+                    &mut args,
+                )
+            };
         }
 
         // Two-stage multi-block reduction for large contiguous reductions (`inner == 1`).
@@ -1919,8 +2010,10 @@ impl super::CudaContext {
         let m_grp = gqa_ratio
             .checked_mul(seq_q)
             .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: m_grp overflow")))?;
-        let scores_numel = lse_numel
-            .checked_mul(seq_k)
+        let tile = attention_query_tile(q.dtype, gqa_ratio, seq_q, seq_k, score_mod_code);
+        let scores_numel = batch_count
+            .checked_mul(gqa_ratio * tile)
+            .and_then(|n| n.checked_mul(seq_k))
             .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: scores numel overflow")))?;
         let q_stride = i64::try_from(
             m_grp
@@ -1934,12 +2027,6 @@ impl super::CudaContext {
                 .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: k_stride overflow")))?,
         )
         .map_err(|_| FireError::InvalidArgument(format!("{OP}: k_stride overflows i64")))?;
-        let s_stride = i64::try_from(
-            m_grp
-                .checked_mul(seq_k)
-                .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: s_stride overflow")))?,
-        )
-        .map_err(|_| FireError::InvalidArgument(format!("{OP}: s_stride overflows i64")))?;
 
         let use_f32_scores = q.dtype == DType::F16;
         let scores_dtype = if use_f32_scores { DType::F32 } else { q.dtype };
@@ -1961,126 +2048,143 @@ impl super::CudaContext {
         let mut out = self.pool.alloc_uninit(out_bytes)?;
         let lse = self.pool.alloc_uninit(lse_bytes)?;
 
-        // 1. S = scale * (Q_grp @ K^T) via cuBLAS StridedBatched (F16 inputs -> F32 scores)
-        self.cublas_gemm_row_major_mixed_c(
-            q_ref.as_buf(),
-            k_ref.as_buf(),
-            &mut s_buf,
-            CublasGemmParams {
-                batch_count,
-                m: m_grp,
-                n: seq_k,
-                k: head_dim,
-                a_offset: q_off_sz,
-                b_offset: k_off_sz,
-                c_offset: 0,
-                trans_a: false,
-                trans_b: true,
-                lda: head_dim,
-                ldb: head_dim,
-                ldc: seq_k,
-                stride_a: q_stride,
-                stride_b: k_stride,
-                stride_c: s_stride,
-                alpha: scale,
-                beta: 0.0,
-                dtype: q.dtype,
-            },
-            scores_dtype,
-        )?;
+        // Start at the last query block so the first GEMMs cover every key.
+        // Earlier causal blocks need only the prefix ending at their last query.
+        for start in (0..seq_q).step_by(tile).rev() {
+            let q_rows = tile.min(seq_q - start);
+            let m_grp = gqa_ratio * q_rows;
+            // A general bias (7) can expose future keys, including on the first tile.
+            let seq_k = if tile < seq_q && matches!(score_mod_code, 1 | 2) {
+                start + q_rows
+            } else {
+                seq_k
+            };
+            let s_stride = i64::try_from(m_grp * seq_k)
+                .map_err(|_| FireError::InvalidArgument(format!("{OP}: score stride overflow")))?;
+            let q_base = start * head_dim;
+            // 1. S = scale * (Q_grp @ K^T) via cuBLAS StridedBatched (F16 inputs -> F32 scores)
+            self.cublas_gemm_row_major_mixed_c(
+                q_ref.as_buf(),
+                k_ref.as_buf(),
+                &mut s_buf,
+                CublasGemmParams {
+                    batch_count,
+                    m: m_grp,
+                    n: seq_k,
+                    k: head_dim,
+                    a_offset: q_off_sz + q_base,
+                    b_offset: k_off_sz,
+                    c_offset: 0,
+                    trans_a: false,
+                    trans_b: true,
+                    lda: head_dim,
+                    ldb: head_dim,
+                    ldc: seq_k,
+                    stride_a: q_stride,
+                    stride_b: k_stride,
+                    stride_c: s_stride,
+                    alpha: scale,
+                    beta: 0.0,
+                    dtype: q.dtype,
+                },
+                scores_dtype,
+            )?;
 
-        // 2. Single-pass masked softmax: S (F32 for F16, else q.dtype) -> P (q.dtype) + F32 LSE
-        let mut s_ptr = s_buf.device_ptr();
-        let mut p_ptr = p_buf_opt.as_ref().map_or(s_ptr, CudaBuffer::device_ptr);
-        let (mut bias_ptr, bias_off_sz, mut bias_dt, bias_st) = match &bias_info {
-            Some((r, off, dt, st)) => (r.device_ptr(), *off, *dt, *st),
-            None => (0u64, 0usize, 0i32, [0u64; 4]),
-        };
-        let mut lse_ptr = lse.device_ptr();
-        let mut bias_off = checked_u64(bias_off_sz, OP, "bias_off")?;
-        let mut batch_u32 = checked_u32(batch, OP, "batch")?;
-        let mut nh_u32 = checked_u32(num_heads, OP, "num_heads")?;
-        let mut sq_u32 = checked_u32(seq_q, OP, "seq_q")?;
-        let mut sk_u32 = checked_u32(seq_k, OP, "seq_k")?;
-        let mut sm_u32 = score_mod_code;
-        let mut win_u32 = checked_u32(window_size, OP, "window_size")?;
-        let mut bb_st = bias_st[0];
-        let mut bh_st = bias_st[1];
-        let mut bq_st = bias_st[2];
-        let mut bk_st = bias_st[3];
+            // 2. Single-pass masked softmax: S (F32 for F16, else q.dtype) -> P (q.dtype) + F32 LSE
+            let mut s_ptr = s_buf.device_ptr();
+            let mut p_ptr = p_buf_opt.as_ref().map_or(s_ptr, CudaBuffer::device_ptr);
+            let (mut bias_ptr, bias_off_sz, mut bias_dt, bias_st) = match &bias_info {
+                Some((r, off, dt, st)) => (r.device_ptr(), *off, *dt, *st),
+                None => (0u64, 0usize, 0i32, [0u64; 4]),
+            };
+            let mut lse_ptr = lse.device_ptr();
+            let mut bias_off = checked_u64(bias_off_sz, OP, "bias_off")?;
+            let mut batch_u32 = checked_u32(batch, OP, "batch")?;
+            let mut nh_u32 = checked_u32(num_heads, OP, "num_heads")?;
+            let mut sq_u32 = checked_u32(q_rows, OP, "q_rows")?;
+            let mut start_u32 = checked_u32(start, OP, "query_start")?;
+            let mut full_u32 = checked_u32(seq_q, OP, "seq_q")?;
+            let mut sk_u32 = checked_u32(seq_k, OP, "seq_k")?;
+            let mut sm_u32 = score_mod_code;
+            let mut win_u32 = checked_u32(window_size, OP, "window_size")?;
+            let mut bb_st = bias_st[0];
+            let mut bh_st = bias_st[1];
+            let mut bq_st = bias_st[2];
+            let mut bk_st = bias_st[3];
 
-        let grid = [
-            checked_u32(lse_numel.clamp(1, MAX_GRID_X), OP, "grid_x")?,
-            1,
-            1,
-        ];
-        let mut sm_args = [
-            arg_ptr(&mut s_ptr),
-            arg_ptr(&mut p_ptr),
-            arg_ptr(&mut bias_ptr),
-            arg_ptr(&mut lse_ptr),
-            arg_ptr(&mut bias_off),
-            arg_ptr(&mut batch_u32),
-            arg_ptr(&mut nh_u32),
-            arg_ptr(&mut sq_u32),
-            arg_ptr(&mut sk_u32),
-            arg_ptr(&mut sm_u32),
-            arg_ptr(&mut win_u32),
-            arg_ptr(&mut has_bias),
-            arg_ptr(&mut scores_dtype_code),
-            arg_ptr(&mut probs_dtype_code),
-            arg_ptr(&mut bias_dt),
-            arg_ptr(&mut bb_st),
-            arg_ptr(&mut bh_st),
-            arg_ptr(&mut bq_st),
-            arg_ptr(&mut bk_st),
-        ];
-        // SAFETY: Validated pool buffers; `sm_args` matches `fire_cuda_attn_softmax_fwd_p3`.
-        unsafe {
-            self.launch_cached_kernel(
-                "fire_cuda_attn_softmax_fwd_p3",
-                CUDA_P3_ATTN_SOFTMAX_FWD_SRC,
-                &[],
-                grid,
-                [BLOCK_1D, 1, 1],
-                0,
-                &mut sm_args,
+            let grid = [
+                checked_u32((batch_count * m_grp).clamp(1, MAX_GRID_X), OP, "grid_x")?,
+                1,
+                1,
+            ];
+            let mut sm_args = [
+                arg_ptr(&mut s_ptr),
+                arg_ptr(&mut p_ptr),
+                arg_ptr(&mut bias_ptr),
+                arg_ptr(&mut lse_ptr),
+                arg_ptr(&mut bias_off),
+                arg_ptr(&mut batch_u32),
+                arg_ptr(&mut nh_u32),
+                arg_ptr(&mut sq_u32),
+                arg_ptr(&mut sk_u32),
+                arg_ptr(&mut sm_u32),
+                arg_ptr(&mut win_u32),
+                arg_ptr(&mut has_bias),
+                arg_ptr(&mut scores_dtype_code),
+                arg_ptr(&mut probs_dtype_code),
+                arg_ptr(&mut bias_dt),
+                arg_ptr(&mut bb_st),
+                arg_ptr(&mut bh_st),
+                arg_ptr(&mut bq_st),
+                arg_ptr(&mut bk_st),
+                arg_ptr(&mut start_u32),
+                arg_ptr(&mut full_u32),
+            ];
+            // The specialized kernel processes exactly one complete row per CTA.
+            let fast512 = use_f32_scores && seq_q == 512 && seq_k == 512
+                && q_rows == 512 && head_dim == 128 && gqa_ratio == 1
+                && batch_count * m_grp <= MAX_GRID_X
+                && std::env::var_os("FIRE_CUDA_SOFTMAX512").as_deref() != Some(std::ffi::OsStr::new("0"));
+            // SAFETY: Both entry points use the same pointer and scalar ABI.
+            unsafe {
+                self.launch_cached_kernel(
+                    if fast512 { "fire_cuda_attn_softmax512" } else { "fire_cuda_attn_softmax_fwd_p3" },
+                    CUDA_P3_ATTN_SOFTMAX_FWD_SRC,
+                    &[],
+                    grid,
+                    [BLOCK_1D, 1, 1],
+                    0,
+                    &mut sm_args,
+                )?;
+            }
+            let p_buf = p_buf_opt.as_ref().unwrap_or(&s_buf);
+            // 3. O = P_grp @ V via cuBLAS StridedBatched
+            self.cublas_gemm_row_major(
+                p_buf,
+                v_ref.as_buf(),
+                &mut out,
+                CublasGemmParams {
+                    batch_count,
+                    m: m_grp,
+                    n: head_dim,
+                    k: seq_k,
+                    a_offset: 0,
+                    b_offset: v_off_sz,
+                    c_offset: q_base,
+                    trans_a: false,
+                    trans_b: false,
+                    lda: seq_k,
+                    ldb: head_dim,
+                    ldc: head_dim,
+                    stride_a: s_stride,
+                    stride_b: k_stride,
+                    stride_c: q_stride,
+                    alpha: 1.0,
+                    beta: 0.0,
+                    dtype: q.dtype,
+                },
             )?;
         }
-        let p_buf = if let Some(pb) = p_buf_opt {
-            drop(s_buf);
-            pb
-        } else {
-            s_buf
-        };
-
-        // 3. O = P_grp @ V via cuBLAS StridedBatched
-        self.cublas_gemm_row_major(
-            &p_buf,
-            v_ref.as_buf(),
-            &mut out,
-            CublasGemmParams {
-                batch_count,
-                m: m_grp,
-                n: head_dim,
-                k: seq_k,
-                a_offset: 0,
-                b_offset: v_off_sz,
-                c_offset: 0,
-                trans_a: false,
-                trans_b: false,
-                lda: seq_k,
-                ldb: head_dim,
-                ldc: head_dim,
-                stride_a: s_stride,
-                stride_b: k_stride,
-                stride_c: q_stride,
-                alpha: 1.0,
-                beta: 0.0,
-                dtype: q.dtype,
-            },
-        )?;
-
         Ok((out, lse))
     }
 
@@ -2186,11 +2290,181 @@ impl super::CudaContext {
         let batch_count = batch
             .checked_mul(num_kv_heads)
             .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: batch_count overflow")))?;
+        // Keep the packed dS workspace bounded. Longer sequences and large
+        // batches retain the linear-memory atomic dQ reduction.
+        if q.dtype == DType::F16
+            && gqa_ratio == 1
+            && head_dim == 128
+            && seq_q == seq_k
+            && seq_q.is_multiple_of(32)
+            && seq_q <= 32768
+            && batch_count <= 65535
+            && matches!(score_mod_code, 0 | 1 | 2 | 7)
+            && self.handle.driver.is_live_library()
+            && self
+                .device_name()
+                .split_whitespace()
+                .any(|word| word == "T4")
+            && std::env::var_os("FIRE_CUDA_TC_ATTN_BWD").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+        {
+            let mut dq = self.pool.alloc_uninit(q_bytes)?;
+            let n = q.shape.checked_numel()?;
+            let tile_bytes = total_rows
+                .checked_mul(seq_k)
+                .and_then(|n| n.checked_mul(4))
+                .filter(|&bytes| seq_q <= 512 && bytes <= 32 * 1024 * 1024);
+            let workspace = match tile_bytes {
+                Some(bytes) => self.pool.alloc_uninit(bytes)?,
+                None => self
+                    .pool
+                    .alloc_zeroed(checked_elem_bytes(n, 4, OP, "dq_sum")?)?,
+            };
+            let reuse = tile_bytes.is_some()
+                && std::env::var_os("FIRE_CUDA_ATTN_REUSE").as_deref()
+                    != Some(std::ffi::OsStr::new("0"));
+            let options: &[&str] = if reuse {
+                &[
+                    "--gpu-architecture=compute_75",
+                    "-DFIRE_DQ_TILES=1",
+                    "-DFIRE_ATTN_REUSE=1",
+                ]
+            } else if tile_bytes.is_some() {
+                &["--gpu-architecture=compute_75", "-DFIRE_DQ_TILES=1"]
+            } else {
+                &["--gpu-architecture=compute_75"]
+            };
+            let dk = self.pool.alloc_uninit(k_bytes)?;
+            let dv = self.pool.alloc_uninit(v_bytes)?;
+            // Offsets are in elements. The six views and bias have already
+            // passed the same bounds checks as the GEMM path.
+            let address = |buf: &CudaBufRefP2<'_>, offset: usize, size: usize| -> FireResult<u64> {
+                let delta = checked_elem_bytes(offset, size, OP, "offset")?;
+                buf.device_ptr()
+                    .checked_add(checked_u64(delta, OP, "offset")?)
+                    .ok_or_else(|| FireError::InvalidArgument("attention pointer overflow".into()))
+            };
+            let mut qp = address(&q_ref, q_off_sz, 2)?;
+            let mut kp = address(&k_ref, k_off_sz, 2)?;
+            let mut vp = address(&v_ref, v_off_sz, 2)?;
+            let mut gp = address(&go_ref, go_off_sz, 2)?;
+            let mut op = address(&o_ref, o_off_sz, 2)?;
+            if reuse {
+                // dQ is written by a separate kernel after all dK/dV blocks
+                // finish. Its aligned 128 halfs per row temporarily hold one
+                // f32 delta per row without increasing the workspace.
+                let mut delta = dq.device_ptr();
+                let mut delta_args = [arg_ptr(&mut gp), arg_ptr(&mut op), arg_ptr(&mut delta)];
+                // SAFETY: T is divisible by 32. Each CTA covers 32 complete
+                // rows of the two contiguous BHTD views on the same stream.
+                unsafe {
+                    self.launch_cached_kernel(
+                        "fire_attention_sm75_delta",
+                        super::kernels_p2::CUDA_SM75_ATTN_BWD_SRC,
+                        options,
+                        [checked_u32(total_rows / 32, OP, "delta tiles")?, 1, 1],
+                        [256, 1, 1],
+                        0,
+                        &mut delta_args,
+                    )?;
+                }
+                op = delta;
+            }
+            let mut lp = address(&lse_ref, lse_off_sz, 4)?;
+            let (mut bp, mut dt, [mut sb, mut sh, mut sq, mut sk]) = match &bias_info {
+                Some((buf, off, dt, st)) => {
+                    (address(buf, *off, if *dt == 0 { 4 } else { 2 })?, *dt, *st)
+                }
+                None => (0u64, 0i32, [0u64; 4]),
+            };
+            let mut dqp = workspace.device_ptr();
+            let mut dkp = dk.device_ptr();
+            let mut dvp = dv.device_ptr();
+            let mut heads = num_heads as u32;
+            let mut length = seq_q as i32;
+            let mut scale_arg = scale;
+            let mut mask = score_mod_code;
+            let mut window = checked_u32(window_size, OP, "window")?;
+            let mut args = [
+                arg_ptr(&mut qp),
+                arg_ptr(&mut kp),
+                arg_ptr(&mut vp),
+                arg_ptr(&mut gp),
+                arg_ptr(&mut op),
+                arg_ptr(&mut lp),
+                arg_ptr(&mut bp),
+                arg_ptr(&mut dqp),
+                arg_ptr(&mut dkp),
+                arg_ptr(&mut dvp),
+                arg_ptr(&mut heads),
+                arg_ptr(&mut length),
+                arg_ptr(&mut scale_arg),
+                arg_ptr(&mut mask),
+                arg_ptr(&mut window),
+                arg_ptr(&mut dt),
+                arg_ptr(&mut sb),
+                arg_ptr(&mut sh),
+                arg_ptr(&mut sq),
+                arg_ptr(&mut sk),
+            ];
+            // SAFETY: one CTA per complete tile and head with disjoint
+            // dK/dV writes and either unique dS tiles or atomic dQ updates. The 20 arguments match the SM75 CUDA ABI.
+            unsafe {
+                self.launch_cached_kernel(
+                    "fire_attention_sm75_bwd",
+                    super::kernels_p2::CUDA_SM75_ATTN_BWD_SRC,
+                    options,
+                    [(seq_q / 32) as u32, batch_count as u32, 1],
+                    [256, 1, 1],
+                    0,
+                    &mut args,
+                )?;
+            }
+            if tile_bytes.is_some() {
+                let mut output = dq.device_ptr();
+                let mut dq_args = [
+                    arg_ptr(&mut dqp),
+                    arg_ptr(&mut kp),
+                    arg_ptr(&mut output),
+                    arg_ptr(&mut length),
+                    arg_ptr(&mut scale_arg),
+                    arg_ptr(&mut mask),
+                    arg_ptr(&mut window),
+                ];
+                // SAFETY: the same stream produced each unmasked tile in workspace.
+                // Each CTA writes 32 distinct dQ rows. The seven arguments match the CUDA ABI.
+                unsafe {
+                    self.launch_cached_kernel(
+                        "fire_attention_sm75_dq",
+                        super::kernels_p2::CUDA_SM75_ATTN_BWD_SRC,
+                        options,
+                        [(seq_q / 32) as u32, batch_count as u32, 1],
+                        [256, 1, 1],
+                        0,
+                        &mut dq_args,
+                    )?;
+                }
+            } else {
+                self.launch_cast_strided_p2(
+                    &workspace,
+                    &mut dq,
+                    0,
+                    &[n],
+                    &[1],
+                    true,
+                    DType::F32,
+                    DType::F16,
+                )?;
+            }
+            return Ok((dq, dk, dv));
+        }
         let m_grp = gqa_ratio
             .checked_mul(seq_q)
             .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: m_grp overflow")))?;
-        let scores_numel = total_rows
-            .checked_mul(seq_k)
+        let tile = attention_query_tile(q.dtype, gqa_ratio, seq_q, seq_k, score_mod_code);
+        let scores_numel = batch_count
+            .checked_mul(gqa_ratio * tile)
+            .and_then(|n| n.checked_mul(seq_k))
             .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: scores numel overflow")))?;
         let use_f32_scores = q.dtype == DType::F16;
         let scores_dtype = if use_f32_scores { DType::F32 } else { q.dtype };
@@ -2209,276 +2483,277 @@ impl super::CudaContext {
                 .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: k_stride overflow")))?,
         )
         .map_err(|_| FireError::InvalidArgument(format!("{OP}: k_stride overflows i64")))?;
-        let s_stride = i64::try_from(
-            m_grp
-                .checked_mul(seq_k)
-                .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: s_stride overflow")))?,
-        )
-        .map_err(|_| FireError::InvalidArgument(format!("{OP}: s_stride overflows i64")))?;
 
         let mut s_buf = self.pool.alloc_uninit(scores_bytes)?;
         let mut dp_buf = self.pool.alloc_uninit(scores_bytes)?;
-        let p_buf_opt = if use_f32_scores {
-            Some(
-                self.pool
-                    .alloc_uninit(checked_elem_bytes(scores_numel, eb, OP, "probs")?)?,
+        // Reinterpret each dP row in place after the softmax adjoint reads it.
+        // cuBLAS pitches are in P elements, so FP16 rows have twice the pitch.
+        let pitch = scores_dtype.byte_size() / eb;
+        let tiled = tile < seq_q;
+        let q_numel = q.shape.checked_numel()?;
+        let k_numel = k.shape.checked_numel()?;
+        // Keep dS and reductions in FP32 for FP16 inputs, including across blocks.
+        let fuse_qk = use_f32_scores
+            && !tiled
+            && gqa_ratio == 1
+            && seq_q == seq_k
+            && std::env::var_os("FIRE_CUDA_FUSED_ATTN_BWD").as_deref()
+                == Some(std::ffi::OsStr::new("1"));
+        let (q_mat, k_mat, q_off, k_off) = if fuse_qk {
+            let bytes = checked_elem_bytes(q_numel, 4, OP, "packed Q/K")?;
+            (
+                CudaBufRefP2::Owned(self.pool.alloc_uninit(bytes)?),
+                CudaBufRefP2::Owned(self.pool.alloc_uninit(bytes)?),
+                0,
+                0,
+            )
+        } else if use_f32_scores {
+            let cast = |buf: &CudaBuffer, off, n| {
+                self.cast_buffer_slice_on_device(buf, off, n, DType::F16, DType::F32)
+                    .map(CudaBufRefP2::Owned)
+            };
+            (
+                cast(q_ref.as_buf(), q_off_sz, q_numel)?,
+                cast(k_ref.as_buf(), k_off_sz, k_numel)?,
+                0,
+                0,
             )
         } else {
-            None
-        };
-        let mut dv = self.pool.alloc_uninit(v_bytes)?;
-
-        // 1. S = scale * (Q_grp @ K^T) (F16 inputs -> F32 scores)
-        self.cublas_gemm_row_major_mixed_c(
-            q_ref.as_buf(),
-            k_ref.as_buf(),
-            &mut s_buf,
-            CublasGemmParams {
-                batch_count,
-                m: m_grp,
-                n: seq_k,
-                k: head_dim,
-                a_offset: q_off_sz,
-                b_offset: k_off_sz,
-                c_offset: 0,
-                trans_a: false,
-                trans_b: true,
-                lda: head_dim,
-                ldb: head_dim,
-                ldc: seq_k,
-                stride_a: q_stride,
-                stride_b: k_stride,
-                stride_c: s_stride,
-                alpha: scale,
-                beta: 0.0,
-                dtype: q.dtype,
-            },
-            scores_dtype,
-        )?;
-
-        // 2. dP = dO_grp @ V^T (F16 inputs -> F32 dP)
-        self.cublas_gemm_row_major_mixed_c(
-            go_ref.as_buf(),
-            v_ref.as_buf(),
-            &mut dp_buf,
-            CublasGemmParams {
-                batch_count,
-                m: m_grp,
-                n: seq_k,
-                k: head_dim,
-                a_offset: go_off_sz,
-                b_offset: v_off_sz,
-                c_offset: 0,
-                trans_a: false,
-                trans_b: true,
-                lda: head_dim,
-                ldb: head_dim,
-                ldc: seq_k,
-                stride_a: q_stride,
-                stride_b: k_stride,
-                stride_c: s_stride,
-                alpha: 1.0,
-                beta: 0.0,
-                dtype: q.dtype,
-            },
-            scores_dtype,
-        )?;
-
-        // 3. Fused single-pass softmax backward: delta = dot(dO, O), P (q.dtype), dS (scores_dtype)
-        let mut go_ptr = go_ref.device_ptr();
-        let mut o_ptr = o_ref.device_ptr();
-        let mut lse_ptr = lse_ref.device_ptr();
-        let (mut bias_ptr, bias_off_sz, mut bias_dt, bias_st) = match &bias_info {
-            Some((r, off, dt, st)) => (r.device_ptr(), *off, *dt, *st),
-            None => (0u64, 0usize, 0i32, [0u64; 4]),
-        };
-        let mut s_ptr = s_buf.device_ptr();
-        let mut dp_ptr = dp_buf.device_ptr();
-        let mut p_ptr = p_buf_opt.as_ref().map_or(dp_ptr, CudaBuffer::device_ptr);
-        let mut go_off = checked_u64(go_off_sz, OP, "go_off")?;
-        let mut o_off = checked_u64(o_off_sz, OP, "o_off")?;
-        let mut lse_off = checked_u64(lse_off_sz, OP, "lse_off")?;
-        let mut bias_off = checked_u64(bias_off_sz, OP, "bias_off")?;
-        let mut batch_u32 = checked_u32(batch, OP, "batch")?;
-        let mut nh_u32 = checked_u32(num_heads, OP, "num_heads")?;
-        let mut sq_u32 = checked_u32(seq_q, OP, "seq_q")?;
-        let mut sk_u32 = checked_u32(seq_k, OP, "seq_k")?;
-        let mut hd_u32 = checked_u32(head_dim, OP, "head_dim")?;
-        let mut sm_u32 = score_mod_code;
-        let mut win_u32 = checked_u32(window_size, OP, "window_size")?;
-        let mut bb_st = bias_st[0];
-        let mut bh_st = bias_st[1];
-        let mut bq_st = bias_st[2];
-        let mut bk_st = bias_st[3];
-
-        let grid = [
-            checked_u32(total_rows.clamp(1, MAX_GRID_X), OP, "grid_x")?,
-            1,
-            1,
-        ];
-        let mut bwd_args = [
-            arg_ptr(&mut go_ptr),
-            arg_ptr(&mut o_ptr),
-            arg_ptr(&mut lse_ptr),
-            arg_ptr(&mut bias_ptr),
-            arg_ptr(&mut s_ptr),
-            arg_ptr(&mut dp_ptr),
-            arg_ptr(&mut p_ptr),
-            arg_ptr(&mut go_off),
-            arg_ptr(&mut o_off),
-            arg_ptr(&mut lse_off),
-            arg_ptr(&mut bias_off),
-            arg_ptr(&mut batch_u32),
-            arg_ptr(&mut nh_u32),
-            arg_ptr(&mut sq_u32),
-            arg_ptr(&mut sk_u32),
-            arg_ptr(&mut hd_u32),
-            arg_ptr(&mut sm_u32),
-            arg_ptr(&mut win_u32),
-            arg_ptr(&mut has_bias),
-            arg_ptr(&mut q_dtype_code),
-            arg_ptr(&mut scores_dtype_code),
-            arg_ptr(&mut bias_dt),
-            arg_ptr(&mut bb_st),
-            arg_ptr(&mut bh_st),
-            arg_ptr(&mut bq_st),
-            arg_ptr(&mut bk_st),
-        ];
-        // SAFETY: Validated pool buffers; `bwd_args` matches `fire_cuda_attn_softmax_bwd_p3`.
-        unsafe {
-            self.launch_cached_kernel(
-                "fire_cuda_attn_softmax_bwd_p3",
-                CUDA_P3_ATTN_SOFTMAX_BWD_SRC,
-                &[],
-                grid,
-                [BLOCK_1D, 1, 1],
-                0,
-                &mut bwd_args,
-            )?;
-        }
-        let p_buf = if let Some(pb) = p_buf_opt {
-            drop(dp_buf);
-            pb
-        } else {
-            dp_buf
-        };
-
-        // 4. dV = P_grp^T @ dO_grp (automatically sums across GQA query heads!)
-        self.cublas_gemm_row_major(
-            &p_buf,
-            go_ref.as_buf(),
-            &mut dv,
-            CublasGemmParams {
-                batch_count,
-                m: seq_k,
-                n: head_dim,
-                k: m_grp,
-                a_offset: 0,
-                b_offset: go_off_sz,
-                c_offset: 0,
-                trans_a: true,
-                trans_b: false,
-                lda: seq_k,
-                ldb: head_dim,
-                ldc: head_dim,
-                stride_a: s_stride,
-                stride_b: q_stride,
-                stride_c: k_stride,
-                alpha: 1.0,
-                beta: 0.0,
-                dtype: q.dtype,
-            },
-        )?;
-        drop(p_buf);
-
-        // 5 & 6. dQ = scale * (dS @ K), dK = scale * (dS^T @ Q)
-        let (dq, dk) = if use_f32_scores {
-            let q_numel = q.shape.checked_numel()?;
-            let k_numel = k.shape.checked_numel()?;
-            let k_f32 = self.cast_buffer_slice_on_device(
-                k_ref.as_buf(),
-                k_off_sz,
-                k_numel,
-                DType::F16,
-                DType::F32,
-            )?;
-            let q_f32 = self.cast_buffer_slice_on_device(
-                q_ref.as_buf(),
+            (
+                CudaBufRefP2::Borrowed(q_ref.as_buf()),
+                CudaBufRefP2::Borrowed(k_ref.as_buf()),
                 q_off_sz,
-                q_numel,
-                DType::F16,
-                DType::F32,
-            )?;
-            let mut dq_f32 = self
-                .pool
-                .alloc_uninit(checked_elem_bytes(q_numel, 4, OP, "dq_f32")?)?;
-            let mut dk_f32 = self
-                .pool
-                .alloc_uninit(checked_elem_bytes(k_numel, 4, OP, "dk_f32")?)?;
-            self.cublas_gemm_row_major(
-                &s_buf,
-                &k_f32,
-                &mut dq_f32,
+                k_off_sz,
+            )
+        };
+        let mut dq = self.pool.alloc_uninit(checked_elem_bytes(
+            q_numel,
+            scores_dtype.byte_size(),
+            OP,
+            "dq",
+        )?)?;
+        // For a single FP16 block the cast of K can be overwritten after dQ.
+        let mut dk = if use_f32_scores && !tiled {
+            None
+        } else {
+            Some(self.pool.alloc_uninit(checked_elem_bytes(
+                k_numel,
+                scores_dtype.byte_size(),
+                OP,
+                "dk",
+            )?)?)
+        };
+        let mut k_mat = Some(k_mat);
+        let dv_dtype = if tiled { DType::F32 } else { q.dtype };
+        let mut dv =
+            self.pool
+                .alloc_uninit(checked_elem_bytes(k_numel, dv_dtype.byte_size(), OP, "dv")?)?;
+
+        // Start at the last query block so the first GEMMs cover every key.
+        // Earlier causal blocks need only the prefix ending at their last query.
+        for start in (0..seq_q).step_by(tile).rev() {
+            let q_rows = tile.min(seq_q - start);
+            let m_grp = gqa_ratio * q_rows;
+            let seq_k = if tiled && matches!(score_mod_code, 1 | 2) {
+                start + q_rows
+            } else {
+                seq_k
+            };
+            let s_stride = i64::try_from(m_grp * seq_k)
+                .map_err(|_| FireError::InvalidArgument(format!("{OP}: score stride overflow")))?;
+            let q_base = start * head_dim;
+            let beta = if start + q_rows == seq_q { 0.0 } else { 1.0 };
+            let p_lda = seq_k
+                .checked_mul(pitch)
+                .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: P row pitch overflow")))?;
+            let p_stride = s_stride.checked_mul(pitch as i64).ok_or_else(|| {
+                FireError::InvalidArgument(format!("{OP}: P batch pitch overflow"))
+            })?;
+
+            // 1. S = scale * (Q_grp @ K^T) (F16 inputs -> F32 scores)
+            self.cublas_gemm_row_major_mixed_c(
+                q_ref.as_buf(),
+                k_ref.as_buf(),
+                &mut s_buf,
                 CublasGemmParams {
                     batch_count,
                     m: m_grp,
-                    n: head_dim,
-                    k: seq_k,
-                    a_offset: 0,
-                    b_offset: 0,
+                    n: seq_k,
+                    k: head_dim,
+                    a_offset: q_off_sz + q_base,
+                    b_offset: k_off_sz,
                     c_offset: 0,
                     trans_a: false,
-                    trans_b: false,
-                    lda: seq_k,
+                    trans_b: true,
+                    lda: head_dim,
                     ldb: head_dim,
-                    ldc: head_dim,
-                    stride_a: s_stride,
+                    ldc: seq_k,
+                    stride_a: q_stride,
                     stride_b: k_stride,
-                    stride_c: q_stride,
+                    stride_c: s_stride,
                     alpha: scale,
                     beta: 0.0,
-                    dtype: DType::F32,
+                    dtype: q.dtype,
                 },
+                scores_dtype,
             )?;
-            self.cublas_gemm_row_major(
-                &s_buf,
-                &q_f32,
-                &mut dk_f32,
+
+            // 2. dP = dO_grp @ V^T (F16 inputs -> F32 dP)
+            self.cublas_gemm_row_major_mixed_c(
+                go_ref.as_buf(),
+                v_ref.as_buf(),
+                &mut dp_buf,
+                CublasGemmParams {
+                    batch_count,
+                    m: m_grp,
+                    n: seq_k,
+                    k: head_dim,
+                    a_offset: go_off_sz + q_base,
+                    b_offset: v_off_sz,
+                    c_offset: 0,
+                    trans_a: false,
+                    trans_b: true,
+                    lda: head_dim,
+                    ldb: head_dim,
+                    ldc: seq_k,
+                    stride_a: q_stride,
+                    stride_b: k_stride,
+                    stride_c: s_stride,
+                    alpha: 1.0,
+                    beta: 0.0,
+                    dtype: q.dtype,
+                },
+                scores_dtype,
+            )?;
+
+            // 3. Fused single-pass softmax backward: delta = dot(dO, O), P (q.dtype), dS (scores_dtype)
+            let mut go_ptr = go_ref.device_ptr();
+            let mut o_ptr = o_ref.device_ptr();
+            let mut lse_ptr = lse_ref.device_ptr();
+            let (mut bias_ptr, bias_off_sz, mut bias_dt, bias_st) = match &bias_info {
+                Some((r, off, dt, st)) => (r.device_ptr(), *off, *dt, *st),
+                None => (0u64, 0usize, 0i32, [0u64; 4]),
+            };
+            let mut s_ptr = s_buf.device_ptr();
+            let mut dp_ptr = dp_buf.device_ptr();
+            let mut p_ptr = dp_ptr;
+            let mut go_off = checked_u64(go_off_sz, OP, "go_off")?;
+            let mut o_off = checked_u64(o_off_sz, OP, "o_off")?;
+            let mut lse_off = checked_u64(lse_off_sz, OP, "lse_off")?;
+            let mut bias_off = checked_u64(bias_off_sz, OP, "bias_off")?;
+            let mut batch_u32 = checked_u32(batch, OP, "batch")?;
+            let mut nh_u32 = checked_u32(num_heads, OP, "num_heads")?;
+            let mut sq_u32 = checked_u32(q_rows, OP, "q_rows")?;
+            let mut start_u32 = checked_u32(start, OP, "query_start")?;
+            let mut full_u32 = checked_u32(seq_q, OP, "seq_q")?;
+            let mut sk_u32 = checked_u32(seq_k, OP, "seq_k")?;
+            let mut hd_u32 = checked_u32(head_dim, OP, "head_dim")?;
+            let mut sm_u32 = score_mod_code;
+            let mut win_u32 = checked_u32(window_size, OP, "window_size")?;
+            let mut bb_st = bias_st[0];
+            let mut bh_st = bias_st[1];
+            let mut bq_st = bias_st[2];
+            let mut bk_st = bias_st[3];
+
+            let grid = [
+                checked_u32((batch_count * m_grp).clamp(1, MAX_GRID_X), OP, "grid_x")?,
+                1,
+                1,
+            ];
+            let mut q_src = q_ref.device_ptr();
+            let mut k_src = k_ref.device_ptr();
+            let mut q_dst = if fuse_qk { q_mat.device_ptr() } else { 0 };
+            let mut k_dst = if fuse_qk {
+                k_mat.as_ref().expect("K live before dQ").device_ptr()
+            } else {
+                0
+            };
+            let mut q_src_off = checked_u64(q_off_sz, OP, "q_src_off")?;
+            let mut k_src_off = checked_u64(k_off_sz, OP, "k_src_off")?;
+            let mut bwd_args = [
+                arg_ptr(&mut go_ptr),
+                arg_ptr(&mut o_ptr),
+                arg_ptr(&mut lse_ptr),
+                arg_ptr(&mut bias_ptr),
+                arg_ptr(&mut s_ptr),
+                arg_ptr(&mut dp_ptr),
+                arg_ptr(&mut p_ptr),
+                arg_ptr(&mut go_off),
+                arg_ptr(&mut o_off),
+                arg_ptr(&mut lse_off),
+                arg_ptr(&mut bias_off),
+                arg_ptr(&mut batch_u32),
+                arg_ptr(&mut nh_u32),
+                arg_ptr(&mut sq_u32),
+                arg_ptr(&mut sk_u32),
+                arg_ptr(&mut hd_u32),
+                arg_ptr(&mut sm_u32),
+                arg_ptr(&mut win_u32),
+                arg_ptr(&mut has_bias),
+                arg_ptr(&mut q_dtype_code),
+                arg_ptr(&mut scores_dtype_code),
+                arg_ptr(&mut bias_dt),
+                arg_ptr(&mut bb_st),
+                arg_ptr(&mut bh_st),
+                arg_ptr(&mut bq_st),
+                arg_ptr(&mut bk_st),
+                arg_ptr(&mut start_u32),
+                arg_ptr(&mut full_u32),
+                arg_ptr(&mut q_src),
+                arg_ptr(&mut k_src),
+                arg_ptr(&mut q_dst),
+                arg_ptr(&mut k_dst),
+                arg_ptr(&mut q_src_off),
+                arg_ptr(&mut k_src_off),
+            ];
+            // SAFETY: Validated pool buffers; `bwd_args` matches `fire_cuda_attn_softmax_bwd_p3`.
+            unsafe {
+                self.launch_cached_kernel(
+                    "fire_cuda_attn_softmax_bwd_p3",
+                    CUDA_P3_ATTN_SOFTMAX_BWD_SRC,
+                    &[],
+                    grid,
+                    [BLOCK_1D, 1, 1],
+                    0,
+                    &mut bwd_args,
+                )?;
+            }
+
+            // 4. dV = P_grp^T @ dO_grp (automatically sums across GQA query heads!)
+            self.cublas_gemm_row_major_mixed_c(
+                &dp_buf,
+                go_ref.as_buf(),
+                &mut dv,
                 CublasGemmParams {
                     batch_count,
                     m: seq_k,
                     n: head_dim,
                     k: m_grp,
                     a_offset: 0,
-                    b_offset: 0,
+                    b_offset: go_off_sz + q_base,
                     c_offset: 0,
                     trans_a: true,
                     trans_b: false,
-                    lda: seq_k,
+                    lda: p_lda,
                     ldb: head_dim,
                     ldc: head_dim,
-                    stride_a: s_stride,
+                    stride_a: p_stride,
                     stride_b: q_stride,
                     stride_c: k_stride,
-                    alpha: scale,
-                    beta: 0.0,
-                    dtype: DType::F32,
+                    alpha: 1.0,
+                    beta,
+                    dtype: q.dtype,
                 },
+                dv_dtype,
             )?;
-            drop(s_buf);
-            drop(k_f32);
-            drop(q_f32);
-            let dq_h =
-                self.cast_buffer_slice_on_device(&dq_f32, 0, q_numel, DType::F32, DType::F16)?;
-            let dk_h =
-                self.cast_buffer_slice_on_device(&dk_f32, 0, k_numel, DType::F32, DType::F16)?;
-            (dq_h, dk_h)
-        } else {
-            let mut dq = self.pool.alloc_uninit(q_bytes)?;
-            let mut dk = self.pool.alloc_uninit(k_bytes)?;
+
+            // 5 & 6. dQ is disjoint per tile. dK and dV accumulate overlapping prefixes.
             self.cublas_gemm_row_major(
                 &s_buf,
-                k_ref.as_buf(),
+                k_mat
+                    .as_ref()
+                    .expect("K is live through the last dQ")
+                    .as_buf(),
                 &mut dq,
                 CublasGemmParams {
                     batch_count,
@@ -2486,8 +2761,8 @@ impl super::CudaContext {
                     n: head_dim,
                     k: seq_k,
                     a_offset: 0,
-                    b_offset: k_off_sz,
-                    c_offset: 0,
+                    b_offset: k_off,
+                    c_offset: q_base,
                     trans_a: false,
                     trans_b: false,
                     lda: seq_k,
@@ -2498,20 +2773,24 @@ impl super::CudaContext {
                     stride_c: q_stride,
                     alpha: scale,
                     beta: 0.0,
-                    dtype: q.dtype,
+                    dtype: scores_dtype,
                 },
             )?;
+            let dk_buf = dk.get_or_insert_with(|| match k_mat.take() {
+                Some(CudaBufRefP2::Owned(buf)) => buf,
+                _ => unreachable!("only a single FP16 block reuses cast K"),
+            });
             self.cublas_gemm_row_major(
                 &s_buf,
-                q_ref.as_buf(),
-                &mut dk,
+                q_mat.as_buf(),
+                dk_buf,
                 CublasGemmParams {
                     batch_count,
                     m: seq_k,
                     n: head_dim,
                     k: m_grp,
                     a_offset: 0,
-                    b_offset: q_off_sz,
+                    b_offset: q_off + q_base,
                     c_offset: 0,
                     trans_a: true,
                     trans_b: false,
@@ -2522,13 +2801,23 @@ impl super::CudaContext {
                     stride_b: q_stride,
                     stride_c: k_stride,
                     alpha: scale,
-                    beta: 0.0,
-                    dtype: q.dtype,
+                    beta,
+                    dtype: scores_dtype,
                 },
             )?;
-            (dq, dk)
-        };
-
+        }
+        drop((s_buf, dp_buf, q_mat, k_mat));
+        let mut dk = dk.expect("non-empty attention has at least one block");
+        if use_f32_scores {
+            let half = |buf: &CudaBuffer, n| {
+                self.cast_buffer_slice_on_device(buf, 0, n, DType::F32, DType::F16)
+            };
+            dq = half(&dq, q_numel)?;
+            dk = half(&dk, k_numel)?;
+            if tiled {
+                dv = half(&dv, k_numel)?;
+            }
+        }
         Ok((dq, dk, dv))
     }
 
@@ -3129,7 +3418,7 @@ pub(crate) unsafe fn try_eval_mock_p2_kernel(
     write_vram: fn(u64, &[u8]),
 ) -> bool {
     match kernel_name {
-        "fire_cuda_strided_to_dense_p2" => {
+        "fire_cuda_strided_to_dense_p2" | "fire_cuda_pack_head128" => {
             // SAFETY: Matches `fire_cuda_strided_to_dense_p2` 6-arg ABI.
             let (Some(sp), Some(dp), Some(soff), Some(n), Some(meta), Some(eb)) = (unsafe {
                 (
@@ -3660,6 +3949,44 @@ pub(crate) unsafe fn try_eval_mock_p2_kernel(
                         acc
                     };
                     p2_store_f32(&mut out, slice, out_dt, res);
+                }
+                write_vram(op, &out);
+            }
+            true
+        }
+        "fire_cuda_reduce_sum_squares_strided_p2" => {
+            // SAFETY: Matches `fire_cuda_reduce_sum_squares_strided_p2` 7-arg ABI.
+            let (Some(xp), Some(op), Some(xoff), Some(axis), Some(inner), Some(tiles), Some(total)) =
+                (unsafe {
+                    (
+                        read_arg::<u64>(params, 0),
+                        read_arg::<u64>(params, 1),
+                        read_arg::<u64>(params, 2),
+                        read_arg::<u64>(params, 3),
+                        read_arg::<u64>(params, 4),
+                        read_arg::<u64>(params, 5),
+                        read_arg::<u64>(params, 6),
+                    )
+                })
+            else {
+                return true;
+            };
+            if let Some(xb) = clone_vram(xp) {
+                let mut out = vec![0u8; (total / tiles * inner * 4) as usize];
+                for tile in 0..total {
+                    let outer_idx = tile / tiles;
+                    let start = tile % tiles * 8;
+                    for col in start..(start + 8).min(inner) {
+                        let base = xoff + outer_idx * axis * inner + col;
+                        // The mock uses a serial sum, like the block-per-slice mock.
+                        let val = (0..axis)
+                            .map(|a| {
+                                let v = p2_load_f32(&xb, (base + a * inner) as usize, 0);
+                                v * v
+                            })
+                            .sum();
+                        p2_store_f32(&mut out, (outer_idx * inner + col) as usize, 0, val);
+                    }
                 }
                 write_vram(op, &out);
             }
@@ -4235,8 +4562,8 @@ pub(crate) unsafe fn try_eval_mock_p2_kernel(
             }
             true
         }
-        "fire_cuda_attn_softmax_fwd_p3" => {
-            // SAFETY: Matches `fire_cuda_attn_softmax_fwd_p3` 19-arg ABI.
+        "fire_cuda_attn_softmax_fwd_p3" | "fire_cuda_attn_softmax512" => {
+            // SAFETY: Matches `fire_cuda_attn_softmax_fwd_p3` 21-arg ABI.
             let Some((
                 sp,
                 pp,
@@ -4257,6 +4584,8 @@ pub(crate) unsafe fn try_eval_mock_p2_kernel(
                 bh_st,
                 bq_st,
                 bk_st,
+                start,
+                full_sq,
             )) = (|| unsafe {
                 Some((
                     read_arg::<u64>(params, 0)?,
@@ -4278,6 +4607,8 @@ pub(crate) unsafe fn try_eval_mock_p2_kernel(
                     read_arg::<u64>(params, 16)?,
                     read_arg::<u64>(params, 17)?,
                     read_arg::<u64>(params, 18)?,
+                    read_arg::<u32>(params, 19)?,
+                    read_arg::<u32>(params, 20)?,
                 ))
             })()
             else {
@@ -4287,12 +4618,16 @@ pub(crate) unsafe fn try_eval_mock_p2_kernel(
                 let bias_buf = if has_bias != 0 { clone_vram(bp) } else { None };
                 let (b_u, nh_u, sq_u, sk_u) =
                     (batch as usize, nh as usize, sq as usize, sk as usize);
-                let mut lse = vec![0u8; b_u * nh_u * sq_u * 4];
+                let Some(mut lse) = clone_vram(lp) else {
+                    return true;
+                };
                 for b in 0..b_u {
                     for h in 0..nh_u {
                         for qi in 0..sq_u {
-                            let row = (b * nh_u + h) * sq_u + qi;
-                            let row_base = row * sk_u;
+                            let tile_row = (b * nh_u + h) * sq_u + qi;
+                            let qi = qi + start as usize;
+                            let row = (b * nh_u + h) * full_sq as usize + qi;
+                            let row_base = tile_row * sk_u;
                             let mut scores = Vec::with_capacity(sk_u);
                             let mut ok_flags = Vec::with_capacity(sk_u);
                             let mut row_max = f32::NEG_INFINITY;
@@ -4379,7 +4714,7 @@ pub(crate) unsafe fn try_eval_mock_p2_kernel(
             true
         }
         "fire_cuda_attn_softmax_bwd_p3" => {
-            // SAFETY: Matches `fire_cuda_attn_softmax_bwd_p3` 26-arg ABI.
+            // SAFETY: Matches `fire_cuda_attn_softmax_bwd_p3` 34-arg ABI.
             let Some((
                 gop,
                 op,
@@ -4407,6 +4742,14 @@ pub(crate) unsafe fn try_eval_mock_p2_kernel(
                 bh_st,
                 bq_st,
                 bk_st,
+                start,
+                full_sq,
+                q_src,
+                k_src,
+                q_dst,
+                k_dst,
+                q_src_off,
+                k_src_off,
             )) = (|| unsafe {
                 Some((
                     read_arg::<u64>(params, 0)?,
@@ -4435,6 +4778,14 @@ pub(crate) unsafe fn try_eval_mock_p2_kernel(
                     read_arg::<u64>(params, 23)?,
                     read_arg::<u64>(params, 24)?,
                     read_arg::<u64>(params, 25)?,
+                    read_arg::<u32>(params, 26)?,
+                    read_arg::<u32>(params, 27)?,
+                    read_arg::<u64>(params, 28)?,
+                    read_arg::<u64>(params, 29)?,
+                    read_arg::<u64>(params, 30)?,
+                    read_arg::<u64>(params, 31)?,
+                    read_arg::<u64>(params, 32)?,
+                    read_arg::<u64>(params, 33)?,
                 ))
             })()
             else {
@@ -4456,10 +4807,27 @@ pub(crate) unsafe fn try_eval_mock_p2_kernel(
                     sk as usize,
                     hd as usize,
                 );
+                if q_dst != 0 {
+                    for (src, dst, off) in [(q_src, q_dst, q_src_off), (k_src, k_dst, k_src_off)] {
+                        let input = clone_vram(src).expect("fused input");
+                        let mut output = clone_vram(dst).expect("fused output");
+                        for i in 0..b_u * nh_u * sq_u * hd_u {
+                            p2_store_f32(
+                                &mut output,
+                                i,
+                                0,
+                                p2_load_f32(&input, off as usize + i, qdt),
+                            );
+                        }
+                        write_vram(dst, &output);
+                    }
+                }
                 for b in 0..b_u {
                     for h in 0..nh_u {
                         for qi in 0..sq_u {
-                            let row = (b * nh_u + h) * sq_u + qi;
+                            let tile_row = (b * nh_u + h) * sq_u + qi;
+                            let qi = qi + start as usize;
+                            let row = (b * nh_u + h) * full_sq as usize + qi;
                             let o_base = row * hd_u;
                             let mut delta = 0.0f32;
                             for d in 0..hd_u {
@@ -4467,10 +4835,11 @@ pub(crate) unsafe fn try_eval_mock_p2_kernel(
                                     * p2_load_f32(&ob, (o_off as usize) + o_base + d, qdt);
                             }
                             let lse_q = p2_load_f32(&lb, (l_off as usize) + row, 0);
-                            let row_base = row * sk_u;
+                            let row_base = tile_row * sk_u;
+                            let p_base = if qdt != sdt { 2 * row_base } else { row_base };
                             if lse_q.is_infinite() && lse_q.is_sign_negative() {
                                 for ki in 0..sk_u {
-                                    p2_store_f32(&mut pbuf, row_base + ki, qdt, 0.0);
+                                    p2_store_f32(&mut pbuf, p_base + ki, qdt, 0.0);
                                     p2_store_f32(&mut sbuf, row_base + ki, sdt, 0.0);
                                 }
                                 continue;
@@ -4501,7 +4870,7 @@ pub(crate) unsafe fn try_eval_mock_p2_kernel(
                                         }
                                     }
                                 }
-                                p2_store_f32(&mut pbuf, row_base + ki, qdt, p);
+                                p2_store_f32(&mut pbuf, p_base + ki, qdt, p);
                                 p2_store_f32(&mut sbuf, row_base + ki, sdt, ds);
                             }
                         }

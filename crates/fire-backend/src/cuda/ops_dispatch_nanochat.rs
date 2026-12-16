@@ -50,6 +50,9 @@ use crate::cuda::ops_dispatch::mock_math::{
 use crate::cuda::pool::CudaBuffer;
 use crate::{BinaryOp, CrossEntropyOpts, ReductionMode, StorageBuffer, TensorView, UnaryOp};
 
+#[path = "softcap.rs"]
+mod softcap;
+
 const BLOCK_1D: u32 = 256;
 const MAX_GRID_X: usize = 65_535;
 const MAX_RANK: usize = 8;
@@ -247,6 +250,13 @@ fn usize_strides_to_isize(strides: &[usize], op: &str, label: &str) -> FireResul
     Ok(out)
 }
 
+pub(super) fn fast_stack_indexing() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("FIRE_CUDA_STACK_INDEXING").as_deref() != Some(std::ffi::OsStr::new("0"))
+    })
+}
+
 fn pack_broadcast2_meta(
     dims: &[usize],
     sa: &[isize],
@@ -271,7 +281,7 @@ fn pack_broadcast2_meta(
         sa: [0; 8],
         sb: [0; 8],
         rank: checked_u32(rank, op, "rank")?,
-        _pad: 0,
+        scale_layout: 0,
     };
     for i in 0..rank {
         meta.dims[i] = checked_u64(dims[i], op, "dim")?;
@@ -468,6 +478,23 @@ impl super::CudaContext {
 
         validate_signed_strided_bounds(a, a_offset, out_shape, a_strides, elem_bytes, OP, "a")?;
         validate_signed_strided_bounds(b, b_offset, out_shape, b_strides, elem_bytes, OP, "b")?;
+        if dtype == DType::F32
+            && numel > 0
+            && u32::try_from(numel).is_ok()
+            && out_shape.len() == 3
+            && fast_stack_indexing()
+        {
+            let rows = out_shape[1] as isize;
+            let cols = out_shape[2] as isize;
+            if a_strides == [rows * cols, cols, 1] {
+                meta.scale_layout = match b_strides {
+                    [1, 0, 0] => 1,
+                    [stride, 1, 0] if *stride == rows => 2,
+                    [stride, 0, 1] if *stride == cols => 3,
+                    _ => 0,
+                };
+            }
+        }
         ensure_buf_capacity(
             out,
             checked_elem_bytes(numel, elem_bytes, OP, "out")?,
@@ -1519,7 +1546,6 @@ impl super::CudaContext {
             None => None,
         };
 
-        let grid = grid_rows_strided(rows, OP)?;
         let mut go_ptr = go_ref.device_ptr();
         let mut x_ptr = x_ref.device_ptr();
         let mut w_ptr = w_ref.as_ref().map_or(0u64, CudaBufRef::device_ptr);
@@ -1533,6 +1559,21 @@ impl super::CudaContext {
         let mut eps_f32 = eps;
         let mut has_weight = i32::from(weight.is_some());
 
+        // Each warp loads four adjacent columns per lane. Use the existing
+        // scalar kernel for unaligned narrow views and weighted RMSNorm.
+        let vector_bytes = (4 * elem_bytes) as u64;
+        let specialized = dim == 128
+            && weight.is_none()
+            && matches!(x.dtype, DType::F16 | DType::F32)
+            && (go_off_sz | x_off_sz) & 3 == 0
+            && (go_ptr | x_ptr | gx_ptr) % vector_bytes == 0
+            && std::env::var_os("FIRE_CUDA_RMS128_BWD").as_deref() != Some(std::ffi::OsStr::new("0"));
+        let (kernel, blocks) = if specialized {
+            ("fire_cuda_rms_norm_bwd128", rows.div_ceil((BLOCK_1D / 32) as usize))
+        } else {
+            ("fire_cuda_rms_norm_bwd", rows)
+        };
+        let grid = grid_rows_strided(blocks, OP)?;
         let mut args = [
             arg_ptr(&mut go_ptr),
             arg_ptr(&mut x_ptr),
@@ -1550,10 +1591,10 @@ impl super::CudaContext {
         ];
         // SAFETY: All non-null buffers belong to `self.pool` with validated capacities; `weight`
         // and `grad_w_f32` are only dereferenced when `has_weight != 0`; `args` matches
-        // `fire_cuda_rms_norm_bwd` in `CUDA_NANOCHAT_RMS_NORM_BWD_SRC`.
+        // both kernels in `CUDA_NANOCHAT_RMS_NORM_BWD_SRC`.
         unsafe {
             self.launch_cached_kernel(
-                "fire_cuda_rms_norm_bwd",
+                kernel,
                 CUDA_NANOCHAT_RMS_NORM_BWD_SRC,
                 &[],
                 grid,
@@ -1648,6 +1689,174 @@ impl super::CudaContext {
                 &mut args,
             )
         }
+    }
+
+    pub(crate) fn run_residual_rms768(
+        &self,
+        x: TensorView<'_>,
+        branch: TensorView<'_>,
+        mut eps: f32,
+        scales: Option<[TensorView<'_>; 2]>,
+    ) -> FireResult<(CudaBuffer, CudaBuffer)> {
+        const OP: &str = "residual_rms768";
+        if x.dtype != DType::F32 || !matches!(branch.dtype, DType::F16 | DType::F32) {
+            return Err(FireError::DTypeMismatch("expected FP32 residual and FP16/FP32 branch".into()));
+        }
+        if x.shape != branch.shape || x.shape.dims().last() != Some(&768) {
+            return Err(FireError::ShapeMismatch("expected matching [..., 768] inputs".into()));
+        }
+        let n = x.shape.checked_numel()?;
+        let mut coefficients = [0u64; 2];
+        if let Some(scales) = scales {
+            if branch.dtype != DType::F32 {
+                return Err(FireError::DTypeMismatch("weighted residual requires FP32 inputs".into()));
+            }
+            for (ptr, view) in coefficients.iter_mut().zip(scales) {
+                if view.dtype != DType::F32 {
+                    return Err(FireError::DTypeMismatch("expected FP32 scale".into()));
+                }
+                if !view.shape.dims().is_empty() {
+                    return Err(FireError::ShapeMismatch("expected scalar scale".into()));
+                }
+                let buf = self.require_cuda_buf_nc(&view, OP, "scale")?;
+                let end = checked_range_bytes(view.offset, 1, 4, OP, "scale")?;
+                ensure_buf_capacity(buf, end, OP, "scale")?;
+                *ptr = buf.device_ptr().checked_add(checked_u64(end - 4, OP, "scale")?)
+                    .ok_or_else(|| FireError::InvalidArgument("scale pointer overflow".into()))?;
+            }
+        }
+        let [mut sx, mut sb] = coefficients;
+        let mut dtype = cuda_nanochat_float_dtype_code(branch.dtype)?;
+        let (a, ao) = self.ensure_contiguous_cuda_nc(x, OP, "x")?;
+        let (b, bo) = self.ensure_contiguous_cuda_nc(branch, OP, "branch")?;
+        let residual = self.pool.alloc_uninit(checked_elem_bytes(n, 4, OP, "residual")?)?;
+        let normalized = self.pool.alloc_uninit(checked_elem_bytes(n, 2, OP, "normalized")?)?;
+        if n == 0 {
+            return Ok((residual, normalized));
+        }
+        let mut ap = a.as_buf().device_ptr();
+        let mut bp = b.as_buf().device_ptr();
+        let mut rp = residual.device_ptr();
+        let mut yp = normalized.device_ptr();
+        let mut xo = checked_u64(ao, OP, "x offset")?;
+        let mut bo = checked_u64(bo, OP, "branch offset")?;
+        let mut rows = checked_u64(n / 768, OP, "rows")?;
+        let mut args = [
+            arg_ptr(&mut ap),
+            arg_ptr(&mut bp),
+            arg_ptr(&mut rp),
+            arg_ptr(&mut yp),
+            arg_ptr(&mut xo),
+            arg_ptr(&mut bo),
+            arg_ptr(&mut rows),
+            arg_ptr(&mut dtype),
+            arg_ptr(&mut eps),
+            arg_ptr(&mut sx),
+            arg_ptr(&mut sb),
+        ];
+        // SAFETY: both input ranges validated above, each block writes one complete row at a time.
+        unsafe {
+            self.launch_cached_kernel(
+                "fire_residual_rms768",
+                crate::cuda::kernels_nanochat::CUDA_RESIDUAL_RMS768_SRC,
+                &[],
+                grid_rows_strided(n / 768, OP)?,
+                [256, 1, 1],
+                0,
+                &mut args,
+            )?;
+        }
+        Ok((residual, normalized))
+    }
+
+    pub(crate) fn run_mlp_residual4(
+        &self,
+        stream: TensorView<'_>,
+        projection: Option<TensorView<'_>>,
+    ) -> FireResult<CudaBuffer> {
+        const OP: &str = "mlp_residual4";
+        if stream.dtype != DType::F32 || projection.is_some_and(|p| p.dtype != DType::F16) {
+            return Err(FireError::DTypeMismatch("expected FP32 stream and FP16 projection".into()));
+        }
+        if projection.is_some_and(|p| p.shape != stream.shape) {
+            return Err(FireError::ShapeMismatch("MLP projection must match residual".into()));
+        }
+        let n = stream.shape.checked_numel()?;
+        let (s, so) = self.ensure_contiguous_cuda_nc(stream, OP, "stream")?;
+        let p = projection.map(|v| self.ensure_contiguous_cuda_nc(v, OP, "projection")).transpose()?;
+        let bytes = if p.is_some() { 4 } else { 2 };
+        let out = self.pool.alloc_uninit(checked_elem_bytes(n, bytes, OP, "out")?)?;
+        if n == 0 {
+            return Ok(out);
+        }
+        let mut sp = s.as_buf().device_ptr();
+        let (mut pp, po) = p.as_ref().map_or((0, 0), |(b, off)| (b.as_buf().device_ptr(), *off));
+        let mut dst = out.device_ptr();
+        let mut so = checked_u64(so, OP, "stream offset")?;
+        let mut po = checked_u64(po, OP, "projection offset")?;
+        let mut count = checked_u64(n, OP, "n")?;
+        let mut args = [arg_ptr(&mut sp), arg_ptr(&mut pp), arg_ptr(&mut dst),
+                        arg_ptr(&mut so), arg_ptr(&mut po), arg_ptr(&mut count)];
+        // SAFETY: checked contiguous views, null pp selects FP16 gradient output.
+        unsafe {
+            self.launch_cached_kernel(
+                "fire_mlp_residual4", crate::cuda::kernels_nanochat::CUDA_MLP_RESIDUAL_SRC,
+                &[], grid_1d_strided(n, OP)?, [BLOCK_1D, 1, 1], 0, &mut args,
+            )?;
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn run_scaled_relu2(
+        &self,
+        x: TensorView<'_>,
+        grad: Option<TensorView<'_>>,
+    ) -> FireResult<CudaBuffer> {
+        const OP: &str = "scaled_relu2";
+        if x.dtype != DType::F16 || grad.is_some_and(|g| g.dtype != x.dtype) {
+            return Err(FireError::DTypeMismatch("scaled_relu2 requires FP16".into()));
+        }
+        if grad.is_some_and(|g| g.shape != x.shape) {
+            return Err(FireError::ShapeMismatch("scaled_relu2 gradient shape".into()));
+        }
+        let n = x.shape.checked_numel()?;
+        let (input, offset) = self.ensure_contiguous_cuda_nc(x, OP, "x")?;
+        let upstream = grad
+            .map(|g| self.ensure_contiguous_cuda_nc(g, OP, "grad"))
+            .transpose()?;
+        if n == 0 {
+            return self.pool.alloc_zeroed(0);
+        }
+        let out = self.pool.alloc_uninit(checked_elem_bytes(n, 2, OP, "out")?)?;
+        let mut xp = input.as_buf().device_ptr();
+        let (mut gp, grad_offset) = upstream
+            .as_ref()
+            .map_or((0, 0), |(buf, off)| (buf.as_buf().device_ptr(), *off));
+        let mut yp = out.device_ptr();
+        let mut xo = checked_u64(offset, OP, "offset")?;
+        let mut go = checked_u64(grad_offset, OP, "grad_offset")?;
+        let mut count = checked_u64(n, OP, "n")?;
+        let mut args = [
+            arg_ptr(&mut xp),
+            arg_ptr(&mut gp),
+            arg_ptr(&mut yp),
+            arg_ptr(&mut xo),
+            arg_ptr(&mut go),
+            arg_ptr(&mut count),
+        ];
+        // SAFETY: contiguous views have checked capacities and offsets. Null gp selects forward.
+        unsafe {
+            self.launch_cached_kernel(
+                "fire_scaled_relu2",
+                crate::cuda::kernels_nanochat::CUDA_SCALED_RELU2_SRC,
+                &[],
+                grid_1d_strided(n, OP)?,
+                [BLOCK_1D, 1, 1],
+                0,
+                &mut args,
+            )?;
+        }
+        Ok(out)
     }
 
     /// Runs analytical unary backward for any [`UnaryOp`] natively on CUDA (`F32`/`F16`/`BF16`),
@@ -2274,7 +2483,11 @@ impl super::CudaContext {
             (CudaBufRef::Borrowed(rhs_buf), rhs.offset, rhs_st_i)
         };
 
-        let mut meta = pack_broadcast2_meta(shape.dims(), &dst_st_i, &rhs_st_final, OP)?;
+        let mut meta = if *dst_strides == Strides::contiguous(shape) && dst_st_i == rhs_st_final {
+            pack_broadcast2_meta(&[numel], &[1], &[1], OP)?
+        } else {
+            pack_broadcast2_meta(shape.dims(), &dst_st_i, &rhs_st_final, OP)?
+        };
         let grid = grid_1d_strided(numel, OP)?;
         let mut dst_ptr = dst.device_ptr();
         let mut rhs_ptr = rhs_ref.device_ptr();
@@ -3275,7 +3488,7 @@ pub(crate) unsafe fn try_eval_mock_nanochat_kernel(
             }
             true
         }
-        "fire_cuda_rms_norm_bwd" => {
+        "fire_cuda_rms_norm_bwd" | "fire_cuda_rms_norm_bwd128" => {
             // SAFETY: Matches `CudaContext::run_rms_norm_backward` 13-arg ABI.
             let (
                 Some(go_ptr),

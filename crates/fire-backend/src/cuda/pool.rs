@@ -1,5 +1,7 @@
 //! Power-of-2 bucketed CUDA VRAM slab pool (`CudaSlabPool`) and RAII device buffer (`CudaBuffer`).
 
+pub mod plan;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -109,6 +111,7 @@ pub struct CudaSlabPool {
     buckets: Mutex<BTreeMap<usize, Vec<CuDevicePtr>>>,
     tracker: MemoryTracker,
     max_pooled_bytes: usize,
+    training_reuse: bool,
 }
 
 // SAFETY: `handle` is `Send + Sync`, `buckets` is protected by a `Mutex`, and `tracker` is atomic.
@@ -119,6 +122,13 @@ unsafe impl Sync for CudaSlabPool {}
 impl CudaSlabPool {
     /// Creates a new CUDA VRAM slab pool sharing `handle`.
     pub(crate) fn new(handle: Arc<CudaRuntimeHandle>) -> Arc<Self> {
+        if let Some(bytes) = std::env::var("FIRE_CUDA_TRAIN_CACHE_MIB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .and_then(|mib| mib.checked_mul(1024 * 1024))
+        {
+            return Self::configured(handle, bytes, true);
+        }
         Self::with_max_pooled_bytes(handle, DEFAULT_MAX_CUDA_POOLED_BYTES)
     }
 
@@ -127,8 +137,17 @@ impl CudaSlabPool {
         handle: Arc<CudaRuntimeHandle>,
         max_pooled_bytes: usize,
     ) -> Arc<Self> {
+        Self::configured(handle, max_pooled_bytes, false)
+    }
+
+    fn configured(
+        handle: Arc<CudaRuntimeHandle>,
+        max_pooled_bytes: usize,
+        training_reuse: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             handle,
+            training_reuse,
             buckets: Mutex::new(BTreeMap::new()),
             tracker: MemoryTracker::new(),
             max_pooled_bytes,
@@ -150,8 +169,13 @@ impl CudaSlabPool {
                 byte_len: 0,
                 ptr: 0,
                 capacity: 0,
+                slot: None,
                 pool: Arc::clone(self),
             });
+        }
+        let slot = plan::poll(self, bytes)?;
+        if let Some(view) = slot.as_ref().and_then(|s| s.view(bytes)) {
+            return Ok(view);
         }
         let (ptr, cap, hit) = self.checkout_ptr(bytes)?;
         self.tracker.record_alloc(bytes, hit);
@@ -160,6 +184,7 @@ impl CudaSlabPool {
             byte_len: bytes,
             ptr,
             capacity: cap,
+            slot,
             pool: Arc::clone(self),
         })
     }
@@ -173,8 +198,14 @@ impl CudaSlabPool {
                 byte_len: 0,
                 ptr: 0,
                 capacity: 0,
+                slot: None,
                 pool: Arc::clone(self),
             });
+        }
+        let slot = plan::poll(self, bytes)?;
+        if let Some(view) = slot.as_ref().and_then(|s| s.view(bytes)) {
+            self.memset_zero(view.ptr, bytes)?;
+            return Ok(view);
         }
         let (ptr, cap, hit) = self.checkout_ptr(bytes)?;
         if let Err(err) = self.memset_zero(ptr, bytes) {
@@ -187,6 +218,7 @@ impl CudaSlabPool {
             byte_len: bytes,
             ptr,
             capacity: cap,
+            slot,
             pool: Arc::clone(self),
         })
     }
@@ -201,6 +233,7 @@ impl CudaSlabPool {
                 byte_len: 0,
                 ptr: 0,
                 capacity: 0,
+                slot: None,
                 pool: Arc::clone(self),
             });
         }
@@ -215,6 +248,7 @@ impl CudaSlabPool {
             byte_len: bytes,
             ptr,
             capacity: cap,
+            slot: None,
             pool: Arc::clone(self),
         })
     }
@@ -269,14 +303,19 @@ impl CudaSlabPool {
     }
 
     fn checkout_ptr(&self, bytes: usize) -> FireResult<(CuDevicePtr, usize, bool)> {
-        let bucket = bytes
-            .max(CUDA_MIN_SLAB_BYTES)
-            .checked_next_power_of_two()
-            .ok_or_else(|| {
-                FireError::InvalidArgument(format!(
-                    "CUDA allocation size {bytes} overflows power-of-2 slab bucket"
-                ))
-            })?;
+        // Repeated training shapes (e.g. 3 MiB activations) otherwise waste
+        // space in power-of-two buckets. Small allocations keep the old classes.
+        const QUANTUM: usize = 256 * 1024;
+        let bucket = if self.training_reuse && bytes > QUANTUM {
+            bytes.checked_next_multiple_of(QUANTUM)
+        } else {
+            bytes.max(CUDA_MIN_SLAB_BYTES).checked_next_power_of_two()
+        }
+        .ok_or_else(|| {
+            FireError::InvalidArgument(format!(
+                "CUDA allocation size {bytes} overflows slab bucket"
+            ))
+        })?;
 
         let reused = {
             let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
@@ -299,11 +338,20 @@ impl CudaSlabPool {
             return Ok((ptr, bucket, true));
         }
 
-        let _stream_guard = self.handle.stream.lock().unwrap_or_else(|e| e.into_inner());
-        self.handle.bind_context()?;
+        let allocate = |ptr: &mut CuDevicePtr| -> FireResult<_> {
+            let _guard = self.handle.stream.lock().unwrap_or_else(|e| e.into_inner());
+            self.handle.bind_context()?;
+            // SAFETY: the context is bound and ptr points to a writable handle.
+            Ok(unsafe { (self.handle.driver.symbols.cu_mem_alloc)(ptr, bucket) })
+        };
         let mut dptr: CuDevicePtr = 0;
-        // SAFETY: Context is bound, stream lock is held, `&mut dptr` is valid, and `bucket > 0`.
-        let res = unsafe { (self.handle.driver.symbols.cu_mem_alloc)(&mut dptr, bucket) };
+        let mut res = allocate(&mut dptr)?;
+        const CUDA_ERROR_OUT_OF_MEMORY: i32 = 2;
+        if res == CUDA_ERROR_OUT_OF_MEMORY && self.training_reuse {
+            // Release the stream lock before draining other idle size classes.
+            self.empty_cache();
+            res = allocate(&mut dptr)?;
+        }
         cu_check(res, "cuMemAlloc_v2")?;
         if dptr == 0 {
             return Err(FireError::BackendError(
@@ -507,7 +555,12 @@ impl CudaSlabPool {
             let current_pooled = self.tracker.snapshot().reserved_pooled_bytes;
             if current_pooled.saturating_add(cap) <= self.max_pooled_bytes {
                 let bucket = guard.entry(cap).or_default();
-                if bucket.len() < MAX_SLABS_PER_BUCKET {
+                let limit = if self.training_reuse {
+                    1024
+                } else {
+                    MAX_SLABS_PER_BUCKET
+                };
+                if bucket.len() < limit {
                     bucket.push(ptr);
                     self.tracker.record_free(logical_len, cap);
                     return;
@@ -554,6 +607,7 @@ impl fmt::Debug for CudaSlabPool {
 /// Every `CudaBuffer` transitively retains [`CudaRuntimeHandle`] via its [`CudaSlabPool`] so
 /// the owning CUDA context and stream stay valid until the final buffer drops.
 pub struct CudaBuffer {
+    slot: Option<Arc<plan::Slot>>,
     ordinal: usize,
     byte_len: usize,
     ptr: CuDevicePtr,
@@ -712,7 +766,7 @@ impl CudaBuffer {
     }
 
     /// Copies a byte range between buffers from the same CUDA context and slab pool.
-    pub(crate) fn copy_from_device_range(
+    pub fn copy_from_device_range(
         &mut self,
         dst_offset: usize,
         src: &CudaBuffer,
@@ -745,6 +799,9 @@ impl CudaBuffer {
 
 impl Drop for CudaBuffer {
     fn drop(&mut self) {
+        if self.slot.as_ref().is_some_and(|s| s.arena.is_some()) {
+            return;
+        }
         let ptr = std::mem::replace(&mut self.ptr, 0);
         self.pool.recycle_ptr(ptr, self.byte_len, self.capacity);
     }
@@ -1489,6 +1546,30 @@ mod tests {
             destination.read_to_host_bytes().expect("read destination"),
             [1, 2, 20, 30, 5]
         );
+    }
+
+    #[test]
+    fn training_pool_reuses_aligned_slabs_within_idle_cap() {
+        let handle = CudaRuntimeHandle::new(
+            0,
+            mock_driver(),
+            0xCAFEusize as CuContext,
+            0xF00Dusize as CuStream,
+        );
+        let quantum = 256 * 1024;
+        let pool = CudaSlabPool::configured(handle, 3 * quantum, true);
+        let first = pool.alloc_uninit(2 * quantum + 1).unwrap();
+        let second = pool.alloc_uninit(3 * quantum).unwrap();
+        let ptr = first.device_ptr();
+        assert_eq!(first.capacity(), 3 * quantum);
+        drop(first);
+        drop(second);
+        assert_eq!(pool.stats().reserved_pooled_bytes, 3 * quantum);
+        let reused = pool.alloc_uninit(3 * quantum - 1).unwrap();
+        assert_eq!(reused.device_ptr(), ptr);
+        assert_eq!(reused.len(), 3 * quantum - 1);
+        assert_eq!(pool.stats().reserved_pooled_bytes, 0);
+        assert!(pool.alloc_uninit(usize::MAX).is_err());
     }
 
     #[test]
