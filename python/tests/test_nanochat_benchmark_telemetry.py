@@ -15,6 +15,27 @@ SPEC.loader.exec_module(benchmark)
 
 
 class NanoChatBenchmarkTelemetryTests(unittest.TestCase):
+    def test_projection_flattens_tokens_and_preserves_legacy_switch(self):
+        for enabled in ("0", "1"):
+            weight = Mock(shape=(768, 3072))
+            original = Mock()
+            proj = SimpleNamespace(weight=weight, forward=original)
+            mlp = SimpleNamespace(c_fc=None, c_proj=proj)
+            model = SimpleNamespace(transformer=SimpleNamespace(h=[SimpleNamespace(mlp=mlp)]))
+            with patch.dict(benchmark.os.environ, FIRE_NANOCHAT_FP32_PROJ=enabled):
+                benchmark.install_scaled_mlp(model, None, fused=True, restore_fp32=True)
+            if enabled == "0":
+                self.assertIs(proj.forward, original)
+                continue
+            x = Mock(shape=(4, 512, 3072), dtype="float16")
+            proj.forward(x)
+            x.reshape.assert_called_once_with(-1, 3072)
+            weight.to.assert_called_once_with("float16")
+            weight.to.return_value.transpose.assert_called_once_with(0, 1)
+            mm = x.reshape.return_value.matmul_fp32_out
+            mm.assert_called_once_with(weight.to.return_value.transpose.return_value)
+            mm.return_value.reshape.assert_called_once_with(4, 512, 768)
+
     def test_fused_residual_routes_both_branches(self):
         stream, skip, after_attn, attn_result, mlp_result = [Mock() for _ in range(5)]
         stream.residual_rms768.return_value = (after_attn, "attn_input")

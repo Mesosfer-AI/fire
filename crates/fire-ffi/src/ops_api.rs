@@ -144,6 +144,20 @@ pub extern "C" fn fire_op_matmul(a: u64, b: u64) -> u64 {
     })
 }
 
+/// Multiplies CUDA FP16 matrices into FP32.
+#[no_mangle]
+pub extern "C" fn fire_op_matmul_fp32_out(a: u64, b: u64) -> u64 {
+    catch_handle(|| insert_tensor(get_tensor(a)?.matmul_fp32_out(&get_tensor(b)?)?))
+}
+
+/// Applies a CUDA FP16 linear transform with FP32 master weight gradients.
+#[no_mangle]
+pub extern "C" fn fire_op_linear_fp32_grad(x: u64, weight: u64, fp32_out: i32) -> u64 {
+    catch_handle(|| {
+        insert_tensor(get_tensor(x)?.linear_fp32_grad(&get_tensor(weight)?, fp32_out != 0)?)
+    })
+}
+
 /// Computes RMS normalization over the last dimension.
 #[no_mangle]
 pub extern "C" fn fire_op_rms_norm(x: u64, weight: u64, eps: f32) -> u64 {

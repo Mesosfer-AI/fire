@@ -128,6 +128,10 @@ def _configure_signatures(lib: CDLL) -> CDLL:
             fn.argtypes = argtypes
             fn.restype = restype
 
+    if hasattr(lib, "fire_op_matmul_fp32_out"):
+        reg(["fire_op_matmul_fp32_out"], [U, U], U)
+    if hasattr(lib, "fire_op_linear_fp32_grad"):
+        reg(["fire_op_linear_fp32_grad"], [U, U, I], U)
     if hasattr(lib, "fire_softcap15"):
         reg(["fire_softcap15"], [U], U)
     if hasattr(lib, "fire_mix_rms768"):

@@ -237,7 +237,7 @@ class Tensor(_tensor_ext.TensorHpMixin):
         return Tensor._from_handle(stream), Tensor._from_handle(norm.value)
 
     def mlp_residual4(self, projection: Tensor) -> Tensor:
-        """Add four times an FP16 MLP projection to this FP32 stream."""
+        """Add four times an FP16 or FP32 MLP projection to this FP32 stream."""
         return Tensor._from_handle(_ffi.get_lib().fire_mlp_residual4(self._handle, projection._handle))
 
     def softcap15(self) -> Tensor:
@@ -260,6 +260,16 @@ class Tensor(_tensor_ext.TensorHpMixin):
     def tanh(self) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_op_unary(9, self._handle))
     def sigmoid(self) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_op_unary(10, self._handle))
     def outer(self, other: Tensor) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_outer(self._handle, other._handle))
+    def matmul_fp32_out(self, other: Tensor) -> Tensor:
+        """Multiply two CUDA FP16 matrices with FP32 accumulation and output."""
+        return Tensor._from_handle(_ffi.get_lib().fire_op_matmul_fp32_out(self._handle, other._handle))
+
+    def linear_fp32_grad(self, weight: Tensor, fp32_out: bool = False) -> Tensor:
+        """CUDA FP16 [N,K] @ FP32 weight[M,K].T with FP16 operands and FP32 dW."""
+        return Tensor._from_handle(_ffi.get_lib().fire_op_linear_fp32_grad(
+            self._handle, weight._handle, int(fp32_out)
+        ))
+
     def matmul(self, other: Tensor) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_op_matmul(self._handle, other._handle))
 
     def clamp(self, min: float | None = None, max: float | None = None) -> Tensor:

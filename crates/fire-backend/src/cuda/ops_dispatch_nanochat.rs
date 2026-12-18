@@ -1775,8 +1775,9 @@ impl super::CudaContext {
         projection: Option<TensorView<'_>>,
     ) -> FireResult<CudaBuffer> {
         const OP: &str = "mlp_residual4";
-        if stream.dtype != DType::F32 || projection.is_some_and(|p| p.dtype != DType::F16) {
-            return Err(FireError::DTypeMismatch("expected FP32 stream and FP16 projection".into()));
+        let dtype = projection.map_or(DType::F16, |p| p.dtype);
+        if stream.dtype != DType::F32 || !matches!(dtype, DType::F16 | DType::F32) {
+            return Err(FireError::DTypeMismatch("expected FP32 stream and FP16 or FP32 projection".into()));
         }
         if projection.is_some_and(|p| p.shape != stream.shape) {
             return Err(FireError::ShapeMismatch("MLP projection must match residual".into()));
@@ -1795,8 +1796,10 @@ impl super::CudaContext {
         let mut so = checked_u64(so, OP, "stream offset")?;
         let mut po = checked_u64(po, OP, "projection offset")?;
         let mut count = checked_u64(n, OP, "n")?;
+        let mut projection_dtype = cuda_nanochat_float_dtype_code(dtype)?;
         let mut args = [arg_ptr(&mut sp), arg_ptr(&mut pp), arg_ptr(&mut dst),
-                        arg_ptr(&mut so), arg_ptr(&mut po), arg_ptr(&mut count)];
+                        arg_ptr(&mut so), arg_ptr(&mut po), arg_ptr(&mut count),
+                        arg_ptr(&mut projection_dtype)];
         // SAFETY: checked contiguous views, null pp selects FP16 gradient output.
         unsafe {
             self.launch_cached_kernel(

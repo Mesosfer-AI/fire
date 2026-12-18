@@ -7,12 +7,38 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 import numpy as np
 
 import worker
 from real_data import ROOT
 from run import worker_env
+
+
+def install_torch_projection(model, torch):
+    """Match Fire's output and gradient dtypes for paired ClimbMix runs."""
+    class Project(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x, w):
+            ctx.save_for_backward(x, w)
+            # The out_dtype variant has no native derivative on Colab.
+            return torch.mm(x, w.t(), out_dtype=torch.float32)
+
+        @staticmethod
+        def backward(ctx, grad):
+            x, w = ctx.saved_tensors
+            g = grad.half()
+            return g @ w, g.t() @ x
+
+    for block in model.transformer.h:
+        proj = block.mlp.c_proj
+
+        def forward(x, layer=proj):
+            y = Project.apply(x.flatten(0, -2), layer.weight.to(x.dtype))
+            return y.view(*x.shape[:-1], -1)
+
+        proj.forward = forward
 
 
 def train(framework, seed, steps, snapshot, *, recovery=None, probe=None):
@@ -29,20 +55,32 @@ def train(framework, seed, steps, snapshot, *, recovery=None, probe=None):
     model = GPT(cfg)
     model.init_weights()
     model.to("cuda")
-    if fire:
+    if fire or recovery is not None:
         with np.load(snapshot, allow_pickle=False) as weights, m.no_grad():
-            assert set(weights.files) == {k for k, _ in model.named_parameters()}
+            if set(weights.files) != {k for k, _ in model.named_parameters()}:
+                raise ValueError("Snapshot parameters differ from D12")
             for name, dst in model.named_parameters():
                 src = np.ascontiguousarray(weights[name]).reshape(tuple(dst.shape))
                 dst.copy_(m.from_numpy(src).to(device="cuda", dtype=dst.dtype))
-        install_fused_adamw(m)
-        configure_fp16_mlp(model, m, "fire", "float16", "d12")
     else:
         np.savez(snapshot, **{k: v.detach().cpu().numpy() for k, v in model.named_parameters()})
+    if fire:
+        install_fused_adamw(m)
+        configure_fp16_mlp(model, m, "fire", "float16", "d12")
+        if getattr(probe, "fp32_dw", False):
+            from benchmark_nanochat_colab_t4 import install_fp32_weight_grad
+            install_fp32_weight_grad(model)
+    else:
         # Match Fire's precision boundaries while keeping eager PyTorch operators.
         install_scaled_mlp(model, m, restore_fp32=True)
+        if recovery is not None and recovery.fp32_dw:
+            from torch_d12 import install_fp32_weight_grad
+            install_fp32_weight_grad(model)
+        elif os.getenv("FIRE_NANOCHAT_FP32_PROJ", "1") == "1":
+            install_torch_projection(model, m)
         install_fp32_backout(model, full_stream=True)
     opt = model.setup_optimizer()
+    engine = None
     if fire:
         import native_muon
         engine = native_muon.install(m, opt, "gram", return_engine=True)
@@ -67,7 +105,12 @@ def train(framework, seed, steps, snapshot, *, recovery=None, probe=None):
         start = recovery.initialize(m, model, opt, engine, seed, train_xy, val_xy)
     losses = []
     validation = {start: validate()}
+    step_ms = getattr(probe, "step_ms", None)
+    if step_ms is not None:
+        sync()
     for i in range(start, steps):
+        if step_ms is not None:
+            step_start = time.perf_counter()
         if probe is not None:
             probe.begin(i + 1)
         loss = batch_loss(train_xy, i)
@@ -77,7 +120,22 @@ def train(framework, seed, steps, snapshot, *, recovery=None, probe=None):
         if not math.isfinite(value):
             raise FloatingPointError(f"non-finite train loss after {i} updates")
         losses.append(value)
-        loss.backward()
+        scaler = getattr(probe, "scaler", None)
+        if scaler is None:
+            loss.backward()
+        else:
+            for attempt in range(25):
+                probe.loss_scale = scaler.scale
+                (loss * scaler.scale).backward()
+                if scaler.unscale():
+                    break
+                opt.zero_grad(set_to_none=True)
+                probe.retry()
+                loss = batch_loss(train_xy, i)
+                if float(loss.item()) != value:
+                    raise RuntimeError("Retry changed the forward loss")
+            else:
+                raise FloatingPointError(f"Persistent gradient overflow at update {i+1}")
         if probe is not None:
             probe.gradients()
         opt.step()
@@ -85,6 +143,8 @@ def train(framework, seed, steps, snapshot, *, recovery=None, probe=None):
             probe.updated()
         opt.zero_grad(set_to_none=True)
         sync()
+        if step_ms is not None:
+            step_ms.append((time.perf_counter() - step_start) * 1000)
         if recovery and i+1 == recovery.split:
             recovery.save()
         if (i+1) % 50 == 0 or i+1 == steps:

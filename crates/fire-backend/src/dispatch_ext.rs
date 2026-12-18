@@ -2391,7 +2391,7 @@ pub fn run_weighted_residual_rms768_cuda(
     Ok((StorageBuffer::Cuda(sum), StorageBuffer::Cuda(norm)))
 }
 
-/// Add a restored FP16 projection or return its FP16 gradient.
+/// Add a restored FP16 or FP32 projection or return its FP16 gradient.
 pub fn run_mlp_residual4_cuda(
     stream: TensorView<'_>,
     projection: Option<TensorView<'_>>,

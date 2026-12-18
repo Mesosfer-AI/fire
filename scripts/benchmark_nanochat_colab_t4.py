@@ -160,6 +160,16 @@ def install_fused_adamw(
 
 def install_scaled_mlp(model: Any, mod: Any, *, fused: bool = False, restore_fp32: bool = False) -> None:
     """Keep the pinned NanoChat FP16 squared ReLU finite for peaks up to 511."""
+    if fused and restore_fp32 and os.environ.get("FIRE_NANOCHAT_FP32_PROJ", "1") == "1":
+        def project(weight, x):
+            flat = x.reshape(-1, x.shape[-1])
+            y = flat.matmul_fp32_out(weight.to(x.dtype).transpose(0, 1))
+            return y.reshape(*x.shape[:-1], weight.shape[0])
+
+        for block in model.transformer.h:
+            proj = block.mlp.c_proj
+            proj.forward = functools.partial(project, proj.weight)
+
     def forward(fc, proj, x, *, residual=None):
         hidden = fc(x)
         squared = hidden.scaled_relu2() if fused else (mod.nn.functional.relu(hidden) * 0.5).square()
@@ -173,6 +183,29 @@ def install_scaled_mlp(model: Any, mod: Any, *, fused: bool = False, restore_fp3
         if getattr(mlp.c_proj, "bias", None) is not None:
             raise ValueError("Restoring the scale after projection requires a bias-free MLP")
         mlp.forward = functools.partial(forward, mlp.c_fc, mlp.c_proj)
+
+
+def install_fp32_weight_grad(model):
+    """Retain FP16 forward operands and write linear weight gradients to FP32."""
+    def project(weight, x, *, fp32_out):
+        y = x.reshape(-1, x.shape[-1]).linear_fp32_grad(weight, fp32_out)
+        return y.reshape(*x.shape[:-1], weight.shape[0])
+
+    projections = {id(block.mlp.c_proj) for block in model.transformer.h}
+    from nanochat.gpt import Linear
+    stack = [model]
+    count = 0
+    while stack:
+        layer = stack.pop()
+        stack.extend(child for _, child in layer._iter_children())
+        if isinstance(layer, Linear):
+            if layer.bias is not None:
+                raise ValueError("FP32 dW expects bias-free projections")
+            layer.forward = functools.partial(project, layer.weight, fp32_out=id(layer) in projections)
+            count += 1
+    if count < 6 * len(projections):
+        raise RuntimeError("Missing D12 linear layers")
+    print("FP32 weight gradients enabled for", count, "linear layers", flush=True)
 
 
 def fp32_residual_block(block, norm, x, ve, cos_sin, window_size, kv_cache):
@@ -526,6 +559,10 @@ def run_train_step_benchmark(
         "phase_timing": "synchronized_opt_step_regions",
         "step_median_ms": round(med, 3),
         "scaled_fp16_mlp": scaled_mlp,
+        "fp32_mlp_projection": (scaled_mlp and os.environ.get("FIRE_NANOCHAT_SCALE_MLP") == "fused"
+                                and os.environ.get("FIRE_NANOCHAT_FP32_RESIDUAL") == "1"
+                                and os.environ.get("FIRE_NANOCHAT_FP32_RESTORE", "1") == "1"
+                                and os.environ.get("FIRE_NANOCHAT_FP32_PROJ", "1") == "1"),
         "residual_mix": residual_mix_enabled(scaled_mlp),
         "fused_fp16_mlp": scaled_mlp and os.environ.get("FIRE_NANOCHAT_SCALE_MLP") == "fused",
         "fp32_backout": scaled_mlp and (os.environ.get("FIRE_NANOCHAT_FP32_BACKOUT") == "1"

@@ -25,6 +25,14 @@ impl GradNode for MatmulBackward {
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
         let (a, b, saved_a, saved_b) = self.state.get()?;
+        // Backward GEMMs use the original operand precision.
+        let half_grad;
+        let grad_output = if a.dtype() == DType::F16 && grad_output.dtype() == DType::F32 {
+            half_grad = grad_output.to_dtype(DType::F16)?;
+            &half_grad
+        } else {
+            grad_output
+        };
         let ra = a.rank();
         let rb = b.rank();
         let need_a = a.requires_grad();
@@ -394,7 +402,98 @@ impl GradNode for OuterBackward {
     }
 }
 
+struct LinearFp32GradBackward {
+    state: SavedSlot<(Tensor, Tensor, SavedTensor, SavedTensor)>,
+}
+
+impl GradNode for LinearFp32GradBackward {
+    fn inputs(&self) -> Vec<Tensor> {
+        self.state
+            .with_ref(|(x, w, _, _)| vec![x.clone(), w.clone()])
+            .unwrap_or_default()
+    }
+
+    fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
+        let (x, w, saved_x, saved_half_w) = self.state.get()?;
+        let dy = grad_output.to_dtype(DType::F16)?;
+        let dx = if x.requires_grad() {
+            Some(dy.matmul(saved_half_w.check_and_get()?)?)
+        } else {
+            None
+        };
+        let dw = if w.requires_grad() {
+            // Write [M,K] directly into FP32, bypassing the half-weight cast node.
+            Some(dy.transpose(0, 1)?.matmul_fp32_out(saved_x.check_and_get()?)?)
+        } else {
+            None
+        };
+        Ok(vec![dx, dw])
+    }
+
+    fn release_variables(&self) {
+        self.state.release();
+    }
+}
+
 impl Tensor {
+    /// CUDA linear layer with FP16 GEMM operands and an FP32 master weight gradient.
+    pub fn linear_fp32_grad(&self, weight: &Tensor, fp32_out: bool) -> FireResult<Self> {
+        validate_same_device("linear_fp32_grad", self, weight)?;
+        if !matches!(self.device(), Device::Cuda(_)) {
+            return Err(FireError::DeviceMismatch("linear_fp32_grad requires CUDA".into()));
+        }
+        if self.dtype() != DType::F16 || weight.dtype() != DType::F32 {
+            return Err(FireError::DTypeMismatch(
+                "linear_fp32_grad requires FP16 input and FP32 weight".into(),
+            ));
+        }
+        if self.rank() != 2 || weight.rank() != 2 {
+            return Err(FireError::ShapeMismatch(
+                "linear_fp32_grad requires two matrices".into(),
+            ));
+        }
+        let half_w = weight.to_dtype(DType::F16)?;
+        let wt = half_w.transpose(0, 1)?;
+        let (shape, buf) = if fp32_out {
+            Tensor::with_two_views(self, &wt, fire_backend::dispatch_cuda_rocm::run_matmul_fp32_out)?
+        } else {
+            Tensor::with_two_views(self, &wt, fire_backend::run_matmul_nd)?
+        };
+        let grad_fn: Option<Arc<dyn GradNode>> =
+            if is_grad_enabled() && (self.requires_grad() || weight.requires_grad()) {
+                Some(Arc::new(LinearFp32GradBackward {
+                    state: SavedSlot::new((
+                        self.clone(),
+                        weight.clone(),
+                        SavedTensor::save(self)?,
+                        SavedTensor::save(&half_w)?,
+                    )),
+                }))
+            } else {
+                None
+            };
+        let dtype = if fp32_out { DType::F32 } else { DType::F16 };
+        Ok(Self::from_buffer_with_grad(buf, shape, dtype, grad_fn))
+    }
+
+    /// CUDA FP16 matrices with FP32 accumulation and output.
+    pub fn matmul_fp32_out(&self, other: &Tensor) -> FireResult<Self> {
+        let (shape, buf) = Tensor::with_two_views(
+            self, other, fire_backend::dispatch_cuda_rocm::run_matmul_fp32_out,
+        )?;
+        let grad_fn: Option<Arc<dyn GradNode>> =
+            if is_grad_enabled() && (self.requires_grad() || other.requires_grad()) {
+                Some(Arc::new(MatmulBackward {
+                    state: SavedSlot::new((
+                        self.clone(), other.clone(), SavedTensor::save(self)?, SavedTensor::save(other)?,
+                    )),
+                }))
+            } else {
+                None
+            };
+        Ok(Self::from_buffer_with_grad(buf, shape, DType::F32, grad_fn))
+    }
+
     /// General N-D broadcasting matrix multiplication matching PyTorch `torch.matmul` (`1D..N-D`).
     pub fn matmul(&self, other: &Tensor) -> FireResult<Self> {
         validate_same_device("matmul", self, other)?;

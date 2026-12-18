@@ -1109,13 +1109,13 @@ pub const CUDA_MLP_RESIDUAL_SRC: &str = concat!(
     r#"
 extern "C" __global__ void fire_mlp_residual4(
     const float* stream, const unsigned char* projection, unsigned char* out,
-    unsigned long long so, unsigned long long po, unsigned long long n) {
+    unsigned long long so, unsigned long long po, unsigned long long n, int projection_dtype) {
     unsigned long long stride = (unsigned long long)blockDim.x * gridDim.x;
     for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
          i < n; i += stride) {
         float x = stream[so + i];
         if (projection) {
-            float v = fire_load_elem(projection, po + i, 1);
+            float v = fire_load_elem(projection, po + i, projection_dtype);
             ((float*)out)[i] = __fadd_rn(x, __fmul_rn(v, 4.f));
         } else {
             fire_store_elem(out, i, 1, __fmul_rn(x, 4.f));

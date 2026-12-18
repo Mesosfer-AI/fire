@@ -85,19 +85,70 @@ This test covers a deterministic single-device setup with identical code
 and optimizer settings. Distributed sharding, LR schedules, power loss and
 the standalone native AdamW wrapper need separate validation.
 
+## Test FP32 MLP projection at default learning rates
+
+The fused FP16 D12 path with full FP32 residuals and scale restoration
+uses FP32 output by default. Rebuild the wheel and run in a fresh directory
+with the 1,000-batch dataset prepared above.
+
+```bash
+python benchmark/check_mlp_projection.py
+export FIRE_NANOCHAT_FP32_PROJ=1
+for seed in 42 73 123; do
+    python benchmark/trace_default_lr.py --control --work target/p$seed --seed $seed --split 450 --steps 1000
+done
+```
+
+`x.matmul_fp32_out(w.T)` requires two rank-2 FP16 tensors on the same
+CUDA device with cuBLAS. Each block reshapes the scaled ReLU² tensor to
+[2048, 3072] and multiplies it by the transposed FP16 weight. The [2048, 768]
+FP32 result stays in FP32 through the fused residual addition. Backward
+multiplies the incoming FP32 gradient by four before casting to FP16 for
+the two gradient products. The residual gradient stays in FP32.
+Every 50 updates the control logs mean loss over the last 20 batches and
+validation loss. A successful run also checks final parameters and optimizer
+state for nonfinite values. Use the same projection setting for replay.
+
+## Compare optimizer schedules
+
+Use the same wheel and the initial snapshot for each seed from the FP32
+controls above. The snapshot supplies all initial weights. Changing only
+`--seed` does not replace those weights. Each command starts with fresh
+optimizer state. Use a new output directory when repeating the experiment.
+
+```bash
+for seed in 42 73 123; do
+    for mode in constant warmup_decay; do
+        python benchmark/optimizer_study.py --seed "$seed" --init "target/p$seed/init.npz" \
+            --mode "$mode" --steps 1000 --out "target/study/${mode}_$seed.json"
+    done
+done
+```
+
+The schedule scales all ten groups together. The first 50 updates ramp
+linearly from 0.02 to 1, followed by 450 updates at 1 and a linear decay
+to 0.1 over the last 500. The output stores pre-update loss, post-update
+coefficients in block order, and validation after each 50 updates.
+Each sampled Muon matrix has [weight RMS before the update, RMS of the
+actual change, ratio]. A zero denominator produces null. Measurements
+include weight decay and FP32 rounding. Copies to host make these runs
+unsuitable for timing.
+
 ## Diagnose a default-rate failure
 
-After the preparation above, run the following commands independently in
+For the historical FP16 projection baseline, run the following commands independently in
 the wheel environment. Use a fresh work directory. The control keeps its
 initial weights and checkpoint after a failure, which requires several GB
 of disk space. It uses the default rate for each parameter group.
 
 ```bash
+export FIRE_NANOCHAT_FP32_PROJ=0
 python benchmark/trace_default_lr.py --control --work target/lr73 --seed 73 --split 550 --steps 1000
 python benchmark/trace_default_lr.py --work target/lr73 --seed 73 --split 550 --first 586 --steps 588 --confirm
 python benchmark/trace_default_lr.py --control --work target/lr42 --seed 42 --split 550 --steps 1000
 python benchmark/trace_default_lr.py --work target/lr42 --seed 42 --split 550 --first 785 --steps 785 --confirm
 python benchmark/trace_default_lr.py --work target/lr123 --seed 123 --split 0 --first 505 --steps 507 --confirm
+unset FIRE_NANOCHAT_FP32_PROJ
 ```
 
 The control should reproduce the seed 73 failure after 587 completed
@@ -116,3 +167,57 @@ for each trace.
 Seed 123 failed before the first checkpoint at 550. Use `--split 0`
 to generate an initial snapshot and trace from update one in a fresh
 directory. This mode does not read or write a training checkpoint.
+
+## D12 stability over 3,000 updates
+
+Use the installed wheel built from this checkout, the pinned NanoChat source
+and `target/muon.so` from the T4 setup above. Run from the repository root
+with a fresh output directory. Preparing the data replaces the cached batches.
+
+```bash
+set -e
+python benchmark/check_mlp_projection.py
+python benchmark/check_scaler.py
+OMP_NUM_THREADS=1 RAYON_NUM_THREADS=1 python benchmark/real_data.py --steps 3000
+for seed in 73 42 123; do
+    mkdir -p "target/p$seed"
+    OMP_NUM_THREADS=8 python benchmark/real_train.py --worker pytorch --steps 1 \
+        --seeds "$seed" --snapshot "target/p$seed/init.npz"
+    python -u benchmark/optimizer_study.py --seed "$seed" --steps 3000 \
+        --init "target/p$seed/init.npz" --out "target/long3/seed$seed.json" \
+        --mode decay --x0-cap 0.05 --dynamic-scale --fp32-dw
+done
+```
+
+PyTorch saves the initial parameters before its first update. Fire starts
+from those weights. The linear layers use FP16 operands and write dW directly
+to FP32. The scaler starts at 256, doubles after 100 successful updates and
+halves on nonfinite gradients. Each retry repeats the same batch before either
+optimizer can advance. All learning rates decay linearly to 10% of their
+starting values. The x0 group starts at 0.05 and ends at 0.005.
+
+The JSONL files contain periodic measurements. The final JSON includes
+all training losses, validation every 50 updates and the failed attempts
+as pairs of update number and loss scale. This study runs uninterrupted.
+It does not test recovery of the scaler or the schedule.
+
+## Paired D12 benchmark and scaler recovery
+
+Use the installed wheel, T4 helper, 3,000 batches and three initial snapshots
+from the preceding section. Once the snapshots exist, skip the optimizer
+study when repeating these tests. Run from the checkout root.
+
+```bash
+python benchmark/release_d12.py --stable --seed 73 --split 150 --steps 220 \
+    --schedule-steps 3000 --out target/d12-stable
+python benchmark/paired_d12.py --out target/paired --steps 1000 --schedule-steps 3000
+python benchmark/compare_d12.py target/paired
+```
+
+The first command checks a temporary checkpoint in a new interpreter.
+It verifies the full suffix of training losses, matching validations,
+optimizer and weight digest, LR schedule, loss scale and growth counter.
+The paired runner times each variant in a fresh process. Use a new output
+directory. To repeat a single seed, add `--seeds 73`. The comparison expects
+all five variants for each included seed and the same batches and initial
+weights as the historical D12 runs. See [T4 results](../report/paired-d12/report.md).

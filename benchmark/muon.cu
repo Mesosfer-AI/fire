@@ -113,13 +113,46 @@ __global__ void variance(float* sums, float* v, float beta, int d, int l) {
     for (int i=threadIdx.x; i<l; i+=256) sums[base+i] *= ratio;
 }
 
+#ifdef FIRE_MUON_ROUND_PROBE
+// Single training thread. Python keeps both buffers alive through the sampled step.
+static thread_local float** probe_weights;
+static thread_local float* probe_counts;
+static thread_local int probe_size;
+extern "C" int set_muon_round_probe(float** weights, float* counts, int size) {
+    if (size && probe_size) return -1;
+    probe_weights=weights;
+    probe_counts=counts;
+    probe_size=size;
+    return 0;
+}
+#endif
+
 __global__ void update(float* p, const float* x, const float* f, const float* norms,
-                       int d, int l, bool wide, float lr, float wd) {
+                       int d, int l, bool wide, float lr, float wd
+#ifdef FIRE_MUON_ROUND_PROBE
+                       , float* counts
+#endif
+                       ) {
     int i=blockIdx.x*256+threadIdx.x, b=i/(l*d);
     float norm=sqrtf(float(d))/fmaxf(norms[b],1e-6f);
     float g=(x[i]*norm)*f[wide ? b*l+i%l : i/d];
     float decay=__fmul_rn(__fmul_rn(lr*wd,p[i]),float(g*p[i]>=0));
+#ifdef FIRE_MUON_ROUND_PROBE
+    float old=p[i], delta=__fmul_rn(lr,g)+decay;
+    float next=old-delta;
+    p[i]=next;
+    if (counts) {
+        int bucket=!isfinite(next) || !isfinite(delta) ? 3 :
+                   delta==0.f ? 0 : next==old ? 1 : 2;
+        // Each matrix spans whole blocks. One atomic per nonempty warp bucket.
+        for (int j=0; j<4; ++j) {
+            int n=__popc(__ballot_sync(0xffffffff, bucket==j));
+            if (!(threadIdx.x%32) && n) atomicAdd(counts+4*b+j, float(n));
+        }
+    }
+#else
     p[i] -= __fmul_rn(lr,g)+decay;
+#endif
 }
 extern "C" int init_muon(cublasHandle_t* h) { return cublasCreate(h); }
 extern "C" int close_muon(cublasHandle_t h) { return cublasDestroy(h); }
@@ -333,6 +366,19 @@ extern "C" int muon(cublasHandle_t h, Gradients* grads, float* p, float* mom, fl
     norms_of(x,y,norms,batch,d*l);
     energy<<<batch*l,256>>>(x,sums,norms,d,l,wide);
     variance<<<batch,256>>>(sums,v,beta,d,l);
+#ifdef FIRE_MUON_ROUND_PROBE
+    float* counts=nullptr;
+    if (probe_size) {
+        int offset=0;
+        while (offset<probe_size && probe_weights[offset]!=p) ++offset;
+        if (offset+batch>probe_size) return -3;
+        for (int j=1; j<batch; ++j)
+            if (probe_weights[offset+j]!=p+j*d*l) return -3;
+        counts=probe_counts+4*offset;
+    }
+    update<<<size/256,256>>>(p,x,sums,norms,d,l,wide,lr,wd,counts);
+#else
     update<<<size/256,256>>>(p,x,sums,norms,d,l,wide,lr,wd);
+#endif
     return cudaGetLastError();
 }

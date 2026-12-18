@@ -108,6 +108,23 @@ def run(args, report):
     report["matmul"] = stats(fire)
     report["matmul_error"] = check(product, a @ b)
 
+    # An FP16 output followed by a cast would have already overflowed.
+    x = upload(np.full((16, 128), 64, np.float32)).requires_grad_(True)
+    w = upload(np.full((16, 128), 12, np.float32)).requires_grad_(True)
+    stream = fire.tensor(np.ones((16, 16), np.float32), device="cuda", requires_grad=True)
+    fire.reset_execution_stats()
+    projection = x.matmul_fp32_out(w.T)
+    residual = stream.mlp_residual4(projection)
+    residual.backward(fire.tensor(np.full((16, 16), 1/64, np.float32), device="cuda"))
+    report["mlp_projection"] = stats(fire)
+    for tensor, value, dtype in ((projection, 98304, fire.float32),
+                                 (residual, 393217, fire.float32),
+                                 (stream.grad, 1/64, fire.float32),
+                                 (x.grad, 12, fire.float16), (w.grad, 64, fire.float16)):
+        if tensor.dtype != dtype:
+            raise AssertionError(f"Expected {dtype}, got {tensor.dtype}")
+        np.testing.assert_array_equal(tensor.detach().cpu().numpy(), value)
+
     shape = (4, 6, 512, 128)
     report["shape"] = shape
     data = [sample(shape) for _ in range(4)]

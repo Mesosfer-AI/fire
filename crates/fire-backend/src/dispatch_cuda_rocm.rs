@@ -268,6 +268,39 @@ fn cuda_matmul_nd_with_ctx(
     b: TensorView<'_>,
     alpha: f32,
 ) -> FireResult<(Shape, CudaBuffer)> {
+    cuda_matmul_with_output(ctx, a, b, alpha, a.dtype)
+}
+
+/// CUDA half matrix product with no rounding of the result to half.
+pub fn run_matmul_fp32_out(a: TensorView<'_>, b: TensorView<'_>) -> FireResult<(Shape, StorageBuffer)> {
+    let Device::Cuda(ord) = a.device() else {
+        return Err(FireError::DeviceMismatch("matmul_fp32_out requires CUDA".into()));
+    };
+    if a.device() != b.device() {
+        return Err(FireError::DeviceMismatch("matmul_fp32_out requires one device".into()));
+    }
+    if a.dtype != DType::F16 || b.dtype != DType::F16 {
+        return Err(FireError::DTypeMismatch("matmul_fp32_out requires two FP16 inputs".into()));
+    }
+    if a.shape.rank() != 2 || b.shape.rank() != 2 {
+        return Err(FireError::ShapeMismatch("matmul_fp32_out requires two matrices".into()));
+    }
+    let ctx = cuda::cuda_context_for_ordinal(ord)?;
+    if !ctx.has_cublas() {
+        return Err(FireError::BackendUnavailable("matmul_fp32_out requires cuBLAS".into()));
+    }
+    let (shape, out) = cuda_matmul_with_output(&ctx, a, b, 1.0, DType::F32)?;
+    record_cuda_op(ord);
+    Ok((shape, StorageBuffer::Cuda(out)))
+}
+
+fn cuda_matmul_with_output(
+    ctx: &CudaContext,
+    a: TensorView<'_>,
+    b: TensorView<'_>,
+    alpha: f32,
+    out_dtype: DType,
+) -> FireResult<(Shape, CudaBuffer)> {
     const OP: &str = "matmul_nd";
     let out_shape = cpu::matmul::matmul_nd_output_shape(a.shape, b.shape)?;
     let a_buf = as_cuda_buf(a.buf, OP)?;
@@ -294,7 +327,7 @@ fn cuda_matmul_nd_with_ctx(
     let batch_shape = Shape::broadcast(&Shape::new(a_batch_dims), &Shape::new(b_batch_dims))?;
     let batch_total = batch_shape.checked_numel()?;
     let out_numel = out_shape.checked_numel()?;
-    let out_bytes = checked_byte_len(out_numel, a.dtype, OP)?;
+    let out_bytes = checked_byte_len(out_numel, out_dtype, OP)?;
 
     if out_numel == 0 || k == 0 {
         return Ok((out_shape, ctx.alloc_zeroed(out_bytes)?));
@@ -447,7 +480,7 @@ fn cuda_matmul_nd_with_ctx(
             ),
         };
         let mut out = ctx.alloc_uninit(out_bytes)?;
-        ctx.cublas_gemm_row_major(
+        ctx.cublas_gemm_row_major_mixed_c(
             a_ref.as_buf(),
             b_ref.as_buf(),
             &mut out,
@@ -471,6 +504,7 @@ fn cuda_matmul_nd_with_ctx(
                 beta: 0.0,
                 dtype: a.dtype,
             },
+            out_dtype,
         )?;
         return Ok((out_shape, out));
     }

@@ -47,7 +47,8 @@ impl GradNode for MlpResidualBackward {
         let (x, projection) = self.0.get()?;
         let dp = if !projection.requires_grad() {
             None
-        } else if is_grad_enabled() {
+        } else if is_grad_enabled() || projection.dtype() == fire_types::DType::F32 {
+            // The dedicated half-gradient kernel rounds to FP16 on store.
             let scale = super::scalar_const_like(4., grad)?;
             Some(grad.mul(&scale)?.to_dtype(projection.dtype())?)
         } else {
