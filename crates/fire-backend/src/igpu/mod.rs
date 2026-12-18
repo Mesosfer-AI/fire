@@ -4,6 +4,8 @@ pub mod cache;
 pub mod dropin_kernels;
 pub mod dropin_ops;
 pub mod ffi;
+pub mod flex_sparse_kernels;
+pub mod flex_sparse_ops;
 pub mod kernels;
 pub mod kernels_comp_tensor;
 pub mod kernels_ext;
@@ -19,8 +21,6 @@ pub mod longtail_ops;
 pub mod pool;
 pub mod surface_kernels;
 pub mod surface_ops;
-pub mod wave14_kernels;
-pub mod wave14_ops;
 
 use std::mem::size_of;
 use std::ptr;

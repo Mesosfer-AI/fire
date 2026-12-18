@@ -60,7 +60,10 @@ impl MulBackward {
     pub(super) fn saved(a: &Tensor, b: &Tensor) -> FireResult<Self> {
         Ok(Self {
             state: SavedSlot::new((
-                a.clone(), b.clone(), SavedTensor::save(a)?, SavedTensor::save(b)?,
+                a.clone(),
+                b.clone(),
+                SavedTensor::save(a)?,
+                SavedTensor::save(b)?,
             )),
         })
     }

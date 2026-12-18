@@ -8,7 +8,10 @@ use crate::{checkpoint, is_grad_enabled, no_grad, NoGradGuard, Tensor};
 fn linear_fp32_grad_requires_cuda() -> FireResult<()> {
     let x = Tensor::ones(&[2, 3], DType::F16, Device::Cpu)?;
     let w = Tensor::ones(&[1, 3], DType::F32, Device::Cpu)?;
-    assert!(matches!(x.linear_fp32_grad(&w, false), Err(FireError::DeviceMismatch(_))));
+    assert!(matches!(
+        x.linear_fp32_grad(&w, false),
+        Err(FireError::DeviceMismatch(_))
+    ));
     Ok(())
 }
 

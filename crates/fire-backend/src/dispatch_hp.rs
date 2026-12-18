@@ -5,7 +5,7 @@
 use fire_alloc::{ExternalCpuBuffer, PooledCpuBuffer};
 use fire_types::{DType, Device, FireError, FireResult, Shape};
 
-use crate::cuda::kernels_wave10::CudaSpecialBinaryOp;
+use crate::cuda::kernels_core_ext::CudaSpecialBinaryOp;
 use crate::dispatch_cuda_rocm::{
     is_discrete_gpu_native_float, run_discrete_gpu_host_fallback,
     run_discrete_gpu_host_fallback_pair, try_cuda_or_rocm_special_binary,
@@ -669,9 +669,9 @@ pub fn run_nan_to_num(
             Ok(meta::empty_output(x.shape, x.dtype))
         }
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
-            if let Some(res) =
-                crate::dispatch_cuda_rocm_wave12::try_run_predicates_gpu(x, 5, nan, posinf, neginf)
-            {
+            if let Some(res) = crate::dispatch_gpu_reduce_spatial::try_run_predicates_gpu(
+                x, 5, nan, posinf, neginf,
+            ) {
                 return res;
             }
             if !x.dtype.is_floating_point() {

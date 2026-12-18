@@ -33,6 +33,7 @@ class TimedProbe(Probe):
             dynamic_scale=variant not in ("baseline", "no_scale"),
             fp32_dw=variant not in ("baseline", "no_dw")))
         self.step_ms = []
+        self.growth = []
 
     def begin(self, step):
         self.step = step
@@ -43,7 +44,8 @@ class TimedProbe(Probe):
         pass
 
     def updated(self):
-        pass
+        if hasattr(self, "scaler") and self.scaler.good_steps == 0:
+            self.growth.append([self.step, self.scaler.scale])
 
 
 def main():
@@ -89,8 +91,12 @@ def main():
         probe = TimedProbe(args.worker, args.schedule_steps)
         result = real_train.train("fire", seed, args.steps, init, recovery=probe, probe=probe)
         result.update(batches=probe.meta["batches"], step_ms=probe.step_ms, retries=probe.retries,
-                      library=fire.__file__, base_lr=probe.schedule.base, mode=probe.args.mode,
-                      fp32_dw=probe.fp32_dw, dynamic_scale=probe.args.dynamic_scale)
+                      growth=probe.growth, library=fire.__file__, base_lr=probe.schedule.base,
+                      mode=probe.args.mode, fp32_dw=probe.fp32_dw,
+                      dynamic_scale=probe.args.dynamic_scale)
+        if hasattr(probe, "scaler"):
+            result.update(scaler=probe.scaler.state_dict(),
+                          scaler_kernel=probe.scaler._unscale.__name__)
     assert len(result["step_ms"]) == args.steps
     result.update(variant=args.worker, init_sha256=sha.hexdigest(), schedule_steps=args.schedule_steps)
     with dest.open("x") as stream:

@@ -1,7 +1,8 @@
 """Exact per-matrix FP32 rounding counts for the native D12 Muon step.
 
-Build from the Fire root for T4 with
-nvcc -O3 -arch=sm_75 -shared -Xcompiler -fPIC -DFIRE_MUON_ROUND_PROBE benchmark/muon.cu -lcublas -o target/muon_probe.so
+Build from the Fire root with:
+SM=$(python -c "import fire; print('sm_%d%d' % fire.cuda.get_device_capability(0))")
+nvcc -O3 -arch="$SM" -shared -Xcompiler -fPIC -DFIRE_MUON_ROUND_PROBE benchmark/muon.cu -lcublas -o target/muon_probe.so
 """
 import ctypes as ct
 

@@ -15,8 +15,8 @@
 use std::sync::Arc;
 
 use fire_backend::cpu::special_ops::lgamma_f64;
-pub use fire_backend::dispatch_wave14::FlexScoreModKind;
-use fire_backend::dispatch_wave14::{self, conv_tbc_output_shape};
+pub use fire_backend::dispatch_flex_sparse::FlexScoreModKind;
+use fire_backend::dispatch_flex_sparse::{self, conv_tbc_output_shape};
 use fire_backend::StorageBuffer;
 use fire_types::{with_default_generator, DType, Device, FireError, FireResult, Generator, Shape};
 
@@ -585,7 +585,7 @@ impl GradNode for FlexAttentionBackward {
 
         let need_dbias = bias_orig.as_ref().is_some_and(Tensor::requires_grad);
         let (dq_buf, dk_buf, dv_buf, db_buf) = Tensor::with_views(&tensors, |views| {
-            dispatch_wave14::run_flex_attention_bwd_with_options(
+            dispatch_flex_sparse::run_flex_attention_bwd_with_options(
                 views[0],
                 views[1],
                 views[2],
@@ -801,7 +801,7 @@ pub fn flex_attention_with_lse(
     });
 
     let (out_buf, lse_buf) = Tensor::with_views(&tensors, |views| {
-        dispatch_wave14::run_flex_attention_fwd(
+        dispatch_flex_sparse::run_flex_attention_fwd(
             views[0],
             views[1],
             views[2],
@@ -899,7 +899,7 @@ impl GradNode for ConvTbcBackward {
 
         let (di_buf, dw_buf, db_buf) =
             Tensor::with_three_views(grad_output, inp, wt, |vgo, vx, vw| {
-                dispatch_wave14::run_conv_tbc_bwd(vgo, vx, vw, self.pad)
+                dispatch_flex_sparse::run_conv_tbc_bwd(vgo, vx, vw, self.pad)
             })?;
 
         let di = inp_orig
@@ -933,7 +933,7 @@ pub fn conv_tbc(input: &Tensor, weight: &Tensor, bias: &Tensor, pad: usize) -> F
 
     let out_shape = conv_tbc_output_shape(x.shape(), w.shape(), pad)?;
     let out_buf = Tensor::with_three_views(&x, &w, &b, |vx, vw, vb| {
-        dispatch_wave14::run_conv_tbc_fwd(vx, vw, vb, pad)
+        dispatch_flex_sparse::run_conv_tbc_fwd(vx, vw, vb, pad)
     })?;
 
     let out_dtype = x.dtype();
@@ -978,7 +978,7 @@ impl GradNode for FractionalMaxPool2dBackward {
         }
         let idx = saved_idx.check_and_get()?;
         let gx_buf = Tensor::with_two_views(grad_output, idx, |vgo, vi| {
-            dispatch_wave14::run_fractional_max_pool2d_bwd(vgo, vi, self.in_shape_4d)
+            dispatch_flex_sparse::run_fractional_max_pool2d_bwd(vgo, vi, self.in_shape_4d)
         })?;
         Ok(vec![Some(Tensor::from_storage_buffer(
             gx_buf,
@@ -1012,7 +1012,7 @@ impl GradNode for FractionalMaxPool3dBackward {
         }
         let idx = saved_idx.check_and_get()?;
         let gx_buf = Tensor::with_two_views(grad_output, idx, |vgo, vi| {
-            dispatch_wave14::run_fractional_max_pool3d_bwd(vgo, vi, self.in_shape_5d)
+            dispatch_flex_sparse::run_fractional_max_pool3d_bwd(vgo, vi, self.in_shape_5d)
         })?;
         Ok(vec![Some(Tensor::from_storage_buffer(
             gx_buf,
@@ -1084,7 +1084,7 @@ pub fn fractional_max_pool2d_with_indices(
     };
 
     let (out_buf, idx_buf) = Tensor::with_two_views(input, &rs_owned, |vx, vrs| {
-        dispatch_wave14::run_fractional_max_pool2d_fwd(vx, kernel_size, output_size, vrs)
+        dispatch_flex_sparse::run_fractional_max_pool2d_fwd(vx, kernel_size, output_size, vrs)
     })?;
 
     let out_shape = if unbatched {
@@ -1144,7 +1144,7 @@ pub fn fractional_max_pool3d_with_indices(
     };
 
     let (out_buf, idx_buf) = Tensor::with_two_views(input, &rs_owned, |vx, vrs| {
-        dispatch_wave14::run_fractional_max_pool3d_fwd(vx, kernel_size, output_size, vrs)
+        dispatch_flex_sparse::run_fractional_max_pool3d_fwd(vx, kernel_size, output_size, vrs)
     })?;
 
     let out_shape = if unbatched {
@@ -1195,7 +1195,7 @@ impl GradNode for ThresholdBackward {
             return Ok(vec![Some(Tensor::where_cond(&mask, &zero, grad_output)?)]);
         }
         let buf = Tensor::with_two_views(grad_output, x, |vgo, vx| {
-            dispatch_wave14::run_threshold_bwd(vgo, vx, self.threshold)
+            dispatch_flex_sparse::run_threshold_bwd(vgo, vx, self.threshold)
         })?;
         Ok(vec![Some(Tensor::from_storage_buffer(
             buf,
@@ -1218,7 +1218,8 @@ pub fn threshold(input: &Tensor, threshold: f64, value: f64) -> FireResult<Tenso
             "threshold: threshold ({threshold}) and value ({value}) must be finite"
         )));
     }
-    let out_buf = input.with_view(|vx| dispatch_wave14::run_threshold_fwd(vx, threshold, value))?;
+    let out_buf =
+        input.with_view(|vx| dispatch_flex_sparse::run_threshold_fwd(vx, threshold, value))?;
     let grad_fn: Option<Arc<dyn GradNode>> = if is_grad_enabled() && input.requires_grad() {
         Some(Arc::new(ThresholdBackward {
             state: SavedSlot::new((input.clone(), SavedTensor::save(input)?)),
@@ -1269,7 +1270,7 @@ impl GradNode for RreluBackward {
             )?)]);
         }
         let buf = Tensor::with_three_views(grad_output, x, noise, |vgo, vx, vn| {
-            dispatch_wave14::run_rrelu_bwd(vgo, vx, vn)
+            dispatch_flex_sparse::run_rrelu_bwd(vgo, vx, vn)
         })?;
         Ok(vec![Some(Tensor::from_storage_buffer(
             buf,
@@ -1318,7 +1319,7 @@ pub fn rrelu(
     })?;
 
     let out_buf = Tensor::with_two_views(input, &noise, |vx, vn| {
-        dispatch_wave14::run_rrelu_fwd(vx, vn)
+        dispatch_flex_sparse::run_rrelu_fwd(vx, vn)
     })?;
     let grad_fn: Option<Arc<dyn GradNode>> = if is_grad_enabled() && input.requires_grad() {
         Some(Arc::new(RreluBackward {

@@ -65,3 +65,47 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(row["mean_ms"], 11)
         self.assertAlmostEqual(row["tokens_per_s"], 2048000/11)
         self.assertAlmostEqual(row["mean_pct_vs_baseline"], 10)
+
+    def test_duel_variants_with_legacy_and_pytorch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            baseline = json.loads(HISTORY.read_text())
+            init = next(r["init_sha256"] for r in baseline["runs"] if r["seed"] == 73)
+            for variant, ms, train, sha in [
+                ("full", 10, [8]*50, "a"*64),
+                ("legacy", 12, [8]*50, "a"*64),
+                ("no_scale", 9, [8]*20 + [9]*30, "b"*64),
+                ("pytorch", 20, [8]*10 + [8.1]*40, "c"*64),
+            ]:
+                data = dict(variant=variant, seed=73, init_sha256=init, mode="decay",
+                            fp32_dw=True, dynamic_scale=variant != "no_scale",
+                            base_lr=baseline["base_lr"], batches=baseline["dataset"]["batch_sha256"],
+                            train=train, val={"0": 10.397605299949646, "50": 7.434208810329437},
+                            step_ms=[50]*10 + [ms]*40, retries=[], final_sha256=sha,
+                            schedule_steps=3000, peak_cpu_hwm_mib=500.0,
+                            vram={"peak_active_mib": 4000.0, "reserved_pooled_mib": 4500.0})
+                if variant != "pytorch":
+                    data["execution_stats"] = {"cuda_ops": 1000, "cpu_ops": 10, "cpu_fallback_ops": 0}
+                (root / f"{variant}_73.json").write_text(json.dumps(data))
+            out = compare(root)["73"]["variants"]
+            self.assertAlmostEqual(out["full"]["speedup_vs_pytorch"], 2.0)
+            self.assertAlmostEqual(out["legacy"]["ms_delta_vs_full"], 2.0)
+            self.assertTrue(out["legacy"]["train_exact_vs_full"])
+            self.assertIsNone(out["legacy"]["first_different_train_loss_vs_full"])
+            self.assertTrue(out["legacy"]["final_sha256_exact_vs_full"])
+            self.assertEqual(out["no_scale"]["first_different_train_loss_vs_full"], 21)
+            self.assertEqual(out["pytorch"]["first_different_train_loss_vs_full"], 11)
+            self.assertEqual(out["full"]["peak_cpu_hwm_mib"], 500.0)
+            # Reject non-zero CPU fallback ops on Fire runs.
+            bad = json.loads((root / "full_73.json").read_text())
+            bad["execution_stats"]["cpu_fallback_ops"] = 1
+            (root / "full_73.json").write_text(json.dumps(bad))
+            with self.assertRaises(ValueError):
+                compare(root)
+            # Restore valid full_73 and reject an unpaired seed missing pytorch_42.
+            bad["execution_stats"]["cpu_fallback_ops"] = 0
+            (root / "full_73.json").write_text(json.dumps(bad))
+            init42 = next(r["init_sha256"] for r in baseline["runs"] if r["seed"] == 42)
+            (root / "full_42.json").write_text(json.dumps(dict(bad, seed=42, init_sha256=init42)))
+            with self.assertRaises(ValueError):
+                compare(root)

@@ -48,7 +48,7 @@ Use a separate Linux environment that has the Fire wheel installed alongside
 the Colab training dependencies (PyTorch with CUDA, NumPy, PyArrow,
 tokenizers, nvcc, cuBLAS and NVRTC). Launch from the repository root.
 Keep the Colab driver directory on the loader path when adding CUDA libraries.
-Prepare the pinned NanoChat source and the T4-specific benchmark helper once.
+Prepare the pinned NanoChat source and the CUDA Muon benchmark helper once.
 
 ```bash
 mkdir -p target
@@ -58,7 +58,8 @@ s = worker.suite
 if not (s.NANOCHAT_DIR / "nanochat/gpt.py").exists():
     s.download_and_extract(s.NANOCHAT_TARBALL, s.NANOCHAT_DIR)
 PY
-nvcc -O3 -arch=sm_75 -shared -Xcompiler -fPIC benchmark/muon.cu -lcublas -o target/muon.so
+SM=$(python -c "import fire; print('sm_%d%d' % fire.cuda.get_device_capability(0))")
+nvcc -O3 -arch="$SM" -shared -Xcompiler -fPIC benchmark/muon.cu -lcublas -o target/muon.so
 OMP_NUM_THREADS=1 RAYON_NUM_THREADS=1 python benchmark/real_data.py --steps 1000
 python benchmark/release_d12.py --steps 150 --split 100 --seed 73 --out target/d12-short
 python benchmark/release_d12.py --steps 1000 --split 500 --seed 73 --out target/d12-results
@@ -82,8 +83,11 @@ keeps the packed Muon storage intact. The script checks the tensor digest
 at restore time and at the end, all replayed training losses and validation
 every 50 steps. Raw trajectories remain in reference.json and resume.json.
 This test covers a deterministic single-device setup with identical code
-and optimizer settings. Distributed sharding, LR schedules, power loss and
-the standalone native AdamW wrapper need separate validation.
+and optimizer settings. `release_d12.py` specifically exercises NanoChat's
+custom `MuonAdamW`; native `fire.optim.AdamW` also supports full
+`state_dict()` / `load_state_dict()` checkpointing via `fire.save` / `fire.load`.
+Distributed sharding, arbitrary LR schedule changes, and power loss need
+separate validation.
 
 ## Test FP32 MLP projection at default learning rates
 

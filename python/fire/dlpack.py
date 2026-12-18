@@ -277,10 +277,19 @@ def from_dlpack(ext_tensor: Any) -> Tensor:
     return Tensor(handle)
 
 
+_DATA_PTR_CACHE: tuple[Any, Any] = (None, None)
+
+
 def tensor_data_ptr(t: Tensor) -> int:
     """Returns the raw memory address of element 0 of `t` (matching `torch.Tensor.data_ptr()`)."""
+    global _DATA_PTR_CACHE
+    lib = _ffi.get_lib()
+    cached_lib, fn = _DATA_PTR_CACHE
+    if cached_lib is not lib:
+        fn = lib.fire_tensor_data_ptr
+        _DATA_PTR_CACHE = (lib, fn)
     out = c_size_t(0)
-    _ffi.check_status(_ffi.get_lib().fire_tensor_data_ptr(t.handle, byref(out)))
+    _ffi.check_status(fn(t.handle, byref(out)))
     return int(out.value)
 
 

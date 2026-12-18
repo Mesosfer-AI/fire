@@ -1282,7 +1282,7 @@ pub fn dispatch_fft_1d(
         }
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
             if fft_n == x.shape.dims()[dim] {
-                if let Some(res) = crate::dispatch_cuda_rocm_wave12::try_run_fft1d_gpu(
+                if let Some(res) = crate::dispatch_gpu_reduce_spatial::try_run_fft1d_gpu(
                     x,
                     dim,
                     inverse,

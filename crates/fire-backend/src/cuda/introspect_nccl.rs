@@ -141,18 +141,7 @@ macro_rules! load_introspect_sym {
     }};
 }
 
-fn load_cuda_introspect_from_candidates(candidates: &[&str]) -> Option<LoadedCudaIntrospect> {
-    let mut loaded = None;
-    for name in candidates {
-        // SAFETY: Attempting to load standard platform CUDA Driver shared library by name;
-        // failure is handled gracefully as unavailable.
-        if let Ok(lib) = unsafe { Library::new(name) } {
-            loaded = Some(lib);
-            break;
-        }
-    }
-    let lib = loaded?;
-
+fn load_cuda_introspect_from_library(lib: Library) -> Option<LoadedCudaIntrospect> {
     let cu_init = load_introspect_sym!(lib, b"cuInit\0", FnCuInit)?;
     let cu_device_get_count = load_introspect_sym!(lib, b"cuDeviceGetCount\0", FnCuDeviceGetCount)?;
     let cu_device_get = load_introspect_sym!(lib, b"cuDeviceGet\0", FnCuDeviceGet)?;
@@ -194,7 +183,14 @@ static CUDA_INTROSPECT_DRIVER: OnceLock<Option<LoadedCudaIntrospect>> = OnceLock
 
 fn loaded_cuda_introspect() -> Option<&'static LoadedCudaIntrospect> {
     CUDA_INTROSPECT_DRIVER
-        .get_or_init(|| load_cuda_introspect_from_candidates(driver_library_candidates()))
+        .get_or_init(|| {
+            let loaded = crate::cuda::lib_discovery::load_cuda_library_tiered(
+                driver_library_candidates(),
+                None,
+                crate::cuda::lib_discovery::CudaCompanionKind::None,
+            )?;
+            load_cuda_introspect_from_library(loaded.lib)
+        })
         .as_ref()
 }
 
@@ -856,9 +852,14 @@ pub fn nvtx_library_candidates() -> &'static [&'static str] {
 }
 
 impl LoadedNvtx {
-    /// Attempts to dynamically load NVTX from platform-standard shared libraries.
+    /// Attempts to dynamically load NVTX using tiered CUDA library discovery.
     pub fn try_load() -> Option<Self> {
-        Self::try_load_from_candidates(nvtx_library_candidates())
+        let loaded = crate::cuda::lib_discovery::load_cuda_library_tiered(
+            nvtx_library_candidates(),
+            None,
+            crate::cuda::lib_discovery::CudaCompanionKind::None,
+        )?;
+        Self::from_library(loaded.lib)
     }
 
     /// Attempts to dynamically load NVTX from `candidates`.
@@ -872,7 +873,10 @@ impl LoadedNvtx {
                 break;
             }
         }
-        let lib = loaded?;
+        Self::from_library(loaded?)
+    }
+
+    fn from_library(lib: Library) -> Option<Self> {
         let nvtx_range_push_a = load_introspect_sym!(lib, b"nvtxRangePushA\0", FnNvtxRangePushA)?;
         let nvtx_range_pop = load_introspect_sym!(lib, b"nvtxRangePop\0", FnNvtxRangePop)?;
         let nvtx_mark_a = load_introspect_sym!(lib, b"nvtxMarkA\0", FnNvtxMarkA)?;
@@ -1234,9 +1238,14 @@ pub fn nccl_library_candidates() -> &'static [&'static str] {
 }
 
 impl NcclLib {
-    /// Attempts to dynamically load NVIDIA NCCL from platform-standard shared library names.
+    /// Attempts to dynamically load NVIDIA NCCL using tiered CUDA library discovery.
     pub fn try_load() -> Option<Self> {
-        Self::try_load_from_candidates(nccl_library_candidates())
+        let loaded = crate::cuda::lib_discovery::load_cuda_library_tiered(
+            nccl_library_candidates(),
+            None,
+            crate::cuda::lib_discovery::CudaCompanionKind::None,
+        )?;
+        Self::from_library(loaded.lib)
     }
 
     /// Attempts to dynamically load NVIDIA NCCL from `candidates` and resolve symbols.
@@ -1250,8 +1259,10 @@ impl NcclLib {
                 break;
             }
         }
-        let lib = loaded?;
+        Self::from_library(loaded?)
+    }
 
+    fn from_library(lib: Library) -> Option<Self> {
         let nccl_get_version = load_introspect_sym!(lib, b"ncclGetVersion\0", FnNcclGetVersion)?;
         let nccl_get_unique_id =
             load_introspect_sym!(lib, b"ncclGetUniqueId\0", FnNcclGetUniqueId)?;

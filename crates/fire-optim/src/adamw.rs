@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use fire_tensor::{no_grad, Tensor};
-use fire_types::{Device, FireError, FireResult};
+use fire_types::{DType, Device, FireError, FireResult};
 
 use crate::param_group::{scalar_like, scale_tensor, OptimizerStateDict, ParamGroup};
 
@@ -28,6 +28,10 @@ impl Default for AdamWConfig {
             weight_decay: 1e-2,
         }
     }
+}
+
+fn is_dense_packed(t: &Tensor) -> bool {
+    t.is_contiguous() && t.storage_offset() == 0 && t.storage_numel() == t.numel()
 }
 
 fn validate_adamw_group(group: &ParamGroup) -> FireResult<()> {
@@ -140,13 +144,170 @@ impl AdamW {
 
     /// Performs one decoupled device-resident AdamW step across all parameter groups.
     pub fn step(&mut self) -> FireResult<()> {
+        self.step_scaled(1.0)
+    }
+
+    /// Performs one decoupled device-resident AdamW step with fused gradient scaling `grad_scale`.
+    ///
+    /// Dense CUDA FP32 parameters are dispatched in batched multi-tensor kernel launches; all
+    /// other devices, dtypes, and aliased fallback paths use the general per-parameter update.
+    pub fn step_scaled(&mut self, grad_scale: f32) -> FireResult<()> {
+        if !grad_scale.is_finite() {
+            return Err(FireError::InvalidArgument(format!(
+                "AdamW invalid grad_scale value: {grad_scale}"
+            )));
+        }
         self.sync_state_slots();
         for group in &self.groups {
             validate_adamw_group(group)?;
         }
 
+        let mut active_grads: Vec<(usize, usize, Tensor)> = Vec::new();
+        for (g_idx, group) in self.groups.iter().enumerate() {
+            for (p_idx, param) in group.params.iter().enumerate() {
+                if param.device() == Device::Meta {
+                    continue;
+                }
+                let Some(raw_grad) = param.grad() else {
+                    continue;
+                };
+                if !param.dtype().is_floating_point() || !raw_grad.dtype().is_floating_point() {
+                    return Err(FireError::DTypeMismatch(format!(
+                        "AdamW expects floating-point param and grad, got {} and {}",
+                        param.dtype(),
+                        raw_grad.dtype()
+                    )));
+                }
+                if param.device() != raw_grad.device() {
+                    return Err(FireError::DeviceMismatch(format!(
+                        "AdamW param device {} differs from grad device {}",
+                        param.device(),
+                        raw_grad.device()
+                    )));
+                }
+                if param.shape() != raw_grad.shape() {
+                    return Err(FireError::ShapeMismatch(format!(
+                        "AdamW param shape {} differs from grad shape {}",
+                        param.shape(),
+                        raw_grad.shape()
+                    )));
+                }
+                active_grads.push((g_idx, p_idx, raw_grad));
+            }
+        }
+
         no_grad(|| -> FireResult<()> {
-            for (g_idx, group) in self.groups.iter().enumerate() {
+            struct CudaBatchItem {
+                g_idx: usize,
+                p_idx: usize,
+                packed_grad: Tensor,
+                raw_grad: Tensor,
+                next_step: u64,
+                coeffs: [f32; 7],
+            }
+
+            let mut cuda_batches: BTreeMap<usize, Vec<CudaBatchItem>> = BTreeMap::new();
+            let mut general_items: Vec<(usize, usize, Tensor)> = Vec::new();
+
+            for (g_idx, p_idx, raw_grad) in active_grads {
+                let param = &self.groups[g_idx].params[p_idx];
+                if let Device::Cuda(ord) = param.device() {
+                    if param.dtype() == DType::F32
+                        && raw_grad.dtype() == DType::F32
+                        && param.numel() > 0
+                        && is_dense_packed(param)
+                    {
+                        let need_init = match (&self.m[g_idx][p_idx], &self.v[g_idx][p_idx]) {
+                            (Some(mt), Some(vt)) => {
+                                mt.shape() != param.shape()
+                                    || mt.dtype() != param.dtype()
+                                    || mt.device() != param.device()
+                                    || vt.shape() != param.shape()
+                                    || vt.dtype() != param.dtype()
+                                    || vt.device() != param.device()
+                            }
+                            _ => true,
+                        };
+                        if need_init {
+                            self.m[g_idx][p_idx] = Some(Tensor::zeros_like(param)?);
+                            self.v[g_idx][p_idx] = Some(Tensor::zeros_like(param)?);
+                        }
+                        let m_ref = self.m[g_idx][p_idx].as_ref().ok_or_else(|| {
+                            FireError::BackendError("Missing AdamW m state".into())
+                        })?;
+                        let v_ref = self.v[g_idx][p_idx].as_ref().ok_or_else(|| {
+                            FireError::BackendError("Missing AdamW v state".into())
+                        })?;
+                        let grad_sid = raw_grad.storage_id();
+                        let aliases_target = grad_sid == param.storage_id()
+                            || grad_sid == m_ref.storage_id()
+                            || grad_sid == v_ref.storage_id();
+                        let packed_grad = if is_dense_packed(&raw_grad) || aliases_target {
+                            raw_grad.detach()
+                        } else {
+                            raw_grad.detach().contiguous()?
+                        };
+
+                        let next_step = self.steps[g_idx][p_idx] + 1;
+                        let step_f = next_step as f64;
+                        let group = &self.groups[g_idx];
+                        let lr = group.lr;
+                        let wd = group.weight_decay;
+                        let b1 = group.beta1;
+                        let b2 = group.beta2;
+                        let eps = group.eps;
+                        let coeffs = [
+                            (1.0 - lr * wd) as f32,
+                            (1.0 - b1) as f32,
+                            (1.0 - b2) as f32,
+                            (1.0 - b2.powf(step_f)) as f32,
+                            eps as f32,
+                            (-(lr / (1.0 - b1.powf(step_f)))) as f32,
+                            grad_scale,
+                        ];
+                        cuda_batches.entry(ord).or_default().push(CudaBatchItem {
+                            g_idx,
+                            p_idx,
+                            packed_grad,
+                            raw_grad,
+                            next_step,
+                            coeffs,
+                        });
+                        continue;
+                    }
+                }
+                general_items.push((g_idx, p_idx, raw_grad));
+            }
+
+            for (_ord, batch) in cuda_batches {
+                let applied = {
+                    let mut refs: Vec<(&Tensor, &Tensor, &Tensor, &Tensor, [f32; 7])> =
+                        Vec::with_capacity(batch.len());
+                    for item in &batch {
+                        let param = &self.groups[item.g_idx].params[item.p_idx];
+                        let m_ref = self.m[item.g_idx][item.p_idx].as_ref().ok_or_else(|| {
+                            FireError::BackendError("Missing AdamW m state".into())
+                        })?;
+                        let v_ref = self.v[item.g_idx][item.p_idx].as_ref().ok_or_else(|| {
+                            FireError::BackendError("Missing AdamW v state".into())
+                        })?;
+                        refs.push((param, &item.packed_grad, m_ref, v_ref, item.coeffs));
+                    }
+                    Tensor::try_adamw_f32_multi_cuda_(&refs)?
+                };
+                if applied {
+                    for item in batch {
+                        self.steps[item.g_idx][item.p_idx] = item.next_step;
+                    }
+                } else {
+                    for item in batch {
+                        general_items.push((item.g_idx, item.p_idx, item.raw_grad));
+                    }
+                }
+            }
+
+            for (g_idx, p_idx, raw_grad) in general_items {
+                let group = &self.groups[g_idx];
                 let lr = group.lr;
                 let wd = group.weight_decay;
                 let b1 = group.beta1;
@@ -156,105 +317,191 @@ impl AdamW {
                 let one_minus_b2 = 1.0 - b2;
                 let apply_wd = wd != 0.0;
                 let wd_factor = 1.0 - lr * wd;
+                let param = &group.params[p_idx];
 
-                for (p_idx, param) in group.params.iter().enumerate() {
-                    if param.device() == Device::Meta {
-                        continue;
-                    }
-                    let Some(raw_grad) = param.grad() else {
-                        continue;
-                    };
-                    if !param.dtype().is_floating_point() || !raw_grad.dtype().is_floating_point() {
-                        return Err(FireError::DTypeMismatch(format!(
-                            "AdamW expects floating-point param and grad, got {} and {}",
-                            param.dtype(),
-                            raw_grad.dtype()
-                        )));
-                    }
-                    if param.device() != raw_grad.device() {
-                        return Err(FireError::DeviceMismatch(format!(
-                            "AdamW param device {} differs from grad device {}",
-                            param.device(),
-                            raw_grad.device()
-                        )));
-                    }
-                    if param.shape() != raw_grad.shape() {
-                        return Err(FireError::ShapeMismatch(format!(
-                            "AdamW param shape {} differs from grad shape {}",
-                            param.shape(),
-                            raw_grad.shape()
-                        )));
-                    }
+                let grad = if raw_grad.dtype() == param.dtype() {
+                    raw_grad.detach()
+                } else {
+                    raw_grad.to_dtype(param.dtype())?.detach()
+                };
 
-                    let grad = if raw_grad.dtype() == param.dtype() {
-                        raw_grad.detach()
-                    } else {
-                        raw_grad.to_dtype(param.dtype())?.detach()
-                    };
-
-                    if param.numel() == 0 {
-                        self.steps[g_idx][p_idx] += 1;
-                        continue;
-                    }
-
-                    let need_init = match (&self.m[g_idx][p_idx], &self.v[g_idx][p_idx]) {
-                        (Some(mt), Some(vt)) => {
-                            mt.shape() != param.shape()
-                                || mt.dtype() != param.dtype()
-                                || mt.device() != param.device()
-                                || vt.shape() != param.shape()
-                                || vt.dtype() != param.dtype()
-                                || vt.device() != param.device()
-                        }
-                        _ => true,
-                    };
-                    if need_init {
-                        self.m[g_idx][p_idx] = Some(Tensor::zeros_like(param)?);
-                        self.v[g_idx][p_idx] = Some(Tensor::zeros_like(param)?);
-                    }
-
+                if param.numel() == 0 {
                     self.steps[g_idx][p_idx] += 1;
-                    let step_f = self.steps[g_idx][p_idx] as f64;
-
-                    let p_decayed = if apply_wd {
-                        scale_tensor(param, wd_factor)?
-                    } else {
-                        param.detach()
-                    };
-
-                    let m_prev = self.m[g_idx][p_idx]
-                        .as_ref()
-                        .ok_or_else(|| FireError::BackendError("Missing AdamW m state".into()))?;
-                    let v_prev = self.v[g_idx][p_idx]
-                        .as_ref()
-                        .ok_or_else(|| FireError::BackendError("Missing AdamW v state".into()))?;
-
-                    let m_new =
-                        scale_tensor(m_prev, b1)?.add(&scale_tensor(&grad, one_minus_b1)?)?;
-                    let g_sq = grad.mul(&grad)?;
-                    let v_new =
-                        scale_tensor(v_prev, b2)?.add(&scale_tensor(&g_sq, one_minus_b2)?)?;
-
-                    let bc1 = 1.0 - b1.powf(step_f);
-                    let bc2 = 1.0 - b2.powf(step_f);
-                    let bc2_sqrt = bc2.sqrt();
-                    let step_size = lr / bc1;
-
-                    let v_sqrt = v_new.sqrt()?;
-                    let bc2_sqrt_t = scalar_like(bc2_sqrt, &v_sqrt)?;
-                    let eps_t = scalar_like(eps, &v_sqrt)?;
-                    let denom = v_sqrt.div(&bc2_sqrt_t)?.add(&eps_t)?;
-
-                    let update = scale_tensor(&m_new.div(&denom)?, step_size)?;
-                    let p_final = p_decayed.sub(&update)?;
-                    param.copy_(&p_final)?;
-
-                    self.m[g_idx][p_idx] = Some(m_new);
-                    self.v[g_idx][p_idx] = Some(v_new);
+                    continue;
                 }
+
+                let grad = if grad_scale != 1.0 {
+                    scale_tensor(&grad, f64::from(grad_scale))?
+                } else {
+                    grad
+                };
+
+                let need_init = match (&self.m[g_idx][p_idx], &self.v[g_idx][p_idx]) {
+                    (Some(mt), Some(vt)) => {
+                        mt.shape() != param.shape()
+                            || mt.dtype() != param.dtype()
+                            || mt.device() != param.device()
+                            || vt.shape() != param.shape()
+                            || vt.dtype() != param.dtype()
+                            || vt.device() != param.device()
+                    }
+                    _ => true,
+                };
+                if need_init {
+                    self.m[g_idx][p_idx] = Some(Tensor::zeros_like(param)?);
+                    self.v[g_idx][p_idx] = Some(Tensor::zeros_like(param)?);
+                }
+
+                self.steps[g_idx][p_idx] += 1;
+                let step_f = self.steps[g_idx][p_idx] as f64;
+
+                let p_decayed = if apply_wd {
+                    scale_tensor(param, wd_factor)?
+                } else {
+                    param.detach()
+                };
+
+                let m_prev = self.m[g_idx][p_idx]
+                    .as_ref()
+                    .ok_or_else(|| FireError::BackendError("Missing AdamW m state".into()))?;
+                let v_prev = self.v[g_idx][p_idx]
+                    .as_ref()
+                    .ok_or_else(|| FireError::BackendError("Missing AdamW v state".into()))?;
+
+                let m_new = scale_tensor(m_prev, b1)?.add(&scale_tensor(&grad, one_minus_b1)?)?;
+                let g_sq = grad.mul(&grad)?;
+                let v_new = scale_tensor(v_prev, b2)?.add(&scale_tensor(&g_sq, one_minus_b2)?)?;
+
+                let bc1 = 1.0 - b1.powf(step_f);
+                let bc2 = 1.0 - b2.powf(step_f);
+                let bc2_sqrt = bc2.sqrt();
+                let step_size = lr / bc1;
+
+                let v_sqrt = v_new.sqrt()?;
+                let bc2_sqrt_t = scalar_like(bc2_sqrt, &v_sqrt)?;
+                let eps_t = scalar_like(eps, &v_sqrt)?;
+                let denom = v_sqrt.div(&bc2_sqrt_t)?.add(&eps_t)?;
+
+                let update = scale_tensor(&m_new.div(&denom)?, step_size)?;
+                let p_final = p_decayed.sub(&update)?;
+                param.copy_(&p_final)?;
+
+                self.m[g_idx][p_idx] = Some(m_new);
+                self.v[g_idx][p_idx] = Some(v_new);
             }
             Ok(())
         })
+    }
+
+    /// Exports `(step, exp_avg, exp_avg_sq)` for one parameter slot, returning detached cloned
+    /// moment tensors when present.
+    pub fn get_param_state(
+        &self,
+        group_idx: usize,
+        param_idx: usize,
+    ) -> FireResult<(u64, Option<Tensor>, Option<Tensor>)> {
+        let group = self.groups.get(group_idx).ok_or_else(|| {
+            FireError::OutOfBounds(format!(
+                "AdamW::get_param_state: group_idx {group_idx} out of bounds for {} groups",
+                self.groups.len()
+            ))
+        })?;
+        if param_idx >= group.params.len() {
+            return Err(FireError::OutOfBounds(format!(
+                "AdamW::get_param_state: param_idx {param_idx} out of bounds for {} params in group {group_idx}",
+                group.params.len()
+            )));
+        }
+        let step = self
+            .steps
+            .get(group_idx)
+            .and_then(|v| v.get(param_idx))
+            .copied()
+            .unwrap_or(0);
+        let exp_avg = self
+            .m
+            .get(group_idx)
+            .and_then(|v| v.get(param_idx))
+            .and_then(Option::as_ref)
+            .map(|t| no_grad(|| t.detach().clone_tensor()))
+            .transpose()?;
+        let exp_avg_sq = self
+            .v
+            .get(group_idx)
+            .and_then(|v| v.get(param_idx))
+            .and_then(Option::as_ref)
+            .map(|t| no_grad(|| t.detach().clone_tensor()))
+            .transpose()?;
+        Ok((step, exp_avg, exp_avg_sq))
+    }
+
+    /// Restores the step count, optional moment buffers, and group hyperparameters for one
+    /// parameter slot after validating `cfg` and tensor shapes.
+    pub fn set_param_state(
+        &mut self,
+        group_idx: usize,
+        param_idx: usize,
+        step: u64,
+        exp_avg: Option<Tensor>,
+        exp_avg_sq: Option<Tensor>,
+        cfg: AdamWConfig,
+    ) -> FireResult<()> {
+        self.sync_state_slots();
+        let group = self.groups.get(group_idx).ok_or_else(|| {
+            FireError::OutOfBounds(format!(
+                "AdamW::set_param_state: group_idx {group_idx} out of bounds for {} groups",
+                self.groups.len()
+            ))
+        })?;
+        let param = group.params.get(param_idx).ok_or_else(|| {
+            FireError::OutOfBounds(format!(
+                "AdamW::set_param_state: param_idx {param_idx} out of bounds for {} params in group {group_idx}",
+                group.params.len()
+            ))
+        })?;
+        let mut candidate_group = group.clone();
+        candidate_group.lr = f64::from(cfg.lr);
+        candidate_group.beta1 = f64::from(cfg.beta1);
+        candidate_group.beta2 = f64::from(cfg.beta2);
+        candidate_group.eps = f64::from(cfg.eps);
+        candidate_group.weight_decay = f64::from(cfg.weight_decay);
+        validate_adamw_group(&candidate_group)?;
+
+        let place = |tensor: Option<Tensor>, label: &str| -> FireResult<Option<Tensor>> {
+            let Some(t) = tensor else {
+                return Ok(None);
+            };
+            if t.shape() != param.shape() {
+                return Err(FireError::ShapeMismatch(format!(
+                    "AdamW::set_param_state {label} shape {} differs from param shape {}",
+                    t.shape(),
+                    param.shape()
+                )));
+            }
+            if param.device() == Device::Meta {
+                return Ok(None);
+            }
+            let placed = no_grad(|| -> FireResult<Tensor> {
+                t.detach()
+                    .to_device(param.device())?
+                    .to_dtype(param.dtype())?
+                    .clone_tensor()
+            })?;
+            Ok(Some(placed))
+        };
+
+        let next_m = place(exp_avg, "exp_avg")?;
+        let next_v = place(exp_avg_sq, "exp_avg_sq")?;
+
+        self.groups[group_idx].lr = candidate_group.lr;
+        self.groups[group_idx].beta1 = candidate_group.beta1;
+        self.groups[group_idx].beta2 = candidate_group.beta2;
+        self.groups[group_idx].eps = candidate_group.eps;
+        self.groups[group_idx].weight_decay = candidate_group.weight_decay;
+        self.steps[group_idx][param_idx] = step;
+        self.m[group_idx][param_idx] = next_m;
+        self.v[group_idx][param_idx] = next_v;
+        Ok(())
     }
 
     /// Clears gradients on all tracked parameters (releasing grad buffers to `None`).
@@ -531,6 +778,132 @@ mod tests {
         // Lower boundary beta1 == 0.0 is valid.
         opt.set_beta1(0.0)?;
         assert!(opt.param_groups()[0].beta1.abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn step_scaled_matches_prescaled_grad_and_rejects_nonfinite() -> FireResult<()> {
+        let cfg = AdamWConfig {
+            lr: 0.05,
+            beta1: 0.9,
+            beta2: 0.99,
+            eps: 1e-8,
+            weight_decay: 0.01,
+        };
+        let p_scaled = Tensor::from_f32(&[1.0, -2.0, 3.5], &[3], Device::Cpu)?;
+        let p_ref = Tensor::from_f32(&[1.0, -2.0, 3.5], &[3], Device::Cpu)?;
+        let mut opt_scaled = AdamW::new(vec![p_scaled.clone()], cfg);
+        let mut opt_ref = AdamW::new(vec![p_ref.clone()], cfg);
+
+        p_scaled.set_grad(Some(Tensor::from_f32(
+            &[8.0, -4.0, 12.0],
+            &[3],
+            Device::Cpu,
+        )?));
+        p_ref.set_grad(Some(Tensor::from_f32(
+            &[2.0, -1.0, 3.0],
+            &[3],
+            Device::Cpu,
+        )?));
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(matches!(
+                opt_scaled.step_scaled(bad),
+                Err(FireError::InvalidArgument(_))
+            ));
+        }
+        assert_eq!(p_scaled.to_f32_vec()?, vec![1.0, -2.0, 3.5]);
+
+        opt_scaled.step_scaled(0.25)?;
+        opt_ref.step()?;
+        for (a, b) in p_scaled
+            .to_f32_vec()?
+            .iter()
+            .zip(p_ref.to_f32_vec()?.iter())
+        {
+            assert!((a - b).abs() < 1e-6, "mismatch {a} vs {b}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn get_and_set_param_state_roundtrip_and_validation() -> FireResult<()> {
+        let p = Tensor::from_f32(&[2.0, -1.0], &[2], Device::Cpu)?;
+        let cfg = AdamWConfig {
+            lr: 0.1,
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1e-8,
+            weight_decay: 0.01,
+        };
+        let mut opt = AdamW::new(vec![p.clone()], cfg);
+
+        // Before first step, moments are None and step is 0.
+        let (s0, m0, v0) = opt.get_param_state(0, 0)?;
+        assert_eq!(s0, 0);
+        assert!(m0.is_none());
+        assert!(v0.is_none());
+
+        // Out-of-bounds indices are rejected cleanly.
+        assert!(matches!(
+            opt.get_param_state(1, 0),
+            Err(FireError::OutOfBounds(_))
+        ));
+        assert!(matches!(
+            opt.get_param_state(0, 1),
+            Err(FireError::OutOfBounds(_))
+        ));
+
+        p.set_grad(Some(Tensor::from_f32(&[0.5, -0.25], &[2], Device::Cpu)?));
+        opt.step()?;
+        let (s1, m1, v1) = opt.get_param_state(0, 0)?;
+        assert_eq!(s1, 1);
+        let m1_t = m1.expect("m1");
+        let v1_t = v1.expect("v1");
+        let m1_vals = m1_t.to_f32_vec()?;
+        let v1_vals = v1_t.to_f32_vec()?;
+
+        // Returned tensors are detached clones; subsequent steps do not mutate exported snapshots.
+        opt.step()?;
+        assert_eq!(m1_t.to_f32_vec()?, m1_vals);
+        assert_eq!(v1_t.to_f32_vec()?, v1_vals);
+
+        // Restore into a fresh optimizer (including dtype cast from F64 -> F32).
+        let p2 = Tensor::from_f32(&[2.0, -1.0], &[2], Device::Cpu)?;
+        let mut opt2 = AdamW::new(vec![p2], cfg);
+        let m_f64 = m1_t.to_dtype(DType::F64)?;
+        let v_f64 = v1_t.to_dtype(DType::F64)?;
+        let updated_cfg = AdamWConfig {
+            lr: 0.02,
+            beta1: 0.8,
+            beta2: 0.95,
+            eps: 1e-6,
+            weight_decay: 0.05,
+        };
+        opt2.set_param_state(0, 0, 5, Some(m_f64), Some(v_f64), updated_cfg)?;
+        let (s2, m2, v2) = opt2.get_param_state(0, 0)?;
+        assert_eq!(s2, 5);
+        assert_eq!(m2.as_ref().expect("m2").dtype(), DType::F32);
+        assert_eq!(v2.as_ref().expect("v2").dtype(), DType::F32);
+        assert_eq!(m2.expect("m2").to_f32_vec()?, m1_vals);
+        assert_eq!(v2.expect("v2").to_f32_vec()?, v1_vals);
+        assert!((opt2.param_groups()[0].lr - f64::from(0.02f32)).abs() < 1e-12);
+
+        // Reject invalid shape and invalid hyperparams without clobbering existing state.
+        let bad_shape = Tensor::from_f32(&[1.0, 2.0, 3.0], &[3], Device::Cpu)?;
+        assert!(matches!(
+            opt2.set_param_state(0, 0, 9, Some(bad_shape), None, updated_cfg),
+            Err(FireError::ShapeMismatch(_))
+        ));
+        let bad_cfg = AdamWConfig {
+            beta1: 1.0,
+            ..updated_cfg
+        };
+        assert!(matches!(
+            opt2.set_param_state(0, 0, 9, None, None, bad_cfg),
+            Err(FireError::InvalidArgument(_))
+        ));
+        assert_eq!(opt2.get_param_state(0, 0)?.0, 5);
         Ok(())
     }
 }

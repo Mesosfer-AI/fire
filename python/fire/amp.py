@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
-from ctypes import byref, c_double
+from ctypes import byref, c_double, c_size_t, c_uint8
 import functools
+import math
 import threading
 from typing import Any, Callable, Iterator
 
 from . import _ffi, types_surface
-from .optim import AdamW, Muon, SGD
+from .optim import AdamW, _GroupedOptimizer
 from .tensor import Tensor
 
 _AUTOCAST_TLS = threading.local()
@@ -172,25 +173,73 @@ def custom_bwd(
     return staticmethod(decorate_bwd) if is_static else decorate_bwd
 
 
-class GradScaler:
-    """Dynamic loss scaler for mixed-precision training matching `torch.amp.GradScaler`."""
+def _extract_optimizer_params(optimizer: Any) -> list[Tensor]:
+    if isinstance(optimizer, _GroupedOptimizer):
+        return optimizer.params
+    groups = getattr(optimizer, "param_groups", None)
+    if groups is not None:
+        params: list[Tensor] = []
+        for g in groups:
+            if not isinstance(g, Mapping) or "params" not in g:
+                raise _ffi.FireError("GradScaler expected each param_group to be a mapping with 'params'", code="INVALID_ARGUMENT")
+            params.extend(g["params"])
+        return params
+    raw_params = getattr(optimizer, "params", None)
+    if raw_params is not None:
+        return list(raw_params)
+    raise _ffi.FireError(f"GradScaler unsupported optimizer type '{type(optimizer).__name__}'", code="INVALID_ARGUMENT")
 
-    __slots__ = ("_handle", "_enabled")
 
-    def __init__(
-        self,
-        device: str = "cpu",
-        *,
-        init_scale: float = 65536.0,
-        growth_factor: float = 2.0,
-        backoff_factor: float = 0.5,
-        growth_interval: int = 2000,
-        enabled: bool = True,
-    ) -> None:
-        _ = _ffi.parse_device(device)
+def _is_deferrable_cuda_f32(p: Tensor, deferred_ids: set[int]) -> bool:
+    return id(p) in deferred_ids and p.grad is not None and str(p.grad.dtype) == "f32" and str(p.grad.device).startswith("cuda")
+
+
+def _build_deferred_flags(params: list[Tensor], deferred_ids: set[int]) -> tuple[Any, bool]:
+    if not deferred_ids or not params:
+        return (None, False)
+    flags = [1 if _is_deferrable_cuda_f32(p, deferred_ids) else 0 for p in params]
+    return ((c_uint8 * len(flags))(*flags), any(flags))
+
+
+def _adamw_deferred_plan(optimizer: AdamW, deferred_ids: set[int]) -> tuple[list[Tensor], Any, set[int]]:
+    params, flags, deferred_handles = [], [], set()
+    for h, g in zip(optimizer._handles, optimizer._param_groups):
+        g_params = list(g["params"])
+        active = [p for p in g_params if p.grad is not None]
+        defer_group = bool(deferred_ids and active and all(_is_deferrable_cuda_f32(p, deferred_ids) for p in active))
+        if defer_group: deferred_handles.add(h)
+        params.extend(g_params)
+        flags.extend((1 if defer_group else 0) for _ in g_params)
+    return (params, ((c_uint8 * len(flags))(*flags) if deferred_handles else None), deferred_handles)
+
+
+def _check_float(val: Any, name: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+        raise _ffi.FireError(f"GradScaler '{name}' must be a finite number, got {val!r}", code="INVALID_ARGUMENT")
+    return float(val)
+
+
+def _read_scaler_state(handle: int) -> tuple[float, float, float, int, int]:
+    floats, counts = (c_double * 3)(), (c_size_t * 2)()
+    _ffi.check_status(_ffi.get_lib().fire_grad_scaler_get_state(handle, floats, counts))
+    return (float(floats[0]), float(floats[1]), float(floats[2]), int(counts[0]), int(counts[1]))
+
+
+def _write_scaler_state(handle: int, scale: Any, gf: Any, bf: Any, gi: Any, gt: Any) -> None:
+    s_v, gf_v, bf_v = _check_float(scale, "scale"), _check_float(gf, "growth_factor"), _check_float(bf, "backoff_factor")
+    gi_v, gt_v = _ffi.check_size_t(gi, "growth_interval"), _ffi.check_size_t(gt, "_growth_tracker")
+    _ffi.check_status(_ffi.get_lib().fire_grad_scaler_set_state(handle, s_v, gf_v, bf_v, gi_v, gt_v))
+
+
+class _ScalerBase:
+    """Shared handle lifecycle and deferred-unscale state for `GradScaler` and `DynamicScaler`."""
+
+    __slots__ = ("_handle", "_enabled", "_deferred_ids", "_grad_scale")
+
+    def _init_native(self, init_scale: float, growth_factor: float, backoff_factor: float, growth_interval: int, enabled: bool) -> None:
         if growth_interval < 1:
             raise _ffi.FireError("GradScaler growth_interval must be >= 1", code="INVALID_ARGUMENT")
-        self._enabled = bool(enabled)
+        self._enabled, self._deferred_ids, self._grad_scale = bool(enabled), set(), 1.0
         self._handle = _ffi.check_handle(
             _ffi.get_lib().fire_grad_scaler_new(
                 float(init_scale), float(growth_factor), float(backoff_factor), int(growth_interval), int(self._enabled)
@@ -201,59 +250,182 @@ class GradScaler:
         h = getattr(self, "_handle", 0)
         if h:
             self._handle = 0
-            try:
-                _ffi.get_lib().fire_grad_scaler_free(h)
-            except Exception:
-                pass
+            try: _ffi.get_lib().fire_grad_scaler_free(h)
+            except Exception: pass
 
-    def is_enabled(self) -> bool:
-        return self._enabled
+    @property
+    def grad_scale(self) -> float: return self._grad_scale
 
-    def get_scale(self) -> float:
+    def enable_deferred(self, param_ids: Iterable[int]) -> None:
+        """Marks CUDA FP32 parameters to check read-only during unscale and scale inside AdamW."""
+        self._deferred_ids = {int(pid) for pid in param_ids}
+
+    def _query_scale(self) -> float:
         out = c_double(0.0)
         _ffi.check_status(_ffi.get_lib().fire_grad_scaler_get_scale(self._handle, byref(out)))
         return float(out.value)
 
+    def _unscale_params(self, params: list[Tensor], require_scale_called: int, flags_override: Any = False) -> tuple[int, float, bool]:
+        arr, count = _ffi.handle_array([p.handle for p in params])
+        flags_arr, has_deferred = _build_deferred_flags(params, self._deferred_ids) if flags_override is False else (flags_override, flags_override is not None)
+        out_gs = c_double(1.0)
+        found_inf = _ffi.check_nonneg(
+            _ffi.get_lib().fire_grad_scaler_unscale_grads_ext(self._handle, arr, flags_arr, count, require_scale_called, byref(out_gs))
+        )
+        return (found_inf, float(out_gs.value), has_deferred)
+
+
+class GradScaler(_ScalerBase):
+    """Dynamic loss scaler for mixed-precision training matching `torch.amp.GradScaler`."""
+
+    __slots__ = ("_deferred_handles",)
+
+    def __init__(
+        self, device: str = "cpu", *, init_scale: float = 65536.0, growth_factor: float = 2.0,
+        backoff_factor: float = 0.5, growth_interval: int = 2000, enabled: bool = True,
+    ) -> None:
+        _ = _ffi.parse_device(device)
+        self._deferred_handles: dict[int, float] = {}
+        self._init_native(init_scale, growth_factor, backoff_factor, growth_interval, enabled)
+
+    def is_enabled(self) -> bool: return self._enabled
+    def get_scale(self) -> float: return self._query_scale()
+
+    def state_dict(self) -> dict[str, Any]:
+        s, gf, bf, gi, gt = _read_scaler_state(self._handle)
+        return {"scale": s, "growth_factor": gf, "backoff_factor": bf, "growth_interval": gi, "_growth_tracker": gt}
+
+    def load_state_dict(self, state_dict: Mapping[str, Any]) -> None:
+        if not isinstance(state_dict, Mapping):
+            raise _ffi.FireError("GradScaler.load_state_dict expects a mapping", code="INVALID_ARGUMENT")
+        self._grad_scale = 1.0
+        self._deferred_handles.clear()
+        if not self._enabled and not state_dict: return
+        missing = [k for k in ("scale", "growth_factor", "backoff_factor", "growth_interval", "_growth_tracker") if k not in state_dict]
+        if missing: raise _ffi.FireError(f"GradScaler.load_state_dict missing keys: {missing}", code="INVALID_ARGUMENT")
+        _write_scaler_state(self._handle, state_dict["scale"], state_dict["growth_factor"], state_dict["backoff_factor"], state_dict["growth_interval"], state_dict["_growth_tracker"])
+
     def scale(self, loss: Tensor) -> Tensor:
         """Multiplies scalar `loss` by the current dynamic scale factor."""
+        self._grad_scale = 1.0
+        self._deferred_handles.clear()
         return Tensor._from_handle(_ffi.get_lib().fire_grad_scaler_scale(self._handle, loss.handle))
 
-    def unscale_(self, optimizer: AdamW | SGD | Muon) -> None:
-        """Unscales gradients across all parameter groups of `optimizer` in place."""
-        if not isinstance(optimizer, (AdamW, SGD, Muon)):
-            raise _ffi.FireError(
-                f"GradScaler.unscale_ unsupported optimizer type '{type(optimizer).__name__}'",
-                code="INVALID_ARGUMENT",
-            )
-        arr, count = _ffi.handle_array([p.handle for p in optimizer.params])
-        _ffi.check_nonneg(_ffi.get_lib().fire_grad_scaler_unscale_grads(self._handle, arr, count))
+    def _unscale_optimizer(self, optimizer: Any) -> tuple[int, set[int]]:
+        if isinstance(optimizer, AdamW) and self._deferred_ids:
+            params, flags_arr, def_handles = _adamw_deferred_plan(optimizer, self._deferred_ids)
+            found_inf, out_gs, has_deferred = self._unscale_params(params, 1, flags_arr)
+        else:
+            params, def_handles = _extract_optimizer_params(optimizer), set()
+            found_inf, out_gs, has_deferred = self._unscale_params(params, 1, None)
+        if found_inf != 0:
+            self._grad_scale = 1.0
+            self._deferred_handles.clear()
+            return (found_inf, set())
+        if has_deferred and def_handles:
+            eff_gs = out_gs if (out_gs != 1.0 or self._grad_scale == 1.0) else self._grad_scale
+            self._grad_scale = eff_gs
+            for h in def_handles: self._deferred_handles[h] = eff_gs
+        elif not self._deferred_handles:
+            self._grad_scale = 1.0
+        return (found_inf, def_handles)
 
-    def step(self, optimizer: AdamW | SGD | Muon) -> bool:
-        """Unscales gradients, checks for inf/nan, and steps every group in `optimizer` if finite.
+    def unscale_(self, optimizer: Any) -> None:
+        """Unscales gradients across all parameter groups of `optimizer` in place (or read-only if deferred)."""
+        self._unscale_optimizer(optimizer)
 
-        Returns `True` when the optimizer stepped, or `False` if skipped due to overflow.
-        """
-        if not isinstance(optimizer, (AdamW, SGD, Muon)):
-            raise _ffi.FireError(
-                f"GradScaler.step unsupported optimizer type '{type(optimizer).__name__}'",
-                code="INVALID_ARGUMENT",
-            )
-        lib = _ffi.get_lib()
-        arr, count = _ffi.handle_array([p.handle for p in optimizer.params])
-        found_inf = _ffi.check_nonneg(lib.fire_grad_scaler_unscale_grads(self._handle, arr, count))
-        if found_inf != 0 or _ffi.check_nonneg(lib.fire_grad_scaler_found_inf(self._handle)) != 0:
-            return False
-        step_fn = getattr(lib, optimizer._step_fn)
-        for h in optimizer._handles:
-            _ffi.check_status(step_fn(h))
+    def step(self, optimizer: Any, *args: Any, **kwargs: Any) -> bool:
+        """Unscales gradients, checks for inf/nan, and steps `optimizer` if finite."""
+        found_inf, _ = self._unscale_optimizer(optimizer)
+        if found_inf != 0 or _ffi.check_nonneg(_ffi.get_lib().fire_grad_scaler_found_inf(self._handle)) != 0:
+            self._grad_scale = 1.0; self._deferred_handles.clear(); return False
+        if isinstance(optimizer, AdamW):
+            def_map = {h: self._deferred_handles[h] for h in optimizer._handles if h in self._deferred_handles}
+            if def_map and len(def_map) == len(optimizer._handles) and len(set(def_map.values())) == 1:
+                gs = next(iter(def_map.values()))
+                optimizer.step(*args, grad_scale=gs, **kwargs) if gs != 1.0 else optimizer.step(*args, **kwargs)
+            elif def_map:
+                lib = _ffi.get_lib()
+                for h in optimizer._handles:
+                    gs = def_map.get(h, 1.0)
+                    _ffi.check_status(lib.fire_adamw_step_scaled(h, float(gs)) if gs != 1.0 else lib.fire_adamw_step(h))
+            else: optimizer.step(*args, **kwargs)
+        elif isinstance(optimizer, _GroupedOptimizer): optimizer.step()
+        else: optimizer.step(*args, **kwargs)
         return True
 
     def update(self) -> None:
         """Updates the dynamic scale factor based on whether the last step encountered inf/nan."""
         _ffi.check_status(_ffi.get_lib().fire_grad_scaler_update(self._handle))
+        self._grad_scale = 1.0; self._deferred_handles.clear()
+
+
+class DynamicScaler(_ScalerBase):
+    """Native NVRTC FFI dynamic loss scaler matching `benchmark/dynamic_scaler.DynamicScaler` without `nvcc`."""
+
+    __slots__ = ("params",)
+
+    def __init__(
+        self, params_or_model: Any, *, init_scale: float = 256.0, growth_factor: float = 2.0,
+        backoff_factor: float = 0.5, growth_interval: int = 100, enabled: bool = True,
+    ) -> None:
+        params_fn = getattr(params_or_model, "parameters", None)
+        self.params: list[Tensor] = list(params_fn() if callable(params_fn) else params_or_model)
+        self._init_native(init_scale, growth_factor, backoff_factor, growth_interval, enabled)
+
+    @property
+    def scale(self) -> float: return self._query_scale()
+
+    @scale.setter
+    def scale(self, value: float) -> None:
+        _, gf, bf, gi, gt = _read_scaler_state(self._handle)
+        _write_scaler_state(self._handle, value, gf, bf, gi, gt)
+
+    @property
+    def good_steps(self) -> int: return _read_scaler_state(self._handle)[4] if self._enabled else 0
+
+    @good_steps.setter
+    def good_steps(self, value: int) -> None:
+        s, gf, bf, gi, _ = _read_scaler_state(self._handle)
+        _write_scaler_state(self._handle, s, gf, bf, gi, value)
+
+    @property
+    def deferred_ids(self) -> set[int]: return self._deferred_ids
+
+    def unscale(self) -> bool:
+        """Unscales gradients (or checks deferred CUDA FP32 grads) and updates dynamic scale immediately."""
+        self._grad_scale = 1.0
+        found_inf, out_gs, _ = self._unscale_params(self.params, 0)
+        _ffi.check_status(_ffi.get_lib().fire_grad_scaler_update(self._handle))
+        if found_inf != 0:
+            self._grad_scale = 1.0
+            return False
+        self._grad_scale = out_gs
+        return True
+
+    def state_dict(self) -> dict[str, Any]:
+        s, gf, bf, gi, gt = _read_scaler_state(self._handle)
+        return {"scale": s, "good_steps": gt, "growth_factor": gf, "backoff_factor": bf, "growth_interval": gi}
+
+    def load_state_dict(self, state_dict: Mapping[str, Any]) -> None:
+        if not isinstance(state_dict, Mapping) or "scale" not in state_dict:
+            raise _ffi.FireError("DynamicScaler.load_state_dict expects a mapping with 'scale'", code="INVALID_ARGUMENT")
+        _, cur_gf, cur_bf, cur_gi, _ = _read_scaler_state(self._handle)
+        if "good_steps" in state_dict: gt = state_dict["good_steps"]
+        elif "_growth_tracker" in state_dict: gt = state_dict["_growth_tracker"]
+        else: raise _ffi.FireError("DynamicScaler.load_state_dict requires 'good_steps' or '_growth_tracker'", code="INVALID_ARGUMENT")
+        gi = state_dict.get("growth_interval", cur_gi)
+        gi_v, gt_v = _ffi.check_size_t(gi, "growth_interval"), _ffi.check_size_t(gt, "good_steps")
+        if gi_v < 1 or gt_v >= gi_v:
+            raise _ffi.FireError("Invalid DynamicScaler good_steps/growth_interval state", code="INVALID_ARGUMENT")
+        _write_scaler_state(
+            self._handle, state_dict["scale"], state_dict.get("growth_factor", cur_gf),
+            state_dict.get("backoff_factor", cur_bf), gi_v, gt_v,
+        )
+        self._grad_scale = 1.0
 
 
 __all__ = [
     "autocast", "is_autocast_enabled", "get_autocast_dtype",
-    "custom_fwd", "custom_bwd", "GradScaler",
+    "custom_fwd", "custom_bwd", "GradScaler", "DynamicScaler",
 ]

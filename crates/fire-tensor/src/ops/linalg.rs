@@ -423,7 +423,10 @@ impl GradNode for LinearFp32GradBackward {
         };
         let dw = if w.requires_grad() {
             // Write [M,K] directly into FP32, bypassing the half-weight cast node.
-            Some(dy.transpose(0, 1)?.matmul_fp32_out(saved_x.check_and_get()?)?)
+            Some(
+                dy.transpose(0, 1)?
+                    .matmul_fp32_out(saved_x.check_and_get()?)?,
+            )
         } else {
             None
         };
@@ -440,7 +443,9 @@ impl Tensor {
     pub fn linear_fp32_grad(&self, weight: &Tensor, fp32_out: bool) -> FireResult<Self> {
         validate_same_device("linear_fp32_grad", self, weight)?;
         if !matches!(self.device(), Device::Cuda(_)) {
-            return Err(FireError::DeviceMismatch("linear_fp32_grad requires CUDA".into()));
+            return Err(FireError::DeviceMismatch(
+                "linear_fp32_grad requires CUDA".into(),
+            ));
         }
         if self.dtype() != DType::F16 || weight.dtype() != DType::F32 {
             return Err(FireError::DTypeMismatch(
@@ -455,7 +460,11 @@ impl Tensor {
         let half_w = weight.to_dtype(DType::F16)?;
         let wt = half_w.transpose(0, 1)?;
         let (shape, buf) = if fp32_out {
-            Tensor::with_two_views(self, &wt, fire_backend::dispatch_cuda_rocm::run_matmul_fp32_out)?
+            Tensor::with_two_views(
+                self,
+                &wt,
+                fire_backend::dispatch_cuda_rocm::run_matmul_fp32_out,
+            )?
         } else {
             Tensor::with_two_views(self, &wt, fire_backend::run_matmul_nd)?
         };
@@ -479,13 +488,18 @@ impl Tensor {
     /// CUDA FP16 matrices with FP32 accumulation and output.
     pub fn matmul_fp32_out(&self, other: &Tensor) -> FireResult<Self> {
         let (shape, buf) = Tensor::with_two_views(
-            self, other, fire_backend::dispatch_cuda_rocm::run_matmul_fp32_out,
+            self,
+            other,
+            fire_backend::dispatch_cuda_rocm::run_matmul_fp32_out,
         )?;
         let grad_fn: Option<Arc<dyn GradNode>> =
             if is_grad_enabled() && (self.requires_grad() || other.requires_grad()) {
                 Some(Arc::new(MatmulBackward {
                     state: SavedSlot::new((
-                        self.clone(), other.clone(), SavedTensor::save(self)?, SavedTensor::save(other)?,
+                        self.clone(),
+                        other.clone(),
+                        SavedTensor::save(self)?,
+                        SavedTensor::save(other)?,
                     )),
                 }))
             } else {

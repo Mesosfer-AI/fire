@@ -95,7 +95,8 @@ def run(seed, steps, snapshot: Path, horizon):
     import real_train
     probe = TorchProbe(horizon)
     result = real_train.train("pytorch", seed, steps, snapshot, recovery=probe, probe=probe)
-    result.update(step_ms=probe.step_ms, retries=probe.retries, base_lr=probe.schedule.base,
-                  mode=probe.schedule.mode, fp32_dw=probe.fp32_dw, dynamic_scale=True,
-                  library=torch.__file__, batches=probe.batches)
+    result.update(step_ms=probe.step_ms, retries=probe.retries, growth=probe.growth,
+                  scaler=probe.scaler.state_dict(), scaler_kernel="torch_amp_foreach",
+                  base_lr=probe.schedule.base, mode=probe.schedule.mode, fp32_dw=probe.fp32_dw,
+                  dynamic_scale=True, library=torch.__file__, batches=probe.batches)
     return result

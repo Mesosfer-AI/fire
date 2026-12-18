@@ -1,4 +1,4 @@
-"""Check a Fire Linux wheel on one visible CUDA device, without PyTorch."""
+"""Check a Fire Linux or Windows wheel on one visible CUDA device, without PyTorch."""
 import argparse
 import ctypes
 import json
@@ -11,21 +11,77 @@ import sys
 import numpy as np
 
 
-def library(stem):
-    # Check what Fire actually mapped, not the maximum CUDA version in nvidia-smi.
+def _linux_library_paths(stem):
     paths = set()
     for line in Path("/proc/self/maps").read_text().splitlines():
         path = line.split(maxsplit=5)[-1]
         if Path(path).name.startswith(stem + ".so"):
             paths.add(path)
+    return paths
+
+
+def _win32_library_paths(stem):
+    from ctypes import wintypes
+
+    prefix_map = {"libnvrtc": "nvrtc64_", "libcublas": "cublas64_"}
+    prefix = prefix_map.get(stem, stem[3:] if stem.startswith("lib") else stem).lower()
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    psapi = ctypes.WinDLL("psapi", use_last_error=True)
+    kernel32.GetCurrentProcess.argtypes = []
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    psapi.EnumProcessModules.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(wintypes.HMODULE),
+        wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+    ]
+    psapi.EnumProcessModules.restype = wintypes.BOOL
+    psapi.GetModuleFileNameExW.argtypes = [
+        wintypes.HANDLE, wintypes.HMODULE, wintypes.LPWSTR, wintypes.DWORD,
+    ]
+    psapi.GetModuleFileNameExW.restype = wintypes.DWORD
+
+    proc = kernel32.GetCurrentProcess()
+    needed = wintypes.DWORD(0)
+    if not psapi.EnumProcessModules(proc, None, 0, ctypes.byref(needed)):
+        raise RuntimeError(f"EnumProcessModules sizing failed (err={ctypes.get_last_error()})")
+    hmod_size = ctypes.sizeof(wintypes.HMODULE)
+    cap = max(needed.value // hmod_size, 1)
+    while True:
+        mods = (wintypes.HMODULE * cap)()
+        needed = wintypes.DWORD(0)
+        if not psapi.EnumProcessModules(proc, mods, cap * hmod_size, ctypes.byref(needed)):
+            raise RuntimeError(f"EnumProcessModules failed (err={ctypes.get_last_error()})")
+        count = needed.value // hmod_size
+        if count <= cap:
+            break
+        cap = count + 32
+
+    paths = set()
+    buf = ctypes.create_unicode_buffer(32768)
+    for idx in range(count):
+        if psapi.GetModuleFileNameExW(proc, mods[idx], buf, len(buf)):
+            full = buf.value
+            name = Path(full).name.lower()
+            if name.startswith(prefix) and name.endswith(".dll"):
+                paths.add(full)
+    return paths
+
+
+def library(stem):
+    # Check what Fire actually mapped, not the maximum CUDA version in nvidia-smi.
+    paths = _win32_library_paths(stem) if sys.platform == "win32" else _linux_library_paths(stem)
     if len(paths) != 1:
         raise RuntimeError(f"Expected one loaded {stem}, found {sorted(paths)}")
-    return ctypes.CDLL(paths.pop())
+    path = paths.pop()
+    return ctypes.WinDLL(path) if sys.platform == "win32" else ctypes.CDLL(path)
 
 
 def versions():
     nvrtc = library("libnvrtc")
     blas = library("libcublas")
+    nvrtc.nvrtcVersion.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
+    nvrtc.nvrtcVersion.restype = ctypes.c_int
+    blas.cublasGetProperty.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+    blas.cublasGetProperty.restype = ctypes.c_int
     major, minor = ctypes.c_int(), ctypes.c_int()
     if nvrtc.nvrtcVersion(ctypes.byref(major), ctypes.byref(minor)):
         raise RuntimeError("nvrtcVersion failed")
@@ -72,20 +128,22 @@ def check(tensor, expected):
 
 
 def run(args, report):
-    if sys.platform != "linux" or os.environ.get("FIRE_FFI_LIB"):
-        raise RuntimeError("Use Linux with FIRE_FFI_LIB unset")
+    if sys.platform not in ("linux", "win32") or os.environ.get("FIRE_FFI_LIB"):
+        raise RuntimeError("Use Linux or Windows with FIRE_FFI_LIB unset")
     os.environ.update(FIRE_CUDA_NATIVE_FP16="1", FIRE_CUDA_TILED_ATTN="0",
                       FIRE_CUDA_TC_ATTN_BWD="1", FIRE_CUDA_HEAD128_PACK="1",
                       FIRE_CUDA_SOFTMAX512="1")
     import fire
     from fire import _ffi
     lib = Path(_ffi.get_lib()._name).resolve()
-    if lib != Path(fire.__file__).resolve().parent / "libfire_ffi.so":
+    if lib != Path(fire.__file__).resolve().parent / _ffi._default_lib_name():
         raise RuntimeError(f"Unexpected native library {lib}")
+    report["platform"] = sys.platform
     report["library"] = str(lib)
     if not fire.cuda_is_available():
         raise RuntimeError("Fire CUDA backend unavailable")
     report["gpu"] = fire.cuda.get_device_name(0)
+    report["compute_capability"] = list(fire.cuda.get_device_capability(0))
     report["driver"] = subprocess.check_output(
         ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
         text=True).splitlines()[0]
@@ -147,6 +205,32 @@ def run(args, report):
     expected = reference(*data)
     outputs = dict(output=y, dq=q.grad, dk=k.grad, dv=v.grad)
     report["max_abs_error"] = {k: check(x, expected[k]) for k, x in outputs.items()}
+
+    w0 = fire.from_numpy(sample((64, 64))).to(device="cuda").requires_grad_(True)
+    w1 = fire.from_numpy(sample((64,))).to(device="cuda").requires_grad_(True)
+    x_in = fire.from_numpy(sample((16, 64))).to(device="cuda")
+    opt = fire.optim.AdamW([w0, w1], lr=1e-3, weight_decay=0.01)
+    scaler = fire.amp.GradScaler("cuda", init_scale=256.0, growth_interval=10)
+    fire.reset_execution_stats()
+    y_out = x_in @ w0 + w1
+    loss = (y_out * y_out).mean()
+    scaler.scale(loss).backward()
+    if not scaler.step(opt):
+        raise RuntimeError("GradScaler skipped finite CUDA AdamW step")
+    scaler.update()
+    report["scaler_adamw"] = stats(fire)
+    opt_sd = opt.state_dict()
+    sc_sd = scaler.state_dict()
+    if len(opt_sd["state"]) != 2 or sc_sd["scale"] != 256.0 or sc_sd["_growth_tracker"] != 1:
+        raise RuntimeError(f"Unexpected GradScaler/AdamW state_dict: {sc_sd}")
+    opt2 = fire.optim.AdamW([w0, w1], lr=1e-3, weight_decay=0.01)
+    opt2.load_state_dict(opt_sd)
+    if opt2.state_dict()["state"][0]["step"] != 1:
+        raise RuntimeError("AdamW state_dict round-trip mismatch")
+    scaler2 = fire.amp.GradScaler("cuda", init_scale=128.0, growth_interval=5)
+    scaler2.load_state_dict(sc_sd)
+    if scaler2.state_dict() != sc_sd:
+        raise RuntimeError("GradScaler state_dict round-trip mismatch")
 
 
 if __name__ == "__main__":

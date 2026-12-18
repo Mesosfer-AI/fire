@@ -258,9 +258,14 @@ macro_rules! load_cusolver_sym_opt {
 }
 
 impl LoadedCuSolver {
-    /// Attempts to dynamically load cuSOLVER from platform-standard shared library names.
+    /// Attempts to dynamically load cuSOLVER using tiered CUDA library discovery.
     pub fn try_load() -> Option<Self> {
-        Self::try_load_from_candidates(cusolver_library_candidates())
+        let loaded = crate::cuda::lib_discovery::load_cuda_library_tiered(
+            cusolver_library_candidates(),
+            None,
+            crate::cuda::lib_discovery::CudaCompanionKind::None,
+        )?;
+        Self::from_library(loaded.lib)
     }
 
     /// Attempts to dynamically load cuSOLVER from `candidates` and resolve `cusolverDn*` symbols.
@@ -275,7 +280,10 @@ impl LoadedCuSolver {
             }
         }
         let lib = loaded?;
+        Self::from_library(lib)
+    }
 
+    fn from_library(lib: Library) -> Option<Self> {
         let cusolver_dn_create =
             load_cusolver_sym_opt!(lib, b"cusolverDnCreate\0", FnCusolverDnCreate)?;
         let cusolver_dn_destroy =

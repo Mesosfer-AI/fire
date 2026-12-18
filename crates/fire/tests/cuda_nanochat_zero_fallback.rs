@@ -2,11 +2,11 @@
 
 use std::sync::Mutex;
 
-use fire::backend::cuda::kernels_wave10::CudaReduceOp;
 use fire::backend::cuda::ops_dispatch::{
     existing_cuda_context, install_test_cuda_context, new_mock_cuda_context,
     remove_test_cuda_context,
 };
+use fire::backend::cuda::CudaReduceOp;
 use fire::backend::{execution_stats, CrossEntropyOpts, ReduceOp, ReductionMode, SdpaOpts};
 use fire::nn::rope_kv::{apply_rotary_emb, KVCache};
 use fire::nn::{Embedding, Linear, RMSNorm};
@@ -235,7 +235,7 @@ impl Drop for MockCudaGuard {
 
 #[test]
 fn cuda_fused_adamw_matches_eager_moments_and_parameter_updates() -> FireResult<()> {
-    let ordinal = 886;
+    let ordinal = 888;
     let _cuda = MockCudaGuard::install(ordinal)?;
     let device = Device::Cuda(ordinal);
     let context = existing_cuda_context(ordinal).expect("installed CUDA context");

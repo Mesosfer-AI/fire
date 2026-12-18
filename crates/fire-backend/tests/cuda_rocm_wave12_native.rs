@@ -16,7 +16,7 @@ use fire_backend::cpu::spatial_ext::{
 use fire_backend::cuda::ops_dispatch::{
     install_test_cuda_context, new_mock_cuda_context, remove_test_cuda_context,
 };
-use fire_backend::dispatch_cuda_rocm_wave12::try_run_logsumexp_backward_gpu;
+use fire_backend::dispatch_gpu_reduce_spatial::try_run_logsumexp_backward_gpu;
 use fire_backend::rocm::ops_dispatch::{
     install_test_rocm_context, new_mock_rocm_context, remove_test_rocm_context,
 };

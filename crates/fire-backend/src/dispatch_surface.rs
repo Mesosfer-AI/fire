@@ -11,7 +11,7 @@ use crate::cpu::ensure_float_dtype;
 use crate::cpu::reduce::reduce_output_shape;
 use crate::cpu::surface_ops as cpu_ops;
 use crate::dispatch_cuda_rocm::run_discrete_gpu_host_fallback;
-use crate::dispatch_cuda_rocm_wave12;
+use crate::dispatch_gpu_reduce_spatial;
 use crate::igpu::surface_kernels::{
     is_igpu_surface_any, is_igpu_surface_float, is_igpu_surface_int, is_igpu_surface_real_scalar,
 };
@@ -353,7 +353,7 @@ pub fn run_logsumexp(x: TensorView<'_>, dim: usize, keepdim: bool) -> FireResult
             Ok(gpu)
         }
         Device::Cuda(_) | Device::Rocm(_) => {
-            dispatch_cuda_rocm_wave12::run_logsumexp_gpu(x, dim, keepdim)
+            dispatch_gpu_reduce_spatial::run_logsumexp_gpu(x, dim, keepdim)
         }
         Device::Meta => {
             let out_bytes = checked_out_bytes(out_shape.checked_numel()?, x.dtype, "logsumexp")?;
@@ -411,7 +411,7 @@ fn run_amax_amin_dispatch(
             Ok(gpu)
         }
         Device::Cuda(_) | Device::Rocm(_) => {
-            dispatch_cuda_rocm_wave12::run_amax_amin_gpu(x, dim, keepdim, is_max)
+            dispatch_gpu_reduce_spatial::run_amax_amin_gpu(x, dim, keepdim, is_max)
         }
         Device::Meta => {
             let out_bytes = checked_out_bytes(out_shape.checked_numel()?, x.dtype, op)?;
@@ -473,7 +473,7 @@ pub fn run_amax_amin_backward(
             Ok(gpu)
         }
         Device::Cuda(_) | Device::Rocm(_) => {
-            dispatch_cuda_rocm_wave12::run_amax_amin_backward_gpu(grad_out, x, y, dim)
+            dispatch_gpu_reduce_spatial::run_amax_amin_backward_gpu(grad_out, x, y, dim)
         }
         Device::Meta => {
             let out_bytes =
@@ -513,7 +513,7 @@ pub fn run_prod(x: TensorView<'_>, dim: usize, keepdim: bool) -> FireResult<Stor
             Ok(gpu)
         }
         Device::Cuda(_) | Device::Rocm(_) => {
-            dispatch_cuda_rocm_wave12::run_prod_gpu(x, dim, keepdim)
+            dispatch_gpu_reduce_spatial::run_prod_gpu(x, dim, keepdim)
         }
         Device::Meta => {
             let out_bytes = checked_out_bytes(out_shape.checked_numel()?, x.dtype, "prod")?;
@@ -561,7 +561,7 @@ pub fn run_prod_backward(
             Ok(gpu)
         }
         Device::Cuda(_) | Device::Rocm(_) => {
-            dispatch_cuda_rocm_wave12::run_prod_backward_gpu(grad_out, x, dim)
+            dispatch_gpu_reduce_spatial::run_prod_backward_gpu(grad_out, x, dim)
         }
         Device::Meta => {
             let out_bytes = checked_out_bytes(x.shape.checked_numel()?, x.dtype, "prod_backward")?;
@@ -679,7 +679,7 @@ fn run_addcmul_addcdiv_dispatch(
             record_fallback_op();
             Ok(gpu)
         }
-        Device::Cuda(_) | Device::Rocm(_) => dispatch_cuda_rocm_wave12::run_addcmul_addcdiv_gpu(
+        Device::Cuda(_) | Device::Rocm(_) => dispatch_gpu_reduce_spatial::run_addcmul_addcdiv_gpu(
             input, tensor1, tensor2, value, is_div,
         ),
         Device::Meta => {

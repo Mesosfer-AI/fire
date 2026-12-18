@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable
 from contextlib import ExitStack
+import ctypes
 import functools
 import json
 import os
@@ -98,6 +99,48 @@ def install_fire_torch_compat(fire_python_dir: str, compile_mode: str = "eager")
     return fire
 
 
+def _adamw_fp32_coeffs_from_values(
+    step_v: float, lr_v: float, beta1_v: float, beta2_v: float, eps_v: float, wd_v: float,
+) -> tuple[float, float, float, float, float, float]:
+    import numpy as np
+
+    one = np.float32(1.0)
+    step = np.float32(step_v)
+    lr = np.float32(lr_v)
+    beta1 = np.float32(beta1_v)
+    beta2 = np.float32(beta2_v)
+    eps = np.float32(eps_v)
+    wd = np.float32(wd_v)
+    decay = np.float32(one - np.float32(lr * wd))
+    weight1 = np.float32(one - beta1)
+    weight2 = np.float32(one - beta2)
+    bias1 = np.float32(one - np.float32(beta1 ** step))
+    bias2 = np.float32(one - np.float32(beta2 ** step))
+    neg_step = np.float32(-np.float32(lr / bias1))
+    return (
+        float(decay), float(weight1), float(weight2),
+        float(bias2), float(eps), float(neg_step),
+    )
+
+
+def _adamw_fp32_coeffs(
+    step_t: Any, lr_t: Any, beta1_t: Any, beta2_t: Any, eps_t: Any, wd_t: Any,
+    *, scalar_vals: tuple[float, ...] | None = None,
+) -> tuple[float, float, float, float, float, float]:
+    """Compute the 6 FP32 AdamW scalar coefficients without Fire temporary tensor allocations."""
+    if type(step_t).__module__.startswith("fire"):
+        vals = scalar_vals if scalar_vals is not None else tuple(
+            float(t.item()) for t in (step_t, lr_t, beta1_t, beta2_t, eps_t, wd_t)
+        )
+        return _adamw_fp32_coeffs_from_values(*vals)
+    # Retain NanoChat's original FP32 scalar intermediates and evaluation order.
+    decay = 1 - lr_t * wd_t
+    weight1, weight2 = 1 - beta1_t, 1 - beta2_t
+    bias1, bias2 = 1 - beta1_t ** step_t, 1 - beta2_t ** step_t
+    neg_step = -(lr_t / bias1)
+    return tuple(float(t.item()) for t in (decay, weight1, weight2, bias2, eps_t, neg_step))
+
+
 def install_fused_adamw(
     fire: Any, *, parity_observer: Callable[..., Callable[[], None] | None] | None = None,
 ) -> dict[str, int]:
@@ -126,12 +169,7 @@ def install_fused_adamw(
             if (pack_grad or parity_observer is not None) and len({t.storage_id for t in tensors}) != len(tensors):
                 counts["skipped"] += 1
                 return eager(*tensors, *scalars)
-            # Retain NanoChat's original FP32 scalar intermediates and evaluation order.
-            decay = 1 - lr_t * wd_t
-            weight1, weight2 = 1 - beta1_t, 1 - beta2_t
-            bias1, bias2 = 1 - beta1_t ** step_t, 1 - beta2_t ** step_t
-            neg_step = -(lr_t / bias1)
-            coeffs = (decay, weight1, weight2, bias2, eps_t, neg_step)
+            coeffs = _adamw_fp32_coeffs(*scalars)
             native_grad = grad
             if pack_grad:
                 # A transposed linear weight gradient needs a packed read buffer.
@@ -140,7 +178,7 @@ def install_fused_adamw(
             compare = parity_observer(eager, tensors, scalars) if parity_observer is not None else None
             status = ffi.check_nonneg(native(
                 p._handle, native_grad._handle, exp_avg._handle, exp_avg_sq._handle,
-                *(float(t.item()) for t in coeffs),
+                *coeffs,
             ))
             if status == 1:
                 counts["applied"] += 1
@@ -156,6 +194,151 @@ def install_fused_adamw(
 
     optim.adamw_step_fused = step
     return counts
+
+
+def install_multi_adamw(
+    fire: Any, opt: Any, *, grad_scale_getter: Callable[[], float] | None = None,
+) -> dict[str, Any]:
+    """Batch eligible CUDA FP32 AdamW updates across NanoChat param groups into one FFI call."""
+    ffi = fire._ffi
+    multi = getattr(ffi.get_lib(), "fire_adamw_f32_cuda_multi_step", None)
+    if multi is None:
+        return {"enabled": False, "param_ids": set(), "batches": 0, "applied": 0, "fallbacks": 0}
+    adamw_groups = [g for g in opt.param_groups if g.get("kind") == "adamw"]
+    param_ids = {
+        id(p)
+        for g in adamw_groups
+        for p in g["params"]
+        if p.dtype == fire.float32 and str(p.device).startswith("cuda")
+    }
+    eligible_groups = [
+        g for g in adamw_groups if any(id(p) in param_ids for p in g["params"])
+    ]
+    if not eligible_groups:
+        return {"enabled": False, "param_ids": set(), "batches": 0, "applied": 0, "fallbacks": 0}
+
+    from nanochat import optim
+
+    prev_step = optim.adamw_step_fused
+    orig_compute = opt._compute_adamw
+    last_group = eligible_groups[-1]
+    stats: dict[str, Any] = {
+        "enabled": True,
+        "param_ids": param_ids,
+        "batches": 0,
+        "applied": 0,
+        "fallbacks": 0,
+    }
+    pending: list[tuple[Any, Any, Any, Any, tuple[Any, ...], tuple[float, ...], Any, tuple[float, ...], float]] = []
+    in_compute = 0
+
+    def _clone_scalar(t: Any, v: float) -> Any:
+        if hasattr(t, "clone") and hasattr(t, "fill_"):
+            cloned = t.clone()
+            cloned.fill_(v)
+            return cloned
+        return t
+
+    def flush() -> None:
+        if not pending:
+            return
+        batch = pending[:]
+        pending.clear()
+        n = len(batch)
+        handles = (ctypes.c_uint64 * (4 * n))()
+        coeffs = (ctypes.c_float * (7 * n))()
+        for idx, (p, _grad, exp_avg, exp_avg_sq, _scalars, _scalar_vals, native_grad, item_coeffs, _scale) in enumerate(batch):
+            h_base = idx * 4
+            handles[h_base] = p._handle
+            handles[h_base + 1] = native_grad._handle
+            handles[h_base + 2] = exp_avg._handle
+            handles[h_base + 3] = exp_avg_sq._handle
+            c_base = idx * 7
+            for j in range(7):
+                coeffs[c_base + j] = item_coeffs[j]
+        status = ffi.check_nonneg(multi(handles, coeffs, n))
+        if status == 1:
+            stats["batches"] += 1
+            stats["applied"] += n
+            return
+        if status != 0:
+            raise RuntimeError(f"Unexpected multi-AdamW status {status}")
+        for p, grad, exp_avg, exp_avg_sq, scalars, scalar_vals, _native_grad, _item_coeffs, grad_scale in batch:
+            stats["fallbacks"] += 1
+            fb_grad = grad * grad_scale if (grad_scale != 1.0 and grad.dtype == fire.float32) else grad
+            fb_scalars = tuple(_clone_scalar(t, v) for t, v in zip(scalars, scalar_vals))
+            prev_step(p, fb_grad, exp_avg, exp_avg_sq, *fb_scalars)
+
+    @functools.wraps(prev_step)
+    def step(p, grad, exp_avg, exp_avg_sq, step_t, lr_t, beta1_t, beta2_t, eps_t, wd_t):
+        tensors = (p, grad, exp_avg, exp_avg_sq)
+        scalars = (step_t, lr_t, beta1_t, beta2_t, eps_t, wd_t)
+        device = str(p.device)
+        if (
+            in_compute > 0
+            and id(p) in param_ids
+            and (device == "cuda" or device.startswith("cuda:"))
+            and p.dtype == fire.float32
+            and all(t.dtype == fire.float32 and str(t.device) == device for t in (grad, exp_avg, exp_avg_sq))
+            and all(t.dtype == fire.float32 and t.ndim == 0 and str(t.device) == "cpu" for t in scalars)
+        ):
+            pack_grad = not grad.is_contiguous() and grad.shape == p.shape
+            if not (pack_grad and len({t.storage_id for t in tensors}) != len(tensors)):
+                native_grad = grad.contiguous() if pack_grad else grad
+                scalar_vals = tuple(float(t.item()) for t in scalars)
+                coeffs6 = _adamw_fp32_coeffs(*scalars, scalar_vals=scalar_vals)
+                grad_scale = float(grad_scale_getter()) if grad_scale_getter is not None else 1.0
+                pending.append((
+                    p, grad, exp_avg, exp_avg_sq, scalars, scalar_vals,
+                    native_grad, (*coeffs6, grad_scale), grad_scale,
+                ))
+                return
+        if in_compute > 0 and id(p) in param_ids:
+            stats["fallbacks"] += 1
+            if grad.dtype == fire.float32:
+                grad_scale = float(grad_scale_getter()) if grad_scale_getter is not None else 1.0
+                if grad_scale != 1.0:
+                    grad = grad * grad_scale
+        prev_step(p, grad, exp_avg, exp_avg_sq, *scalars)
+
+    def compute_adamw(*args: Any, **kwargs: Any) -> Any:
+        nonlocal in_compute
+        group = args[0] if args else kwargs.get("group")
+        in_compute += 1
+        failed = False
+        try:
+            return orig_compute(*args, **kwargs)
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            in_compute -= 1
+            if failed:
+                pending.clear()
+            elif in_compute == 0 and (
+                group is last_group or group is None
+                or all(group is not g for g in eligible_groups)
+            ):
+                flush()
+
+    optim.adamw_step_fused = step
+    opt._compute_adamw = compute_adamw
+    if callable(getattr(opt, "step", None)):
+        orig_step = opt.step
+
+        @functools.wraps(orig_step)
+        def wrapped_step(*args: Any, **kwargs: Any) -> Any:
+            try:
+                result = orig_step(*args, **kwargs)
+            except BaseException:
+                pending.clear()
+                raise
+            if pending:
+                flush()
+            return result
+
+        opt.step = wrapped_step
+    return stats
 
 
 def install_scaled_mlp(model: Any, mod: Any, *, fused: bool = False, restore_fp32: bool = False) -> None:

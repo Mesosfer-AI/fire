@@ -420,7 +420,7 @@ pub(crate) fn run_flex_attention_fwd(
 }
 
 /// Builds the per-head ALiBi additive bias `slope[h] * (kj - qi)` with canonical slopes
-/// `2^(-8 * (h + 1) / Hq)` matching `fire_backend::cpu::wave14_ops::SCORE_MOD_ALIBI`.
+/// `2^(-8 * (h + 1) / Hq)` matching `fire_backend::cpu::flex_sparse::SCORE_MOD_ALIBI`.
 fn build_alibi_bias(
     hq: usize,
     hkv: usize,
