@@ -297,6 +297,44 @@ fn linear_fp32_grad_rejects_invalid_shapes_on_mock_cuda() -> FireResult<()> {
 }
 
 #[test]
+fn copy_from_cpu_to_mock_cuda_dense_h2d_zero_fallback() -> FireResult<()> {
+    let _guard = MockCudaGuard::install(705)?;
+    let dev = Device::Cuda(705);
+
+    let host_full = Tensor::from_i64(&[11, 22, 33, 44, 55, 66, 77, 88], &[8], Device::Cpu)?;
+    let host_pinned = host_full.pin_memory()?;
+    let gpu_full = Tensor::zeros(&[8], DType::I64, dev)?;
+    let v0 = gpu_full.storage_version();
+
+    let before_full = fire_backend::execution_stats();
+    gpu_full.copy_(&host_pinned)?;
+    let after_full = fire_backend::execution_stats();
+    assert_eq!(gpu_full.storage_version(), v0 + 1);
+    assert_eq!(gpu_full.to_i64_vec()?, vec![11, 22, 33, 44, 55, 66, 77, 88]);
+    assert_eq!(
+        after_full.cpu_fallback_ops - before_full.cpu_fallback_ops,
+        0,
+        "Expected zero CPU fallbacks for dense pinned CPU->CUDA copy_"
+    );
+
+    // Contiguous slice with non-zero storage_offset should also copy directly without fallback.
+    let host_slice = host_full.narrow(0, 2, 4)?;
+    assert_eq!(host_slice.storage_offset(), 2);
+    assert!(host_slice.is_contiguous());
+    let gpu_slice = Tensor::zeros(&[4], DType::I64, dev)?;
+    let before_slice = fire_backend::execution_stats();
+    gpu_slice.copy_(&host_slice)?;
+    let after_slice = fire_backend::execution_stats();
+    assert_eq!(gpu_slice.to_i64_vec()?, vec![33, 44, 55, 66]);
+    assert_eq!(
+        after_slice.cpu_fallback_ops - before_slice.cpu_fallback_ops,
+        0,
+        "Expected zero CPU fallbacks for offset CPU->CUDA copy_"
+    );
+    Ok(())
+}
+
+#[test]
 fn view_aliasing_and_bounds() -> FireResult<()> {
     let base = Tensor::from_f32(
         &(0..12).map(|i| i as f32).collect::<Vec<_>>(),

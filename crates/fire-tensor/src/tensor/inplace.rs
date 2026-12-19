@@ -880,6 +880,41 @@ impl Tensor {
             }
         }
 
+        // Zero-copy dense host-to-device transfer matching `Tensor::to_device` without a host fallback.
+        if self.device() != aligned_src.device()
+            && aligned_src.device() == Device::Cpu
+            && self.dtype() == aligned_src.dtype()
+            && self.is_dense_packed()
+            && aligned_src.is_contiguous()
+        {
+            let src_off = checked_byte_len(aligned_src.storage_offset(), aligned_src.dtype())?;
+            let len = checked_byte_len(self.numel(), self.dtype())?;
+            let end = src_off
+                .checked_add(len)
+                .ok_or_else(|| FireError::InvalidArgument("copy_ byte offset overflow".into()))?;
+            let write_h2d = |dst_buf: &mut fire_backend::StorageBuffer,
+                             src_buf: &fire_backend::StorageBuffer| {
+                let bytes = src_buf.cpu_bytes()?.get(src_off..end).ok_or_else(|| {
+                    FireError::InvalidArgument("copy_ source slice out of bounds".into())
+                })?;
+                dst_buf.write_from_host_bytes(bytes)
+            };
+            if aligned_src.storage_id() < self.storage_id() {
+                aligned_src.storage().with_buffer(|src_buf| {
+                    self.storage()
+                        .with_buffer_mut(|dst_buf| write_h2d(dst_buf, src_buf))
+                })?;
+            } else {
+                self.storage().with_buffer_mut(|dst_buf| {
+                    aligned_src
+                        .storage()
+                        .with_buffer(|src_buf| write_h2d(dst_buf, src_buf))
+                })?;
+            }
+            self.storage().bump_version();
+            return Ok(());
+        }
+
         // Read `src` completely before acquiring the write lock on `self` to stay deadlock-free
         // when `src` aliases `self`'s storage.
         crate::record_host_fallback(self.device());
