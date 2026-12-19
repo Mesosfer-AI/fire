@@ -1118,6 +1118,42 @@ extern "C" __global__ void fire_residual_rms768(
         __syncthreads();
     }
 }
+
+extern "C" __global__ void fire_residual_rms_norm(
+    const float* x, const unsigned char* branch, float* residual, unsigned char* normalized,
+    unsigned long long xo, unsigned long long bo, unsigned long long rows, unsigned long long dim,
+    int branch_dtype, float eps, const float* sx, const float* sb) {
+    __shared__ float sums[8];
+    unsigned int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    for (unsigned long long row = blockIdx.x; row < rows; row += gridDim.x) {
+        unsigned long long base = row * dim;
+        float ss = 0.f;
+        for (unsigned long long col = t; col < dim; col += 256ULL) {
+            unsigned long long i = base + col;
+            float a = x[xo + i], b = fire_load_elem(branch, bo + i, branch_dtype);
+            float val = sx ? __fadd_rn(__fmul_rn(a, *sx), __fmul_rn(b, *sb)) : a + b;
+            residual[i] = val;
+            ss += val * val;
+        }
+        for (int d = 16; d; d >>= 1)
+            ss += __shfl_down_sync(0xffffffffu, ss, d);
+        if (!lane) sums[warp] = ss;
+        __syncthreads();
+        if (!warp) {
+            float s = lane < 8 ? sums[lane] : 0.f;
+            for (int d = 4; d; d >>= 1)
+                s += __shfl_down_sync(0xffffffffu, s, d);
+            if (!lane) sums[0] = rsqrtf(s / (float)dim + eps);
+        }
+        __syncthreads();
+        float inv = sums[0];
+        for (unsigned long long col = t; col < dim; col += 256ULL) {
+            unsigned long long i = base + col;
+            fire_store_elem(normalized, i, 1, residual[i] * inv);
+        }
+        __syncthreads();
+    }
+}
 "#
 );
 

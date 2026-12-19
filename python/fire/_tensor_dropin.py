@@ -127,6 +127,8 @@ def install_wave11_tensor_methods() -> None:
         # NanoChat fused CUDA training helpers
         "residual_rms768": _residual_rms768,
         "mix_rms768": _mix_rms768,
+        "residual_rms_norm": _residual_rms768,
+        "mix_rms_norm": _mix_rms768,
         "mlp_residual4": _mlp_residual4,
         "softcap15": _softcap15,
         "scaled_relu2": _scaled_relu2,

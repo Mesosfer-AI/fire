@@ -221,7 +221,10 @@ def _cuda_get_device_capability(device: Any = None) -> tuple[int, int]:
 
 
 def _cuda_is_bf16_supported() -> bool:
-    return _cuda_is_available() and _cuda_get_device_capability()[0] >= 8
+    if not _cuda_is_available():
+        return False
+    cap_fn = getattr(cuda, "get_device_capability", _cuda_get_device_capability)
+    return int(cap_fn()[0]) >= 8
 
 
 def _cuda_kernel_catalog_count() -> int:
@@ -247,6 +250,8 @@ cuda: ModuleType = _build_device_module(
         "set_stream": gpu_async.cuda_set_stream,
         "graph": gpu_async.cuda_graph,
         "cusolver_available": gpu_async.cusolver_available,
+        "training_plan": gpu_async.cuda_training_plan,
+        "TrainingPlan": gpu_async.CudaTrainingPlan,
     },
 )
 

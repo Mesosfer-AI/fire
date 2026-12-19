@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from ctypes import byref, c_double, c_int32
 import sys
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from . import _ffi, _ffi_longtail_sys, types_surface
 
@@ -365,9 +366,70 @@ class rocm_graph(graph):
 def cusolver_available() -> bool: return bool(_ffi.check_nonneg(_lib().fire_gpu_solver_available(_BACKEND_CUDA)))
 def rocsolver_available() -> bool: return bool(_ffi.check_nonneg(_lib().fire_gpu_solver_available(_BACKEND_ROCM)))
 
+
+_TRAINING_PLAN_COMMANDS: dict[str, int] = {
+    "release": 0, "capture": 1, "freeze": 2, "begin": 3, "end": 4, "pause": 4, "stats": 5,
+}
+
+
+def cuda_training_plan(command: int | str = "stats") -> dict[str, int]:
+    """Controls the experimental CUDA:0 training arena planner and returns allocator counters."""
+    if isinstance(command, str):
+        code = _TRAINING_PLAN_COMMANDS.get(command.strip().lower())
+    elif isinstance(command, int) and not isinstance(command, bool) and 0 <= command <= 5:
+        code = int(command)
+    else:
+        code = None
+    if code is None:
+        raise _ffi.FireError(f"cuda_training_plan: invalid command {command!r}", code="INVALID_ARGUMENT")
+    return _ffi.take_json_string(_ffi.get_lib().fire_cuda_training_plan_json(code))
+
+
+class CudaTrainingPlan:
+    """Context-managed wrapper over CUDA:0 static training arena capture, step replay, and release."""
+
+    __slots__ = ("_frozen", "_last_stats")
+
+    def __init__(self) -> None:
+        self._frozen, self._last_stats = False, {}
+
+    @property
+    def is_frozen(self) -> bool: return self._frozen
+
+    @contextmanager
+    def capture(self) -> Iterator[None]:
+        self._frozen = False
+        cuda_training_plan(1)
+        try:
+            yield
+            _ffi.check_status(_ffi.get_lib().fire_synchronize(_ffi.parse_device("cuda:0")))
+            self._last_stats = cuda_training_plan(2)
+            self._frozen = True
+        except BaseException:
+            self._frozen = False
+            try: cuda_training_plan(0)
+            except Exception: pass
+            raise
+
+    @contextmanager
+    def step(self) -> Iterator[None]:
+        if not self._frozen:
+            yield
+            return
+        cuda_training_plan(3)
+        try: yield
+        finally: self._last_stats = cuda_training_plan(4)
+
+    def stats(self) -> dict[str, int]: return cuda_training_plan(5) if self._frozen else dict(self._last_stats)
+    def release(self) -> None:
+        self._frozen = False
+        self._last_stats = cuda_training_plan(0)
+
+
 __all__ = [
     "Stream", "RocmStream", "Event", "RocmEvent", "CUDAGraph", "HIPGraph",
     "stream", "cuda_stream", "rocm_stream", "current_stream", "default_stream", "set_stream", "cuda_set_stream",
     "rocm_current_stream", "rocm_default_stream", "rocm_set_stream",
     "graph", "cuda_graph", "rocm_graph", "cusolver_available", "rocsolver_available",
+    "cuda_training_plan", "CudaTrainingPlan",
 ]

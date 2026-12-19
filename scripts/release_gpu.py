@@ -142,6 +142,11 @@ def run(args, report):
         raise RuntimeError("Fire CUDA backend unavailable")
     report["gpu"] = fire.cuda.get_device_name(0)
     report["compute_capability"] = list(fire.cuda.get_device_capability(0))
+    report["bf16_supported"] = bool(fire.cuda.is_bf16_supported())
+    if report["bf16_supported"] != (report["compute_capability"][0] >= 8):
+        raise RuntimeError(
+            f"is_bf16_supported={report['bf16_supported']} disagrees with capability {report['compute_capability']}"
+        )
     report["driver"] = subprocess.check_output(
         ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
         text=True).splitlines()[0]
@@ -282,6 +287,85 @@ def run(args, report):
     m_state = m_opt.state[m0]
     if "momentum_buffer" not in m_state or "second_momentum_buffer" not in m_state:
         raise RuntimeError(f"Missing persistent Muon state buffers: {sorted(m_state.keys())}")
+
+    F = fire.nn.functional
+    fx = upload(sample((2, 8, 128))).requires_grad_(True)
+    fw = fire.from_numpy(sample((128, 128))).to(device="cuda").requires_grad_(True)
+    fs = fire.from_numpy(sample((16, 128))).to(device="cuda").requires_grad_(True)
+    fb = upload(sample((16, 128))).requires_grad_(True)
+    fs2 = fire.from_numpy(sample((16, 128))).to(device="cuda").requires_grad_(True)
+    fa = fire.tensor(0.8, dtype=fire.float32, device="cuda", requires_grad=True)
+    fc = fire.tensor(0.2, dtype=fire.float32, device="cuda", requires_grad=True)
+    fs96 = fire.from_numpy(sample((16, 96))).to(device="cuda").requires_grad_(True)
+    fb96 = upload(sample((16, 96))).requires_grad_(True)
+    fs96_2 = fire.from_numpy(sample((16, 96))).to(device="cuda").requires_grad_(True)
+    fa96 = fire.tensor(0.6, dtype=fire.float32, device="cuda", requires_grad=True)
+    fc96 = fire.tensor(0.4, dtype=fire.float32, device="cuda", requires_grad=True)
+    fire.reset_execution_stats()
+    fy_lin = F.linear_fp32_grad(fx, fw, fp32_out=True)
+    fy_act = F.scaled_relu2(fx)
+    fres1, fnorm1 = F.residual_rms_norm(fs, fb, eps=1e-5)
+    fres2, fnorm2 = F.mix_rms_norm(fres1, fs2, fa, fc, eps=1e-5)
+    fy_mlp = F.mlp_residual4(fres2, fnorm2)
+    fres96_1, fnorm96_1 = F.residual_rms_norm(fs96, fb96, eps=1e-5)
+    fres96_2, fnorm96_2 = F.mix_rms_norm(fres96_1, fs96_2, fa96, fc96, eps=1e-5)
+    fy_cap = F.logit_softcap(fy_act, cap=15.0)
+    floss = (
+        fy_lin.mean() + fy_cap.mean() + fy_mlp.mean() + fnorm1.float().mean()
+        + fres96_2.mean() + fnorm96_1.float().mean() + fnorm96_2.float().mean()
+    )
+    floss.backward()
+    report["fused_transformer_ops"] = stats(fire)
+    if fy_lin.dtype != fire.float32 or fy_act.dtype != fire.float16 or fy_cap.dtype != fire.float32:
+        raise RuntimeError(f"Unexpected fused op dtypes: {fy_lin.dtype}, {fy_act.dtype}, {fy_cap.dtype}")
+    if (
+        fres1.dtype != fire.float32 or fnorm1.dtype != fire.float16 or fnorm2.dtype != fire.float16
+        or fy_mlp.dtype != fire.float32 or fres96_1.dtype != fire.float32 or fnorm96_1.dtype != fire.float16
+        or fnorm96_2.dtype != fire.float16
+    ):
+        raise RuntimeError("Unexpected fused residual/norm dtypes")
+    for name, param in (
+        ("fx", fx), ("fw", fw), ("fs", fs), ("fb", fb), ("fs2", fs2), ("fa", fa), ("fc", fc),
+        ("fs96", fs96), ("fb96", fb96), ("fs96_2", fs96_2), ("fa96", fa96), ("fc96", fc96),
+    ):
+        if param.grad is None or not np.isfinite(param.grad.detach().float().cpu().numpy()).all():
+            raise FloatingPointError(f"Missing or non-finite gradient for {name} in fused_transformer_ops")
+
+    flin = fire.nn.Linear(128, 64, bias=True, seed=7, device="cuda")
+    if F.install_fp32_linear_weights(flin, fp32_out_modules=(flin,)) != 1:
+        raise RuntimeError("install_fp32_linear_weights did not patch CUDA nn.Linear")
+    flin_x = upload(sample((2, 8, 128))).requires_grad_(True)
+    fire.reset_execution_stats()
+    flin_y = flin(flin_x)
+    flin_y.mean().backward()
+    report["install_fp32_linear"] = stats(fire)
+    if flin_y.dtype != fire.float32 or flin.weight.grad is None or flin.weight.grad.dtype != fire.float32:
+        raise RuntimeError("install_fp32_linear_weights produced unexpected output or weight.grad dtype")
+    for name, param in (("flin_x", flin_x), ("flin.weight", flin.weight), ("flin.bias", flin.bias)):
+        if param.grad is None or not np.isfinite(param.grad.detach().float().cpu().numpy()).all():
+            raise FloatingPointError(f"Missing or non-finite gradient for {name} in install_fp32_linear")
+
+    plan = fire.cuda.TrainingPlan()
+    pw = fire.from_numpy(sample((64, 64))).to(device="cuda").requires_grad_(True)
+    px = fire.from_numpy(sample((16, 64))).to(device="cuda")
+
+    def _plan_step():
+        py = px @ pw
+        (py * py).mean().backward()
+        pw.zero_grad()
+
+    _plan_step()
+    try:
+        with plan.capture():
+            _plan_step()
+        with plan.step():
+            _plan_step()
+        st = plan.stats()
+        if st.get("hits", 0) <= 0 or st.get("misses", -1) != 0:
+            raise RuntimeError(f"Unexpected CUDA TrainingPlan stats: {st}")
+        report["training_plan"] = st
+    finally:
+        plan.release()
 
 
 if __name__ == "__main__":

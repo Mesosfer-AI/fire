@@ -1,0 +1,229 @@
+"""Device-agnostic fused transformer primitives with automatic CUDA fast-path dispatch."""
+
+from __future__ import annotations
+
+import collections
+import functools
+import math
+from typing import Any, Iterable, Iterator
+
+from . import _ffi, ops, types_surface
+from .tensor import Tensor
+
+
+def _check_tensor(val: Any, name: str, op: str) -> Tensor:
+    if not isinstance(val, Tensor):
+        raise _ffi.FireError(f"{op}: '{name}' must be a Tensor, got {type(val).__name__}", code="INVALID_ARGUMENT")
+    return val
+
+
+def _is_cuda(t: Tensor) -> bool:
+    dev = str(t.device)
+    return dev == "cuda" or dev.startswith("cuda:")
+
+
+def _is_contiguous(t: Tensor) -> bool:
+    c = t.is_contiguous
+    return bool(c() if callable(c) else c)
+
+
+def _linear_general(input: Tensor, weight: Tensor, bias: Tensor | None, *, fp32_out: bool) -> Tensor:
+    in_dt = str(input.dtype)
+    if fp32_out or (in_dt == "f16" and str(weight.dtype) == "f32"):
+        x_m = input if in_dt == "f32" else input.float()
+        w_m = weight if str(weight.dtype) == "f32" else weight.float()
+        out = x_m.matmul(w_m.transpose(-2, -1))
+        if not fp32_out and str(out.dtype) != in_dt:
+            out = out.to(dtype=in_dt)
+    else:
+        w_act = weight if str(weight.dtype) == in_dt else weight.to(dtype=in_dt)
+        out = input.matmul(w_act.transpose(-2, -1))
+    if bias is not None:
+        b = bias if str(bias.dtype) == str(out.dtype) else bias.to(dtype=str(out.dtype))
+        out = out + b
+    return out
+
+
+def linear_fp32_grad(
+    input: Tensor, weight: Tensor, bias: Tensor | None = None, *, fp32_out: bool = False
+) -> Tensor:
+    """Linear transform preserving FP32 master weights and gradients, using fused CUDA kernels when eligible."""
+    x = _check_tensor(input, "input", "linear_fp32_grad")
+    w = _check_tensor(weight, "weight", "linear_fp32_grad")
+    if bias is not None:
+        bias = _check_tensor(bias, "bias", "linear_fp32_grad")
+    if w.ndim != 2 or x.ndim < 1 or x.shape[-1] != w.shape[1]:
+        raise _ffi.FireError(
+            f"linear_fp32_grad: incompatible shapes input={tuple(x.shape)} weight={tuple(w.shape)}",
+            code="SHAPE_MISMATCH",
+        )
+    if _is_cuda(x) and _is_cuda(w) and str(x.device) == str(w.device) and str(x.dtype) == "f16" and str(w.dtype) == "f32":
+        out = x.linear_fp32_grad(w, bool(fp32_out))
+        if bias is not None:
+            b = bias if str(bias.dtype) == str(out.dtype) else bias.to(dtype=str(out.dtype))
+            out = out + b
+        return out
+    return _linear_general(x, w, bias, fp32_out=bool(fp32_out))
+
+
+def matmul_fp32_out(input: Tensor, other: Tensor) -> Tensor:
+    """Matrix multiplication with FP32 accumulation and output, using CUDA FP16 tensor cores when eligible."""
+    a = _check_tensor(input, "input", "matmul_fp32_out")
+    b = _check_tensor(other, "other", "matmul_fp32_out")
+    if _is_cuda(a) and _is_cuda(b) and str(a.device) == str(b.device) and str(a.dtype) == "f16" and str(b.dtype) == "f16":
+        if a.ndim == 2 and b.ndim == 2:
+            return a.matmul_fp32_out(b)
+        if a.ndim >= 3 and b.ndim == 2 and a.shape[-1] == b.shape[0]:
+            src = a if _is_contiguous(a) else a.contiguous()
+            flat = src.reshape(math.prod(a.shape[:-1]), a.shape[-1])
+            return flat.matmul_fp32_out(b).reshape(*a.shape[:-1], b.shape[1])
+    return a.float() @ b.float()
+
+
+def scaled_relu2(input: Tensor) -> Tensor:
+    """Computes `(ReLU(input) * 0.5)^2` with FP16-safe scaling and CUDA fusion when eligible."""
+    x = _check_tensor(input, "input", "scaled_relu2")
+    if _is_cuda(x) and str(x.dtype) == "f16":
+        return x.scaled_relu2()
+    if str(x.dtype) == "f16":
+        return (ops.relu(x.float()) * 0.5).square().to(dtype="f16")
+    return (ops.relu(x) * 0.5).square()
+
+
+def mlp_residual4(stream: Tensor, projection: Tensor) -> Tensor:
+    """Adds `4.0 * projection` to `stream`, using fused CUDA residual accumulation when eligible."""
+    s = _check_tensor(stream, "stream", "mlp_residual4")
+    p = _check_tensor(projection, "projection", "mlp_residual4")
+    if tuple(s.shape) != tuple(p.shape):
+        raise _ffi.FireError(
+            f"mlp_residual4: shape mismatch stream={tuple(s.shape)} projection={tuple(p.shape)}",
+            code="SHAPE_MISMATCH",
+        )
+    if _is_cuda(s) and _is_cuda(p) and str(s.device) == str(p.device) and str(s.dtype) == "f32" and str(p.dtype) in ("f16", "f32"):
+        return s.mlp_residual4(p)
+    proj = p if str(p.dtype) == str(s.dtype) else p.to(dtype=str(s.dtype))
+    return s + proj * 4.0
+
+
+def residual_rms_norm(
+    stream: Tensor, branch: Tensor, eps: float = 1e-5, *, out_dtype: Any = None
+) -> tuple[Tensor, Tensor]:
+    """Computes `(stream + branch, rms_norm(stream + branch, eps))` with fused CUDA dispatch when eligible."""
+    s = _check_tensor(stream, "stream", "residual_rms_norm")
+    br = _check_tensor(branch, "branch", "residual_rms_norm")
+    if tuple(s.shape) != tuple(br.shape) or s.ndim < 1 or s.shape[-1] < 1:
+        raise _ffi.FireError(
+            f"residual_rms_norm: invalid shapes stream={tuple(s.shape)} branch={tuple(br.shape)}",
+            code="SHAPE_MISMATCH",
+        )
+    tgt_dt = None if out_dtype is None else str(types_surface.normalize_dtype(out_dtype))
+    eff_dt = "f16" if (tgt_dt is None and str(s.dtype) == "f32" and str(br.dtype) == "f16") else tgt_dt
+    if (
+        _is_cuda(s) and _is_cuda(br) and str(s.device) == str(br.device)
+        and str(s.dtype) == "f32" and str(br.dtype) in ("f16", "f32") and eff_dt == "f16"
+    ):
+        return s.residual_rms768(br, float(eps))
+    b = br if str(br.dtype) == str(s.dtype) else br.to(dtype=str(s.dtype))
+    res = s + b
+    normed = ops.rms_norm(res, None, eps=float(eps))
+    if eff_dt is not None and str(normed.dtype) != eff_dt:
+        normed = normed.to(dtype=eff_dt)
+    return res, normed
+
+
+def mix_rms_norm(
+    stream: Tensor,
+    branch: Tensor,
+    scale_stream: Tensor | float,
+    scale_branch: Tensor | float,
+    eps: float = 1e-5,
+    *,
+    out_dtype: Any = None,
+) -> tuple[Tensor, Tensor]:
+    """Computes `(scale_stream * stream + scale_branch * branch, rms_norm(..., eps))` with CUDA fusion."""
+    s = _check_tensor(stream, "stream", "mix_rms_norm")
+    br = _check_tensor(branch, "branch", "mix_rms_norm")
+    if tuple(s.shape) != tuple(br.shape) or s.ndim < 1 or s.shape[-1] < 1:
+        raise _ffi.FireError(
+            f"mix_rms_norm: invalid shapes stream={tuple(s.shape)} branch={tuple(br.shape)}",
+            code="SHAPE_MISMATCH",
+        )
+    tgt_dt = None if out_dtype is None else str(types_surface.normalize_dtype(out_dtype))
+    if (
+        _is_cuda(s) and _is_cuda(br)
+        and isinstance(scale_stream, Tensor) and isinstance(scale_branch, Tensor)
+        and str(s.device) == str(br.device) == str(scale_stream.device) == str(scale_branch.device)
+        and str(s.dtype) == str(br.dtype) == str(scale_stream.dtype) == str(scale_branch.dtype) == "f32"
+        and scale_stream.ndim == 0 and scale_branch.ndim == 0 and tgt_dt in (None, "f16")
+    ):
+        return s.mix_rms768(br, scale_stream, scale_branch, float(eps))
+    b = br if str(br.dtype) == str(s.dtype) else br.to(dtype=str(s.dtype))
+    res = s * scale_stream + b * scale_branch
+    normed = ops.rms_norm(res, None, eps=float(eps))
+    eff_dt = "f16" if (tgt_dt is None and str(s.dtype) == "f32" and str(br.dtype) in ("f16", "f32")) else tgt_dt
+    if eff_dt is not None and str(normed.dtype) != eff_dt:
+        normed = normed.to(dtype=eff_dt)
+    return res, normed
+
+
+def logit_softcap(logits: Tensor, cap: float = 15.0) -> Tensor:
+    """Applies `cap * tanh(logits.float() / cap)`, using fused CUDA `softcap15` for FP16 cap=15."""
+    x = _check_tensor(logits, "logits", "logit_softcap")
+    if isinstance(cap, bool) or not isinstance(cap, (int, float)) or not math.isfinite(float(cap)) or float(cap) <= 0.0:
+        raise _ffi.FireError(f"logit_softcap: cap must be finite and > 0, got {cap!r}", code="INVALID_ARGUMENT")
+    c = float(cap)
+    if _is_cuda(x) and str(x.dtype) == "f16" and c == 15.0:
+        return x.softcap15()
+    return (x.float() / c).tanh() * c
+
+
+def _iter_modules(root: Any) -> Iterator[Any]:
+    seen: set[int] = set()
+    modules_fn = getattr(root, "modules", None)
+    if callable(modules_fn):
+        for layer in modules_fn():
+            if id(layer) not in seen:
+                seen.add(id(layer))
+                yield layer
+        return
+    queue = collections.deque([root])
+    while queue:
+        cur = queue.popleft()
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        yield cur
+        iter_children = getattr(cur, "_iter_children", None)
+        if callable(iter_children):
+            for _, child in iter_children():
+                queue.append(child)
+
+
+def _fp32_weight_linear_forward(layer: Any, x: Tensor, *, fp32_out: bool) -> Tensor:
+    bias = getattr(layer, "bias", None)
+    if str(x.dtype) == "f16":
+        return linear_fp32_grad(x, layer.weight, bias, fp32_out=fp32_out)
+    return _linear_general(x, layer.weight, bias, fp32_out=fp32_out)
+
+
+def install_fp32_linear_weights(module: Any, *, fp32_out_modules: Iterable[Any] = ()) -> int:
+    """Patches `nn.Linear` submodules with FP32 weights to route FP16 inputs through `linear_fp32_grad`."""
+    from . import nn
+
+    fp32_ids = {id(m) for m in fp32_out_modules}
+    patched = 0
+    for layer in _iter_modules(module):
+        if isinstance(layer, nn.Linear):
+            w = getattr(layer, "weight", None)
+            if isinstance(w, Tensor) and str(w.dtype) == "f32":
+                layer.forward = functools.partial(
+                    _fp32_weight_linear_forward, layer, fp32_out=(id(layer) in fp32_ids)
+                )
+                patched += 1
+    return patched
+
+
+__all__ = [
+    "linear_fp32_grad", "matmul_fp32_out", "scaled_relu2", "mlp_residual4",
+    "residual_rms_norm", "mix_rms_norm", "logit_softcap", "install_fp32_linear_weights",
+]

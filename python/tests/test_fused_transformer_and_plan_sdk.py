@@ -1,0 +1,736 @@
+"""Unit tests for fused transformer functional SDK, CUDA TrainingPlan, and BF16 capability check."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+PYTHON_ROOT = REPO_ROOT / "python"
+if str(PYTHON_ROOT) not in sys.path:
+    sys.path.insert(0, str(PYTHON_ROOT))
+
+import fire
+from fire import _ffi, device_backends, gpu_async, nn
+from fire.nn import functional as F
+
+
+class _MockCudaTensor(fire.Tensor):
+    """Lightweight Tensor subclass recording native CUDA fast-path invocations on CPU-only hosts."""
+
+    def __init__(
+        self,
+        shape: tuple[int, ...],
+        *,
+        device: str = "cuda:0",
+        dtype: str = "f16",
+        contiguous: bool = True,
+        log: list[tuple[str, tuple[object, ...]]] | None = None,
+    ) -> None:
+        self._handle = 0
+        self._shape = tuple(shape)
+        self._device = device
+        self._dtype = dtype
+        self._contiguous = contiguous
+        self._log = log if log is not None else []
+
+    def __del__(self) -> None:
+        self._handle = 0
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return self._shape
+
+    @property
+    def ndim(self) -> int:
+        return len(self._shape)
+
+    @property
+    def device(self) -> str:
+        return self._device
+
+    @property
+    def dtype(self) -> str:
+        return self._dtype
+
+    def is_contiguous(self) -> bool:
+        return self._contiguous
+
+    def contiguous(self) -> _MockCudaTensor:
+        self._log.append(("contiguous", (self._shape,)))
+        return _MockCudaTensor(self._shape, device=self._device, dtype=self._dtype, contiguous=True, log=self._log)
+
+    def reshape(self, *shape: int) -> _MockCudaTensor:
+        dims = tuple(shape[0]) if len(shape) == 1 and isinstance(shape[0], (list, tuple)) else tuple(shape)
+        self._log.append(("reshape", (dims,)))
+        return _MockCudaTensor(dims, device=self._device, dtype=self._dtype, contiguous=True, log=self._log)
+
+    def to(self, *args: object, device: object = None, dtype: object = None, **kwargs: object) -> _MockCudaTensor:
+        _ = (args, kwargs)
+        dt = self._dtype if dtype is None else str(dtype)
+        dev = self._device if device is None else str(device)
+        self._log.append(("to", (dev, dt)))
+        return _MockCudaTensor(self._shape, device=dev, dtype=dt, contiguous=self._contiguous, log=self._log)
+
+    def float(self) -> _MockCudaTensor:
+        self._log.append(("float", ()))
+        return _MockCudaTensor(self._shape, device=self._device, dtype="f32", contiguous=self._contiguous, log=self._log)
+
+    def tanh(self) -> _MockCudaTensor:
+        self._log.append(("tanh", ()))
+        return _MockCudaTensor(self._shape, device=self._device, dtype=self._dtype, contiguous=self._contiguous, log=self._log)
+
+    def __add__(self, other: object) -> _MockCudaTensor:
+        self._log.append(("add", (getattr(other, "dtype", type(other).__name__),)))
+        return _MockCudaTensor(self._shape, device=self._device, dtype=self._dtype, contiguous=self._contiguous, log=self._log)
+
+    def __mul__(self, other: object) -> _MockCudaTensor:
+        self._log.append(("mul", (other,)))
+        return _MockCudaTensor(self._shape, device=self._device, dtype=self._dtype, contiguous=self._contiguous, log=self._log)
+
+    def __truediv__(self, other: object) -> _MockCudaTensor:
+        self._log.append(("truediv", (other,)))
+        return _MockCudaTensor(self._shape, device=self._device, dtype=self._dtype, contiguous=self._contiguous, log=self._log)
+
+    def linear_fp32_grad(self, weight: _MockCudaTensor, fp32_out: bool = False) -> _MockCudaTensor:
+        self._log.append(("linear_fp32_grad", (self._shape, weight._shape, fp32_out)))
+        out_shape = (*self._shape[:-1], weight._shape[0])
+        return _MockCudaTensor(out_shape, device=self._device, dtype="f32" if fp32_out else "f16", log=self._log)
+
+    def matmul_fp32_out(self, other: _MockCudaTensor) -> _MockCudaTensor:
+        self._log.append(("matmul_fp32_out", (self._shape, other._shape)))
+        return _MockCudaTensor((self._shape[0], other._shape[1]), device=self._device, dtype="f32", log=self._log)
+
+    def scaled_relu2(self) -> _MockCudaTensor:
+        self._log.append(("scaled_relu2", (self._shape,)))
+        return _MockCudaTensor(self._shape, device=self._device, dtype=self._dtype, log=self._log)
+
+    def mlp_residual4(self, projection: _MockCudaTensor) -> _MockCudaTensor:
+        self._log.append(("mlp_residual4", (self._shape, projection._dtype)))
+        return _MockCudaTensor(self._shape, device=self._device, dtype="f32", log=self._log)
+
+    def residual_rms768(self, branch: _MockCudaTensor, eps: float = 1e-5) -> tuple[_MockCudaTensor, _MockCudaTensor]:
+        self._log.append(("residual_rms768", (self._shape, branch._dtype, eps)))
+        return (
+            _MockCudaTensor(self._shape, device=self._device, dtype="f32", log=self._log),
+            _MockCudaTensor(self._shape, device=self._device, dtype="f16", log=self._log),
+        )
+
+    def mix_rms768(
+        self, branch: _MockCudaTensor, a: _MockCudaTensor, b: _MockCudaTensor, eps: float = 1e-5
+    ) -> tuple[_MockCudaTensor, _MockCudaTensor]:
+        self._log.append(("mix_rms768", (self._shape, a._shape, b._shape, eps)))
+        return (
+            _MockCudaTensor(self._shape, device=self._device, dtype="f32", log=self._log),
+            _MockCudaTensor(self._shape, device=self._device, dtype="f16", log=self._log),
+        )
+
+    def softcap15(self) -> _MockCudaTensor:
+        self._log.append(("softcap15", (self._shape,)))
+        return _MockCudaTensor(self._shape, device=self._device, dtype="f32", log=self._log)
+
+
+def _rms_norm_np(x: np.ndarray, eps: float = 1e-5) -> np.ndarray:
+    x32 = x.astype(np.float32)
+    rms = np.sqrt(np.mean(x32 * x32, axis=-1, keepdims=True) + np.float32(eps))
+    return (x32 / rms).astype(np.float32)
+
+
+def _rms_norm_backward_np(x: np.ndarray, grad_out: np.ndarray, eps: float = 1e-5) -> np.ndarray:
+    x32 = x.astype(np.float32)
+    g32 = grad_out.astype(np.float32)
+    inv_rms = 1.0 / np.sqrt(np.mean(x32 * x32, axis=-1, keepdims=True) + np.float32(eps))
+    n = x32 * inv_rms
+    dot = np.mean(g32 * n, axis=-1, keepdims=True)
+    return ((g32 - n * dot) * inv_rms).astype(np.float32)
+
+
+class TestExports(unittest.TestCase):
+    def test_functional_tensor_and_cuda_exports(self) -> None:
+        expected_f = (
+            "linear_fp32_grad", "matmul_fp32_out", "scaled_relu2", "mlp_residual4",
+            "residual_rms_norm", "mix_rms_norm", "logit_softcap", "install_fp32_linear_weights",
+        )
+        for name in expected_f:
+            self.assertTrue(hasattr(F, name), f"missing fire.nn.functional.{name}")
+            self.assertTrue(hasattr(fire.F, name), f"missing fire.F.{name}")
+            self.assertIn(name, F.__all__)
+            self.assertIn(name, fire.functional_longtail.__all__)
+
+        self.assertIs(fire.Tensor.residual_rms_norm, fire.Tensor.residual_rms768)
+        self.assertIs(fire.Tensor.mix_rms_norm, fire.Tensor.mix_rms768)
+        self.assertIs(fire.cuda.training_plan, gpu_async.cuda_training_plan)
+        self.assertIs(fire.cuda.TrainingPlan, gpu_async.CudaTrainingPlan)
+        self.assertIn("training_plan", fire.cuda.__all__)
+        self.assertIn("TrainingPlan", fire.cuda.__all__)
+        self.assertIn("cuda_training_plan", gpu_async.__all__)
+        self.assertIn("CudaTrainingPlan", gpu_async.__all__)
+
+
+class TestFusedTransformerCPU(unittest.TestCase):
+    def test_linear_fp32_grad_ranks_bias_and_backward(self) -> None:
+        rng = np.random.default_rng(7)
+        for in_shape in ((8,), (3, 8), (2, 4, 8)):
+            for with_bias in (False, True):
+                for fp32_out in (False, True):
+                    x_np = rng.standard_normal(in_shape).astype(np.float16)
+                    w_np = rng.standard_normal((6, 8)).astype(np.float32)
+                    b_np = rng.standard_normal((6,)).astype(np.float32) if with_bias else None
+
+                    x = fire.from_numpy(x_np).requires_grad_(True)
+                    w = fire.from_numpy(w_np).requires_grad_(True)
+                    b = fire.from_numpy(b_np).requires_grad_(True) if b_np is not None else None
+
+                    y = F.linear_fp32_grad(x, w, b, fp32_out=fp32_out)
+                    self.assertEqual(tuple(y.shape), (*in_shape[:-1], 6))
+                    self.assertEqual(str(y.dtype), "f32" if fp32_out else "f16")
+
+                    w16 = w_np.astype(np.float16).astype(np.float32)
+                    ref = x_np.astype(np.float32) @ w16.T
+                    if b_np is not None:
+                        ref = ref + b_np
+                    np.testing.assert_allclose(y.detach().float().numpy(), ref, atol=2e-2, rtol=2e-2)
+
+                    go_np = rng.standard_normal(y.shape).astype(np.float32)
+                    go = fire.from_numpy(go_np if fp32_out else go_np.astype(np.float16))
+                    y.backward(go)
+
+                    self.assertEqual(str(x.grad.dtype), "f16")
+                    self.assertEqual(str(w.grad.dtype), "f32")
+                    ref_dx = go_np @ w16
+                    ref_dw = go_np.reshape(-1, 6).T @ x_np.astype(np.float32).reshape(-1, 8)
+                    np.testing.assert_allclose(x.grad.detach().float().numpy(), ref_dx, atol=3e-2, rtol=3e-2)
+                    np.testing.assert_allclose(w.grad.detach().numpy(), ref_dw, atol=3e-2, rtol=3e-2)
+                    if b is not None:
+                        self.assertEqual(str(b.grad.dtype), "f32")
+                        ref_db = go_np.reshape(-1, 6).sum(axis=0)
+                        np.testing.assert_allclose(b.grad.detach().numpy(), ref_db, atol=3e-2, rtol=3e-2)
+
+        with self.assertRaises(_ffi.FireError) as ctx:
+            F.linear_fp32_grad(fire.zeros((2, 5)), fire.zeros((6, 4)))
+        self.assertEqual(ctx.exception.code, "SHAPE_MISMATCH")
+        with self.assertRaises(_ffi.FireError) as ctx:
+            F.linear_fp32_grad(fire.tensor(1.0), fire.zeros((6, 1)))
+        self.assertEqual(ctx.exception.code, "SHAPE_MISMATCH")
+        with self.assertRaises(_ffi.FireError) as ctx:
+            F.linear_fp32_grad(fire.zeros((2, 4)), fire.zeros((2, 3, 4)))
+        self.assertEqual(ctx.exception.code, "SHAPE_MISMATCH")
+
+    def test_linear_fp32_grad_cpu_fp16_overflow_safety(self) -> None:
+        x = fire.from_numpy(np.full((16, 128), 64.0, dtype=np.float16)).requires_grad_(True)
+        w = fire.from_numpy(np.full((16, 128), 12.0, dtype=np.float32)).requires_grad_(True)
+        y = F.linear_fp32_grad(x, w, fp32_out=True)
+        self.assertEqual(str(y.dtype), "f32")
+        np.testing.assert_allclose(y.detach().numpy(), np.full((16, 16), 98304.0, dtype=np.float32), atol=1e-2)
+        y.backward(fire.from_numpy(np.full((16, 16), 1.0 / 64.0, dtype=np.float32)))
+        self.assertEqual(str(w.grad.dtype), "f32")
+        self.assertEqual(str(x.grad.dtype), "f16")
+        np.testing.assert_allclose(w.grad.detach().numpy(), np.full((16, 128), 16.0, dtype=np.float32), atol=1e-3)
+        np.testing.assert_allclose(x.grad.detach().float().numpy(), np.full((16, 128), 3.0, dtype=np.float32), atol=1e-2)
+
+    def test_matmul_fp32_out_2d_3d_and_fp16_overflow_safety(self) -> None:
+        a_np = np.full((2, 4, 64), 32.0, dtype=np.float16)
+        b_np = np.full((64, 8), 40.0, dtype=np.float16)
+        a = fire.from_numpy(a_np).requires_grad_(True)
+        b = fire.from_numpy(b_np).requires_grad_(True)
+        y = F.matmul_fp32_out(a, b)
+        self.assertEqual(str(y.dtype), "f32")
+        self.assertEqual(tuple(y.shape), (2, 4, 8))
+        np.testing.assert_allclose(y.detach().numpy(), np.full((2, 4, 8), 81920.0, dtype=np.float32), atol=1e-2)
+        y.backward(fire.from_numpy(np.full((2, 4, 8), 0.01, dtype=np.float32)))
+        self.assertEqual(str(a.grad.dtype), "f16")
+        self.assertEqual(str(b.grad.dtype), "f16")
+        np.testing.assert_allclose(a.grad.detach().float().numpy(), np.full((2, 4, 64), 3.2, dtype=np.float32), atol=1e-1)
+        np.testing.assert_allclose(b.grad.detach().float().numpy(), np.full((64, 8), 2.56, dtype=np.float32), atol=1e-1)
+
+    def test_scaled_relu2_fp16_large_input_and_backward(self) -> None:
+        x_np = np.array([-5.0, -0.5, 0.0, 2.0, 10.0, 400.0], dtype=np.float16)
+        x = fire.from_numpy(x_np).requires_grad_(True)
+        y = F.scaled_relu2(x)
+        self.assertEqual(str(y.dtype), "f16")
+        expected_y = np.square(np.maximum(x_np.astype(np.float32), 0.0) * 0.5)
+        np.testing.assert_allclose(y.detach().float().numpy(), expected_y, atol=1e-2, rtol=1e-2)
+        self.assertTrue(np.isfinite(y.detach().float().numpy()).all())
+
+        y.sum().backward()
+        expected_dx = np.where(x_np > 0, 0.5 * x_np.astype(np.float32), 0.0)
+        np.testing.assert_allclose(x.grad.detach().float().numpy(), expected_dx, atol=1e-2, rtol=1e-2)
+
+        x_big = fire.from_numpy(np.array([400.0], dtype=np.float16)).requires_grad_(True)
+        y_big = F.scaled_relu2(x_big)
+        self.assertEqual(str(y_big.dtype), "f16")
+        self.assertAlmostEqual(float(y_big.float().item()), 40000.0, delta=1.0)
+        y_big.backward(fire.from_numpy(np.array([200.0], dtype=np.float16)))
+        self.assertEqual(str(x_big.grad.dtype), "f16")
+        self.assertTrue(np.isfinite(x_big.grad.detach().float().numpy()).all())
+        self.assertAlmostEqual(float(x_big.grad.float().item()), 40000.0, delta=64.0)
+
+    def test_mlp_residual4_parity_and_validation(self) -> None:
+        rng = np.random.default_rng(11)
+        s_np = rng.standard_normal((4, 16)).astype(np.float32)
+        p_np = rng.standard_normal((4, 16)).astype(np.float16)
+        s = fire.from_numpy(s_np).requires_grad_(True)
+        p = fire.from_numpy(p_np).requires_grad_(True)
+        y = F.mlp_residual4(s, p)
+        self.assertEqual(str(y.dtype), "f32")
+        np.testing.assert_allclose(y.detach().numpy(), s_np + 4.0 * p_np.astype(np.float32), atol=1e-4)
+
+        go_np = rng.standard_normal((4, 16)).astype(np.float32)
+        y.backward(fire.from_numpy(go_np))
+        np.testing.assert_allclose(s.grad.detach().numpy(), go_np, atol=1e-5)
+        np.testing.assert_allclose(p.grad.detach().float().numpy(), 4.0 * go_np, atol=2e-2, rtol=2e-2)
+
+        with self.assertRaises(_ffi.FireError) as ctx:
+            F.mlp_residual4(fire.zeros((4, 16)), fire.zeros((4, 8)))
+        self.assertEqual(ctx.exception.code, "SHAPE_MISMATCH")
+
+    def test_residual_rms_norm_non768_widths_and_backward(self) -> None:
+        rng = np.random.default_rng(13)
+        for width in (64, 384, 768, 1024):
+            s_np = rng.standard_normal((3, width)).astype(np.float32)
+            b_np = rng.standard_normal((3, width)).astype(np.float16)
+            s = fire.from_numpy(s_np).requires_grad_(True)
+            br = fire.from_numpy(b_np).requires_grad_(True)
+            res, normed = F.residual_rms_norm(s, br, eps=1e-5)
+            self.assertEqual(str(res.dtype), "f32")
+            self.assertEqual(str(normed.dtype), "f16")
+
+            ref_res = s_np + b_np.astype(np.float32)
+            ref_norm = _rms_norm_np(ref_res, eps=1e-5)
+            np.testing.assert_allclose(res.detach().numpy(), ref_res, atol=1e-4)
+            np.testing.assert_allclose(normed.detach().float().numpy(), ref_norm, atol=5e-3, rtol=5e-3)
+
+            g_res = rng.standard_normal((3, width)).astype(np.float32)
+            g_norm = rng.standard_normal((3, width)).astype(np.float32)
+            loss = (res * fire.from_numpy(g_res)).sum() + (normed.float() * fire.from_numpy(g_norm)).sum()
+            loss.backward()
+            ref_grad = g_res + _rms_norm_backward_np(ref_res, g_norm, eps=1e-5)
+            np.testing.assert_allclose(s.grad.detach().numpy(), ref_grad, atol=2e-2, rtol=2e-2)
+            np.testing.assert_allclose(br.grad.detach().float().numpy(), ref_grad, atol=3e-2, rtol=3e-2)
+
+        res32, norm32 = F.residual_rms_norm(fire.ones((2, 64)), fire.ones((2, 64)), eps=1e-5)
+        self.assertEqual(str(res32.dtype), "f32")
+        self.assertEqual(str(norm32.dtype), "f32")
+        _, norm_forced = F.residual_rms_norm(fire.ones((2, 64)), fire.ones((2, 64)), out_dtype=fire.float16)
+        self.assertEqual(str(norm_forced.dtype), "f16")
+
+        with self.assertRaises(_ffi.FireError) as ctx:
+            F.residual_rms_norm(fire.zeros((2, 16)), fire.zeros((2, 8)))
+        self.assertEqual(ctx.exception.code, "SHAPE_MISMATCH")
+
+    def test_mix_rms_norm_tensor_and_float_scales_backward(self) -> None:
+        rng = np.random.default_rng(19)
+        s_np = rng.standard_normal((4, 128)).astype(np.float32)
+        b_np = rng.standard_normal((4, 128)).astype(np.float32)
+        a_val, c_val = 0.75, 0.35
+
+        s = fire.from_numpy(s_np).requires_grad_(True)
+        br = fire.from_numpy(b_np).requires_grad_(True)
+        sa = fire.tensor(a_val, dtype="f32", requires_grad=True)
+        sb = fire.tensor(c_val, dtype="f32", requires_grad=True)
+
+        res, normed = F.mix_rms_norm(s, br, sa, sb, eps=1e-5)
+        self.assertEqual(str(res.dtype), "f32")
+        self.assertEqual(str(normed.dtype), "f16")
+
+        ref_res = s_np * a_val + b_np * c_val
+        ref_norm = _rms_norm_np(ref_res, eps=1e-5)
+        np.testing.assert_allclose(res.detach().numpy(), ref_res, atol=1e-4)
+        np.testing.assert_allclose(normed.detach().float().numpy(), ref_norm, atol=5e-3, rtol=5e-3)
+
+        g_res = rng.standard_normal((4, 128)).astype(np.float32)
+        g_norm = rng.standard_normal((4, 128)).astype(np.float32)
+        loss = (res * fire.from_numpy(g_res)).sum() + (normed.float() * fire.from_numpy(g_norm)).sum()
+        loss.backward()
+
+        d_total = g_res + _rms_norm_backward_np(ref_res, g_norm, eps=1e-5)
+        np.testing.assert_allclose(s.grad.detach().numpy(), d_total * a_val, atol=2e-2, rtol=2e-2)
+        np.testing.assert_allclose(br.grad.detach().numpy(), d_total * c_val, atol=2e-2, rtol=2e-2)
+        self.assertAlmostEqual(float(sa.grad.item()), float((d_total * s_np).sum()), delta=5e-2)
+        self.assertAlmostEqual(float(sb.grad.item()), float((d_total * b_np).sum()), delta=5e-2)
+
+        res_f, norm_f = F.mix_rms_norm(fire.from_numpy(s_np), fire.from_numpy(b_np), a_val, c_val, out_dtype="f32")
+        self.assertEqual(str(norm_f.dtype), "f32")
+        np.testing.assert_allclose(res_f.detach().numpy(), ref_res, atol=1e-5)
+        np.testing.assert_allclose(norm_f.detach().numpy(), ref_norm, atol=1e-5)
+
+        for preserve_dt in ("f64", "bf16"):
+            sp = fire.from_numpy(s_np).to(dtype=preserve_dt)
+            bp = fire.from_numpy(b_np).to(dtype=preserve_dt)
+            res_p, norm_p = F.mix_rms_norm(sp, bp, a_val, c_val, eps=1e-5)
+            self.assertEqual(str(res_p.dtype), preserve_dt)
+            self.assertEqual(str(norm_p.dtype), preserve_dt)
+
+    def test_logit_softcap_parity_backward_and_validation(self) -> None:
+        rng = np.random.default_rng(23)
+        for cap in (15.0, 30.0):
+            x_np = (rng.standard_normal((3, 17)) * 20.0).astype(np.float16)
+            x = fire.from_numpy(x_np).requires_grad_(True)
+            y = F.logit_softcap(x, cap=cap)
+            self.assertEqual(str(y.dtype), "f32")
+            x32 = x_np.astype(np.float32)
+            t = np.tanh(x32 / cap)
+            ref = cap * t
+            np.testing.assert_allclose(y.detach().numpy(), ref, atol=1e-4, rtol=1e-4)
+
+            go_np = rng.standard_normal((3, 17)).astype(np.float32)
+            y.backward(fire.from_numpy(go_np))
+            ref_dx = go_np * (1.0 - t * t)
+            np.testing.assert_allclose(x.grad.detach().float().numpy(), ref_dx, atol=2e-2, rtol=2e-2)
+
+        for bad in (0.0, -5.0, float("nan"), float("inf"), True, "15"):
+            with self.assertRaises(_ffi.FireError) as ctx:
+                F.logit_softcap(fire.zeros((2, 4)), cap=bad)  # type: ignore[arg-type]
+            self.assertEqual(ctx.exception.code, "INVALID_ARGUMENT")
+
+    def test_install_fp32_linear_weights_and_shared_submodules(self) -> None:
+        class _ToyNet(nn.Module):
+            def __init__(self) -> None:
+                self.proj = nn.Linear(8, 8, bias=True, seed=1)
+                self.shared_alias = self.proj
+                self.head = nn.Linear(8, 4, bias=False, seed=2)
+                self.f16_lin = nn.Linear(4, 4, bias=False, seed=3)
+                self.f16_lin.weight = self.f16_lin.weight.detach().to(dtype="f16").requires_grad_(True)
+                self.norm = nn.RMSNorm(8)
+
+            def forward(self, x: fire.Tensor) -> fire.Tensor:
+                return self.head(self.proj(x))
+
+        net = _ToyNet()
+        patched = F.install_fp32_linear_weights(net, fp32_out_modules=(net.head,))
+        self.assertEqual(patched, 2)
+
+        x16 = fire.from_numpy(np.random.default_rng(31).standard_normal((2, 3, 8)).astype(np.float16)).requires_grad_(True)
+        h = net.proj(x16)
+        out = net.head(h)
+        self.assertEqual(str(h.dtype), "f16")
+        self.assertEqual(str(out.dtype), "f32")
+        out.sum().backward()
+        self.assertEqual(str(net.proj.weight.grad.dtype), "f32")
+        self.assertEqual(str(net.head.weight.grad.dtype), "f32")
+
+        x32 = fire.ones((2, 8), dtype="f32")
+        out32 = net(x32)
+        self.assertEqual(str(out32.dtype), "f32")
+        self.assertEqual(tuple(out32.shape), (2, 4))
+
+        class _CustomModulesContainer:
+            def __init__(self, lin: nn.Linear) -> None:
+                self._lin = lin
+
+            def modules(self) -> list[object]:
+                return [self, self._lin, self._lin]
+
+        solo = nn.Linear(4, 3, seed=5)
+        self.assertEqual(F.install_fp32_linear_weights(_CustomModulesContainer(solo)), 1)
+
+
+class TestMockCudaFastPath(unittest.TestCase):
+    def test_all_fused_ops_dispatch_cuda_methods(self) -> None:
+        log: list[tuple[str, tuple[object, ...]]] = []
+
+        x_lin = _MockCudaTensor((2, 8, 128), dtype="f16", log=log)
+        w_lin = _MockCudaTensor((64, 128), dtype="f32", log=log)
+        b_lin = _MockCudaTensor((64,), dtype="f32", log=log)
+        out_lin = F.linear_fp32_grad(x_lin, w_lin, b_lin, fp32_out=True)
+        self.assertEqual(out_lin.dtype, "f32")
+        self.assertEqual(out_lin.shape, (2, 8, 64))
+        self.assertIn(("linear_fp32_grad", ((2, 8, 128), (64, 128), True)), log)
+
+        log.clear()
+        out_lin16 = F.linear_fp32_grad(x_lin, w_lin, b_lin, fp32_out=False)
+        self.assertEqual(out_lin16.dtype, "f16")
+        self.assertIn(("linear_fp32_grad", ((2, 8, 128), (64, 128), False)), log)
+        self.assertIn(("to", ("cuda:0", "f16")), log)
+
+        log.clear()
+        a2 = _MockCudaTensor((16, 64), dtype="f16", log=log)
+        b2 = _MockCudaTensor((64, 32), dtype="f16", log=log)
+        m2 = F.matmul_fp32_out(a2, b2)
+        self.assertEqual((m2.shape, m2.dtype), ((16, 32), "f32"))
+        self.assertEqual(log, [("matmul_fp32_out", ((16, 64), (64, 32)))])
+
+        log.clear()
+        a3 = _MockCudaTensor((2, 5, 64), dtype="f16", contiguous=False, log=log)
+        m3 = F.matmul_fp32_out(a3, b2)
+        self.assertEqual((m3.shape, m3.dtype), ((2, 5, 32), "f32"))
+        self.assertEqual(
+            log,
+            [
+                ("contiguous", ((2, 5, 64),)),
+                ("reshape", ((10, 64),)),
+                ("matmul_fp32_out", ((10, 64), (64, 32))),
+                ("reshape", ((2, 5, 32),)),
+            ],
+        )
+
+        log.clear()
+        act = F.scaled_relu2(_MockCudaTensor((4, 128), dtype="f16", log=log))
+        self.assertEqual(act.dtype, "f16")
+        self.assertEqual(log, [("scaled_relu2", ((4, 128),))])
+
+        log.clear()
+        s = _MockCudaTensor((16, 128), dtype="f32", log=log)
+        p16 = _MockCudaTensor((16, 128), dtype="f16", log=log)
+        r_mlp = F.mlp_residual4(s, p16)
+        self.assertEqual(r_mlp.dtype, "f32")
+        self.assertEqual(log, [("mlp_residual4", ((16, 128), "f16"))])
+
+        log.clear()
+        r_sum, r_norm = F.residual_rms_norm(s, p16, eps=1e-6)
+        self.assertEqual((r_sum.dtype, r_norm.dtype), ("f32", "f16"))
+        self.assertEqual(log, [("residual_rms768", ((16, 128), "f16", 1e-6))])
+
+        log.clear()
+        s2 = _MockCudaTensor((16, 128), dtype="f32", log=log)
+        r32_16_sum, r32_16_norm = F.residual_rms_norm(s, s2, eps=1e-5, out_dtype=fire.float16)
+        self.assertEqual((r32_16_sum.dtype, r32_16_norm.dtype), ("f32", "f16"))
+        self.assertEqual(log, [("residual_rms768", ((16, 128), "f32", 1e-5))])
+
+        log.clear()
+        with patch.object(
+            fire.ops,
+            "rms_norm",
+            side_effect=lambda x, w=None, eps=1e-5: (
+                log.append(("ops.rms_norm", (x.shape, x.dtype, eps))),
+                _MockCudaTensor(x.shape, device=x.device, dtype=x.dtype, log=log),
+            )[1],
+        ):
+            r32_sum, r32_norm = F.residual_rms_norm(s, s2, eps=1e-5)
+        self.assertEqual((r32_sum.dtype, r32_norm.dtype), ("f32", "f32"))
+        self.assertFalse(any(op == "residual_rms768" for op, _ in log))
+        self.assertIn(("ops.rms_norm", ((16, 128), "f32", 1e-5)), log)
+
+        log.clear()
+        sa = _MockCudaTensor((), dtype="f32", log=log)
+        sb = _MockCudaTensor((), dtype="f32", log=log)
+        m_sum, m_norm = F.mix_rms_norm(s, s2, sa, sb, eps=1e-5)
+        self.assertEqual((m_sum.dtype, m_norm.dtype), ("f32", "f16"))
+        self.assertEqual(log, [("mix_rms768", ((16, 128), (), (), 1e-5))])
+
+        log.clear()
+        cap15 = F.logit_softcap(_MockCudaTensor((2, 8, 128), dtype="f16", log=log), cap=15.0)
+        self.assertEqual(cap15.dtype, "f32")
+        self.assertEqual(log, [("softcap15", ((2, 8, 128),))])
+
+        log.clear()
+        cap30 = F.logit_softcap(_MockCudaTensor((2, 8, 128), dtype="f16", log=log), cap=30.0)
+        self.assertEqual(cap30.dtype, "f32")
+        self.assertFalse(any(op == "softcap15" for op, _ in log))
+        self.assertIn(("truediv", (30.0,)), log)
+        self.assertIn(("tanh", ()), log)
+
+        log.clear()
+        lin = nn.Linear.from_tensors(_MockCudaTensor((64, 128), dtype="f32", log=log), None)
+        self.assertEqual(F.install_fp32_linear_weights(lin, fp32_out_modules=(lin,)), 1)
+        out_patched = lin(_MockCudaTensor((2, 8, 128), dtype="f16", log=log))
+        self.assertEqual((out_patched.shape, out_patched.dtype), ((2, 8, 64), "f32"))
+        self.assertIn(("linear_fp32_grad", ((2, 8, 128), (64, 128), True)), log)
+
+
+class TestTrainingPlanAndBf16(unittest.TestCase):
+    def test_training_plan_commands_and_validation(self) -> None:
+        calls: list[int] = []
+        fake_stats = {"bytes": 4096, "slots": 3, "requests": 5, "hits": 5, "misses": 0, "steps": 1}
+
+        fake_lib = SimpleNamespace(
+            fire_cuda_training_plan_json=lambda code: (calls.append(int(code)), json.dumps(fake_stats))[1]
+        )
+        with patch.object(_ffi, "get_lib", return_value=fake_lib), patch.object(
+            _ffi, "take_json_string", side_effect=lambda raw: json.loads(raw)
+        ):
+            for cmd, expected in (
+                ("release", 0), ("capture", 1), ("freeze", 2),
+                ("begin", 3), ("end", 4), ("pause", 4), ("stats", 5),
+                (0, 0), (5, 5),
+            ):
+                res = fire.cuda.training_plan(cmd)
+                self.assertEqual(res, fake_stats)
+                self.assertEqual(calls[-1], expected)
+
+        for bad in (True, False, -1, 6, "bogus", 1.5, None):
+            with self.assertRaises(_ffi.FireError) as ctx:
+                fire.cuda.training_plan(bad)  # type: ignore[arg-type]
+            self.assertEqual(ctx.exception.code, "INVALID_ARGUMENT")
+
+    def test_training_plan_lifecycle_and_exception_cleanup(self) -> None:
+        events: list[tuple[str, int]] = []
+        step_hits = {"n": 0}
+
+        def fake_plan_json(code: int) -> str:
+            events.append(("plan", int(code)))
+            if code == 4:
+                step_hits["n"] += 1
+            return json.dumps({
+                "bytes": 8192 if code != 0 else 0,
+                "slots": 4 if code != 0 else 0,
+                "requests": 6 if code != 0 else 0,
+                "hits": 6 * step_hits["n"],
+                "misses": 0,
+                "steps": step_hits["n"],
+            })
+
+        def fake_sync(dev_code: int) -> int:
+            events.append(("sync", int(dev_code)))
+            return 0
+
+        fake_lib = SimpleNamespace(fire_cuda_training_plan_json=fake_plan_json, fire_synchronize=fake_sync)
+        cuda0_code = _ffi.parse_device("cuda:0")
+
+        with patch.object(_ffi, "get_lib", return_value=fake_lib), patch.object(
+            _ffi, "take_json_string", side_effect=lambda raw: json.loads(raw)
+        ):
+            plan = fire.cuda.TrainingPlan()
+            self.assertFalse(plan.is_frozen)
+            self.assertEqual(plan.stats(), {})
+
+            with plan.step():
+                pass
+            self.assertEqual(events, [])
+
+            with plan.capture():
+                pass
+            self.assertTrue(plan.is_frozen)
+            self.assertEqual(events, [("plan", 1), ("sync", cuda0_code), ("plan", 2)])
+
+            events.clear()
+            with plan.step():
+                pass
+            self.assertEqual(events, [("plan", 3), ("plan", 4)])
+
+            events.clear()
+            st = plan.stats()
+            self.assertEqual(events, [("plan", 5)])
+            self.assertEqual(st["hits"], 6)
+            self.assertEqual(st["misses"], 0)
+
+            events.clear()
+            with self.assertRaises(RuntimeError):
+                with plan.step():
+                    raise RuntimeError("boom in step")
+            self.assertEqual(events, [("plan", 3), ("plan", 4)])
+
+            events.clear()
+            plan.release()
+            self.assertFalse(plan.is_frozen)
+            self.assertEqual(events, [("plan", 0)])
+            self.assertEqual(plan.stats()["bytes"], 0)
+
+            events.clear()
+            with self.assertRaises(ValueError):
+                with plan.capture():
+                    raise ValueError("boom in capture")
+            self.assertFalse(plan.is_frozen)
+            self.assertEqual(events, [("plan", 1), ("plan", 0)])
+
+    def test_capture_cleanup_error_does_not_mask_original_exception(self) -> None:
+        calls: list[int] = []
+
+        def fake_plan_json(code: int) -> str:
+            calls.append(int(code))
+            if code == 0:
+                raise _ffi.FireError("cleanup failed", code="BACKEND_ERROR")
+            return json.dumps({"bytes": 0, "slots": 0, "requests": 0, "hits": 0, "misses": 0, "steps": 0})
+
+        fake_lib = SimpleNamespace(fire_cuda_training_plan_json=fake_plan_json)
+        with patch.object(_ffi, "get_lib", return_value=fake_lib), patch.object(
+            _ffi, "take_json_string", side_effect=lambda raw: json.loads(raw)
+        ):
+            plan = fire.cuda.TrainingPlan()
+            with self.assertRaisesRegex(ValueError, "original failure"):
+                with plan.capture():
+                    raise ValueError("original failure")
+            self.assertFalse(plan.is_frozen)
+            self.assertEqual(calls, [1, 0])
+
+    def test_capture_releases_plan_when_sync_or_freeze_fails(self) -> None:
+        empty_stats = json.dumps({"bytes": 0, "slots": 0, "requests": 0, "hits": 0, "misses": 0, "steps": 0})
+
+        sync_events: list[tuple[str, int]] = []
+
+        def fake_plan_sync(code: int) -> str:
+            sync_events.append(("plan", int(code)))
+            return empty_stats
+
+        def failing_sync(dev_code: int) -> int:
+            sync_events.append(("sync", int(dev_code)))
+            raise _ffi.FireError("cuda sync failed", code="BACKEND_ERROR")
+
+        lib_sync = SimpleNamespace(fire_cuda_training_plan_json=fake_plan_sync, fire_synchronize=failing_sync)
+        with patch.object(_ffi, "get_lib", return_value=lib_sync), patch.object(
+            _ffi, "take_json_string", side_effect=lambda raw: json.loads(raw)
+        ):
+            plan = fire.cuda.TrainingPlan()
+            plan._frozen = True
+            with self.assertRaisesRegex(_ffi.FireError, "cuda sync failed"):
+                with plan.capture():
+                    pass
+            self.assertFalse(plan.is_frozen)
+            self.assertEqual(sync_events, [("plan", 1), ("sync", _ffi.parse_device("cuda:0")), ("plan", 0)])
+
+        freeze_events: list[tuple[str, int]] = []
+
+        def fake_plan_freeze(code: int) -> str:
+            freeze_events.append(("plan", int(code)))
+            if code == 2:
+                raise _ffi.FireError("empty capture cannot freeze", code="INVALID_ARGUMENT")
+            return empty_stats
+
+        def ok_sync(dev_code: int) -> int:
+            freeze_events.append(("sync", int(dev_code)))
+            return 0
+
+        lib_freeze = SimpleNamespace(fire_cuda_training_plan_json=fake_plan_freeze, fire_synchronize=ok_sync)
+        with patch.object(_ffi, "get_lib", return_value=lib_freeze), patch.object(
+            _ffi, "take_json_string", side_effect=lambda raw: json.loads(raw)
+        ):
+            plan2 = fire.cuda.TrainingPlan()
+            plan2._frozen = True
+            with self.assertRaisesRegex(_ffi.FireError, "empty capture cannot freeze"):
+                with plan2.capture():
+                    pass
+            self.assertFalse(plan2.is_frozen)
+            self.assertEqual(
+                freeze_events,
+                [("plan", 1), ("sync", _ffi.parse_device("cuda:0")), ("plan", 2), ("plan", 0)],
+            )
+
+    def test_cuda_is_bf16_supported_checks_capability(self) -> None:
+        with patch.object(device_backends, "_cuda_is_available", return_value=False):
+            self.assertFalse(fire.cuda.is_bf16_supported())
+
+        with patch.object(device_backends, "_cuda_is_available", return_value=True):
+            with patch.object(fire.cuda, "get_device_capability", return_value=(7, 5)):
+                self.assertFalse(fire.cuda.is_bf16_supported())
+            with patch.object(fire.cuda, "get_device_capability", return_value=(8, 0)):
+                self.assertTrue(fire.cuda.is_bf16_supported())
+            with patch.object(fire.cuda, "get_device_capability", return_value=(8, 9)):
+                self.assertTrue(fire.cuda.is_bf16_supported())
+
+
+class TestModuleLineBudget(unittest.TestCase):
+    def test_all_python_fire_modules_under_450_lines(self) -> None:
+        fire_dir = PYTHON_ROOT / "fire"
+
+        def line_count(path: Path) -> int:
+            with path.open("rb") as handle:
+                return sum(1 for _ in handle)
+
+        for path in sorted(fire_dir.glob("*.py")):
+            lines = line_count(path)
+            self.assertLess(lines, 450, f"{path.name} has {lines} lines (must be < 450)")
+        self.assertLess(line_count(fire_dir / "_fused_transformer.py"), 240)
+        self.assertLess(line_count(fire_dir / "functional_longtail.py"), 300)
+        self.assertLess(line_count(fire_dir / "_tensor_dropin.py"), 160)
+        self.assertLess(line_count(fire_dir / "gpu_async.py"), 440)
+        self.assertLess(line_count(fire_dir / "device_backends.py"), 420)
+
+
+if __name__ == "__main__":
+    unittest.main()

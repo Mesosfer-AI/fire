@@ -565,9 +565,14 @@ impl CudaContext {
                 "expected FP32 residual and FP16/FP32 branch".into(),
             ));
         }
-        if x.shape != branch.shape || x.shape.dims().last() != Some(&768) {
+        let Some(&dim) = x.shape.dims().last() else {
             return Err(FireError::ShapeMismatch(
-                "expected matching [..., 768] inputs".into(),
+                "residual_rms_norm expects at least 1D inputs".into(),
+            ));
+        };
+        if x.shape != branch.shape || dim == 0 {
+            return Err(FireError::ShapeMismatch(
+                "residual_rms_norm expects matching non-empty last dimension".into(),
             ));
         }
         let n = x.shape.checked_numel()?;
@@ -613,31 +618,63 @@ impl CudaContext {
         let mut yp = normalized.device_ptr();
         let mut xo = checked_u64(ao, OP, "x offset")?;
         let mut bo = checked_u64(bo, OP, "branch offset")?;
-        let mut rows = checked_u64(n / 768, OP, "rows")?;
-        let mut args = [
-            arg_ptr(&mut ap),
-            arg_ptr(&mut bp),
-            arg_ptr(&mut rp),
-            arg_ptr(&mut yp),
-            arg_ptr(&mut xo),
-            arg_ptr(&mut bo),
-            arg_ptr(&mut rows),
-            arg_ptr(&mut dtype),
-            arg_ptr(&mut eps),
-            arg_ptr(&mut sx),
-            arg_ptr(&mut sb),
-        ];
-        // SAFETY: both input ranges validated above, each block writes one complete row at a time.
-        unsafe {
-            self.launch_cached_kernel(
-                "fire_residual_rms768",
-                crate::cuda::kernels_nanochat::CUDA_RESIDUAL_RMS768_SRC,
-                &[],
-                grid_rows_strided(n / 768, OP)?,
-                [256, 1, 1],
-                0,
-                &mut args,
-            )?;
+        let row_count = n / dim;
+        let mut rows = checked_u64(row_count, OP, "rows")?;
+        let grid = grid_rows_strided(row_count, OP)?;
+        if dim == 768 {
+            let mut args = [
+                arg_ptr(&mut ap),
+                arg_ptr(&mut bp),
+                arg_ptr(&mut rp),
+                arg_ptr(&mut yp),
+                arg_ptr(&mut xo),
+                arg_ptr(&mut bo),
+                arg_ptr(&mut rows),
+                arg_ptr(&mut dtype),
+                arg_ptr(&mut eps),
+                arg_ptr(&mut sx),
+                arg_ptr(&mut sb),
+            ];
+            // SAFETY: both input ranges validated above, each block writes one complete row at a time.
+            unsafe {
+                self.launch_cached_kernel(
+                    "fire_residual_rms768",
+                    crate::cuda::kernels_nanochat::CUDA_RESIDUAL_RMS768_SRC,
+                    &[],
+                    grid,
+                    [256, 1, 1],
+                    0,
+                    &mut args,
+                )?;
+            }
+        } else {
+            let mut dim_u64 = checked_u64(dim, OP, "dim")?;
+            let mut args = [
+                arg_ptr(&mut ap),
+                arg_ptr(&mut bp),
+                arg_ptr(&mut rp),
+                arg_ptr(&mut yp),
+                arg_ptr(&mut xo),
+                arg_ptr(&mut bo),
+                arg_ptr(&mut rows),
+                arg_ptr(&mut dim_u64),
+                arg_ptr(&mut dtype),
+                arg_ptr(&mut eps),
+                arg_ptr(&mut sx),
+                arg_ptr(&mut sb),
+            ];
+            // SAFETY: both input ranges validated above, each block reduces and writes one complete row at a time.
+            unsafe {
+                self.launch_cached_kernel(
+                    "fire_residual_rms_norm",
+                    crate::cuda::kernels_nanochat::CUDA_RESIDUAL_RMS768_SRC,
+                    &[],
+                    grid,
+                    [256, 1, 1],
+                    0,
+                    &mut args,
+                )?;
+            }
         }
         Ok((residual, normalized))
     }
@@ -1212,5 +1249,157 @@ impl CudaContext {
         offset: usize,
     ) -> FireResult<CudaBuffer> {
         self.run_apply_rope_impl(grad_out, theta, offset, true)
+    }
+}
+
+#[cfg(test)]
+mod residual_rms_tests {
+    use fire_types::{DType, FireError, FireResult, Shape, Strides};
+
+    use crate::cuda::kernels_nanochat::CUDA_RESIDUAL_RMS768_SRC;
+    use crate::cuda::ops_dispatch::{mock_cuda_launch_count, new_mock_cuda_context};
+    use crate::{StorageBuffer, TensorView};
+
+    #[test]
+    fn residual_rms_cuda_source_defines_both_standalone_kernels() {
+        assert!(
+            !CUDA_RESIDUAL_RMS768_SRC.contains("#include"),
+            "CUDA_RESIDUAL_RMS768_SRC must compile standalone without #include directives"
+        );
+        for (name, expected_params) in [
+            ("fire_residual_rms768", 11usize),
+            ("fire_residual_rms_norm", 12usize),
+        ] {
+            assert!(
+                !name.contains("fused"),
+                "kernel '{name}' must not contain 'fused' so fast_modules caching applies"
+            );
+            let sig = format!(r#"extern "C" __global__ void {name}("#);
+            let pos = CUDA_RESIDUAL_RMS768_SRC
+                .find(&sig)
+                .unwrap_or_else(|| panic!("missing kernel signature '{sig}'"));
+            let after = &CUDA_RESIDUAL_RMS768_SRC[pos + sig.len()..];
+            let close = after
+                .find(')')
+                .unwrap_or_else(|| panic!("missing closing ')' for '{name}'"));
+            let param_count = after[..close].split(',').count();
+            assert_eq!(param_count, expected_params, "param count for '{name}'");
+        }
+    }
+
+    #[test]
+    fn run_residual_rms_dispatches_general_and_d12_widths_on_mock_cuda() -> FireResult<()> {
+        let ctx = new_mock_cuda_context(931)?;
+        let scalar_shape = Shape::new(&[]);
+        let scalar_strides = Strides::contiguous(&scalar_shape);
+        let sx_buf = StorageBuffer::Cuda(ctx.alloc_zeroed(4)?);
+        let sb_buf = StorageBuffer::Cuda(ctx.alloc_zeroed(4)?);
+        let vsx = TensorView {
+            buf: &sx_buf,
+            shape: &scalar_shape,
+            strides: &scalar_strides,
+            offset: 0,
+            dtype: DType::F32,
+        };
+        let vsb = TensorView {
+            buf: &sb_buf,
+            shape: &scalar_shape,
+            strides: &scalar_strides,
+            offset: 0,
+            dtype: DType::F32,
+        };
+
+        for dim in [64usize, 384, 768, 1024] {
+            let rows = 2usize;
+            let n = rows * dim;
+            let shape = Shape::new(&[rows, dim]);
+            let strides = Strides::contiguous(&shape);
+            let x_buf = StorageBuffer::Cuda(ctx.alloc_zeroed(n * 4)?);
+            let b_f16_buf = StorageBuffer::Cuda(ctx.alloc_zeroed(n * 2)?);
+            let b_f32_buf = StorageBuffer::Cuda(ctx.alloc_zeroed(n * 4)?);
+            let vx = TensorView {
+                buf: &x_buf,
+                shape: &shape,
+                strides: &strides,
+                offset: 0,
+                dtype: DType::F32,
+            };
+            let vb_f16 = TensorView {
+                buf: &b_f16_buf,
+                shape: &shape,
+                strides: &strides,
+                offset: 0,
+                dtype: DType::F16,
+            };
+            let vb_f32 = TensorView {
+                buf: &b_f32_buf,
+                shape: &shape,
+                strides: &strides,
+                offset: 0,
+                dtype: DType::F32,
+            };
+
+            let before_unweighted = mock_cuda_launch_count();
+            let (res, norm) = ctx.run_residual_rms768(vx, vb_f16, 1e-6, None)?;
+            assert_eq!(res.len(), n * 4);
+            assert_eq!(norm.len(), n * 2);
+            assert!(mock_cuda_launch_count() > before_unweighted);
+
+            let before_weighted = mock_cuda_launch_count();
+            let (res_w, norm_w) = ctx.run_residual_rms768(vx, vb_f32, 1e-6, Some([vsx, vsb]))?;
+            assert_eq!(res_w.len(), n * 4);
+            assert_eq!(norm_w.len(), n * 2);
+            assert!(mock_cuda_launch_count() > before_weighted);
+        }
+
+        // Reject 0D scalars.
+        assert!(matches!(
+            ctx.run_residual_rms768(vsx, vsb, 1e-6, None),
+            Err(FireError::ShapeMismatch(_))
+        ));
+
+        // Reject dim == 0.
+        let zero_shape = Shape::new(&[2, 0]);
+        let zero_strides = Strides::contiguous(&zero_shape);
+        let empty_buf = StorageBuffer::Cuda(ctx.alloc_zeroed(0)?);
+        let vz = TensorView {
+            buf: &empty_buf,
+            shape: &zero_shape,
+            strides: &zero_strides,
+            offset: 0,
+            dtype: DType::F32,
+        };
+        assert!(matches!(
+            ctx.run_residual_rms768(vz, vz, 1e-6, None),
+            Err(FireError::ShapeMismatch(_))
+        ));
+
+        // Reject shape mismatch.
+        let sh64 = Shape::new(&[2, 64]);
+        let st64 = Strides::contiguous(&sh64);
+        let sh128 = Shape::new(&[2, 128]);
+        let st128 = Strides::contiguous(&sh128);
+        let buf64 = StorageBuffer::Cuda(ctx.alloc_zeroed(2 * 64 * 4)?);
+        let buf128 = StorageBuffer::Cuda(ctx.alloc_zeroed(2 * 128 * 2)?);
+        let vx64 = TensorView {
+            buf: &buf64,
+            shape: &sh64,
+            strides: &st64,
+            offset: 0,
+            dtype: DType::F32,
+        };
+        let vb128 = TensorView {
+            buf: &buf128,
+            shape: &sh128,
+            strides: &st128,
+            offset: 0,
+            dtype: DType::F16,
+        };
+        assert!(matches!(
+            ctx.run_residual_rms768(vx64, vb128, 1e-6, None),
+            Err(FireError::ShapeMismatch(_))
+        ));
+
+        Ok(())
     }
 }

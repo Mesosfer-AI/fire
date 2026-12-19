@@ -38,6 +38,264 @@ fn linear_fp32_grad_preserves_weight_sums_between_half_values() -> FireResult<()
     Ok(())
 }
 
+struct MockCudaGuard {
+    ordinal: usize,
+}
+
+impl MockCudaGuard {
+    fn install(ordinal: usize) -> FireResult<Self> {
+        let ctx = fire_backend::cuda::ops_dispatch::new_mock_cuda_context(ordinal)?;
+        let _ = fire_backend::cuda::ops_dispatch::install_test_cuda_context(ordinal, ctx);
+        Ok(Self { ordinal })
+    }
+}
+
+impl Drop for MockCudaGuard {
+    fn drop(&mut self) {
+        let _ = fire_backend::cuda::ops_dispatch::remove_test_cuda_context(self.ordinal);
+    }
+}
+
+struct LinearRefOut {
+    y: Vec<f32>,
+    dx: Vec<f32>,
+    dw: Vec<f32>,
+}
+
+fn linear_ref(
+    x: &[f32],
+    w: &[f32],
+    dy: &[f32],
+    rows: usize,
+    in_f: usize,
+    out_f: usize,
+) -> LinearRefOut {
+    let mut y = vec![0.0f32; rows * out_f];
+    let mut dx = vec![0.0f32; rows * in_f];
+    let mut dw = vec![0.0f32; out_f * in_f];
+    for r in 0..rows {
+        for m in 0..out_f {
+            let mut acc = 0.0f32;
+            for k in 0..in_f {
+                acc += x[r * in_f + k] * w[m * in_f + k];
+            }
+            y[r * out_f + m] = acc;
+        }
+    }
+    for r in 0..rows {
+        for k in 0..in_f {
+            let mut acc = 0.0f32;
+            for m in 0..out_f {
+                acc += dy[r * out_f + m] * w[m * in_f + k];
+            }
+            dx[r * in_f + k] = acc;
+        }
+    }
+    for m in 0..out_f {
+        for k in 0..in_f {
+            let mut acc = 0.0f32;
+            for r in 0..rows {
+                acc += dy[r * out_f + m] * x[r * in_f + k];
+            }
+            dw[m * in_f + k] = acc;
+        }
+    }
+    LinearRefOut { y, dx, dw }
+}
+
+fn assert_close_slice(got: &[f32], expected: &[f32], tol: f32, label: &str) {
+    assert_eq!(got.len(), expected.len(), "{label} length mismatch");
+    for (i, (&g, &e)) in got.iter().zip(expected).enumerate() {
+        assert!(
+            (g - e).abs() <= tol,
+            "{label}[{i}] mismatch: got {g}, expected {e} (tol {tol})"
+        );
+    }
+}
+
+#[test]
+fn linear_fp32_grad_1d_forward_and_backward_on_mock_cuda() -> FireResult<()> {
+    let _guard = MockCudaGuard::install(701)?;
+    let dev = Device::Cuda(701);
+    let (in_f, out_f) = (16usize, 6usize);
+    let x_vals: Vec<f32> = (0..in_f).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect();
+    let w_vals: Vec<f32> = (0..out_f * in_f)
+        .map(|i| ((i % 5) as f32 - 2.0) * 0.5)
+        .collect();
+    let dy_vals: Vec<f32> = (0..out_f)
+        .map(|i| ((i % 3) as f32 - 1.0) * 0.5 + 0.25)
+        .collect();
+    let expected = linear_ref(&x_vals, &w_vals, &dy_vals, 1, in_f, out_f);
+
+    for fp32_out in [false, true] {
+        let x = Tensor::from_f32(&x_vals, &[in_f], dev)?
+            .to_dtype(DType::F16)?
+            .with_requires_grad(true);
+        let w = Tensor::from_f32(&w_vals, &[out_f, in_f], dev)?.with_requires_grad(true);
+        let y = x.linear_fp32_grad(&w, fp32_out)?;
+        assert_eq!(y.dims(), &[out_f]);
+        assert_eq!(y.dtype(), if fp32_out { DType::F32 } else { DType::F16 });
+        assert_close_slice(&y.to_f32_vec()?, &expected.y, 1e-4, "1d y");
+
+        let dy = Tensor::from_f32(&dy_vals, &[out_f], dev)?.to_dtype(y.dtype())?;
+        y.backward_with_grad(dy)?;
+
+        let dx = x.grad().expect("1D activation gradient");
+        let dw = w.grad().expect("1D weight gradient");
+        assert_eq!(dx.dims(), &[in_f]);
+        assert_eq!(dx.dtype(), DType::F16);
+        assert_close_slice(&dx.to_f32_vec()?, &expected.dx, 1e-4, "1d dx");
+        assert_eq!(dw.dims(), &[out_f, in_f]);
+        assert_eq!(dw.dtype(), DType::F32);
+        assert_close_slice(&dw.to_f32_vec()?, &expected.dw, 1e-4, "1d dw");
+    }
+    Ok(())
+}
+
+#[test]
+fn linear_fp32_grad_3d_forward_and_backward_on_mock_cuda() -> FireResult<()> {
+    let _guard = MockCudaGuard::install(702)?;
+    let dev = Device::Cuda(702);
+    let (batch, seq, in_f, out_f) = (2usize, 5usize, 16usize, 6usize);
+    let rows = batch * seq;
+    let x_vals: Vec<f32> = (0..rows * in_f)
+        .map(|i| ((i % 7) as f32 - 3.0) * 0.25)
+        .collect();
+    let w_vals: Vec<f32> = (0..out_f * in_f)
+        .map(|i| ((i % 5) as f32 - 2.0) * 0.5)
+        .collect();
+    let dy_vals: Vec<f32> = (0..rows * out_f)
+        .map(|i| ((i % 3) as f32 - 1.0) * 0.5 + 0.25)
+        .collect();
+    let expected = linear_ref(&x_vals, &w_vals, &dy_vals, rows, in_f, out_f);
+
+    for fp32_out in [false, true] {
+        let x = Tensor::from_f32(&x_vals, &[batch, seq, in_f], dev)?
+            .to_dtype(DType::F16)?
+            .with_requires_grad(true);
+        let w = Tensor::from_f32(&w_vals, &[out_f, in_f], dev)?.with_requires_grad(true);
+        let y = x.linear_fp32_grad(&w, fp32_out)?;
+        assert_eq!(y.dims(), &[batch, seq, out_f]);
+        assert_eq!(y.dtype(), if fp32_out { DType::F32 } else { DType::F16 });
+        assert_close_slice(&y.to_f32_vec()?, &expected.y, 1e-4, "3d y");
+
+        let dy = Tensor::from_f32(&dy_vals, &[batch, seq, out_f], dev)?.to_dtype(y.dtype())?;
+        y.backward_with_grad(dy)?;
+
+        let dx = x.grad().expect("3D activation gradient");
+        let dw = w.grad().expect("3D weight gradient");
+        assert_eq!(dx.dims(), &[batch, seq, in_f]);
+        assert_eq!(dx.dtype(), DType::F16);
+        assert_close_slice(&dx.to_f32_vec()?, &expected.dx, 1e-4, "3d dx");
+        assert_eq!(dw.dims(), &[out_f, in_f]);
+        assert_eq!(dw.dtype(), DType::F32);
+        assert_close_slice(&dw.to_f32_vec()?, &expected.dw, 1e-4, "3d dw");
+    }
+    Ok(())
+}
+
+#[test]
+fn linear_fp32_grad_non_contiguous_3d_forward_and_backward_on_mock_cuda() -> FireResult<()> {
+    let _guard = MockCudaGuard::install(703)?;
+    let dev = Device::Cuda(703);
+    let (batch, seq, in_f, out_f) = (2usize, 5usize, 16usize, 6usize);
+    let rows = batch * seq;
+    let base_vals: Vec<f32> = (0..batch * in_f * seq)
+        .map(|i| ((i % 7) as f32 - 3.0) * 0.25)
+        .collect();
+    let mut x_logical = vec![0.0f32; rows * in_f];
+    for b in 0..batch {
+        for t in 0..seq {
+            for k in 0..in_f {
+                x_logical[(b * seq + t) * in_f + k] = base_vals[(b * in_f + k) * seq + t];
+            }
+        }
+    }
+    let w_vals: Vec<f32> = (0..out_f * in_f)
+        .map(|i| ((i % 5) as f32 - 2.0) * 0.5)
+        .collect();
+    let dy_vals: Vec<f32> = (0..rows * out_f)
+        .map(|i| ((i % 3) as f32 - 1.0) * 0.5 + 0.25)
+        .collect();
+    let expected = linear_ref(&x_logical, &w_vals, &dy_vals, rows, in_f, out_f);
+    let mut expected_dx_base = vec![0.0f32; batch * in_f * seq];
+    for b in 0..batch {
+        for t in 0..seq {
+            for k in 0..in_f {
+                expected_dx_base[(b * in_f + k) * seq + t] = expected.dx[(b * seq + t) * in_f + k];
+            }
+        }
+    }
+
+    for fp32_out in [false, true] {
+        let base = Tensor::from_f32(&base_vals, &[batch, in_f, seq], dev)?
+            .to_dtype(DType::F16)?
+            .with_requires_grad(true);
+        let x = base.transpose(1, 2)?;
+        assert_eq!(x.dims(), &[batch, seq, in_f]);
+        assert!(!x.is_contiguous());
+
+        let w = Tensor::from_f32(&w_vals, &[out_f, in_f], dev)?.with_requires_grad(true);
+        let y = x.linear_fp32_grad(&w, fp32_out)?;
+        assert_eq!(y.dims(), &[batch, seq, out_f]);
+        assert_eq!(y.dtype(), if fp32_out { DType::F32 } else { DType::F16 });
+        assert_close_slice(&y.to_f32_vec()?, &expected.y, 1e-4, "transposed 3d y");
+
+        let dy = Tensor::from_f32(&dy_vals, &[batch, seq, out_f], dev)?.to_dtype(y.dtype())?;
+        y.backward_with_grad(dy)?;
+
+        let dx_base = base.grad().expect("transposed 3D base gradient");
+        let dw = w.grad().expect("transposed 3D weight gradient");
+        assert_eq!(dx_base.dims(), &[batch, in_f, seq]);
+        assert_eq!(dx_base.dtype(), DType::F16);
+        assert_close_slice(
+            &dx_base.to_f32_vec()?,
+            &expected_dx_base,
+            1e-4,
+            "transposed 3d dx_base",
+        );
+        assert_eq!(dw.dims(), &[out_f, in_f]);
+        assert_eq!(dw.dtype(), DType::F32);
+        assert_close_slice(&dw.to_f32_vec()?, &expected.dw, 1e-4, "transposed 3d dw");
+    }
+    Ok(())
+}
+
+#[test]
+fn linear_fp32_grad_rejects_invalid_shapes_on_mock_cuda() -> FireResult<()> {
+    let _guard = MockCudaGuard::install(704)?;
+    let dev = Device::Cuda(704);
+
+    let x_3d = Tensor::zeros(&[2, 5, 16], DType::F16, dev)?;
+    let w_bad_k = Tensor::zeros(&[6, 8], DType::F32, dev)?;
+    assert!(matches!(
+        x_3d.linear_fp32_grad(&w_bad_k, false),
+        Err(FireError::ShapeMismatch(_))
+    ));
+
+    let x_0d = Tensor::zeros(&[], DType::F16, dev)?;
+    let w_ok = Tensor::zeros(&[6, 16], DType::F32, dev)?;
+    assert!(matches!(
+        x_0d.linear_fp32_grad(&w_ok, false),
+        Err(FireError::ShapeMismatch(_))
+    ));
+
+    let x_2d = Tensor::zeros(&[2, 16], DType::F16, dev)?;
+    let w_1d = Tensor::zeros(&[16], DType::F32, dev)?;
+    assert!(matches!(
+        x_2d.linear_fp32_grad(&w_1d, false),
+        Err(FireError::ShapeMismatch(_))
+    ));
+
+    let w_3d = Tensor::zeros(&[2, 6, 16], DType::F32, dev)?;
+    assert!(matches!(
+        x_2d.linear_fp32_grad(&w_3d, false),
+        Err(FireError::ShapeMismatch(_))
+    ));
+
+    Ok(())
+}
+
 #[test]
 fn view_aliasing_and_bounds() -> FireResult<()> {
     let base = Tensor::from_f32(
