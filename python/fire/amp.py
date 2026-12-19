@@ -257,7 +257,7 @@ class _ScalerBase:
     def grad_scale(self) -> float: return self._grad_scale
 
     def enable_deferred(self, param_ids: Iterable[int]) -> None:
-        """Marks CUDA FP32 parameters to check read-only during unscale and scale inside AdamW."""
+        """Marks CUDA FP32 parameters to check read-only during unscale and scale inside deferred optimizers."""
         self._deferred_ids = {int(pid) for pid in param_ids}
 
     def _query_scale(self) -> float:
@@ -278,7 +278,7 @@ class _ScalerBase:
 class GradScaler(_ScalerBase):
     """Dynamic loss scaler for mixed-precision training matching `torch.amp.GradScaler`."""
 
-    __slots__ = ("_deferred_handles",)
+    __slots__ = ("_deferred_handles", "_has_deferred_step")
 
     def __init__(
         self, device: str = "cpu", *, init_scale: float = 65536.0, growth_factor: float = 2.0,
@@ -286,6 +286,7 @@ class GradScaler(_ScalerBase):
     ) -> None:
         _ = _ffi.parse_device(device)
         self._deferred_handles: dict[int, float] = {}
+        self._has_deferred_step: bool = False
         self._init_native(init_scale, growth_factor, backoff_factor, growth_interval, enabled)
 
     def is_enabled(self) -> bool: return self._enabled
@@ -300,6 +301,7 @@ class GradScaler(_ScalerBase):
             raise _ffi.FireError("GradScaler.load_state_dict expects a mapping", code="INVALID_ARGUMENT")
         self._grad_scale = 1.0
         self._deferred_handles.clear()
+        self._has_deferred_step = False
         if not self._enabled and not state_dict: return
         missing = [k for k in ("scale", "growth_factor", "backoff_factor", "growth_interval", "_growth_tracker") if k not in state_dict]
         if missing: raise _ffi.FireError(f"GradScaler.load_state_dict missing keys: {missing}", code="INVALID_ARGUMENT")
@@ -309,6 +311,7 @@ class GradScaler(_ScalerBase):
         """Multiplies scalar `loss` by the current dynamic scale factor."""
         self._grad_scale = 1.0
         self._deferred_handles.clear()
+        self._has_deferred_step = False
         return Tensor._from_handle(_ffi.get_lib().fire_grad_scaler_scale(self._handle, loss.handle))
 
     def _unscale_optimizer(self, optimizer: Any) -> tuple[int, set[int]]:
@@ -317,16 +320,17 @@ class GradScaler(_ScalerBase):
             found_inf, out_gs, has_deferred = self._unscale_params(params, 1, flags_arr)
         else:
             params, def_handles = _extract_optimizer_params(optimizer), set()
-            found_inf, out_gs, has_deferred = self._unscale_params(params, 1, None)
+            opt_def = getattr(optimizer, "_fire_deferred_param_ids", None)
+            flags_arr, any_def = _build_deferred_flags(params, self._deferred_ids & set(opt_def)) if (self._deferred_ids and opt_def) else (None, False)
+            found_inf, out_gs, has_deferred = self._unscale_params(params, 1, flags_arr if any_def else None)
         if found_inf != 0:
-            self._grad_scale = 1.0
-            self._deferred_handles.clear()
+            self._grad_scale = 1.0; self._deferred_handles.clear(); self._has_deferred_step = False
             return (found_inf, set())
-        if has_deferred and def_handles:
+        if has_deferred:
             eff_gs = out_gs if (out_gs != 1.0 or self._grad_scale == 1.0) else self._grad_scale
-            self._grad_scale = eff_gs
+            self._grad_scale = eff_gs; self._has_deferred_step = True
             for h in def_handles: self._deferred_handles[h] = eff_gs
-        elif not self._deferred_handles:
+        elif not self._deferred_handles and not self._has_deferred_step:
             self._grad_scale = 1.0
         return (found_inf, def_handles)
 
@@ -338,7 +342,7 @@ class GradScaler(_ScalerBase):
         """Unscales gradients, checks for inf/nan, and steps `optimizer` if finite."""
         found_inf, _ = self._unscale_optimizer(optimizer)
         if found_inf != 0 or _ffi.check_nonneg(_ffi.get_lib().fire_grad_scaler_found_inf(self._handle)) != 0:
-            self._grad_scale = 1.0; self._deferred_handles.clear(); return False
+            self._grad_scale = 1.0; self._deferred_handles.clear(); self._has_deferred_step = False; return False
         if isinstance(optimizer, AdamW):
             def_map = {h: self._deferred_handles[h] for h in optimizer._handles if h in self._deferred_handles}
             if def_map and len(def_map) == len(optimizer._handles) and len(set(def_map.values())) == 1:
@@ -357,7 +361,7 @@ class GradScaler(_ScalerBase):
     def update(self) -> None:
         """Updates the dynamic scale factor based on whether the last step encountered inf/nan."""
         _ffi.check_status(_ffi.get_lib().fire_grad_scaler_update(self._handle))
-        self._grad_scale = 1.0; self._deferred_handles.clear()
+        self._grad_scale = 1.0; self._deferred_handles.clear(); self._has_deferred_step = False
 
 
 class DynamicScaler(_ScalerBase):

@@ -1,5 +1,6 @@
 """Check a Fire Linux or Windows wheel on one visible CUDA device, without PyTorch."""
 import argparse
+from collections import defaultdict
 import ctypes
 import json
 import os
@@ -130,9 +131,6 @@ def check(tensor, expected):
 def run(args, report):
     if sys.platform not in ("linux", "win32") or os.environ.get("FIRE_FFI_LIB"):
         raise RuntimeError("Use Linux or Windows with FIRE_FFI_LIB unset")
-    os.environ.update(FIRE_CUDA_NATIVE_FP16="1", FIRE_CUDA_TILED_ATTN="0",
-                      FIRE_CUDA_TC_ATTN_BWD="1", FIRE_CUDA_HEAD128_PACK="1",
-                      FIRE_CUDA_SOFTMAX512="1")
     import fire
     from fire import _ffi
     lib = Path(_ffi.get_lib()._name).resolve()
@@ -231,6 +229,59 @@ def run(args, report):
     scaler2.load_state_dict(sc_sd)
     if scaler2.state_dict() != sc_sd:
         raise RuntimeError("GradScaler state_dict round-trip mismatch")
+
+    m0 = fire.from_numpy(sample((64, 64))).to(device="cuda").requires_grad_(True)
+    m1 = fire.from_numpy(sample((64, 64))).to(device="cuda").requires_grad_(True)
+    m2 = fire.from_numpy(sample((64, 192))).to(device="cuda").requires_grad_(True)
+    m3 = fire.from_numpy(sample((192, 64))).to(device="cuda").requires_grad_(True)
+    m_snap = m0.detach().cpu().numpy().copy()
+    m2_snap = m2.detach().cpu().numpy().copy()
+
+    class _StubMuon:
+        def __init__(self, groups):
+            self.state = defaultdict(dict)
+            self.param_groups = [{
+                "kind": "muon", "params": list(params), "lr": 0.02,
+                "momentum": 0.95, "beta2": 0.95, "weight_decay": 0.01, "ns_steps": 5,
+            } for params in groups]
+
+        def _reduce_muon(self, group, world_size):
+            raise RuntimeError("Unexpected Python Muon fallback in _reduce_muon")
+
+        def _compute_muon(self, group, info, gather_list, rank):
+            raise RuntimeError("Unexpected Python Muon fallback in _compute_muon")
+
+        def step(self):
+            with fire.no_grad():
+                for group in self.param_groups:
+                    info = self._reduce_muon(group, 1)
+                    self._compute_muon(group, info, None, 0)
+
+    m_opt = _StubMuon([[m0, m1], [m2], [m3]])
+    m_scaler = fire.amp.GradScaler("cuda", init_scale=256.0, growth_interval=10)
+    muon_stats = fire.optim.install_multi_muon(m_opt, grad_scale_getter=lambda: m_scaler.grad_scale)
+    if not (muon_stats["enabled"] and muon_stats["tc_level"] == 2):
+        raise RuntimeError(f"Expected enabled TC=2 Muon CUDA hook, got {muon_stats}")
+    m_scaler.enable_deferred(muon_stats["param_ids"])
+    fire.reset_execution_stats()
+    m_out = (((x_in @ m0) @ m1) @ m2) @ m3
+    m_loss = (m_out * m_out).mean()
+    m_scaler.scale(m_loss).backward()
+    if not m_scaler.step(m_opt):
+        raise RuntimeError("GradScaler skipped finite CUDA Muon step")
+    m_scaler.update()
+    report["scaler_muon_tc"] = stats(fire)
+    if muon_stats["calls"] != 3 or muon_stats["gram_calls"] != 2:
+        raise RuntimeError(f"Expected 3 native Muon calls (2 chunked gram), got {muon_stats}")
+    for weight, before in ((m0, m_snap), (m2, m2_snap)):
+        after = weight.detach().cpu().numpy()
+        if not np.isfinite(after).all():
+            raise FloatingPointError("Non-finite CUDA Muon updated weights")
+        if np.array_equal(after, before):
+            raise RuntimeError("CUDA Muon step did not update weights")
+    m_state = m_opt.state[m0]
+    if "momentum_buffer" not in m_state or "second_momentum_buffer" not in m_state:
+        raise RuntimeError(f"Missing persistent Muon state buffers: {sorted(m_state.keys())}")
 
 
 if __name__ == "__main__":

@@ -20,6 +20,32 @@ const MAX_SLABS_PER_BUCKET: usize = 64;
 /// Default cap on idle pooled VRAM bytes retained per pool (512 MiB).
 const DEFAULT_MAX_CUDA_POOLED_BYTES: usize = 512 * 1024 * 1024;
 
+/// Resolves `(max_pooled_bytes, training_reuse)` for [`CudaSlabPool`] from an explicit
+/// `FIRE_CUDA_TRAIN_CACHE_MIB` override or live SM75+ VRAM auto-sizing.
+pub(crate) fn resolve_cuda_pool_config(
+    env_mib: Option<&str>,
+    total_mem_bytes: usize,
+    compute_capability: (i32, i32),
+    is_live_driver: bool,
+) -> (usize, bool) {
+    if let Some(bytes) = env_mib
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .and_then(|mib| mib.checked_mul(1024 * 1024))
+    {
+        return (bytes, bytes > 0);
+    }
+    let sm75_plus =
+        compute_capability.0 > 7 || (compute_capability.0 == 7 && compute_capability.1 >= 5);
+    const MIN_AUTO_VRAM: usize = 2 * 1024 * 1024 * 1024;
+    if is_live_driver && sm75_plus && total_mem_bytes >= MIN_AUTO_VRAM {
+        const ALIGN: usize = 64 * 1024 * 1024;
+        const MAX_AUTO: usize = 32 * 1024 * 1024 * 1024;
+        let target = ((total_mem_bytes / 10).saturating_mul(3) / ALIGN) * ALIGN;
+        return (target.clamp(DEFAULT_MAX_CUDA_POOLED_BYTES, MAX_AUTO), true);
+    }
+    (DEFAULT_MAX_CUDA_POOLED_BYTES, false)
+}
+
 /// Shared CUDA Driver context & stream owner ensuring `CUcontext` and `CUstream` outlive every
 /// [`crate::cuda::CudaContext`], [`CudaSlabPool`], and [`CudaBuffer`].
 ///
@@ -121,23 +147,24 @@ unsafe impl Sync for CudaSlabPool {}
 
 impl CudaSlabPool {
     /// Creates a new CUDA VRAM slab pool sharing `handle`.
+    #[cfg(test)]
     pub(crate) fn new(handle: Arc<CudaRuntimeHandle>) -> Arc<Self> {
-        if let Some(bytes) = std::env::var("FIRE_CUDA_TRAIN_CACHE_MIB")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .and_then(|mib| mib.checked_mul(1024 * 1024))
-        {
-            return Self::configured(handle, bytes, true);
-        }
-        Self::with_max_pooled_bytes(handle, DEFAULT_MAX_CUDA_POOLED_BYTES)
+        Self::for_device(handle, 0, (0, 0))
     }
 
-    /// Creates a new CUDA VRAM slab pool sharing `handle` with an explicit idle VRAM cap.
-    pub(crate) fn with_max_pooled_bytes(
+    /// Creates a new CUDA VRAM slab pool sharing `handle`, sizing idle VRAM reuse for the device.
+    pub(crate) fn for_device(
         handle: Arc<CudaRuntimeHandle>,
-        max_pooled_bytes: usize,
+        total_mem_bytes: usize,
+        compute_capability: (i32, i32),
     ) -> Arc<Self> {
-        Self::configured(handle, max_pooled_bytes, false)
+        let (bytes, training_reuse) = resolve_cuda_pool_config(
+            std::env::var("FIRE_CUDA_TRAIN_CACHE_MIB").ok().as_deref(),
+            total_mem_bytes,
+            compute_capability,
+            handle.driver.is_live_library(),
+        );
+        Self::configured(handle, bytes, training_reuse)
     }
 
     fn configured(
@@ -1818,5 +1845,42 @@ mod tests {
             "synchronous D2H fallback must synchronize non-null caller stream"
         );
         assert_eq!(out64, data64);
+    }
+
+    #[test]
+    fn resolve_cuda_pool_config_autosizes_sm75_plus_and_honors_overrides() {
+        const MIB: usize = 1024 * 1024;
+        assert_eq!(
+            resolve_cuda_pool_config(None, 15_360 * MIB, (7, 5), true),
+            (4608 * MIB, true)
+        );
+        assert_eq!(
+            resolve_cuda_pool_config(None, 15_109 * MIB, (7, 5), true),
+            (4480 * MIB, true)
+        );
+        assert_eq!(
+            resolve_cuda_pool_config(None, 24_576 * MIB, (8, 9), true),
+            (7360 * MIB, true)
+        );
+        assert_eq!(
+            resolve_cuda_pool_config(None, 81_920 * MIB, (8, 0), true),
+            (24_576 * MIB, true)
+        );
+        assert_eq!(
+            resolve_cuda_pool_config(None, 16_384 * MIB, (7, 0), true),
+            (DEFAULT_MAX_CUDA_POOLED_BYTES, false)
+        );
+        assert_eq!(
+            resolve_cuda_pool_config(None, 16_384 * MIB, (7, 5), false),
+            (DEFAULT_MAX_CUDA_POOLED_BYTES, false)
+        );
+        assert_eq!(
+            resolve_cuda_pool_config(Some("4608"), 0, (0, 0), false),
+            (4608 * MIB, true)
+        );
+        assert_eq!(
+            resolve_cuda_pool_config(Some("0"), 15_360 * MIB, (7, 5), true),
+            (0, false)
+        );
     }
 }

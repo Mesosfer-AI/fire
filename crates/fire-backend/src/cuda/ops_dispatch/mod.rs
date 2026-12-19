@@ -16,6 +16,7 @@ mod mock_dispatch_ext;
 pub(crate) mod mock_math;
 mod mock_runtime;
 mod moe_longtail;
+mod muon;
 mod reduce_scatter;
 mod spatial_bwd;
 mod spatial_fft;
@@ -29,6 +30,7 @@ mod training_tests;
 
 pub use flex_attention::FlexAttentionCudaParams;
 pub(crate) use grad_scaler::{CudaUnscaleBuf, CudaUnscaleItem};
+pub(crate) use muon::CudaMuonStepParams;
 pub(crate) use training_pointwise::CudaAdamwF32MultiItem;
 
 use std::collections::HashMap;

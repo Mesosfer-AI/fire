@@ -1836,5 +1836,96 @@ pub fn run_unscale_check_inf_cuda(
     Ok(found_inf)
 }
 
+/// Parameters for one batched in-place FP32 CUDA Muon optimizer step via [`run_muon_f32_cuda_step`].
+pub struct MuonF32CudaParams<'a> {
+    pub weights: &'a mut StorageBuffer,
+    pub mom: &'a mut StorageBuffer,
+    pub var: &'a mut StorageBuffer,
+    pub work: &'a mut StorageBuffer,
+    pub grads: &'a [(&'a StorageBuffer, usize)],
+    pub start_idx: usize,
+    pub rows: usize,
+    pub cols: usize,
+    pub mu: f32,
+    pub beta: f32,
+    pub lr: f32,
+    pub wd: f32,
+    pub coeffs: &'a [[f32; 3]],
+    pub steps: usize,
+    pub chunk: usize,
+    pub compact: bool,
+    pub tc_level: u8,
+    pub grad_scale: f32,
+}
+
+/// Runs a batched in-place FP32 CUDA Muon optimizer step across stacked weights/moments/variance,
+/// scratch workspace, and per-matrix gradient views on a single CUDA device.
+pub fn run_muon_f32_cuda_step(params: &mut MuonF32CudaParams<'_>) -> FireResult<()> {
+    if params.grads.is_empty() {
+        return Ok(());
+    }
+    let (
+        StorageBuffer::Cuda(weights),
+        StorageBuffer::Cuda(mom),
+        StorageBuffer::Cuda(var),
+        StorageBuffer::Cuda(work),
+    ) = (
+        &mut *params.weights,
+        &mut *params.mom,
+        &mut *params.var,
+        &mut *params.work,
+    )
+    else {
+        return Err(FireError::DeviceMismatch(
+            "run_muon_f32_cuda_step requires CUDA buffers".into(),
+        ));
+    };
+    let ord = weights.ordinal();
+    if mom.ordinal() != ord || var.ordinal() != ord || work.ordinal() != ord {
+        return Err(FireError::DeviceMismatch(format!(
+            "run_muon_f32_cuda_step requires all buffers on cuda:{ord}"
+        )));
+    }
+    let mut cuda_grads = Vec::with_capacity(params.grads.len());
+    for &(grad_buf, grad_off) in params.grads {
+        let StorageBuffer::Cuda(g) = grad_buf else {
+            return Err(FireError::DeviceMismatch(
+                "run_muon_f32_cuda_step requires CUDA gradient buffers".into(),
+            ));
+        };
+        if g.ordinal() != ord {
+            return Err(FireError::DeviceMismatch(format!(
+                "run_muon_f32_cuda_step requires all buffers on cuda:{ord}"
+            )));
+        }
+        cuda_grads.push((g, grad_off));
+    }
+    let mut cuda_params = cuda::ops_dispatch::CudaMuonStepParams {
+        weights,
+        mom,
+        var,
+        work,
+        grads: &cuda_grads,
+        start_idx: params.start_idx,
+        rows: params.rows,
+        cols: params.cols,
+        mu: params.mu,
+        beta: params.beta,
+        lr: params.lr,
+        wd: params.wd,
+        coeffs: params.coeffs,
+        steps: params.steps,
+        chunk: params.chunk,
+        compact: params.compact,
+        tc_level: params.tc_level,
+        grad_scale: params.grad_scale,
+    };
+    let launches = cuda::cuda_context_for_ordinal(ord)?.launch_muon_f32_step(&mut cuda_params)?;
+    for _ in 0..launches {
+        record_cuda_op(ord);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod lib_tests;
