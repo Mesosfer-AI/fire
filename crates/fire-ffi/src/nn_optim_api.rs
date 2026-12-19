@@ -8,7 +8,7 @@ use fire_tensor::Tensor;
 use fire_types::FireError;
 
 use crate::handles::{
-    catch_handle, catch_i64, catch_status, decode_device, decode_dtype, get_tensor,
+    catch_handle, catch_i32, catch_i64, catch_status, decode_device, decode_dtype, get_tensor,
     insert_kv_cache, insert_muon, insert_sgd, insert_tensor, read_slice, remove_kv_cache,
     remove_muon, remove_tensor, with_kv_cache_mut, with_muon_mut, write_slice,
 };
@@ -317,6 +317,94 @@ pub extern "C" fn fire_muon_free(handle: u64) -> i32 {
     catch_status(|| remove_muon(handle))
 }
 
+/// Attempts a fused FP32 CUDA Muon optimizer step across stacked weights/moments/variance,
+/// scratch workspace, and `batch` gradient tensor handles.
+///
+/// `mode_flags` encodes `tc_level = mode_flags & 3` (`0 = FP32, 1 = FP16 Gram+apply, 2 = full FP16`)
+/// and `compact = (mode_flags & 4) != 0`.
+/// Returns `1` on update, `0` if ineligible or `batch == 0`, and `-1` on error.
+///
+/// # Safety
+/// When `batch > 0`, `grad_handles_ptr` must be valid for `batch` `u64` reads and
+/// `coeffs_ptr` must be valid for `steps * 3` `f32` reads.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn fire_muon_f32_cuda_step(
+    weights_handle: u64,
+    mom_handle: u64,
+    var_handle: u64,
+    work_handle: u64,
+    grad_handles_ptr: *const u64,
+    batch: usize,
+    start_idx: usize,
+    rows: usize,
+    cols: usize,
+    mu: f32,
+    beta: f32,
+    lr: f32,
+    wd: f32,
+    coeffs_ptr: *const f32,
+    steps: usize,
+    chunk: usize,
+    mode_flags: i32,
+    grad_scale: f32,
+) -> i32 {
+    catch_i32(|| {
+        if batch == 0 {
+            return Ok(0);
+        }
+        if (mode_flags & !7) != 0 || (mode_flags & 3) == 3 {
+            return Err(FireError::InvalidArgument(format!(
+                "fire_muon_f32_cuda_step: invalid mode_flags {mode_flags}"
+            )));
+        }
+        let tc_level = (mode_flags & 3) as u8;
+        let compact = (mode_flags & 4) != 0;
+        if !(1..=16).contains(&steps) {
+            return Err(FireError::InvalidArgument(format!(
+                "fire_muon_f32_cuda_step: steps must be in 1..=16, got {steps}"
+            )));
+        }
+        if !(1..=steps).contains(&chunk) {
+            return Err(FireError::InvalidArgument(format!(
+                "fire_muon_f32_cuda_step: chunk must be in 1..={steps}, got {chunk}"
+            )));
+        }
+        let coeff_len = steps.checked_mul(3).ok_or_else(|| {
+            FireError::InvalidArgument(format!(
+                "fire_muon_f32_cuda_step: steps {steps} overflows coeffs length"
+            ))
+        })?;
+        // SAFETY: Caller guarantees `grad_handles_ptr` has `batch` valid `u64` reads and
+        // `coeffs_ptr` has `steps * 3` valid `f32` reads.
+        let grad_handles = unsafe { read_slice(grad_handles_ptr, batch, "grad_handles_ptr")? };
+        let coeffs_flat = unsafe { read_slice(coeffs_ptr, coeff_len, "coeffs_ptr")? };
+        let mut coeffs = Vec::with_capacity(steps);
+        for i in 0..steps {
+            let base = i * 3;
+            coeffs.push([
+                coeffs_flat[base],
+                coeffs_flat[base + 1],
+                coeffs_flat[base + 2],
+            ]);
+        }
+        let weights = get_tensor(weights_handle)?;
+        let mom = get_tensor(mom_handle)?;
+        let var = get_tensor(var_handle)?;
+        let work = get_tensor(work_handle)?;
+        let mut owned_grads = Vec::with_capacity(batch);
+        for &gh in grad_handles {
+            owned_grads.push(get_tensor(gh)?);
+        }
+        let grad_refs: Vec<&Tensor> = owned_grads.iter().collect();
+        let applied = Tensor::try_muon_f32_cuda_step_(
+            &weights, &mom, &var, &work, &grad_refs, start_idx, rows, cols, mu, beta, lr, wd,
+            &coeffs, steps, chunk, compact, tc_level, grad_scale,
+        )?;
+        Ok(i32::from(applied))
+    })
+}
+
 /// Creates an `Sgd` optimizer handle with explicit `nesterov` momentum flag.
 ///
 /// # Safety
@@ -380,4 +468,233 @@ pub unsafe extern "C" fn fire_clip_grad_value(
         let list = collect_params(params, num_params)?;
         clip_grad_value_(&list, clip_value)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fire_tensor::no_grad;
+    use fire_types::Device;
+
+    #[test]
+    fn fire_muon_f32_cuda_step_validates_abi_and_cpu_ineligibility() {
+        let coeffs = [3.4445f32, -4.7750, 2.0315];
+
+        // batch == 0 returns 0 immediately without dereferencing null pointers.
+        // SAFETY: `batch == 0` never reads `grad_handles_ptr` or `coeffs_ptr`.
+        assert_eq!(
+            unsafe {
+                fire_muon_f32_cuda_step(
+                    0,
+                    0,
+                    0,
+                    0,
+                    std::ptr::null(),
+                    0,
+                    0,
+                    32,
+                    32,
+                    0.95,
+                    0.95,
+                    0.02,
+                    0.01,
+                    std::ptr::null(),
+                    1,
+                    1,
+                    0,
+                    1.0,
+                )
+            },
+            0
+        );
+
+        let w_h =
+            insert_tensor(Tensor::from_f32(&[1.0; 32 * 32], &[1, 32, 32], Device::Cpu).expect("w"))
+                .expect("w_h");
+        let m_h =
+            insert_tensor(Tensor::from_f32(&[0.0; 32 * 32], &[1, 32, 32], Device::Cpu).expect("m"))
+                .expect("m_h");
+        let v_h = insert_tensor(Tensor::from_f32(&[0.0; 32], &[1, 32], Device::Cpu).expect("v"))
+            .expect("v_h");
+        let work_h = insert_tensor(
+            Tensor::from_f32(&[0.0; 8 * 32 * 32], &[8 * 32 * 32], Device::Cpu).expect("work"),
+        )
+        .expect("work_h");
+        let g_h =
+            insert_tensor(Tensor::from_f32(&[0.25; 32 * 32], &[32, 32], Device::Cpu).expect("g"))
+                .expect("g_h");
+        let grads = [g_h];
+
+        // Null pointers with batch > 0 return -1.
+        // SAFETY: Null pointer is rejected before reading.
+        assert_eq!(
+            unsafe {
+                fire_muon_f32_cuda_step(
+                    w_h,
+                    m_h,
+                    v_h,
+                    work_h,
+                    std::ptr::null(),
+                    1,
+                    0,
+                    32,
+                    32,
+                    0.95,
+                    0.95,
+                    0.02,
+                    0.01,
+                    coeffs.as_ptr(),
+                    1,
+                    1,
+                    0,
+                    1.0,
+                )
+            },
+            -1
+        );
+        // SAFETY: Null pointer is rejected before reading.
+        assert_eq!(
+            unsafe {
+                fire_muon_f32_cuda_step(
+                    w_h,
+                    m_h,
+                    v_h,
+                    work_h,
+                    grads.as_ptr(),
+                    1,
+                    0,
+                    32,
+                    32,
+                    0.95,
+                    0.95,
+                    0.02,
+                    0.01,
+                    std::ptr::null(),
+                    1,
+                    1,
+                    0,
+                    1.0,
+                )
+            },
+            -1
+        );
+
+        // Invalid mode_flags return -1.
+        for bad_flags in [3, 7, 8, -1] {
+            // SAFETY: Valid slices passed alongside invalid `mode_flags`.
+            assert_eq!(
+                unsafe {
+                    fire_muon_f32_cuda_step(
+                        w_h,
+                        m_h,
+                        v_h,
+                        work_h,
+                        grads.as_ptr(),
+                        1,
+                        0,
+                        32,
+                        32,
+                        0.95,
+                        0.95,
+                        0.02,
+                        0.01,
+                        coeffs.as_ptr(),
+                        1,
+                        1,
+                        bad_flags,
+                        1.0,
+                    )
+                },
+                -1
+            );
+        }
+
+        // Invalid steps / chunk return -1.
+        for (bad_steps, bad_chunk) in [(0, 1), (17, 1), (1, 0), (1, 2)] {
+            // SAFETY: Valid slices passed alongside invalid `steps`/`chunk`.
+            assert_eq!(
+                unsafe {
+                    fire_muon_f32_cuda_step(
+                        w_h,
+                        m_h,
+                        v_h,
+                        work_h,
+                        grads.as_ptr(),
+                        1,
+                        0,
+                        32,
+                        32,
+                        0.95,
+                        0.95,
+                        0.02,
+                        0.01,
+                        coeffs.as_ptr(),
+                        bad_steps,
+                        bad_chunk,
+                        0,
+                        1.0,
+                    )
+                },
+                -1
+            );
+        }
+
+        // CPU tensors are ineligible and return 0 under both default mode and no_grad.
+        // SAFETY: `grads` has 1 valid handle and `coeffs` has 3 valid `f32` values.
+        assert_eq!(
+            unsafe {
+                fire_muon_f32_cuda_step(
+                    w_h,
+                    m_h,
+                    v_h,
+                    work_h,
+                    grads.as_ptr(),
+                    1,
+                    0,
+                    32,
+                    32,
+                    0.95,
+                    0.95,
+                    0.02,
+                    0.01,
+                    coeffs.as_ptr(),
+                    1,
+                    1,
+                    6,
+                    1.0,
+                )
+            },
+            0
+        );
+        let status_no_grad = no_grad(|| {
+            // SAFETY: `grads` has 1 valid handle and `coeffs` has 3 valid `f32` values.
+            unsafe {
+                fire_muon_f32_cuda_step(
+                    w_h,
+                    m_h,
+                    v_h,
+                    work_h,
+                    grads.as_ptr(),
+                    1,
+                    0,
+                    32,
+                    32,
+                    0.95,
+                    0.95,
+                    0.02,
+                    0.01,
+                    coeffs.as_ptr(),
+                    1,
+                    1,
+                    0,
+                    1.0,
+                )
+            }
+        });
+        assert_eq!(status_no_grad, 0);
+
+        for h in [w_h, m_h, v_h, work_h, g_h] {
+            let _ = remove_tensor(h);
+        }
+    }
 }

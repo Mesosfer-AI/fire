@@ -35,6 +35,17 @@ fn attention_query_tile(dtype: DType, ratio: usize, q: usize, k: usize, mask: u3
     }
 }
 
+#[inline]
+pub(crate) fn resolve_tc_attn_bwd_enabled(
+    tc_env: Option<&std::ffi::OsStr>,
+    fused_env: Option<&std::ffi::OsStr>,
+) -> bool {
+    match tc_env {
+        Some(v) => v != std::ffi::OsStr::new("0"),
+        None => fused_env.is_none(),
+    }
+}
+
 impl CudaContext {
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn resolve_flash_bias<'a>(
@@ -900,8 +911,10 @@ impl CudaContext {
             && matches!(score_mod_code, 0 | 1 | 2 | 7)
             && self.handle.driver.is_live_library()
             && supports_tc_sm75
-            && std::env::var_os("FIRE_CUDA_TC_ATTN_BWD").as_deref()
-                == Some(std::ffi::OsStr::new("1"))
+            && resolve_tc_attn_bwd_enabled(
+                std::env::var_os("FIRE_CUDA_TC_ATTN_BWD").as_deref(),
+                std::env::var_os("FIRE_CUDA_FUSED_ATTN_BWD").as_deref(),
+            )
         {
             let mut dq = self.pool.alloc_uninit(q_bytes)?;
             let n = q.shape.checked_numel()?;
@@ -1488,5 +1501,24 @@ impl CudaContext {
                 &mut args,
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::resolve_tc_attn_bwd_enabled;
+
+    #[test]
+    fn resolve_tc_attn_bwd_enabled_defaults_on_unless_overridden() {
+        assert!(resolve_tc_attn_bwd_enabled(None, None));
+        assert!(resolve_tc_attn_bwd_enabled(
+            Some(OsStr::new("1")),
+            Some(OsStr::new("0"))
+        ));
+        assert!(!resolve_tc_attn_bwd_enabled(Some(OsStr::new("0")), None));
+        assert!(!resolve_tc_attn_bwd_enabled(None, Some(OsStr::new("0"))));
+        assert!(!resolve_tc_attn_bwd_enabled(None, Some(OsStr::new("1"))));
     }
 }

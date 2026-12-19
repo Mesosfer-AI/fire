@@ -446,6 +446,11 @@ unsafe impl Send for CudaContext {}
 // SAFETY: All interior state mutation is protected by `Mutex` or `Arc<CudaSlabPool>`.
 unsafe impl Sync for CudaContext {}
 
+#[inline]
+pub(crate) fn soft_fp16_requested(env_val: Option<&std::ffi::OsStr>) -> bool {
+    env_val == Some(std::ffi::OsStr::new("0"))
+}
+
 impl CudaContext {
     /// Initializes a live CUDA execution context on `cuda:<ordinal>`.
     ///
@@ -605,7 +610,14 @@ impl CudaContext {
             .map(|p| (p.major, p.minor))
             .unwrap_or((0, 0));
 
-        let pool = CudaSlabPool::new(Arc::clone(&handle));
+        let effective_cc = if compute_capability == (0, 0)
+            && device_name.split_whitespace().any(|word| word == "T4")
+        {
+            (7, 5)
+        } else {
+            compute_capability
+        };
+        let pool = CudaSlabPool::for_device(Arc::clone(&handle), total_mem_bytes, effective_cc);
 
         Ok(Arc::new(Self {
             ordinal,
@@ -911,8 +923,7 @@ impl CudaContext {
             static SOFT_FP16: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let mut control;
             let options = if *SOFT_FP16.get_or_init(|| {
-                std::env::var_os("FIRE_CUDA_NATIVE_FP16").as_deref()
-                    == Some(std::ffi::OsStr::new("0"))
+                soft_fp16_requested(std::env::var_os("FIRE_CUDA_NATIVE_FP16").as_deref())
             }) {
                 control = options.to_vec();
                 control.push("-DFIRE_SOFT_FP16=1");
@@ -1060,5 +1071,19 @@ impl fmt::Debug for CudaContext {
             .field("has_nvrtc", &self.nvrtc.is_some())
             .field("has_cublas", &self.cublas.is_some())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::soft_fp16_requested;
+
+    #[test]
+    fn soft_fp16_requested_only_when_native_fp16_is_zero() {
+        assert!(!soft_fp16_requested(None));
+        assert!(!soft_fp16_requested(Some(OsStr::new("1"))));
+        assert!(soft_fp16_requested(Some(OsStr::new("0"))));
     }
 }

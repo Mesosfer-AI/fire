@@ -1,13 +1,13 @@
-# Fire `v0.2.0-beta.1` Private Beta Invitation & Onboarding Guide
+# Fire `v0.2.0-beta.2` Private Beta Invitation & Onboarding Guide
 
-Welcome to the **Fire `v0.2.0-beta.1` Private Beta**. This guide covers the
+Welcome to the **Fire `v0.2.0-beta.2` Private Beta**. This guide covers the
 supported hardware/software matrix, prebuilt wheel installation, mandatory
 verification gates, known beta boundaries, and how to submit your onboarding
 report.
 
 ## Scope & Supported Matrix
 
-| Dimension | Supported in `v0.2.0-beta.1` |
+| Dimension | Supported in `v0.2.0-beta.2` |
 |---|---|
 | **Operating Systems** | Ubuntu 22.04+ x86_64 (`glibc >= 2.35`), Windows 10/11 x64 |
 | **Python** | `>= 3.10` (`py3-none` ABI; zero required Python dependencies for `fire-ml`) |
@@ -104,9 +104,13 @@ Verify the generated `gpu.json` contains:
 - `"passed": true`
 - `"gpu"` — your detected NVIDIA GPU model name
 - `"compute_capability"` — detected SM version as `[major, minor]` (e.g., `[7, 5]`, `[8, 0]`, `[8, 6]`, `[8, 9]`, `[9, 0]`)
+- `"bf16_supported"` — live hardware BF16 capability check (`false` on `sm_75` T4, `true` on `sm_80+`)
 - `"nvrtc"` and `"cublas"` — loaded CUDA 12 or CUDA 13 shared-library versions
 - `"cpu_fallback_ops": 0` across every GPU check (`matmul`, `mlp_projection`, `forward`, `backward`)
 - `"scaler_adamw"` — passing native CUDA `GradScaler` + batched `AdamW` step check
+- `"scaler_muon_tc"` — passing native NVRTC + cuBLAS Tensor-Core `Muon` (`TC=2`, `fire.optim.install_multi_muon`) + deferred `GradScaler` check
+- `"fused_transformer_ops"` & `"install_fp32_linear"` — passing public `fire.nn.functional` fused transformer checks (general-width `residual_rms_norm`/`mix_rms_norm`, 3D `linear_fp32_grad`, `scaled_relu2`, `mlp_residual4`, `logit_softcap`, and `install_fp32_linear_weights`)
+- `"training_plan"` — passing `fire.cuda.TrainingPlan` capture/replay pool reuse check (`hits > 0`, `misses == 0`)
 
 ### 3. Optional Determinism & Checkpoint Recovery Gate
 
@@ -130,21 +134,21 @@ with `cpu_fallback_ops == 0`. See [recovery.md](recovery.md) for details.
   or musl Linux should build from source (`cargo` + `python -m pip wheel --no-deps -w dist .`).
 - **Single-GPU focus:** This Private Beta validates single-GPU CUDA (`sm_75+`),
   OpenCL 3.0 iGPU, and CPU execution. Multi-GPU distributed training
-  (`fire-distributed`) is outside the `v0.2.0-beta.1` beta gate.
+  (`fire-distributed`) is outside the `v0.2.0-beta.2` beta gate.
 - **GPU architecture coverage:** Full 1,000-step D12 training benchmarks are
   verified on Tesla T4 (`sm_75`, CUDA 13.0 — see
   [T4 benchmark report](../report/banchmark%20pytorch%20vs%20fire/d12_stable_colab_t4_report.md)).
   Community verification on Ampere (`sm_80`/`sm_86`), Ada (`sm_89`), and Hopper
   (`sm_90`) GPUs and across Windows x64 CUDA 12/13 is explicitly welcome.
 - **Platforms out of scope for this drop:** Prebuilt macOS / MPS and ROCm
-  wheels are not included in `v0.2.0-beta.1`.
+  wheels are not included in `v0.2.0-beta.2`.
 - **API stability:** Public Python and Rust APIs are stabilizing toward PyTorch
   parity, but minor breaking changes may still occur before `v1.0`.
 
 ## Ready-to-Send Tester Invitation Snippet
 
 ```text
-You're invited to test Fire v0.2.0-beta.1 (Private Beta) — a fast-compiling,
+You're invited to test Fire v0.2.0-beta.2 (Private Beta) — a fast-compiling,
 memory-efficient Rust deep learning engine with a PyTorch-compatible Python SDK
 and native CUDA 12/13, OpenCL 3.0 iGPU, and CPU backends.
 

@@ -8,6 +8,7 @@ import math
 from typing import Any, Iterable, Sequence
 
 from . import _ffi
+from ._muon_cuda import install_multi_muon
 from ._optim_cuda import adamw_load_state_dict, adamw_state_dict, install_fused_adamw, install_multi_adamw
 from .tensor import Tensor
 
@@ -428,5 +429,5 @@ __all__ = [
     "AdamW", "AdamW8bit", "SGD", "Muon",
     "clip_grad_norm_", "clip_grad_value_",
     "LinearLR", "CosineAnnealingLR", "StepLR",
-    "install_fused_adamw", "install_multi_adamw",
+    "install_fused_adamw", "install_multi_adamw", "install_multi_muon",
 ]

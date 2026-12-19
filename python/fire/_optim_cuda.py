@@ -231,6 +231,9 @@ def install_multi_adamw(
             if pending: flush()
             return res
         target_opt.step = wrapped_step
+    if grad_scale_getter is not None:
+        reg = getattr(target_opt, "_fire_deferred_param_ids", None)
+        target_opt._fire_deferred_param_ids = (set(reg) if reg is not None else set()) | set(param_ids)
     return stats
 
 __all__ = ["adamw_fp32_coeffs", "adamw_load_state_dict", "adamw_state_dict", "install_fused_adamw", "install_multi_adamw"]

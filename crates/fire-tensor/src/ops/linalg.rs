@@ -452,11 +452,53 @@ impl Tensor {
                 "linear_fp32_grad requires FP16 input and FP32 weight".into(),
             ));
         }
-        if self.rank() != 2 || weight.rank() != 2 {
+        if weight.rank() != 2 {
             return Err(FireError::ShapeMismatch(
-                "linear_fp32_grad requires two matrices".into(),
+                "linear_fp32_grad requires a 2D weight matrix".into(),
             ));
         }
+        let Some(&in_features) = self.dims().last() else {
+            return Err(FireError::ShapeMismatch(
+                "linear_fp32_grad requires at least 1D input".into(),
+            ));
+        };
+        if in_features != weight.dims()[1] {
+            return Err(FireError::ShapeMismatch(format!(
+                "linear_fp32_grad input feature dim {in_features} does not match weight in_features {}",
+                weight.dims()[1]
+            )));
+        }
+        match self.rank() {
+            1 => self
+                .unsqueeze(0)?
+                .linear_fp32_grad_2d(weight, fp32_out)?
+                .squeeze_dim(0),
+            2 => self.linear_fp32_grad_2d(weight, fp32_out),
+            _ => {
+                let leading = &self.dims()[..self.rank() - 1];
+                let rows = leading.iter().try_fold(1usize, |acc, &d| {
+                    acc.checked_mul(d).ok_or_else(|| {
+                        FireError::InvalidArgument(
+                            "linear_fp32_grad leading dimension product overflow".into(),
+                        )
+                    })
+                })?;
+                let mut out_dims = Vec::with_capacity(self.rank());
+                out_dims.extend_from_slice(leading);
+                out_dims.push(weight.dims()[0]);
+                let src = if self.is_contiguous() {
+                    self.clone()
+                } else {
+                    self.contiguous()?
+                };
+                let flat = src.reshape(&[rows, in_features])?;
+                let flat_out = flat.linear_fp32_grad_2d(weight, fp32_out)?;
+                flat_out.reshape(&out_dims)
+            }
+        }
+    }
+
+    fn linear_fp32_grad_2d(&self, weight: &Tensor, fp32_out: bool) -> FireResult<Self> {
         let half_w = weight.to_dtype(DType::F16)?;
         let wt = half_w.transpose(0, 1)?;
         let (shape, buf) = if fp32_out {

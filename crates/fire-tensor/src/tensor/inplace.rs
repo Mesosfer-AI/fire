@@ -47,6 +47,36 @@ fn collect_adamw_multi_locks<'a>(
     Some(entries)
 }
 
+fn collect_muon_locks<'a>(
+    weights: &'a Tensor,
+    mom: &'a Tensor,
+    var: &'a Tensor,
+    work: &'a Tensor,
+    grads: &[&'a Tensor],
+) -> Option<BTreeMap<u64, AdamwLockEntry<'a>>> {
+    let mut entries = BTreeMap::new();
+    for target in [weights, mom, var, work] {
+        let storage = target.storage();
+        if entries
+            .insert(storage.storage_id(), AdamwLockEntry::Write(storage))
+            .is_some()
+        {
+            return None;
+        }
+    }
+    for &grad in grads {
+        let storage = grad.storage();
+        match entries.get(&storage.storage_id()) {
+            Some(AdamwLockEntry::Write(_)) => return None,
+            Some(AdamwLockEntry::Read(_)) => {}
+            None => {
+                entries.insert(storage.storage_id(), AdamwLockEntry::Read(storage));
+            }
+        }
+    }
+    Some(entries)
+}
+
 impl Tensor {
     /// Attempts a fused NanoChat AdamW step on four distinct packed CUDA FP32 tensors.
     ///
@@ -226,6 +256,145 @@ impl Tensor {
             param.storage().bump_version();
             first.storage().bump_version();
             second.storage().bump_version();
+        }
+        Ok(true)
+    }
+
+    /// Attempts a fused FP32 CUDA Muon optimizer step across stacked weights/moments/variance,
+    /// scratch workspace, and per-matrix gradient views.
+    ///
+    /// Returns `Ok(false)` without mutating any tensor if autograd is enabled, any tensor is
+    /// ineligible, dimensions are not multiples of 32, or writable storages alias each other or
+    /// any gradient storage.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_muon_f32_cuda_step_(
+        weights: &Tensor,
+        mom: &Tensor,
+        var: &Tensor,
+        work: &Tensor,
+        grads: &[&Tensor],
+        start_idx: usize,
+        rows: usize,
+        cols: usize,
+        mu: f32,
+        beta: f32,
+        lr: f32,
+        wd: f32,
+        coeffs: &[[f32; 3]],
+        steps: usize,
+        chunk: usize,
+        compact: bool,
+        tc_level: u8,
+        grad_scale: f32,
+    ) -> FireResult<bool> {
+        if is_grad_enabled() || grads.is_empty() {
+            return Ok(false);
+        }
+        let device = weights.device();
+        if !matches!(device, Device::Cuda(_)) {
+            return Ok(false);
+        }
+        if rows < 32 || !rows.is_multiple_of(32) || cols < 32 || !cols.is_multiple_of(32) {
+            return Ok(false);
+        }
+        let Some(mat_elems) = rows.checked_mul(cols) else {
+            return Ok(false);
+        };
+        let Some(end_idx) = start_idx.checked_add(grads.len()) else {
+            return Ok(false);
+        };
+        let Some(stacked_mat_elems) = end_idx.checked_mul(mat_elems) else {
+            return Ok(false);
+        };
+        let Some(stacked_var_elems) = end_idx.checked_mul(rows.max(cols)) else {
+            return Ok(false);
+        };
+        if [weights, mom, var, work].iter().any(|t| {
+            t.device() != device
+                || t.dtype() != DType::F32
+                || !t.is_contiguous()
+                || t.storage_offset() != 0
+        }) || weights.numel() < stacked_mat_elems
+            || mom.numel() < stacked_mat_elems
+            || var.numel() < stacked_var_elems
+        {
+            return Ok(false);
+        }
+        if grads.iter().any(|g| {
+            g.device() != device
+                || g.dtype() != DType::F32
+                || !g.is_contiguous()
+                || g.numel() != mat_elems
+        }) {
+            return Ok(false);
+        }
+
+        let Some(entries) = collect_muon_locks(weights, mom, var, work, grads) else {
+            return Ok(false);
+        };
+        for target in [weights, mom, var, work] {
+            target.ensure_inplace_allowed("muon_f32_cuda_step_")?;
+        }
+
+        {
+            let mut write_guards = HashMap::with_capacity(4);
+            let mut read_guards = HashMap::with_capacity(grads.len());
+            for (id, entry) in entries {
+                match entry {
+                    AdamwLockEntry::Write(storage) => {
+                        write_guards.insert(id, storage.lock_buffer_mut()?);
+                    }
+                    AdamwLockEntry::Read(storage) => {
+                        read_guards.insert(id, storage.lock_buffer()?);
+                    }
+                }
+            }
+            let mut w_guard = write_guards
+                .remove(&weights.storage_id())
+                .ok_or_else(|| FireError::BackendError("Missing weights lock".into()))?;
+            let mut m_guard = write_guards
+                .remove(&mom.storage_id())
+                .ok_or_else(|| FireError::BackendError("Missing momentum lock".into()))?;
+            let mut v_guard = write_guards
+                .remove(&var.storage_id())
+                .ok_or_else(|| FireError::BackendError("Missing variance lock".into()))?;
+            let mut work_guard = write_guards
+                .remove(&work.storage_id())
+                .ok_or_else(|| FireError::BackendError("Missing workspace lock".into()))?;
+
+            let mut backend_grads = Vec::with_capacity(grads.len());
+            for &grad in grads {
+                let g_guard = read_guards
+                    .get(&grad.storage_id())
+                    .ok_or_else(|| FireError::BackendError("Missing gradient lock".into()))?;
+                backend_grads.push((&**g_guard, grad.storage_offset()));
+            }
+
+            let mut params = fire_backend::MuonF32CudaParams {
+                weights: &mut w_guard,
+                mom: &mut m_guard,
+                var: &mut v_guard,
+                work: &mut work_guard,
+                grads: &backend_grads,
+                start_idx,
+                rows,
+                cols,
+                mu,
+                beta,
+                lr,
+                wd,
+                coeffs,
+                steps,
+                chunk,
+                compact,
+                tc_level,
+                grad_scale,
+            };
+            fire_backend::run_muon_f32_cuda_step(&mut params)?;
+        }
+
+        for target in [weights, mom, var, work] {
+            target.storage().bump_version();
         }
         Ok(true)
     }
@@ -711,6 +880,41 @@ impl Tensor {
             }
         }
 
+        // Zero-copy dense host-to-device transfer matching `Tensor::to_device` without a host fallback.
+        if self.device() != aligned_src.device()
+            && aligned_src.device() == Device::Cpu
+            && self.dtype() == aligned_src.dtype()
+            && self.is_dense_packed()
+            && aligned_src.is_contiguous()
+        {
+            let src_off = checked_byte_len(aligned_src.storage_offset(), aligned_src.dtype())?;
+            let len = checked_byte_len(self.numel(), self.dtype())?;
+            let end = src_off
+                .checked_add(len)
+                .ok_or_else(|| FireError::InvalidArgument("copy_ byte offset overflow".into()))?;
+            let write_h2d = |dst_buf: &mut fire_backend::StorageBuffer,
+                             src_buf: &fire_backend::StorageBuffer| {
+                let bytes = src_buf.cpu_bytes()?.get(src_off..end).ok_or_else(|| {
+                    FireError::InvalidArgument("copy_ source slice out of bounds".into())
+                })?;
+                dst_buf.write_from_host_bytes(bytes)
+            };
+            if aligned_src.storage_id() < self.storage_id() {
+                aligned_src.storage().with_buffer(|src_buf| {
+                    self.storage()
+                        .with_buffer_mut(|dst_buf| write_h2d(dst_buf, src_buf))
+                })?;
+            } else {
+                self.storage().with_buffer_mut(|dst_buf| {
+                    aligned_src
+                        .storage()
+                        .with_buffer(|src_buf| write_h2d(dst_buf, src_buf))
+                })?;
+            }
+            self.storage().bump_version();
+            return Ok(());
+        }
+
         // Read `src` completely before acquiring the write lock on `self` to stay deadlock-free
         // when `src` aliases `self`'s storage.
         crate::record_host_fallback(self.device());
@@ -1180,6 +1384,131 @@ mod tests {
         ])
         .expect("distinct write targets with shared read-only grad");
         assert_eq!(locks.len(), 7);
+        let ids: Vec<u64> = locks.keys().copied().collect();
+        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+        Ok(())
+    }
+
+    #[test]
+    fn try_muon_f32_cuda_step_rejects_cpu_grad_enabled_unaligned_and_aliased() -> FireResult<()> {
+        let coeffs = [[3.4445f32, -4.7750, 2.0315]];
+        let weights = cpu_f32(&[1.0; 32 * 32])?;
+        let mom = cpu_f32(&[0.0; 32 * 32])?;
+        let var = cpu_f32(&[0.0; 32])?;
+        let work = cpu_f32(&[0.0; 8 * 32 * 32])?;
+        let grad = cpu_f32(&[0.25; 32 * 32])?;
+
+        // Empty batch returns Ok(false).
+        assert!(!no_grad(|| {
+            Tensor::try_muon_f32_cuda_step_(
+                &weights,
+                &mom,
+                &var,
+                &work,
+                &[],
+                0,
+                32,
+                32,
+                0.95,
+                0.95,
+                0.02,
+                0.01,
+                &coeffs,
+                1,
+                1,
+                false,
+                0,
+                1.0,
+            )
+        })?);
+
+        // Grad-enabled returns Ok(false) without mutating version.
+        assert!(!Tensor::try_muon_f32_cuda_step_(
+            &weights,
+            &mom,
+            &var,
+            &work,
+            &[&grad],
+            0,
+            32,
+            32,
+            0.95,
+            0.95,
+            0.02,
+            0.01,
+            &coeffs,
+            1,
+            1,
+            false,
+            0,
+            1.0,
+        )?);
+
+        // CPU tensors inside no_grad return Ok(false) without mutating version.
+        assert!(!no_grad(|| {
+            Tensor::try_muon_f32_cuda_step_(
+                &weights,
+                &mom,
+                &var,
+                &work,
+                &[&grad],
+                0,
+                32,
+                32,
+                0.95,
+                0.95,
+                0.02,
+                0.01,
+                &coeffs,
+                1,
+                1,
+                false,
+                0,
+                1.0,
+            )
+        })?);
+        assert_eq!(weights.storage().version(), 0);
+        assert_eq!(mom.storage().version(), 0);
+        assert_eq!(var.storage().version(), 0);
+        assert_eq!(work.storage().version(), 0);
+
+        // Unaligned dimensions return Ok(false).
+        for (rows, cols) in [(16, 32), (32, 48), (48, 64)] {
+            assert!(!no_grad(|| {
+                Tensor::try_muon_f32_cuda_step_(
+                    &weights,
+                    &mom,
+                    &var,
+                    &work,
+                    &[&grad],
+                    0,
+                    rows,
+                    cols,
+                    0.95,
+                    0.95,
+                    0.02,
+                    0.01,
+                    &coeffs,
+                    1,
+                    1,
+                    false,
+                    0,
+                    1.0,
+                )
+            })?);
+        }
+
+        // Aliasing among writable targets or between any writable target and grad is rejected.
+        assert!(collect_muon_locks(&weights, &weights, &var, &work, &[&grad]).is_none());
+        assert!(collect_muon_locks(&weights, &mom, &weights, &work, &[&grad]).is_none());
+        assert!(collect_muon_locks(&weights, &mom, &var, &mom, &[&grad]).is_none());
+        assert!(collect_muon_locks(&weights, &mom, &var, &work, &[&weights]).is_none());
+        assert!(collect_muon_locks(&weights, &mom, &var, &work, &[&work]).is_none());
+
+        // Distinct writable storages with shared read-only grad storage succeed in ascending ID order.
+        let locks = collect_muon_locks(&work, &var, &mom, &weights, &[&grad, &grad])
+            .expect("distinct writable storages with shared grad storage");
+        assert_eq!(locks.len(), 5);
         let ids: Vec<u64> = locks.keys().copied().collect();
         assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
         Ok(())

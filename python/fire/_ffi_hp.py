@@ -155,6 +155,7 @@ def configure_hp_signatures(lib: CDLL) -> None:
         ("fire_grad_scaler_unscale_grads_ext", [U, PU, POINTER(c_uint8), Z, I, PD], I),
         ("fire_grad_scaler_get_state", [U, PD, PZ], I),
         ("fire_grad_scaler_set_state", [U, D, D, D, Z, Z], I),
+        ("fire_muon_f32_cuda_step", [U, U, U, U, PU, Z, Z, Z, Z, F, F, F, F, PF, Z, Z, I, F], I),
     ):
         if hasattr(lib, name):
             reg([name], argtypes, restype)
