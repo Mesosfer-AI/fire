@@ -12,7 +12,7 @@ use crate::dispatch_cuda_rocm::{
     run_discrete_gpu_host_fallback_shaped, run_discrete_gpu_host_fallback_shaped_pair,
     upload_to_discrete_gpu,
 };
-use crate::dispatch_cuda_rocm_wave12;
+use crate::dispatch_gpu_reduce_spatial;
 use crate::igpu::dropin_kernels::is_igpu_dropin_float;
 use crate::igpu::dropin_ops::is_igpu_dropin_scalar_ext;
 use crate::{
@@ -156,7 +156,7 @@ pub fn run_dropin_pred(op: DropinPredOp, x: TensorView<'_>) -> FireResult<Storag
                 DropinPredOp::SignBit => 7u32,
             };
             if let Some(res) =
-                dispatch_cuda_rocm_wave12::try_run_predicates_gpu(x, op_code, 0.0, 0.0, 0.0)
+                dispatch_gpu_reduce_spatial::try_run_predicates_gpu(x, op_code, 0.0, 0.0, 0.0)
             {
                 return res;
             }
@@ -334,7 +334,7 @@ pub fn run_median_dim(
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
             let (mode, param) = if ignore_nan { (4u32, 1.0) } else { (0u32, 0.0) };
             if let Some(res) =
-                dispatch_cuda_rocm_wave12::try_run_order_stats_gpu(x, dim, mode, param)
+                dispatch_gpu_reduce_spatial::try_run_order_stats_gpu(x, dim, mode, param)
             {
                 let (vals, idxs) = res?;
                 return Ok((out_shape, vals, idxs));
@@ -387,7 +387,7 @@ pub fn run_kthvalue_dim(
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
             if k <= (1usize << 24) {
                 if let Some(res) =
-                    dispatch_cuda_rocm_wave12::try_run_order_stats_gpu(x, dim, 2, k as f64)
+                    dispatch_gpu_reduce_spatial::try_run_order_stats_gpu(x, dim, 2, k as f64)
                 {
                     let (vals, idxs) = res?;
                     return Ok((out_shape, vals, idxs));
@@ -438,7 +438,8 @@ pub fn run_mode_dim(
             Ok((shape, gvals, gidxs))
         }
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
-            if let Some(res) = dispatch_cuda_rocm_wave12::try_run_order_stats_gpu(x, dim, 3, 0.0) {
+            if let Some(res) = dispatch_gpu_reduce_spatial::try_run_order_stats_gpu(x, dim, 3, 0.0)
+            {
                 let (vals, idxs) = res?;
                 return Ok((out_shape, vals, idxs));
             }
@@ -501,7 +502,7 @@ pub fn run_quantile_dim(
             if qs.len() == 1 && interp == QuantileInterp::Linear {
                 let mode = if ignore_nan { 5u32 } else { 1u32 };
                 if let Some(res) =
-                    dispatch_cuda_rocm_wave12::try_run_order_stats_gpu(x, dim, mode, qs[0])
+                    dispatch_gpu_reduce_spatial::try_run_order_stats_gpu(x, dim, mode, qs[0])
                 {
                     let (vals, _idxs) = res?;
                     return Ok((out_shape, vals));
@@ -570,7 +571,8 @@ pub fn run_nan_reduce_dim(
             Ok((shape, gpu))
         }
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
-            if let Some(res) = dispatch_cuda_rocm_wave12::try_run_nan_reduce_gpu(x, dim, is_mean) {
+            if let Some(res) = dispatch_gpu_reduce_spatial::try_run_nan_reduce_gpu(x, dim, is_mean)
+            {
                 return Ok((out_shape, res?));
             }
             run_discrete_gpu_host_fallback_shaped(dev, || {
@@ -640,7 +642,7 @@ pub fn run_scatter_reduce(
             Ok(gpu)
         }
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
-            if let Some(res) = dispatch_cuda_rocm_wave12::try_run_scatter_reduce_fwd_gpu(
+            if let Some(res) = dispatch_gpu_reduce_spatial::try_run_scatter_reduce_fwd_gpu(
                 input,
                 dim,
                 index,
@@ -743,7 +745,7 @@ pub fn run_scatter_reduce_backward(
             Ok((ggi, ggs))
         }
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
-            if let Some(res) = dispatch_cuda_rocm_wave12::try_run_scatter_reduce_bwd_gpu(
+            if let Some(res) = dispatch_gpu_reduce_spatial::try_run_scatter_reduce_bwd_gpu(
                 grad_out,
                 output,
                 input,
@@ -833,7 +835,9 @@ pub fn run_segment_reduce(
         dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
             let mode_u32 = segment_reduce_mode_code(mode);
             if axis == 0
-                && dispatch_cuda_rocm_wave12::supports_segment_reduce_fwd(dev, data.dtype, mode_u32)
+                && dispatch_gpu_reduce_spatial::supports_segment_reduce_fwd(
+                    dev, data.dtype, mode_u32,
+                )
             {
                 let len_buf = upload_segment_lengths_i64(dev, lengths)?;
                 let len_shape = Shape::new(&[lengths.len()]);
@@ -845,7 +849,7 @@ pub fn run_segment_reduce(
                     offset: 0,
                     dtype: DType::I64,
                 };
-                if let Some(res) = dispatch_cuda_rocm_wave12::try_run_segment_reduce_fwd_gpu(
+                if let Some(res) = dispatch_gpu_reduce_spatial::try_run_segment_reduce_fwd_gpu(
                     data, len_view, mode_u32, initial,
                 ) {
                     return Ok((out_shape, res?));
@@ -935,7 +939,9 @@ pub fn run_segment_reduce_backward(
                     || matches!(mode, SegmentReduceMode::Sum | SegmentReduceMode::Mean))
                 && grad_out.dtype == data.dtype
                 && output.dtype == data.dtype
-                && dispatch_cuda_rocm_wave12::supports_segment_reduce_bwd(dev, data.dtype, mode_u32)
+                && dispatch_gpu_reduce_spatial::supports_segment_reduce_bwd(
+                    dev, data.dtype, mode_u32,
+                )
             {
                 let len_buf = upload_segment_lengths_i64(dev, lengths)?;
                 let len_shape = Shape::new(&[lengths.len()]);
@@ -947,7 +953,7 @@ pub fn run_segment_reduce_backward(
                     offset: 0,
                     dtype: DType::I64,
                 };
-                if let Some(res) = dispatch_cuda_rocm_wave12::try_run_segment_reduce_bwd_gpu(
+                if let Some(res) = dispatch_gpu_reduce_spatial::try_run_segment_reduce_bwd_gpu(
                     grad_out, output, data, len_view, mode_u32,
                 ) {
                     return res;

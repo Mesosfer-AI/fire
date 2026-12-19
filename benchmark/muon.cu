@@ -5,6 +5,7 @@
 #include <cublas_v2.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 
 struct Gradients { const float* data[64]; };
 
@@ -20,13 +21,15 @@ __device__ float sum_block(float x) {
 }
 
 __global__ void nesterov(Gradients grads, float* mom, float* x, float* sums,
-                         int rows, int cols, float mu) {
+                         int rows, int cols, float mu, float grad_scale) {
     int row = blockIdx.x;
     const float* src = grads.data[row/rows] + (row%rows)*cols;
     float s = 0;
     for (int j=threadIdx.x; j<cols; j+=256) {
         int i = row*cols+j;
-        float g = src[j], m = mom[i] + (1-mu)*(g-mom[i]);
+        float raw = src[j];
+        float g = (grad_scale == 1.0f) ? raw : __fmul_rn(raw, grad_scale);
+        float m = mom[i] + (1-mu)*(g-mom[i]);
         mom[i] = m;
         x[i] = m - (1-mu)*(m-g);
         s += __fmul_rn(x[i],x[i]);
@@ -64,19 +67,27 @@ __global__ void equilibrate(float* x, const float* sums, const float* norms, int
     x[i] *= target/fmaxf(sqrtf(sums[row]),1e-6f);
 }
 
-__global__ void normalize(float* x, const float* norms, int n) {
+__global__ void normalize(float* x, const float* norms, int n, __half* sx_out) {
     int i=blockIdx.x*256+threadIdx.x;
-    x[i] /= __fmul_rn(norms[i/n],1.01f)+1e-6f;
+    float val = x[i] / (__fmul_rn(norms[i/n],1.01f)+1e-6f);
+    x[i] = val;
+    if (sx_out) sx_out[i] = __float2half_rn(val);
 }
 
-__global__ void polynomial(float* m, const float* g, int d, float a, float b, float c) {
+__global__ void polynomial(float* m, const float* g, int d, float a, float b, float c,
+                           float* acc_out, __half* sm_out, bool write_m) {
     int i=blockIdx.x*256+threadIdx.x;
-    m[i] = (__fmul_rn(c,m[i])+__fmul_rn(b,g[i])) + ((i%d == (i/d)%d) ? a : 0.f);
+    float val = (__fmul_rn(c,m[i])+__fmul_rn(b,g[i])) + ((i%d == (i/d)%d) ? a : 0.f);
+    if (write_m) m[i] = val;
+    if (acc_out) acc_out[i] = val;
+    if (sm_out) sm_out[i] = __float2half_rn(val);
 }
 
-__global__ void residual(float* y, const float* x, float a) {
+__global__ void residual(float* y, const float* x, float a, __half* sx_out) {
     int i=blockIdx.x*256+threadIdx.x;
-    y[i] += __fmul_rn(a,x[i]);
+    float val = y[i] + __fmul_rn(a,x[i]);
+    y[i] = val;
+    if (sx_out) sx_out[i] = __float2half_rn(val);
 }
 
 // Keep the same 256 logical lanes along the reduced axis, even for wide matrices.
@@ -113,13 +124,46 @@ __global__ void variance(float* sums, float* v, float beta, int d, int l) {
     for (int i=threadIdx.x; i<l; i+=256) sums[base+i] *= ratio;
 }
 
+#ifdef FIRE_MUON_ROUND_PROBE
+// Single training thread. Python keeps both buffers alive through the sampled step.
+static thread_local float** probe_weights;
+static thread_local float* probe_counts;
+static thread_local int probe_size;
+extern "C" int set_muon_round_probe(float** weights, float* counts, int size) {
+    if (size && probe_size) return -1;
+    probe_weights=weights;
+    probe_counts=counts;
+    probe_size=size;
+    return 0;
+}
+#endif
+
 __global__ void update(float* p, const float* x, const float* f, const float* norms,
-                       int d, int l, bool wide, float lr, float wd) {
+                       int d, int l, bool wide, float lr, float wd
+#ifdef FIRE_MUON_ROUND_PROBE
+                       , float* counts
+#endif
+                       ) {
     int i=blockIdx.x*256+threadIdx.x, b=i/(l*d);
     float norm=sqrtf(float(d))/fmaxf(norms[b],1e-6f);
     float g=(x[i]*norm)*f[wide ? b*l+i%l : i/d];
     float decay=__fmul_rn(__fmul_rn(lr*wd,p[i]),float(g*p[i]>=0));
+#ifdef FIRE_MUON_ROUND_PROBE
+    float old=p[i], delta=__fmul_rn(lr,g)+decay;
+    float next=old-delta;
+    p[i]=next;
+    if (counts) {
+        int bucket=!isfinite(next) || !isfinite(delta) ? 3 :
+                   delta==0.f ? 0 : next==old ? 1 : 2;
+        // Each matrix spans whole blocks. One atomic per nonempty warp bucket.
+        for (int j=0; j<4; ++j) {
+            int n=__popc(__ballot_sync(0xffffffff, bucket==j));
+            if (!(threadIdx.x%32) && n) atomicAdd(counts+4*b+j, float(n));
+        }
+    }
+#else
     p[i] -= __fmul_rn(lr,g)+decay;
+#endif
 }
 extern "C" int init_muon(cublasHandle_t* h) { return cublasCreate(h); }
 extern "C" int close_muon(cublasHandle_t h) { return cublasDestroy(h); }
@@ -184,9 +228,33 @@ __global__ void paired_tables(float** table, float* m, float* acc, float* g,
 }
 
 // Convert only the GEMM operands. Reuse packed X for Gram and application.
+struct alignas(8) Half4 { __half2 lo, hi; };
+
 __global__ void pack_half(const float* src, __half* dst, int n) {
     int i = blockIdx.x*blockDim.x+threadIdx.x;
     if (i < n) dst[i] = __float2half_rn(src[i]);
+}
+
+__global__ void pack_half_vec4(const float* src, __half* dst, int n4) {
+    int i = blockIdx.x*blockDim.x+threadIdx.x;
+    if (i < n4) {
+        float4 v = reinterpret_cast<const float4*>(src)[i];
+        Half4 out;
+        out.lo = __floats2half2_rn(v.x, v.y);
+        out.hi = __floats2half2_rn(v.z, v.w);
+        reinterpret_cast<Half4*>(dst)[i] = out;
+    }
+}
+
+static void pack_half_dispatch(const float* src, __half* dst, int n) {
+    if (n <= 0) return;
+    if ((n & 3) == 0 && (reinterpret_cast<std::uintptr_t>(src) & 15) == 0 &&
+        (reinterpret_cast<std::uintptr_t>(dst) & 7) == 0) {
+        int n4 = n >> 2;
+        pack_half_vec4<<<(n4 + 255) / 256, 256>>>(src, dst, n4);
+    } else {
+        pack_half<<<(n + 255) / 256, 256>>>(src, dst, n);
+    }
 }
 
 static int tc_gemm(cublasHandle_t h, const __half* a, const __half* b, float* c,
@@ -207,7 +275,8 @@ static int tc_gemm(cublasHandle_t h, const __half* a, const __half* b, float* c,
 
 extern "C" int muon(cublasHandle_t h, Gradients* grads, float* p, float* mom, float* v,
                     float* work, int batch, int rows, int cols, float mu, float beta,
-                    float lr, float wd, const float* coeff, int steps, int chunk, int symmetric, int compact, int polar) {
+                    float lr, float wd, const float* coeff, int steps, int chunk, int symmetric,
+                    int compact, int polar, float grad_scale) {
     const int d=std::min(rows,cols), l=std::max(rows,cols);
     const bool wide = rows < cols;
     const int size=batch*d*l, small=batch*d*d;
@@ -221,19 +290,22 @@ extern "C" int muon(cublasHandle_t h, Gradients* grads, float* p, float* mom, fl
     float *sums=external+(compact ? 1 : (chunk>1 ? 4 : 2))*small;
     float *norms=sums+batch*l;
     bool blocks=symmetric && d==768 && batch<=128/6;
+    if (compact<0 || compact>3) return -1;
     if (compact && (!blocks || batch>12 || (chunk>1 && l<4*d))) return -1;
     if (polar && (!compact || chunk!=5 || steps!=5 || l!=4*d)) return -2;
-    const bool tc = compact==2;
+    const bool tc = compact==2 || compact==3;
+    const bool tc_full = compact==3;
     if (tc && (polar || (l!=d && l!=4*d))) return -3;
-    // The caller reserves size + small additional FP16 slots.
+    // The caller reserves size + small (plus an extra small slot for tc_full with chunk>1) FP16 slots.
     __half* sx = tc ? reinterpret_cast<__half*>(norms+((batch+7)/8)*8) : nullptr;
     __half* sm = tc ? sx+size : nullptr;
+    __half* s2 = (tc_full && chunk>1) ? sm+small : nullptr;
     auto gram_product=compact ? symmetric_product<128> : symmetric_product<256>;
-    nesterov<<<batch*rows,256>>>(*grads,mom,x,sums,rows,cols,mu);
+    nesterov<<<batch*rows,256>>>(*grads,mom,x,sums,rows,cols,mu,grad_scale);
     norms_of(x,y,norms,batch,d*l);
     equilibrate<<<size/256,256>>>(x,sums,norms,rows,cols);
     norms_of(x,y,norms,batch,d*l);
-    normalize<<<size/256,256>>>(x,norms,d*l);
+    normalize<<<size/256,256>>>(x,norms,d*l,tc ? sx : nullptr);
 
     // Column-major cuBLAS sees X^T. Restart from X at each chunk boundary.
     for (int start=0; start<steps; start+=chunk) {
@@ -250,7 +322,7 @@ extern "C" int muon(cublasHandle_t h, Gradients* grads, float* p, float* mom, fl
         float* scratch=compact ? sums : y;
         // NanoChat uses X X^T for square matrices but row-wise variance.
         if (tc) {
-            pack_half<<<size/256,256>>>(x,sx,size);
+            if (start>0 && chunk>1) pack_half_dispatch(x,sx,size);
             int status=tc_gemm(h,sx,sx,g,d,d,l,rows<=cols?T:N,rows<=cols?N:T,batch);
             if (status) return status;
         } else if (blocks) {
@@ -264,17 +336,38 @@ extern "C" int muon(cublasHandle_t h, Gradients* grads, float* p, float* mom, fl
         for (int j=start; j<end; ++j) {
             // G from M G M^T can be slightly asymmetric after FP32 rounding.
             if (tc) {
-                pack_half<<<small/256,256>>>(g,sm,small);
-                int status=tc_gemm(h,sm,sm,m,d,d,d,N,N,batch);
+                __half* sg = s2 ? s2 : sm;
+                pack_half_dispatch(g,sg,small);
+                int status=tc_gemm(h,sg,sg,m,d,d,d,N,N,batch);
                 if (status) return status;
             } else if (blocks && (j==start || polar)) {
                 int status=gram_product(
                     h,g,g,m,scratch,d,batch,N,N);
                 if (status) return status;
             } else GEMM(g,g,m,d,d,d,N,N);
-            polynomial<<<small/256,256>>>(m,g,d,chunk==1 ? 0.f : coeff[3*j],coeff[3*j+1],coeff[3*j+2]);
+            const bool fuse_sm = tc_full || (tc && chunk==1);
+            polynomial<<<small/256,256>>>(
+                m, g, d, chunk==1 ? 0.f : coeff[3*j], coeff[3*j+1], coeff[3*j+2],
+                (chunk>1 && !polar && j==start) ? acc : nullptr,
+                fuse_sm ? sm : nullptr,
+                !fuse_sm);
             if (chunk==1) transform=m;
-            else {
+            else if (tc_full) {
+                if (j+1<end) {
+                    int status=tc_gemm(h,sm,s2,tmp,d,d,d,N,N,batch);
+                    if (status) return status;
+                    pack_half_dispatch(tmp,s2,small);
+                    status=tc_gemm(h,s2,sm,g,d,d,d,N,T,batch);
+                    if (status) return status;
+                }
+                if (j>start) {
+                    pack_half_dispatch(acc,s2,small);
+                    int status=tc_gemm(h,sm,s2,tmp,d,d,d,N,N,batch);
+                    if (status) return status;
+                    std::swap(acc,tmp);
+                }
+                transform=acc;
+            } else {
                 // All transforms are polynomials of the same symmetric Gram.
                 // Products commute in exact arithmetic; mirror the lower blocks
                 // to avoid evaluating both triangles of each product.
@@ -306,10 +399,7 @@ extern "C" int muon(cublasHandle_t h, Gradients* grads, float* p, float* mom, fl
                     continue;
                 }
                 // Accumulate in application order. Reuse tmp for G' = M G M^T.
-                if (j==start) {
-                    auto err=cudaMemcpyAsync(acc,m,small*sizeof(float),cudaMemcpyDeviceToDevice);
-                    if (err!=cudaSuccess) return err;
-                } else {
+                if (j>start) {
                     GEMM(m,acc,tmp,d,d,d,N,N);
                     std::swap(acc,tmp);
                 }
@@ -321,18 +411,31 @@ extern "C" int muon(cublasHandle_t h, Gradients* grads, float* p, float* mom, fl
             }
         }
         if (tc) {
-            pack_half<<<small/256,256>>>(transform,sm,small);
+            if (chunk>1 && !(tc_full && end-start==1)) pack_half_dispatch(transform,sm,small);
             int status=rows<=cols ? tc_gemm(h,sx,sm,y,l,d,d,N,T,batch)
                                   : tc_gemm(h,sm,sx,y,d,l,d,N,N,batch);
             if (status) return status;
         } else if (rows<=cols) GEMM(x,transform,y,l,d,d,N,T);
         else GEMM(transform,x,y,d,l,d,N,N);
-        if (chunk==1) residual<<<size/256,256>>>(y,x,coeff[3*start]);
+        if (chunk==1) residual<<<size/256,256>>>(y,x,coeff[3*start],(tc && start+1<steps) ? sx : nullptr);
         std::swap(x,y);
     }
     norms_of(x,y,norms,batch,d*l);
     energy<<<batch*l,256>>>(x,sums,norms,d,l,wide);
     variance<<<batch,256>>>(sums,v,beta,d,l);
+#ifdef FIRE_MUON_ROUND_PROBE
+    float* counts=nullptr;
+    if (probe_size) {
+        int offset=0;
+        while (offset<probe_size && probe_weights[offset]!=p) ++offset;
+        if (offset+batch>probe_size) return -3;
+        for (int j=1; j<batch; ++j)
+            if (probe_weights[offset+j]!=p+j*d*l) return -3;
+        counts=probe_counts+4*offset;
+    }
+    update<<<size/256,256>>>(p,x,sums,norms,d,l,wide,lr,wd,counts);
+#else
     update<<<size/256,256>>>(p,x,sums,norms,d,l,wide,lr,wd);
+#endif
     return cudaGetLastError();
 }

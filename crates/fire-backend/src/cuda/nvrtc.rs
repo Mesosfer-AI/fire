@@ -22,6 +22,9 @@ pub type NvrtcProgram = *mut c_void;
 /// NVRTC success status (`NVRTC_SUCCESS`).
 pub const NVRTC_SUCCESS: NvrtcResult = 0;
 
+/// NVRTC invalid compiler option status (`NVRTC_ERROR_INVALID_OPTION`).
+pub const NVRTC_ERROR_INVALID_OPTION: NvrtcResult = 5;
+
 /// Default relative directory for persisted NVRTC PTX files.
 pub const CUDA_DISK_CACHE_REL_DIR: &str = ".fire_cache/cuda";
 
@@ -125,12 +128,15 @@ macro_rules! load_nvrtc_sym {
 pub struct NvrtcCompiler {
     symbols: NvrtcSymbols,
     _lib: Option<Library>,
+    _builtins_lib: Option<Library>,
+    detected_major: Option<u32>,
 }
 
 impl fmt::Debug for NvrtcCompiler {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NvrtcCompiler")
             .field("dynamic_lib_loaded", &self._lib.is_some())
+            .field("detected_major", &self.detected_major)
             .finish()
     }
 }
@@ -153,30 +159,8 @@ impl Drop for NvrtcProgramGuard {
 }
 
 impl NvrtcCompiler {
-    /// Dynamically loads NVRTC from standard platform library filenames.
-    pub fn try_load() -> FireResult<Self> {
-        Self::try_load_from_candidates(nvrtc_library_candidates())
-    }
-
-    /// Dynamically loads NVRTC from `candidates` and resolves all 7 required symbols.
-    pub fn try_load_from_candidates(candidates: &[&str]) -> FireResult<Self> {
-        let mut loaded = None;
-        for name in candidates {
-            // SAFETY: Loading standard NVIDIA NVRTC shared library by filename; failure returns
-            // `BackendUnavailable` cleanly.
-            if let Ok(lib) = unsafe { Library::new(name) } {
-                loaded = Some(lib);
-                break;
-            }
-        }
-        let Some(lib) = loaded else {
-            return Err(FireError::BackendUnavailable(
-                "NVRTC library (nvrtc64_120_0.dll / libnvrtc.so.12 / libnvrtc.so) is not available"
-                    .into(),
-            ));
-        };
-
-        let symbols = NvrtcSymbols {
+    fn resolve_symbols(lib: &Library) -> FireResult<NvrtcSymbols> {
+        Ok(NvrtcSymbols {
             nvrtc_create_program: load_nvrtc_sym!(
                 lib,
                 b"nvrtcCreateProgram\0",
@@ -204,11 +188,55 @@ impl NvrtcCompiler {
                 b"nvrtcDestroyProgram\0",
                 FnNvrtcDestroyProgram
             ),
+        })
+    }
+
+    /// Dynamically loads NVRTC using tiered CUDA library discovery and resolves all 7 symbols.
+    pub fn try_load() -> FireResult<Self> {
+        let Some(loaded) = crate::cuda::lib_discovery::load_cuda_library_tiered(
+            nvrtc_library_candidates(),
+            None,
+            crate::cuda::lib_discovery::CudaCompanionKind::NvrtcBuiltins,
+        ) else {
+            return Err(FireError::BackendUnavailable(
+                "NVRTC library (nvrtc64_120_0.dll / libnvrtc.so.12 / libnvrtc.so) is not available"
+                    .into(),
+            ));
         };
+        let symbols = Self::resolve_symbols(&loaded.lib)?;
+        Ok(Self {
+            symbols,
+            _lib: Some(loaded.lib),
+            _builtins_lib: loaded.companion,
+            detected_major: loaded.detected_major,
+        })
+    }
+
+    /// Dynamically loads NVRTC from `candidates` and resolves all 7 required symbols.
+    pub fn try_load_from_candidates(candidates: &[&str]) -> FireResult<Self> {
+        let mut loaded = None;
+        for name in candidates {
+            // SAFETY: Loading standard NVIDIA NVRTC shared library by filename; failure returns
+            // `BackendUnavailable` cleanly.
+            if let Ok(lib) = unsafe { Library::new(name) } {
+                loaded = Some((lib, crate::cuda::lib_discovery::detect_cuda_major(name)));
+                break;
+            }
+        }
+        let Some((lib, detected_major)) = loaded else {
+            return Err(FireError::BackendUnavailable(
+                "NVRTC library (nvrtc64_120_0.dll / libnvrtc.so.12 / libnvrtc.so) is not available"
+                    .into(),
+            ));
+        };
+
+        let symbols = Self::resolve_symbols(&lib)?;
 
         Ok(Self {
             symbols,
             _lib: Some(lib),
+            _builtins_lib: None,
+            detected_major,
         })
     }
 
@@ -217,7 +245,15 @@ impl NvrtcCompiler {
         Self {
             symbols,
             _lib: None,
+            _builtins_lib: None,
+            detected_major: None,
         }
+    }
+
+    /// Returns the CUDA major version detected from the loaded NVRTC library, if known.
+    #[inline]
+    pub fn detected_major(&self) -> Option<u32> {
+        self.detected_major
     }
 
     /// Compiles CUDA C++ `source` into a NUL-terminated PTX byte buffer.
@@ -234,15 +270,63 @@ impl NvrtcCompiler {
             FireError::InvalidArgument(format!("NVRTC source contains interior NUL byte: {e}"))
         })?;
 
+        match self.compile_once(name, &c_name, &c_src, options) {
+            Ok(ptx) => Ok(ptx),
+            Err((Some(NVRTC_ERROR_INVALID_OPTION), first_err)) => {
+                const ARCH_PREFIX: &str = "--gpu-architecture=compute_";
+                const FALLBACK_ARCHS: [u32; 3] = [90, 80, 75];
+
+                let arch_match = options.iter().enumerate().find_map(|(idx, opt)| {
+                    opt.strip_prefix(ARCH_PREFIX)
+                        .and_then(|num| num.parse::<u32>().ok())
+                        .map(|arch| (idx, arch))
+                });
+                let Some((arch_idx, requested_arch)) = arch_match else {
+                    return Err(first_err);
+                };
+
+                for fallback_arch in FALLBACK_ARCHS {
+                    if !(75..requested_arch).contains(&fallback_arch) {
+                        continue;
+                    }
+                    let fallback_flag = format!("{ARCH_PREFIX}{fallback_arch}");
+                    let mut retry_opts = options.to_vec();
+                    retry_opts[arch_idx] = fallback_flag.as_str();
+                    match self.compile_once(name, &c_name, &c_src, &retry_opts) {
+                        Ok(ptx) => return Ok(ptx),
+                        Err((Some(NVRTC_ERROR_INVALID_OPTION), _)) => continue,
+                        Err((_, other_err)) => return Err(other_err),
+                    }
+                }
+                Err(first_err)
+            }
+            Err((_, err)) => Err(err),
+        }
+    }
+
+    fn compile_once(
+        &self,
+        name: &str,
+        c_name: &CString,
+        c_src: &CString,
+        options: &[&str],
+    ) -> Result<Vec<u8>, (Option<NvrtcResult>, FireError)> {
         let mut c_opts = Vec::with_capacity(options.len());
         for &opt in options {
             c_opts.push(CString::new(opt).map_err(|e| {
-                FireError::InvalidArgument(format!("Invalid NVRTC option '{opt}': {e}"))
+                (
+                    None,
+                    FireError::InvalidArgument(format!("Invalid NVRTC option '{opt}': {e}")),
+                )
             })?);
         }
         let opt_ptrs: Vec<*const c_char> = c_opts.iter().map(|s| s.as_ptr()).collect();
-        let num_opts = c_int::try_from(opt_ptrs.len())
-            .map_err(|_| FireError::InvalidArgument("Too many NVRTC compiler options".into()))?;
+        let num_opts = c_int::try_from(opt_ptrs.len()).map_err(|_| {
+            (
+                None,
+                FireError::InvalidArgument("Too many NVRTC compiler options".into()),
+            )
+        })?;
 
         let mut prog: NvrtcProgram = ptr::null_mut();
         // SAFETY: `c_src` and `c_name` are valid NUL-terminated C strings alive for the call;
@@ -258,9 +342,12 @@ impl NvrtcCompiler {
             )
         };
         if create_st != NVRTC_SUCCESS || prog.is_null() {
-            return Err(FireError::BackendError(format!(
-                "nvrtcCreateProgram('{name}') failed with nvrtcResult {create_st}"
-            )));
+            return Err((
+                None,
+                FireError::BackendError(format!(
+                    "nvrtcCreateProgram('{name}') failed with nvrtcResult {create_st}"
+                )),
+            ));
         }
 
         let guard = NvrtcProgramGuard {
@@ -279,18 +366,24 @@ impl NvrtcCompiler {
             unsafe { (self.symbols.nvrtc_compile_program)(guard.prog, num_opts, opts_ptr) };
         if compile_st != NVRTC_SUCCESS {
             let log = self.fetch_program_log(guard.prog);
-            return Err(FireError::BackendError(format!(
-                "NVRTC compilation failed for '{name}' (code {compile_st}): {log}"
-            )));
+            return Err((
+                Some(compile_st),
+                FireError::BackendError(format!(
+                    "NVRTC compilation failed for '{name}' (code {compile_st}): {log}"
+                )),
+            ));
         }
 
         let mut ptx_size: usize = 0;
         // SAFETY: `guard.prog` compiled successfully and `&mut ptx_size` is a valid output slot.
         let size_st = unsafe { (self.symbols.nvrtc_get_ptx_size)(guard.prog, &mut ptx_size) };
         if size_st != NVRTC_SUCCESS || ptx_size == 0 {
-            return Err(FireError::BackendError(format!(
-                "nvrtcGetPTXSize('{name}') failed with nvrtcResult {size_st} (size={ptx_size})"
-            )));
+            return Err((
+                None,
+                FireError::BackendError(format!(
+                    "nvrtcGetPTXSize('{name}') failed with nvrtcResult {size_st} (size={ptx_size})"
+                )),
+            ));
         }
 
         let mut ptx = vec![0u8; ptx_size];
@@ -298,9 +391,12 @@ impl NvrtcCompiler {
         let get_st =
             unsafe { (self.symbols.nvrtc_get_ptx)(guard.prog, ptx.as_mut_ptr().cast::<c_char>()) };
         if get_st != NVRTC_SUCCESS {
-            return Err(FireError::BackendError(format!(
-                "nvrtcGetPTX('{name}') failed with nvrtcResult {get_st}"
-            )));
+            return Err((
+                None,
+                FireError::BackendError(format!(
+                    "nvrtcGetPTX('{name}') failed with nvrtcResult {get_st}"
+                )),
+            ));
         }
 
         // `cuModuleLoadData` requires PTX text images to be NUL-terminated.

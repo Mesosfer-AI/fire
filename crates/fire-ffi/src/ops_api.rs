@@ -17,7 +17,8 @@ use crate::handles::{
     catch_cstring, catch_handle, catch_i32, catch_i64, catch_status, decode_device, get_tensor,
     insert_adamw, insert_adamw8bit, insert_int8_linear, insert_sgd, insert_tensor, read_cstr,
     read_slice, remove_adamw, remove_adamw8bit, remove_int8_linear, remove_sgd, remove_tensor,
-    with_adamw8bit_mut, with_adamw_mut, with_int8_linear, with_sgd_mut, write_slice,
+    validate_out_ptr, with_adamw8bit_mut, with_adamw_mut, with_int8_linear, with_sgd_mut,
+    write_out_scalar, write_slice,
 };
 
 thread_local! {
@@ -141,6 +142,20 @@ pub extern "C" fn fire_op_matmul(a: u64, b: u64) -> u64 {
         let ta = get_tensor(a)?;
         let tb = get_tensor(b)?;
         insert_tensor(ta.matmul(&tb)?)
+    })
+}
+
+/// Multiplies CUDA FP16 matrices into FP32.
+#[no_mangle]
+pub extern "C" fn fire_op_matmul_fp32_out(a: u64, b: u64) -> u64 {
+    catch_handle(|| insert_tensor(get_tensor(a)?.matmul_fp32_out(&get_tensor(b)?)?))
+}
+
+/// Applies a CUDA FP16 linear transform with FP32 master weight gradients.
+#[no_mangle]
+pub extern "C" fn fire_op_linear_fp32_grad(x: u64, weight: u64, fp32_out: i32) -> u64 {
+    catch_handle(|| {
+        insert_tensor(get_tensor(x)?.linear_fp32_grad(&get_tensor(weight)?, fp32_out != 0)?)
     })
 }
 
@@ -276,6 +291,102 @@ pub extern "C" fn fire_adamw_step(handle: u64) -> i32 {
     catch_status(|| with_adamw_mut(handle, |opt| opt.step()))
 }
 
+/// Executes one `AdamW` parameter update step with fused gradient scaling `grad_scale`.
+#[no_mangle]
+pub extern "C" fn fire_adamw_step_scaled(handle: u64, grad_scale: f32) -> i32 {
+    catch_status(|| with_adamw_mut(handle, |opt| opt.step_scaled(grad_scale)))
+}
+
+/// Exports per-parameter `AdamW` state (`step`, `exp_avg`, `exp_avg_sq`) for `param_idx` in group 0.
+///
+/// Writes `0` to `out_exp_avg` or `out_exp_avg_sq` when the corresponding moment buffer is absent.
+///
+/// # Safety
+/// `out_step`, `out_exp_avg`, and `out_exp_avg_sq` must each be valid non-null aligned writable
+/// pointers to a single `u64`.
+#[no_mangle]
+pub unsafe extern "C" fn fire_adamw_get_param_state(
+    handle: u64,
+    param_idx: usize,
+    out_step: *mut u64,
+    out_exp_avg: *mut u64,
+    out_exp_avg_sq: *mut u64,
+) -> i32 {
+    catch_status(|| {
+        validate_out_ptr(out_step, 1, "out_step")?;
+        validate_out_ptr(out_exp_avg, 1, "out_exp_avg")?;
+        validate_out_ptr(out_exp_avg_sq, 1, "out_exp_avg_sq")?;
+
+        let (step, exp_avg, exp_avg_sq) =
+            with_adamw_mut(handle, |opt| opt.get_param_state(0, param_idx))?;
+
+        let m_handle = match exp_avg {
+            Some(t) => insert_tensor(t)?,
+            None => 0,
+        };
+        let v_handle = match exp_avg_sq {
+            Some(t) => match insert_tensor(t) {
+                Ok(h) => h,
+                Err(err) => {
+                    if m_handle != 0 {
+                        let _ = remove_tensor(m_handle);
+                    }
+                    return Err(err);
+                }
+            },
+            None => 0,
+        };
+
+        // SAFETY: All three pointers were validated by `validate_out_ptr` for one `u64` write.
+        unsafe {
+            write_out_scalar(out_step, step);
+            write_out_scalar(out_exp_avg, m_handle);
+            write_out_scalar(out_exp_avg_sq, v_handle);
+        }
+        Ok(())
+    })
+}
+
+/// Restores per-parameter `AdamW` state (`step`, optional `exp_avg`/`exp_avg_sq` handles where `0`
+/// means `None`) and group 0 hyperparameters for `param_idx`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn fire_adamw_set_param_state(
+    handle: u64,
+    param_idx: usize,
+    step: u64,
+    exp_avg: u64,
+    exp_avg_sq: u64,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    weight_decay: f32,
+) -> i32 {
+    catch_status(|| {
+        let m_tensor = if exp_avg == 0 {
+            None
+        } else {
+            Some(get_tensor(exp_avg)?)
+        };
+        let v_tensor = if exp_avg_sq == 0 {
+            None
+        } else {
+            Some(get_tensor(exp_avg_sq)?)
+        };
+        let cfg = AdamWConfig {
+            lr,
+            beta1,
+            beta2,
+            eps,
+            weight_decay,
+        };
+        with_adamw_mut(handle, |opt| {
+            opt.set_param_state(0, param_idx, step, m_tensor, v_tensor, cfg)
+        })
+    })
+}
+
 /// Attempts the packed CUDA FP32 AdamW update used in the NanoChat trial.
 /// Returns 1 on update, 0 if ineligible, and -1 on error.
 #[no_mangle]
@@ -305,6 +416,61 @@ pub extern "C" fn fire_adamw_f32_cuda_step(
                 negative_step_size,
             ],
         )?;
+        Ok(i32::from(applied))
+    })
+}
+
+/// Attempts a batched packed CUDA FP32 AdamW update across `count` parameter sets.
+///
+/// `handles_ptr` contains `4 * count` tensor handles (`[param, grad, first, second]` per item)
+/// and `coeffs_ptr` contains `7 * count` FP32 scalars
+/// (`[decay, first_weight, second_weight, bias2, eps, neg_step, grad_scale]` per item).
+/// Returns 1 on update, 0 if ineligible or empty, and -1 on error.
+///
+/// # Safety
+/// `handles_ptr` must be valid for `4 * count` `u64` reads and `coeffs_ptr` for `7 * count` `f32`
+/// reads when `count > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn fire_adamw_f32_cuda_multi_step(
+    handles_ptr: *const u64,
+    coeffs_ptr: *const f32,
+    count: usize,
+) -> i32 {
+    catch_i32(|| {
+        if count == 0 {
+            return Ok(0);
+        }
+        let handle_len = count.checked_mul(4).ok_or_else(|| {
+            FireError::InvalidArgument(format!(
+                "fire_adamw_f32_cuda_multi_step: count {count} overflows handles length"
+            ))
+        })?;
+        let coeff_len = count.checked_mul(7).ok_or_else(|| {
+            FireError::InvalidArgument(format!(
+                "fire_adamw_f32_cuda_multi_step: count {count} overflows coeffs length"
+            ))
+        })?;
+        // SAFETY: Caller guarantees `handles_ptr` has `4 * count` valid `u64` reads and
+        // `coeffs_ptr` has `7 * count` valid `f32` reads.
+        let handles = unsafe { read_slice(handles_ptr, handle_len, "handles_ptr")? };
+        let coeffs = unsafe { read_slice(coeffs_ptr, coeff_len, "coeffs_ptr")? };
+        let mut owned = Vec::with_capacity(count);
+        for i in 0..count {
+            let h = &handles[i * 4..i * 4 + 4];
+            let c = &coeffs[i * 7..i * 7 + 7];
+            owned.push((
+                get_tensor(h[0])?,
+                get_tensor(h[1])?,
+                get_tensor(h[2])?,
+                get_tensor(h[3])?,
+                [c[0], c[1], c[2], c[3], c[4], c[5], c[6]],
+            ));
+        }
+        let refs: Vec<(&Tensor, &Tensor, &Tensor, &Tensor, [f32; 7])> = owned
+            .iter()
+            .map(|(p, g, m, v, c)| (p, g, m, v, *c))
+            .collect();
+        let applied = Tensor::try_adamw_f32_multi_cuda_(&refs)?;
         Ok(i32::from(applied))
     })
 }
@@ -539,12 +705,20 @@ pub unsafe extern "C" fn fire_residual_rms768(
 /// `out_norm` must point to one writable u64.
 #[no_mangle]
 pub unsafe extern "C" fn fire_mix_rms768(
-    x: u64, branch: u64, a: u64, b: u64, eps: f32, out_norm: *mut u64,
+    x: u64,
+    branch: u64,
+    a: u64,
+    b: u64,
+    eps: f32,
+    out_norm: *mut u64,
 ) -> u64 {
     catch_handle(|| {
         let slot = write_slice(out_norm, 1, "out_norm")?;
         let (sum, norm) = get_tensor(x)?.mix_rms768(
-            &get_tensor(branch)?, &get_tensor(a)?, &get_tensor(b)?, eps,
+            &get_tensor(branch)?,
+            &get_tensor(a)?,
+            &get_tensor(b)?,
+            eps,
         )?;
         let handle = insert_tensor(sum)?;
         match insert_tensor(norm) {
@@ -1016,4 +1190,170 @@ pub extern "C" fn fire_sgd_set_lr(handle: u64, lr: f32) -> i32 {
             Ok(())
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fire_types::Device;
+
+    #[test]
+    fn adamw_f32_cuda_multi_step_ffi_guards_and_cpu_ineligible() {
+        // SAFETY: Zero-count call does not dereference pointers.
+        assert_eq!(
+            unsafe { fire_adamw_f32_cuda_multi_step(std::ptr::null(), std::ptr::null(), 0) },
+            0
+        );
+
+        let coeffs = [0.998f32, 0.2, 0.01, 0.09, 1e-8, -0.01, 1.0];
+        // SAFETY: Null handle pointer with count == 1 is rejected before reading.
+        assert_eq!(
+            unsafe { fire_adamw_f32_cuda_multi_step(std::ptr::null(), coeffs.as_ptr(), 1) },
+            -1
+        );
+
+        let p = insert_tensor(Tensor::from_f32(&[1.0, 2.0], &[2], Device::Cpu).expect("p"))
+            .expect("h_p");
+        let g = insert_tensor(Tensor::from_f32(&[0.5, -0.5], &[2], Device::Cpu).expect("g"))
+            .expect("h_g");
+        let m = insert_tensor(Tensor::from_f32(&[0.0, 0.0], &[2], Device::Cpu).expect("m"))
+            .expect("h_m");
+        let v = insert_tensor(Tensor::from_f32(&[0.0, 0.0], &[2], Device::Cpu).expect("v"))
+            .expect("h_v");
+        let handles = [p, g, m, v];
+
+        // SAFETY: Valid 4-handle and 7-coeff buffers; CPU tensors are ineligible -> returns 0.
+        assert_eq!(
+            unsafe { fire_adamw_f32_cuda_multi_step(handles.as_ptr(), coeffs.as_ptr(), 1) },
+            0
+        );
+        // SAFETY: Null coeffs pointer with count == 1 is rejected -> returns -1.
+        assert_eq!(
+            unsafe { fire_adamw_f32_cuda_multi_step(handles.as_ptr(), std::ptr::null(), 1) },
+            -1
+        );
+        for h in handles {
+            let _ = remove_tensor(h);
+        }
+    }
+
+    #[test]
+    fn adamw_step_scaled_and_param_state_ffi_guards_and_roundtrip() {
+        let p = Tensor::from_f32(&[2.0, -4.0], &[2], Device::Cpu).expect("p");
+        p.set_grad(Some(
+            Tensor::from_f32(&[4.0, -8.0], &[2], Device::Cpu).expect("g"),
+        ));
+        let p_h = insert_tensor(p.clone()).expect("p_h");
+        let params = [p_h];
+        // SAFETY: `params` points to 1 valid tensor handle.
+        let opt_h = unsafe { fire_adamw_new(params.as_ptr(), 1, 0.1, 0.9, 0.999, 1e-8, 0.01) };
+        assert_ne!(opt_h, 0);
+
+        let mut step_out = 99u64;
+        let mut m_out = 99u64;
+        let mut v_out = 99u64;
+        // SAFETY: Null output pointers are rejected before dereferencing.
+        assert_eq!(
+            unsafe {
+                fire_adamw_get_param_state(opt_h, 0, std::ptr::null_mut(), &mut m_out, &mut v_out)
+            },
+            -1
+        );
+        // SAFETY: Null output pointers are rejected before dereferencing.
+        assert_eq!(
+            unsafe {
+                fire_adamw_get_param_state(
+                    opt_h,
+                    0,
+                    &mut step_out,
+                    std::ptr::null_mut(),
+                    &mut v_out,
+                )
+            },
+            -1
+        );
+        // SAFETY: Null output pointers are rejected before dereferencing.
+        assert_eq!(
+            unsafe {
+                fire_adamw_get_param_state(
+                    opt_h,
+                    0,
+                    &mut step_out,
+                    &mut m_out,
+                    std::ptr::null_mut(),
+                )
+            },
+            -1
+        );
+
+        assert_eq!(fire_adamw_step_scaled(opt_h, f32::NAN), -1);
+        assert_eq!(fire_adamw_step_scaled(opt_h, 0.25), 0);
+
+        // SAFETY: All three output pointers are valid writable aligned `u64` pointers.
+        assert_eq!(
+            unsafe { fire_adamw_get_param_state(opt_h, 0, &mut step_out, &mut m_out, &mut v_out) },
+            0
+        );
+        assert_eq!(step_out, 1);
+        assert_ne!(m_out, 0);
+        assert_ne!(v_out, 0);
+        let m_vals = get_tensor(m_out).expect("m").to_f32_vec().expect("m vec");
+        let v_vals = get_tensor(v_out).expect("v").to_f32_vec().expect("v vec");
+
+        let p2_h = insert_tensor(Tensor::from_f32(&[2.0, -4.0], &[2], Device::Cpu).expect("p2"))
+            .expect("p2_h");
+        let params2 = [p2_h];
+        // SAFETY: `params2` points to 1 valid tensor handle.
+        let opt2_h = unsafe { fire_adamw_new(params2.as_ptr(), 1, 0.1, 0.9, 0.999, 1e-8, 0.01) };
+        assert_ne!(opt2_h, 0);
+        assert_eq!(
+            fire_adamw_set_param_state(opt2_h, 0, 7, m_out, v_out, 0.05, 0.85, 0.99, 1e-6, 0.02),
+            0
+        );
+
+        let mut step2 = 0u64;
+        let mut m2_out = 0u64;
+        let mut v2_out = 0u64;
+        // SAFETY: All three output pointers are valid writable aligned `u64` pointers.
+        assert_eq!(
+            unsafe { fire_adamw_get_param_state(opt2_h, 0, &mut step2, &mut m2_out, &mut v2_out) },
+            0
+        );
+        assert_eq!(step2, 7);
+        assert_eq!(
+            get_tensor(m2_out)
+                .expect("m2")
+                .to_f32_vec()
+                .expect("m2 vec"),
+            m_vals
+        );
+        assert_eq!(
+            get_tensor(v2_out)
+                .expect("v2")
+                .to_f32_vec()
+                .expect("v2 vec"),
+            v_vals
+        );
+
+        // Zero handles reset moments to None.
+        assert_eq!(
+            fire_adamw_set_param_state(opt2_h, 0, 0, 0, 0, 0.05, 0.85, 0.99, 1e-6, 0.02),
+            0
+        );
+        let mut step3 = 99u64;
+        let mut m3_out = 99u64;
+        let mut v3_out = 99u64;
+        // SAFETY: All three output pointers are valid writable aligned `u64` pointers.
+        assert_eq!(
+            unsafe { fire_adamw_get_param_state(opt2_h, 0, &mut step3, &mut m3_out, &mut v3_out) },
+            0
+        );
+        assert_eq!((step3, m3_out, v3_out), (0, 0, 0));
+
+        let _ = fire_adamw_free(opt_h);
+        let _ = fire_adamw_free(opt2_h);
+        for h in [p_h, p2_h, m_out, v_out, m2_out, v2_out] {
+            let _ = remove_tensor(h);
+        }
+    }
 }

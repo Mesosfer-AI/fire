@@ -5,8 +5,11 @@ environment from other packages with a top-level module named `fire`.
 The wheel contains a host-specific Rust shared library called through
 `ctypes`. Python package metadata follows `fire.__version__`. A `py3-none`
 tag describes the Python ABI. The last tag still has to match the host.
-Linux builds are local Linux wheels with a dependency on the host libc.
-They have no manylinux portability certification.
+Linux builds are local Ubuntu 22.04+ wheels (`glibc >= 2.35`) with no
+`manylinux` portability certification.
+
+See the [Private Beta onboarding guide](private-beta.md) for the tester
+matrix and onboarding checklist.
 
 ## Build and install
 
@@ -28,7 +31,7 @@ python -m venv .venv
 python -m venv .venv
 .venv\Scripts\python.exe -m pip install --no-index --no-deps dist\fire_ml-0.2.0-py3-none-win_amd64.whl
 .venv\Scripts\python.exe -m pip check
-.venv\Scripts\python.exe -I scripts/release_smoke.py
+.venv\Scripts\python.exe -I scripts\release_smoke.py
 ```
 
 Leave `FIRE_FFI_LIB` and `PYTHONPATH` unset. The smoke test verifies the
@@ -48,15 +51,28 @@ assert x.grad.tolist() == [2., 4., 6.]
 device = "cuda" if fire.cuda_is_available() else "cpu"
 layer = fire.nn.Linear(16, 8, seed=73, device=device)
 optimizer = fire.optim.AdamW(layer.parameters(), lr=0.001)
+scaler = fire.amp.GradScaler(device=device, enabled=(device == "cuda"))
+
 batch = fire.randn((32, 16), seed=42).to(device=device)
 y = layer(batch)  # [32, 8]
 objective = (y * y).mean()
-objective.backward()
-optimizer.step()
+scaler.scale(objective).backward()
+scaler.step(optimizer)
+scaler.update()
 optimizer.zero_grad()
-fire.save({"model": layer.state_dict()}, "weights.safetensors")
-state = fire.load("weights.safetensors", map_location=device)
+
+fire.save(
+    {
+        "model": layer.state_dict(),
+        "optimizer": optimizer.state_dict(),
+        "scaler": scaler.state_dict(),
+    },
+    "checkpoint.safetensors",
+)
+state = fire.load("checkpoint.safetensors", map_location=device)
 layer.load_state_dict(state["model"])
+optimizer.load_state_dict(state["optimizer"])
+scaler.load_state_dict(state["scaler"])
 ```
 
 | API | Contract |
@@ -65,46 +81,88 @@ layer.load_state_dict(state["model"])
 | `fire.from_numpy(a)`, `x.detach().cpu().numpy()` | Exchange arrays with NumPy. Install NumPy separately. |
 | `fire.no_grad()` | Context manager for evaluation and parameter copies. |
 | `fire.scaled_dot_product_attention(q, k, v, is_causal=True)` | Q, K and V in [batch, heads, tokens, width]. D12 uses [4, 6, 512, 128]. |
-| `fire.cuda.synchronize()` | Wait for GPU work before stopping a host timer. |
+| `fire.optim.AdamW` | Decoupled AdamW with batched CUDA FP32 multi-tensor updates and full `state_dict()` / `load_state_dict()` export/import compatible with `fire.save` / `fire.load`. |
+| `fire.optim.install_multi_adamw(optimizer, ...)` | Helper attaching Fire's batched multi-tensor CUDA FP32 AdamW step path to compatible parameter groups. |
+| `fire.amp.GradScaler`, `fire.amp.DynamicScaler` | Native CUDA NVRTC-backed dynamic loss scaling (`scale`, `unscale_`, `step`, `update`, `enable_deferred`, `state_dict`, `load_state_dict`). |
+| `fire.cuda.get_device_capability(0)`, `fire.cuda.synchronize()` | Query GPU compute capability `(major, minor)` and synchronize before stopping a host timer. |
 | `fire.reset_execution_stats()`, `fire.execution_stats()` | Measure native calls and CPU fallbacks between boundaries. |
-| `fire.save(obj, path)`, `fire.load(path, map_location=...)` | Fire Safetensors bundle for tensors and supported nested containers. |
+| `fire.save(obj, path)`, `fire.load(path, map_location=...)` | Pickle-free Fire Safetensors bundle for tensors and supported nested containers. |
 
-The example saves model weights only. A training restart also needs
-optimizer state, step and sampler state. See [recovery](recovery.md).
-The native `fire.optim.AdamW` wrapper has no general state export.
-The NanoChat test uses NanoChat's own optimizer and a separate compiled
-Muon helper from the benchmark tree.
+Native `fire.optim.AdamW` executes batched CUDA FP32 multi-tensor updates and
+supports full `state_dict()` / `load_state_dict()` round-tripping alongside
+`fire.amp.GradScaler` (`scale`, `unscale_`, `step`, `update`, `enable_deferred`,
+`state_dict`, `load_state_dict`) and `fire.amp.DynamicScaler` through
+`fire.save` / `fire.load`. For a complete training restart, also persist step
+counters, LR schedule state, and data-sampler state; see [recovery](recovery.md).
+The NanoChat D12 benchmark test uses NanoChat's own `MuonAdamW` optimizer and
+a separate compiled Muon helper from the benchmark tree.
+
+## Automatic CUDA 12/13 library discovery
+
+Fire does not bundle proprietary NVIDIA CUDA libraries inside the wheel. At
+runtime it dynamically discovers and loads `libnvrtc` (+ `libnvrtc-builtins`),
+`libcublas` (+ `libcublasLt`), `libcusolver`, and `libcuda` (or their Windows
+DLL equivalents: `nvrtc64_*`, `nvrtc-builtins64_*`, `cublas64_*`, `cublasLt64_*`,
+`cusolver64_*`, `nvcuda.dll`) in the following precedence order:
+
+1. `FIRE_CUDA_LIB_DIRS` (explicit override; OS path-list separator)
+2. `LD_LIBRARY_PATH` (Linux) / `PATH` (Windows) and standard OS dynamic loader search paths
+3. Active Python environment `site-packages/nvidia/*/lib` (Linux) or `site-packages/nvidia/*/bin` (Windows)
+4. `CUDA_HOME` / `CUDA_PATH`
+5. Standard system toolkit and driver locations (`/usr/local/cuda*`, `/usr/lib64-nvidia` on Linux; default NVIDIA GPU Computing Toolkit installs on Windows)
+
+Because of auto-discovery, setting `LD_LIBRARY_PATH` is optional by default on
+hosts with either a system CUDA 12/13 Toolkit or pip-installed NVIDIA runtime
+wheels (such as `nvidia-cuda-nvrtc-cu12` and `nvidia-cublas-cu12`). When both
+CUDA 12 and CUDA 13 libraries are installed on the same host, `FIRE_CUDA_LIB_DIRS`
+or `LD_LIBRARY_PATH` is still honored first so you can explicitly pin a specific
+CUDA major in separate processes.
 
 ## Regression checks
+
+Ubuntu 22.04+ x64:
 
 ```bash
 .venv/bin/python -I scripts/release_recovery.py --steps 10000
 .venv/bin/python -m pip install numpy
-.venv/bin/python -I scripts/release_gpu.py --expect-gpu T4 --expect-cuda 12 --out gpu.json
+.venv/bin/python -I scripts/release_gpu.py --out gpu.json
 .venv/bin/python -I scripts/release_recovery.py --device cuda --steps 5000
 ```
 
-The GPU probe requires Linux, one visible NVIDIA GPU, a compatible driver,
-NVRTC with builtins, cuBLAS and its dependencies on the loader path. These
-are external to the wheel. Use separate processes for each CUDA major.
-Check both loaded versions in the report. If both majors are installed,
-Fire tries version 12 first. The probe checks FP16 matmul and causal
-attention forward and backward against FP32 NumPy with absolute tolerance
-0.005 and relative tolerance 0.01, and rejects CPU fallback.
+Windows x64 (PowerShell):
 
-On the tested Colab image the driver lived in `/usr/lib64-nvidia`.
-The following commands ran in separate processes with the CUDA packages
-provided by the host. Adapt the library paths to the Colab image. If the
-image lacks ensurepip, run `python -m venv --without-pip .venv` and install
-with `python -m pip --python .venv/bin/python install --no-index --no-deps dist/fire_ml-0.2.0-py3-none-linux_x86_64.whl`.
+```powershell
+.venv\Scripts\python.exe -I scripts\release_recovery.py --steps 10000
+.venv\Scripts\python.exe -m pip install numpy
+.venv\Scripts\python.exe -I scripts\release_gpu.py --out gpu.json
+.venv\Scripts\python.exe -I scripts\release_recovery.py --device cuda --steps 5000
+```
+
+`scripts/release_gpu.py` supports both **Ubuntu 22.04+ Linux** and **Windows x64**
+with one visible NVIDIA GPU (`sm_75+`), a compatible driver, and CUDA 12 or 13
+libraries (NVRTC with builtins and cuBLAS). It dynamically queries the GPU's
+compute capability (`sm_75+`), checks FP16 matmul, FP32-output MLP projection,
+causal attention forward and backward against FP32 NumPy (`atol=0.005`,
+`rtol=0.01`), native `GradScaler` + batched `AdamW` execution, and rejects any
+CPU fallback (`cpu_fallback_ops == 0`).
+
+Pass `--expect-gpu <MODEL>` and `--expect-cuda <12|13>` when asserting a
+specific target environment. On multi-CUDA Linux hosts (such as Colab images
+where both CUDA 12 and CUDA 13 packages are installed and the driver lives in
+`/usr/lib64-nvidia`), test each CUDA major in a separate process by explicitly
+pinning `LD_LIBRARY_PATH` (or `FIRE_CUDA_LIB_DIRS`):
 
 ```bash
 lib=/usr/local/lib/python3.13/dist-packages/nvidia
 LD_LIBRARY_PATH="$lib/cublas/lib:$lib/cuda_nvrtc/lib:/usr/lib64-nvidia" \
-  .venv/bin/python -I scripts/release_gpu.py --expect-gpu T4 --expect-cuda 12
+  .venv/bin/python -I scripts/release_gpu.py --expect-gpu T4 --expect-cuda 12 --out gpu-cu12.json
 LD_LIBRARY_PATH="$lib/cu13/lib:/usr/lib64-nvidia" \
-  .venv/bin/python -I scripts/release_gpu.py --expect-gpu T4 --expect-cuda 13
+  .venv/bin/python -I scripts/release_gpu.py --expect-gpu T4 --expect-cuda 13 --out gpu-cu13.json
 ```
+
+If a Linux container lacks `ensurepip`, run `python -m venv --without-pip .venv`
+and install with
+`python -m pip --python .venv/bin/python install --no-index --no-deps dist/fire_ml-0.2.0-py3-none-linux_x86_64.whl`.
 
 [Wheel CI](../.github/workflows/wheel.yml) builds and tests on pull requests
 and pushes to main or master. To test additional GPUs, dispatch the workflow

@@ -769,8 +769,10 @@ pub unsafe extern "C" fn fire_tensor_from_dlpack(
     })
 }
 
-/// Writes the exact CPU memory address (`base_ptr + storage_offset * elem_size`) of `handle`
-/// into `*out_ptr`, returning `0` on success or `-1` on error (e.g. non-CPU tensor).
+/// Writes the raw element-0 memory address (`base_ptr + storage_offset * elem_size`) of `handle`
+/// into `*out_ptr`, returning `0` on success or `-1` on error (e.g. OpenCL iGPU buffer handles).
+///
+/// Supports CPU, CUDA, ROCm, and Meta tensors (`0` for `Device::Meta` and empty storages).
 ///
 /// # Safety
 /// `out_ptr` must be a valid non-null, aligned, writable pointer to a `usize` (may be uninitialized).
@@ -778,7 +780,7 @@ pub unsafe extern "C" fn fire_tensor_from_dlpack(
 pub unsafe extern "C" fn fire_tensor_data_ptr(handle: u64, out_ptr: *mut usize) -> i32 {
     catch_status(|| {
         validate_out_ptr(out_ptr, 1, "out_ptr")?;
-        let addr = get_tensor(handle)?.cpu_data_ptr()?;
+        let addr = get_tensor(handle)?.raw_data_ptr()?;
         // SAFETY: `out_ptr` was validated non-null, aligned, and non-wrapping; caller guarantees writability for one `usize`.
         unsafe { write_out_scalar(out_ptr, addr) };
         Ok(())
@@ -1254,5 +1256,34 @@ mod tests {
         remove_tensor(h_reent).unwrap();
         assert_eq!(companion_slot.load(Ordering::Acquire), 0);
         assert!(get_tensor(companion).is_err());
+    }
+
+    #[test]
+    fn test_fire_tensor_data_ptr_meta_sliced_view_and_null_out_ptr() {
+        let meta = Tensor::empty(&[2, 3], DType::F32, Device::Meta).unwrap();
+        let h_meta = insert_tensor(meta).unwrap();
+        let mut meta_addr = usize::MAX;
+        // SAFETY: `&mut meta_addr` is aligned and writable for one `usize`.
+        assert_eq!(unsafe { fire_tensor_data_ptr(h_meta, &mut meta_addr) }, 0);
+        assert_eq!(meta_addr, 0);
+        remove_tensor(h_meta).unwrap();
+
+        let base = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3], Device::Cpu).unwrap();
+        let view = base.narrow(0, 1, 1).unwrap();
+        assert_eq!(view.storage_offset(), 3);
+        let h_base = insert_tensor(base).unwrap();
+        let h_view = insert_tensor(view).unwrap();
+        let mut base_addr = 0usize;
+        let mut view_addr = 0usize;
+        // SAFETY: `&mut base_addr` and `&mut view_addr` are aligned and writable for one `usize`.
+        assert_eq!(unsafe { fire_tensor_data_ptr(h_base, &mut base_addr) }, 0);
+        assert_eq!(unsafe { fire_tensor_data_ptr(h_view, &mut view_addr) }, 0);
+        assert_ne!(base_addr, 0);
+        assert_eq!(view_addr, base_addr + 3 * std::mem::size_of::<f32>());
+
+        // SAFETY: Null `out_ptr` is rejected cleanly before writing.
+        assert_eq!(unsafe { fire_tensor_data_ptr(h_view, ptr::null_mut()) }, -1);
+        remove_tensor(h_view).unwrap();
+        remove_tensor(h_base).unwrap();
     }
 }

@@ -336,7 +336,7 @@ fn wave13_cuda_and_rocm_full_kernel_catalogs_have_80_unique_valid_standalone_ker
     }
     assert_eq!(cuda_seen.len(), 80);
 
-    let rocm_w13 = rocm::kernels_wave13::wave13_rocm_kernel_catalog();
+    let rocm_w13 = rocm::wave13_rocm_kernel_catalog();
     assert_eq!(
         rocm_w13.len(),
         12,

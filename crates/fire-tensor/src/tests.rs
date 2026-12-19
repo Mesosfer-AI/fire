@@ -5,6 +5,40 @@ use fire_types::{DType, Device, FireError, FireResult};
 use crate::{checkpoint, is_grad_enabled, no_grad, NoGradGuard, Tensor};
 
 #[test]
+fn linear_fp32_grad_requires_cuda() -> FireResult<()> {
+    let x = Tensor::ones(&[2, 3], DType::F16, Device::Cpu)?;
+    let w = Tensor::ones(&[1, 3], DType::F32, Device::Cpu)?;
+    assert!(matches!(
+        x.linear_fp32_grad(&w, false),
+        Err(FireError::DeviceMismatch(_))
+    ));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires CUDA and cuBLAS"]
+fn linear_fp32_grad_preserves_weight_sums_between_half_values() -> FireResult<()> {
+    let dev = Device::Cuda(0);
+    for fp32_out in [false, true] {
+        let x = Tensor::from_f32(&[2048., 2., 1., 3.], &[2, 2], dev)?
+            .to_dtype(DType::F16)?
+            .with_requires_grad(true);
+        let w = Tensor::from_f32(&[1., 2.], &[1, 2], dev)?.with_requires_grad(true);
+        let y = x.linear_fp32_grad(&w, fp32_out)?;
+        assert_eq!(y.dtype(), if fp32_out { DType::F32 } else { DType::F16 });
+        assert_eq!(y.to_f32_vec()?, vec![2052., 7.]);
+        y.backward_with_grad(Tensor::ones(&[2, 1], y.dtype(), dev)?)?;
+        let dx = x.grad().expect("activation gradient");
+        let dw = w.grad().expect("weight gradient");
+        assert_eq!(dx.dtype(), DType::F16);
+        assert_eq!(dx.to_f32_vec()?, vec![1., 2., 1., 2.]);
+        assert_eq!(dw.dtype(), DType::F32);
+        assert_eq!(dw.to_f32_vec()?, vec![2049., 5.]);
+    }
+    Ok(())
+}
+
+#[test]
 fn view_aliasing_and_bounds() -> FireResult<()> {
     let base = Tensor::from_f32(
         &(0..12).map(|i| i as f32).collect::<Vec<_>>(),

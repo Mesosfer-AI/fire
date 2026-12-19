@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from ctypes import byref, c_double
 import math
 from typing import Any, Iterable, Sequence
 
 from . import _ffi
+from ._optim_cuda import adamw_load_state_dict, adamw_state_dict, install_fused_adamw, install_multi_adamw
 from .tensor import Tensor
 
 
@@ -140,6 +142,30 @@ class AdamW(_GroupedOptimizer):
     def state_bytes(self) -> int:
         lib = _ffi.get_lib()
         return sum(_ffi.check_nonneg(lib.fire_adamw_state_bytes(h)) for h in self._handles)
+
+    def step(self, closure: Callable[[], Any] | None = None, *, grad_scale: float = 1.0) -> Any:
+        loss = None
+        if closure is not None:
+            from .autograd_ext import enable_grad
+            with enable_grad():
+                loss = closure()
+        gs = float(grad_scale)
+        if not math.isfinite(gs):
+            raise _ffi.FireError(f"AdamW.step grad_scale must be finite, got {grad_scale!r}", code="INVALID_ARGUMENT")
+        lib = _ffi.get_lib()
+        if gs != 1.0:
+            for h in self._handles:
+                _ffi.check_status(lib.fire_adamw_step_scaled(h, gs))
+        else:
+            for h in self._handles:
+                _ffi.check_status(lib.fire_adamw_step(h))
+        return loss
+
+    def state_dict(self) -> dict[str, Any]:
+        return adamw_state_dict(self)
+
+    def load_state_dict(self, state_dict: Mapping[str, Any]) -> None:
+        adamw_load_state_dict(self, state_dict)
 
 
 class AdamW8bit:
@@ -402,4 +428,5 @@ __all__ = [
     "AdamW", "AdamW8bit", "SGD", "Muon",
     "clip_grad_norm_", "clip_grad_value_",
     "LinearLR", "CosineAnnealingLR", "StepLR",
+    "install_fused_adamw", "install_multi_adamw",
 ]

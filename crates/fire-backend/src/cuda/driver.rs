@@ -566,6 +566,7 @@ impl fmt::Debug for CublasSymbols {
 pub struct LoadedCublas {
     pub symbols: CublasSymbols,
     _lib: Option<Library>,
+    _lt_lib: Option<Library>,
 }
 
 impl fmt::Debug for LoadedCublas {
@@ -655,9 +656,20 @@ macro_rules! load_sym_req {
 }
 
 impl LoadedCudaDriver {
-    /// Dynamically loads the platform CUDA Driver API shared library and resolves all symbols.
+    /// Dynamically loads the platform CUDA Driver API shared library using tiered discovery
+    /// and resolves all symbols.
     pub fn load() -> FireResult<Self> {
-        Self::load_from_candidates(driver_library_candidates())
+        let Some(loaded) = crate::cuda::lib_discovery::load_cuda_library_tiered(
+            driver_library_candidates(),
+            None,
+            crate::cuda::lib_discovery::CudaCompanionKind::None,
+        ) else {
+            return Err(FireError::BackendUnavailable(
+                "CUDA Driver library (nvcuda.dll / libcuda.so.1) is not available on this host"
+                    .into(),
+            ));
+        };
+        Self::from_library(loaded.lib)
     }
 
     /// Dynamically loads a CUDA Driver shared library from `candidates` and resolves all symbols.
@@ -678,6 +690,10 @@ impl LoadedCudaDriver {
             ));
         };
 
+        Self::from_library(lib)
+    }
+
+    fn from_library(lib: Library) -> FireResult<Self> {
         let symbols = CudaRuntimeSymbols {
             cu_init: load_sym_req!(lib, b"cuInit\0", FnCuInit),
             cu_driver_get_version: load_sym_opt!(
@@ -1391,7 +1407,18 @@ impl LoadedCudaDriver {
 impl LoadedCublas {
     /// Attempts to dynamically load cuBLAS (`cublas64_12.dll` / `libcublas.so.12`).
     pub fn try_load() -> Option<Self> {
-        Self::try_load_from_candidates(cublas_library_candidates())
+        Self::try_load_with_major(None)
+    }
+
+    /// Attempts to dynamically load cuBLAS using tiered discovery, preferring `preferred_major`
+    /// when provided and preloading a co-located `libcublasLt` companion when present.
+    pub fn try_load_with_major(preferred_major: Option<u32>) -> Option<Self> {
+        let loaded = crate::cuda::lib_discovery::load_cuda_library_tiered(
+            cublas_library_candidates(),
+            preferred_major,
+            crate::cuda::lib_discovery::CudaCompanionKind::CublasLt,
+        )?;
+        Self::from_libraries(loaded.lib, loaded.companion)
     }
 
     /// Attempts to dynamically load cuBLAS from `candidates` and resolve required symbols.
@@ -1405,6 +1432,10 @@ impl LoadedCublas {
             }
         }
         let lib = loaded?;
+        Self::from_libraries(lib, None)
+    }
+
+    fn from_libraries(lib: Library, lt_lib: Option<Library>) -> Option<Self> {
         let cublas_create = load_sym_opt!(lib, b"cublasCreate_v2\0", FnCublasCreate)?;
         let cublas_destroy = load_sym_opt!(lib, b"cublasDestroy_v2\0", FnCublasDestroy)?;
         let cublas_set_stream = load_sym_opt!(lib, b"cublasSetStream_v2\0", FnCublasSetStream);
@@ -1431,6 +1462,7 @@ impl LoadedCublas {
                 cublas_gemm_strided_batched_ex,
             },
             _lib: Some(lib),
+            _lt_lib: lt_lib,
         })
     }
 
@@ -1439,6 +1471,7 @@ impl LoadedCublas {
         Self {
             symbols,
             _lib: None,
+            _lt_lib: None,
         }
     }
 }

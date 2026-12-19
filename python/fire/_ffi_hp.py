@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from ctypes import (
-    CDLL, POINTER, c_char_p, c_double, c_int32, c_int64,
-    c_size_t, c_ssize_t, c_uint16, c_uint64, c_void_p,
+    CDLL, POINTER, c_char_p, c_double, c_float, c_int32, c_int64,
+    c_size_t, c_ssize_t, c_uint8, c_uint16, c_uint64, c_void_p,
 )
 from typing import Any, Sequence
 
@@ -26,9 +26,9 @@ DIST_REDUCE_OP_CODES: dict[str, int] = {"sum": 0, "avg": 1, "min": 2, "max": 3, 
 def configure_hp_signatures(lib: CDLL) -> None:
     """Configures ctypes argtypes/restype for all Wave 7 High-Priority FFI symbols."""
     U, I, I64, Z, S = c_uint64, c_int32, c_int64, c_size_t, c_ssize_t
-    D, P, CP = c_double, c_void_p, c_char_p
-    PU, PZ, PS, PD, PI, PI64 = (
-        POINTER(U), POINTER(Z), POINTER(S), POINTER(D), POINTER(I), POINTER(I64),
+    F, D, P, CP = c_float, c_double, c_void_p, c_char_p
+    PU, PZ, PS, PF, PD, PI, PI64 = (
+        POINTER(U), POINTER(Z), POINTER(S), POINTER(F), POINTER(D), POINTER(I), POINTER(I64),
     )
 
     def reg(names: Sequence[str], argtypes: list[Any], restype: Any) -> None:
@@ -147,3 +147,14 @@ def configure_hp_signatures(lib: CDLL) -> None:
         fn = getattr(lib, name)
         fn.argtypes = argtypes
         fn.restype = restype
+    for name, argtypes, restype in (
+        ("fire_adamw_f32_cuda_multi_step", [PU, PF, Z], I),
+        ("fire_adamw_step_scaled", [U, F], I),
+        ("fire_adamw_get_param_state", [U, Z, PU, PU, PU], I),
+        ("fire_adamw_set_param_state", [U, Z, U, U, U, F, F, F, F, F], I),
+        ("fire_grad_scaler_unscale_grads_ext", [U, PU, POINTER(c_uint8), Z, I, PD], I),
+        ("fire_grad_scaler_get_state", [U, PD, PZ], I),
+        ("fire_grad_scaler_set_state", [U, D, D, D, Z, Z], I),
+    ):
+        if hasattr(lib, name):
+            reg([name], argtypes, restype)

@@ -341,7 +341,7 @@ impl Tensor {
                 let a_exp = a.expand(out_shape.dims())?.contiguous()?;
                 let b_exp = b.expand(out_shape.dims())?.contiguous()?;
                 Tensor::with_two_views(&a_exp, &b_exp, |va, vb| {
-                    fire_backend::dispatch_cuda_rocm_wave13::run_int_compare_gpu(
+                    fire_backend::dispatch_gpu_spatial_bwd::run_int_compare_gpu(
                         va,
                         vb,
                         op.op_code(),

@@ -347,6 +347,28 @@ impl Tensor {
             })
     }
 
+    /// Returns the raw memory address of element 0 (including `storage_offset`) across CPU,
+    /// CUDA, ROCm, and Meta tensors, returning `0` for `Device::Meta` and empty backing storages,
+    /// and `DeviceMismatch` for OpenCL iGPU buffer handles.
+    pub fn raw_data_ptr(&self) -> FireResult<usize> {
+        let base_ptr = self.storage().with_buffer(|buf| match buf {
+            StorageBuffer::Cpu(b) => Ok(if b.is_empty() { 0 } else { b.as_ptr() as usize }),
+            StorageBuffer::Cuda(b) => Ok(b.device_ptr() as usize),
+            StorageBuffer::Rocm(b) => Ok(b.device_addr() as usize),
+            StorageBuffer::Meta { .. } => Ok(0),
+            StorageBuffer::Igpu(_) => Err(FireError::DeviceMismatch(
+                "data_ptr() is not supported for OpenCL buffer handles".into(),
+            )),
+        })?;
+        if base_ptr == 0 {
+            return Ok(0);
+        }
+        let byte_off = checked_byte_len(self.storage_offset(), self.dtype())?;
+        base_ptr
+            .checked_add(byte_off)
+            .ok_or_else(|| FireError::OutOfBounds("raw_data_ptr(): pointer offset overflow".into()))
+    }
+
     /// Returns `true` if this tensor's strides are contiguous under `fmt` (matching PyTorch
     /// `Tensor.is_contiguous(memory_format=fmt)`).
     #[inline]
@@ -1807,6 +1829,32 @@ mod tests {
         assert!(!meta_info.is_pinned);
         x4.resize_(&[2], None)?;
         assert_eq!(x4.device(), Device::Meta);
+        Ok(())
+    }
+
+    #[test]
+    fn storage_mut_raw_data_ptr_cpu_sliced_empty_and_meta() -> FireResult<()> {
+        let x = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3], Device::Cpu)?;
+        let base_ptr = x.raw_data_ptr()?;
+        assert_ne!(base_ptr, 0);
+        assert_eq!(base_ptr, x.cpu_data_ptr()?);
+        assert_eq!(base_ptr, x.untyped_storage_info().data_ptr);
+
+        let view = x.narrow(0, 1, 1)?;
+        assert_eq!(view.storage_offset(), 3);
+        assert_eq!(
+            view.raw_data_ptr()?,
+            base_ptr + 3 * std::mem::size_of::<f32>()
+        );
+        assert_eq!(view.raw_data_ptr()?, view.cpu_data_ptr()?);
+
+        let empty_cpu = Tensor::empty(&[0, 3], DType::F32, Device::Cpu)?;
+        assert_eq!(empty_cpu.raw_data_ptr()?, 0);
+
+        let meta = Tensor::empty(&[2, 3], DType::F32, Device::Meta)?;
+        assert_eq!(meta.raw_data_ptr()?, 0);
+        let meta_view = meta.narrow(0, 1, 1)?;
+        assert_eq!(meta_view.raw_data_ptr()?, 0);
         Ok(())
     }
 }

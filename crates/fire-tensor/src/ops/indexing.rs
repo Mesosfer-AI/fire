@@ -349,7 +349,7 @@ impl Tensor {
                 let x_exp = x.expand(out_shape.dims())?.contiguous()?;
                 let y_exp = y.expand(out_shape.dims())?.contiguous()?;
                 Tensor::with_three_views(&c_exp, &x_exp, &y_exp, |vc, vx, vy| {
-                    fire_backend::dispatch_cuda_rocm_wave13::run_where17_gpu(vc, vx, vy)
+                    fire_backend::dispatch_gpu_spatial_bwd::run_where17_gpu(vc, vx, vy)
                 })?
             };
             Tensor::from_storage_buffer(buf, out_shape, x.dtype())

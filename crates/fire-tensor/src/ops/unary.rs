@@ -313,7 +313,9 @@ struct Softcap15Backward(SavedSlot<(Tensor, SavedTensor)>);
 
 impl GradNode for Softcap15Backward {
     fn inputs(&self) -> Vec<Tensor> {
-        self.0.with_ref(|(x, _)| vec![x.clone()]).unwrap_or_default()
+        self.0
+            .with_ref(|(x, _)| vec![x.clone()])
+            .unwrap_or_default()
     }
 
     fn backward(&self, grad: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
@@ -330,7 +332,11 @@ impl GradNode for Softcap15Backward {
         let buf = Tensor::with_two_views(x, grad, |vx, vg| {
             fire_backend::run_softcap15_cuda(vx, Some(vg))
         })?;
-        Ok(vec![Some(Tensor::from_storage_buffer(buf, x.shape().clone(), DType::F16))])
+        Ok(vec![Some(Tensor::from_storage_buffer(
+            buf,
+            x.shape().clone(),
+            DType::F16,
+        ))])
     }
 
     fn release_variables(&self) {
@@ -342,7 +348,9 @@ struct ScaledRelu2Backward(SavedSlot<(Tensor, SavedTensor)>);
 
 impl GradNode for ScaledRelu2Backward {
     fn inputs(&self) -> Vec<Tensor> {
-        self.0.with_ref(|(x, _)| vec![x.clone()]).unwrap_or_default()
+        self.0
+            .with_ref(|(x, _)| vec![x.clone()])
+            .unwrap_or_default()
     }
 
     fn backward(&self, grad: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
@@ -459,7 +467,7 @@ fn f64_vec_to_tensor(
 fn cuda_cmp_zero(t: &Tensor, cmp_code: u32) -> FireResult<Tensor> {
     let zeros = Tensor::zeros_like(t)?;
     let buf = Tensor::with_two_views(t, &zeros, |vt, vz| {
-        fire_backend::dispatch_cuda_rocm_wave13::run_int_compare_gpu(vt, vz, cmp_code)
+        fire_backend::dispatch_gpu_spatial_bwd::run_int_compare_gpu(vt, vz, cmp_code)
     })?;
     Ok(Tensor::from_storage_buffer(
         buf,
@@ -470,7 +478,7 @@ fn cuda_cmp_zero(t: &Tensor, cmp_code: u32) -> FireResult<Tensor> {
 
 fn cuda_where_same_shape(cond: &Tensor, a: &Tensor, b: &Tensor) -> FireResult<Tensor> {
     let buf = Tensor::with_three_views(cond, a, b, |vc, va, vb| {
-        fire_backend::dispatch_cuda_rocm_wave13::run_where17_gpu(vc, va, vb)
+        fire_backend::dispatch_gpu_spatial_bwd::run_where17_gpu(vc, va, vb)
     })?;
     Ok(Tensor::from_storage_buffer(
         buf,

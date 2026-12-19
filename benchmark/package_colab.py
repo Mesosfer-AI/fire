@@ -18,22 +18,36 @@ def git(*args):
 
 
 def bundle():
-    files = git("ls-files", "crates", "python/fire", "Cargo.lock", "Cargo.toml",
-                ".cargo/config.toml", "LICENSE", "LICENSE-APACHE").splitlines()
-    files += ["crates/fire-backend/src/cuda/attention_sm75.cu", "benchmark/run.py", "benchmark/worker.py", "benchmark/baselines/t4-9e9523e7.json",
-              "benchmark/baselines/t4-791c7901.json", "benchmark/muon.cu", "benchmark/native_muon.py",
-              "benchmark/verify_compact.py", "benchmark/profile_muon.py", "benchmark/muon_trace.py", "benchmark/profile_fp16.py", "benchmark/verify_fp16.py", "benchmark/cache_sweep.py", "benchmark/verify_static.py", "benchmark/verify_tensorcore.py",
+    tracked = git("ls-files", "crates", "python/fire", "Cargo.lock", "Cargo.toml",
+                  ".cargo/config.toml", "LICENSE", "LICENSE-APACHE", "pyproject.toml",
+                  "setup.py", "MANIFEST.in", "README.md", "report/long3k/summary.json").splitlines()
+    files = [name for name in tracked if (ROOT / name).is_file()]
+    files += ["crates/fire-backend/src/cuda/attention_sm75.cu", "benchmark/run.py", "benchmark/worker.py",
+              "benchmark/baselines/t4-9e9523e7.json", "benchmark/baselines/t4-791c7901.json",
+              "benchmark/muon.cu", "benchmark/native_muon.py", "benchmark/scaler.cu",
+              "benchmark/dynamic_scaler.py", "benchmark/check_scaler.py", "benchmark/check_mlp_projection.py",
+              "benchmark/bench_scaler.py", "benchmark/lr_schedule.py", "benchmark/lambda_probe.py",
+              "benchmark/muon_ratio.py", "benchmark/cast_probe.py", "benchmark/moment_probe.py",
+              "benchmark/round_probe.py", "benchmark/optimizer_study.py", "benchmark/release_d12.py",
+              "benchmark/paired_d12.py", "benchmark/compare_d12.py", "benchmark/torch_d12.py",
+              "benchmark/verify_compact.py", "benchmark/profile_muon.py", "benchmark/muon_trace.py",
+              "benchmark/profile_fp16.py", "benchmark/verify_fp16.py", "benchmark/cache_sweep.py",
+              "benchmark/verify_static.py", "benchmark/verify_tensorcore.py",
               "benchmark/check_scaled_relu2.py", "benchmark/benchmark_residual.py", "benchmark/real_train.py",
               "benchmark/compare_forward.py", "benchmark/profile_forward.py",
               "benchmark/real_data.py", "benchmark/real_summary.py", "benchmark/profile_backward.py",
-              "benchmark/profile_backward_host.py", "benchmark/check_softcap.py", "scripts/run_colab_t4_suite.py",
-              "scripts/benchmark_nanochat_colab_t4.py"]
+              "benchmark/profile_backward_host.py", "benchmark/check_softcap.py",
+              "scripts/run_colab_t4_suite.py", "scripts/benchmark_nanochat_colab_t4.py",
+              "scripts/release_smoke.py", "scripts/release_recovery.py", "scripts/release_gpu.py"]
     buf = io.BytesIO()
     digest = hashlib.sha256()
     with zipfile.ZipFile(buf, "w") as z:
-        # Include newly created source modules before their first commit.
-        files.extend(git("ls-files", "--others", "--exclude-standard", "crates/*/src/*.rs",
-                         "crates/*/src/**/*.rs").splitlines())
+        # Include newly created source modules and both tracked and untracked benchmark tests.
+        files.extend(git("ls-files", "--others", "--exclude-standard",
+                         ":(glob)crates/**/*.rs", ":(glob)crates/**/*.cu").splitlines())
+        files.extend(name for name in git("ls-files", "benchmark/test_*.py").splitlines()
+                     if (ROOT / name).is_file())
+        files.extend(git("ls-files", "--others", "--exclude-standard", "benchmark/test_*.py").splitlines())
         for name in sorted(set(files)):
             data = (ROOT / name).read_bytes()
             digest.update(name.encode() + b"\0" + hashlib.sha256(data).digest())

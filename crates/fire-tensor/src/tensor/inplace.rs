@@ -2,15 +2,50 @@
 //! `fill_`, `zero_`, `copy_`, `uniform_`, `normal_`, `scatter_*_`, `index_*_`,
 //! `adv_index_put_`, `lerp_*_`).
 
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
 use fire_types::{DType, Device, FireError, FireResult, Generator, Shape};
 
 use crate::autograd::{is_grad_enabled, is_inference_mode, no_grad};
 use crate::ops::{validate_float_dtype, validate_same_device, validate_same_dtype};
+use crate::storage::Storage;
 use crate::tensor::convert::convert_raw_bytes;
 use crate::tensor::factories::{encode_scalar, encode_scalar_i64};
 use crate::tensor::{checked_byte_len, Tensor};
+
+enum AdamwLockEntry<'a> {
+    Write(&'a Storage),
+    Read(&'a Storage),
+}
+
+fn collect_adamw_multi_locks<'a>(
+    items: &[(&'a Tensor, &'a Tensor, &'a Tensor, &'a Tensor, [f32; 7])],
+) -> Option<BTreeMap<u64, AdamwLockEntry<'a>>> {
+    let mut entries = BTreeMap::new();
+    for &(param, _, first, second, _) in items {
+        for target in [param, first, second] {
+            let storage = target.storage();
+            if entries
+                .insert(storage.storage_id(), AdamwLockEntry::Write(storage))
+                .is_some()
+            {
+                return None;
+            }
+        }
+    }
+    for &(_, grad, _, _, _) in items {
+        let storage = grad.storage();
+        match entries.get(&storage.storage_id()) {
+            Some(AdamwLockEntry::Write(_)) => return None,
+            Some(AdamwLockEntry::Read(_)) => {}
+            None => {
+                entries.insert(storage.storage_id(), AdamwLockEntry::Read(storage));
+            }
+        }
+    }
+    Some(entries)
+}
 
 impl Tensor {
     /// Attempts a fused NanoChat AdamW step on four distinct packed CUDA FP32 tensors.
@@ -72,16 +107,125 @@ impl Tensor {
             }
         }
         let [param_buf, first_buf, second_buf] = &mut writes;
+        let param_b = param_buf
+            .as_deref_mut()
+            .ok_or_else(|| FireError::BackendError("Missing parameter lock".into()))?;
+        let grad_b = read
+            .as_deref()
+            .ok_or_else(|| FireError::BackendError("Missing gradient lock".into()))?;
+        let first_b = first_buf
+            .as_deref_mut()
+            .ok_or_else(|| FireError::BackendError("Missing first moment lock".into()))?;
+        let second_b = second_buf
+            .as_deref_mut()
+            .ok_or_else(|| FireError::BackendError("Missing second moment lock".into()))?;
         fire_backend::run_adamw_f32_cuda(
-            param_buf.as_deref_mut().expect("parameter lock"),
-            read.as_deref().expect("gradient lock"),
-            first_buf.as_deref_mut().expect("first moment lock"),
-            second_buf.as_deref_mut().expect("second moment lock"),
+            param_b,
+            grad_b,
+            first_b,
+            second_b,
             self.numel(),
             coefficients,
         )?;
         for storage in &storages[..3] {
             storage.bump_version();
+        }
+        Ok(true)
+    }
+
+    /// Attempts a batched fused scaled AdamW step across packed CUDA FP32 tensor quadruples.
+    ///
+    /// Coefficients per item are `[decay, first_weight, second_weight, bias2, eps, negative_step_size, grad_scale]`.
+    /// Returns `Ok(false)` without mutating any tensor if any item is ineligible or aliased.
+    pub fn try_adamw_f32_multi_cuda_(
+        items: &[(&Tensor, &Tensor, &Tensor, &Tensor, [f32; 7])],
+    ) -> FireResult<bool> {
+        if is_grad_enabled() || items.is_empty() {
+            return Ok(false);
+        }
+        let device = items[0].0.device();
+        if !matches!(device, Device::Cuda(_)) {
+            return Ok(false);
+        }
+        for &(param, grad, first, second, coefficients) in items {
+            if param.numel() == 0
+                || coefficients.iter().any(|value| !value.is_finite())
+                || coefficients[3] <= 0.0
+                || coefficients[4] < 0.0
+                || [param, grad, first, second].iter().any(|tensor| {
+                    tensor.device() != device
+                        || tensor.dtype() != DType::F32
+                        || tensor.shape() != param.shape()
+                        || !tensor.is_dense_packed()
+                })
+            {
+                return Ok(false);
+            }
+        }
+
+        let Some(entries) = collect_adamw_multi_locks(items) else {
+            return Ok(false);
+        };
+        for &(param, _, first, second, _) in items {
+            for target in [param, first, second] {
+                target.ensure_inplace_allowed("adamw_f32_multi_cuda_")?;
+            }
+        }
+
+        {
+            let mut write_guards = HashMap::with_capacity(items.len() * 3);
+            let mut read_guards = HashMap::with_capacity(items.len());
+            for (id, entry) in entries {
+                match entry {
+                    AdamwLockEntry::Write(storage) => {
+                        write_guards.insert(id, storage.lock_buffer_mut()?);
+                    }
+                    AdamwLockEntry::Read(storage) => {
+                        read_guards.insert(id, storage.lock_buffer()?);
+                    }
+                }
+            }
+            let mut locked_items = Vec::with_capacity(items.len());
+            for &(param, grad, first, second, coefficients) in items {
+                let p_guard = write_guards
+                    .remove(&param.storage_id())
+                    .ok_or_else(|| FireError::BackendError("Missing parameter lock".into()))?;
+                let f_guard = write_guards
+                    .remove(&first.storage_id())
+                    .ok_or_else(|| FireError::BackendError("Missing first moment lock".into()))?;
+                let s_guard = write_guards
+                    .remove(&second.storage_id())
+                    .ok_or_else(|| FireError::BackendError("Missing second moment lock".into()))?;
+                locked_items.push((
+                    p_guard,
+                    grad.storage_id(),
+                    f_guard,
+                    s_guard,
+                    param.numel(),
+                    coefficients,
+                ));
+            }
+            let mut backend_items = Vec::with_capacity(locked_items.len());
+            for (p_guard, grad_id, f_guard, s_guard, numel, coefficients) in &mut locked_items {
+                let grad_guard = read_guards
+                    .get(grad_id)
+                    .ok_or_else(|| FireError::BackendError("Missing gradient lock".into()))?;
+                backend_items.push(fire_backend::AdamwF32MultiItem {
+                    param: p_guard,
+                    grad: grad_guard,
+                    first: f_guard,
+                    second: s_guard,
+                    numel: *numel,
+                    coefficients: *coefficients,
+                });
+            }
+            fire_backend::run_adamw_f32_multi_cuda(&mut backend_items)?;
+        }
+
+        for &(param, _, first, second, _) in items {
+            param.storage().bump_version();
+            first.storage().bump_version();
+            second.storage().bump_version();
         }
         Ok(true)
     }
@@ -959,4 +1103,85 @@ fn encode_f32_slice(vals: &[f32], dtype: DType) -> FireResult<Vec<u8>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cpu_f32(vals: &[f32]) -> FireResult<Tensor> {
+        Tensor::from_f32(vals, &[vals.len()], Device::Cpu)
+    }
+
+    #[test]
+    fn try_adamw_f32_multi_cuda_rejects_non_cuda_invalid_and_aliased() -> FireResult<()> {
+        let valid_coeffs = [0.998f32, 0.2, 0.01, 0.09, 1e-8, -0.01, 1.0];
+
+        // Empty batch is ineligible.
+        assert!(!no_grad(|| Tensor::try_adamw_f32_multi_cuda_(&[]))?);
+
+        let p0 = cpu_f32(&[1.0, 2.0, 3.0, 4.0])?;
+        let g0 = cpu_f32(&[0.5, -0.5, 0.25, -0.25])?;
+        let m0 = cpu_f32(&[0.0, 0.0, 0.0, 0.0])?;
+        let v0 = cpu_f32(&[0.0, 0.0, 0.0, 0.0])?;
+
+        // Grad-enabled and CPU tensors both return Ok(false) without mutating version.
+        assert!(!Tensor::try_adamw_f32_multi_cuda_(&[(
+            &p0,
+            &g0,
+            &m0,
+            &v0,
+            valid_coeffs,
+        )])?);
+        assert!(!no_grad(|| Tensor::try_adamw_f32_multi_cuda_(&[(
+            &p0,
+            &g0,
+            &m0,
+            &v0,
+            valid_coeffs,
+        )]))?);
+        assert_eq!(p0.storage().version(), 0);
+
+        // Invalid coefficients return Ok(false).
+        for bad in [
+            [0.998, 0.2, 0.01, 0.0, 1e-8, -0.01, 1.0],
+            [0.998, 0.2, 0.01, 0.09, -1e-8, -0.01, 1.0],
+            [0.998, 0.2, 0.01, 0.09, 1e-8, -0.01, f32::NAN],
+            [0.998, 0.2, 0.01, 0.09, 1e-8, -0.01, f32::INFINITY],
+        ] {
+            assert!(!no_grad(|| Tensor::try_adamw_f32_multi_cuda_(&[(
+                &p0, &g0, &m0, &v0, bad,
+            )]))?);
+        }
+
+        // Aliasing & lock-order verification across single and multiple items.
+        let p1 = cpu_f32(&[5.0, 6.0, 7.0, 8.0])?;
+        let m1 = cpu_f32(&[0.0, 0.0, 0.0, 0.0])?;
+        let v1 = cpu_f32(&[0.0, 0.0, 0.0, 0.0])?;
+
+        // Same-item write-write and write-read aliasing must be rejected.
+        assert!(collect_adamw_multi_locks(&[(&p0, &g0, &p0, &v0, valid_coeffs)]).is_none());
+        assert!(collect_adamw_multi_locks(&[(&p0, &p0, &m0, &v0, valid_coeffs)]).is_none());
+        // Cross-item write-write and write-read aliasing must be rejected.
+        assert!(collect_adamw_multi_locks(&[
+            (&p0, &g0, &m0, &v0, valid_coeffs),
+            (&p0, &g0, &m1, &v1, valid_coeffs),
+        ])
+        .is_none());
+        assert!(collect_adamw_multi_locks(&[
+            (&p0, &g0, &m0, &v0, valid_coeffs),
+            (&p1, &p0, &m1, &v1, valid_coeffs),
+        ])
+        .is_none());
+        // Shared read-only gradient across distinct write targets is allowed and deduplicated in sorted order.
+        let locks = collect_adamw_multi_locks(&[
+            (&p1, &g0, &m1, &v1, valid_coeffs),
+            (&p0, &g0, &m0, &v0, valid_coeffs),
+        ])
+        .expect("distinct write targets with shared read-only grad");
+        assert_eq!(locks.len(), 7);
+        let ids: Vec<u64> = locks.keys().copied().collect();
+        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+        Ok(())
+    }
 }

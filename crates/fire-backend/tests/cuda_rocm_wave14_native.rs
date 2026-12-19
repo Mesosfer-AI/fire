@@ -15,7 +15,7 @@ use std::sync::Mutex;
 use fire_backend::cuda::ops_dispatch::{
     install_test_cuda_context, new_mock_cuda_context, remove_test_cuda_context,
 };
-use fire_backend::dispatch_wave14::{
+use fire_backend::dispatch_flex_sparse::{
     run_as_strided_scatter, run_bsr_spmm, run_channels_last_permute, run_conv_tbc_bwd,
     run_conv_tbc_fwd, run_flex_attention_bwd, run_flex_attention_fwd,
     run_fractional_max_pool2d_bwd, run_fractional_max_pool2d_fwd, run_fractional_max_pool3d_bwd,

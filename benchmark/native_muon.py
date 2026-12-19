@@ -16,6 +16,9 @@ WORKSPACE_BYTES = 56 * 1024**2
 
 def workspace_plan(batch, rows, cols, chunk, compact=False, tc=False):
     """Return matrices per launch and capacity in FP32 elements."""
+    tc_level = int(tc)
+    if tc_level not in (0, 1, 2):
+        raise ValueError("tc must be 0, 1, or 2")
     d = min(rows, cols)
     # X, Y, G, M, optional accumulated transform + temp, per-axis sums and norms.
     stride = 2*rows*cols + (4 if chunk > 1 else 2)*d*d + max(rows, cols) + 1
@@ -26,19 +29,28 @@ def workspace_plan(batch, rows, cols, chunk, compact=False, tc=False):
         stride = 2*rows*cols + d*d + max(rows, cols) + 1
         budget = 82 * 1024**2
     tile = min(batch, max(1, budget // (4*stride)))
-    if tc:
+    if tc_level:
         if not compact or max(rows, cols) not in (768, 3072):
             raise ValueError("Tensor Core Muon requires compact D12 tiles")
-        # Preserve the compact tile count and reserve FP16 operands for X and the transform.
-        return tile, tile*(stride + (rows*cols + d*d)//2) + 7
+        # Preserve the compact tile count and reserve FP16 operands for X, transform, and optional s2.
+        extra = (rows*cols + (2 if tc_level == 2 and chunk > 1 else 1)*d*d) // 2
+        return tile, tile*(stride + extra) + 7
     return tile, tile*stride
 
 
 def pointer(t):
-    base = t.untyped_storage().data_ptr()
-    if not base or str(t.device) not in ("cuda", "cuda:0") or not t.is_contiguous():
+    if str(t.device) not in ("cuda", "cuda:0") or not t.is_contiguous():
         raise ValueError("Expected contiguous CUDA:0 storage")
-    return base + 4 * int(t.storage_offset)
+    try:
+        ptr = t.data_ptr()
+    except Exception:
+        base = t.untyped_storage().data_ptr()
+        if not base:
+            raise ValueError("Expected contiguous CUDA:0 storage")
+        ptr = base + 4 * int(t.storage_offset)
+    if not ptr:
+        raise ValueError("Expected contiguous CUDA:0 storage")
+    return int(ptr)
 
 
 class Engine:
@@ -47,18 +59,23 @@ class Engine:
         self.lib = ct.CDLL(str(LIB))
         self.lib.init_muon.argtypes = [ct.POINTER(P)]
         self.lib.close_muon.argtypes = [P]
-        self.lib.muon.argtypes = [P, ct.POINTER(P), P, P, P, P, I, I, I, F, F, F, F, ct.POINTER(F), I, I, I, I, I]
+        self.lib.muon.argtypes = [P, ct.POINTER(P), P, P, P, P, I, I, I, F, F, F, F, ct.POINTER(F), I, I, I, I, I, F]
         self.handle = P()
         if self.lib.init_muon(ct.byref(self.handle)):
             raise RuntimeError("cuBLAS initialization failed")
         weakref.finalize(self, self.lib.close_muon, self.handle)
         self.coeff = (F * (3*len(coeff)))(*(v for row in coeff for v in row))
+        self.grad_scale = 1.0
         self.symmetric = gram and os.environ.get("FIRE_MUON_SYMMETRIC") == "1"
         self.compact = self.symmetric and os.environ.get("FIRE_MUON_COMPACT") == "1"
         self.polar = int(os.environ.get("FIRE_MUON_POLAR", "0")) if self.compact else 0
         if self.polar not in (0, 5):
             raise ValueError("FIRE_MUON_POLAR must be 0 or 5")
-        self.tc = os.environ.get("FIRE_MUON_TC") == "1"
+        tc_env = os.environ.get("FIRE_MUON_TC", "0")
+        if tc_env not in ("0", "1", "2"):
+            raise ValueError("FIRE_MUON_TC must be 0, 1, or 2")
+        self.tc_level = int(tc_env)
+        self.tc = self.tc_level > 0
         if self.tc and (not self.compact or self.polar):
             raise ValueError("Tensor Core Muon requires compact mode without polar")
         self.updates = {}
@@ -66,6 +83,7 @@ class Engine:
         capacity = 0
         self.stats = dict(polar=self.polar, polar_start=POLAR_START if self.polar else None, polar_calls=0, compact=self.compact, symmetric=self.symmetric, mode="gram" if gram else "native", calls=0, gram_calls=0, layouts=[])
         self.stats["tc"] = self.tc
+        self.stats["tc_level"] = self.tc_level
         for group in groups:
             params = group["params"]
             b = len(params)
@@ -79,7 +97,7 @@ class Engine:
             chunk = 3 if gram and l >= 2*d else 1
             compact = self.compact and d == 768 and (chunk == 1 or l >= 4*d)
             self.updates[id(group)] = 0
-            tile, needed = workspace_plan(b, r, c, chunk, compact, self.tc and compact)
+            tile, needed = workspace_plan(b, r, c, chunk, compact, self.tc_level if compact else 0)
             capacity = max(capacity, needed)
             weights = fire.stack(params)
             address = pointer(weights)
@@ -90,18 +108,20 @@ class Engine:
                     raise RuntimeError("Parameter is not a view of its persistent group")
             mom = fire.zeros((b,r,c), device="cuda", dtype=fire.float32)
             var = fire.zeros((b,r,1) if r>=c else (b,1,c), device="cuda", dtype=fire.float32)
-            self.groups[id(group)] = weights, mom, var, chunk, tile, compact
+            self.groups[id(group)] = (weights, mom, var, chunk, tile, compact,
+                                      address, pointer(mom), pointer(var))
             self.stats["layouts"].append([b,r,c,chunk,tile])
         self.work = fire.empty((capacity,), device="cuda", dtype=fire.float32)
+        self.work_ptr = pointer(self.work)
         self.stats["workspace_bytes"] = capacity*4
 
     def reduce(self, group, world_size):
         if world_size != 1:
             raise ValueError("Native experiment requires one rank")
-        return [p.grad.contiguous() for p in group["params"]]
+        return [g if g.is_contiguous() else g.contiguous() for g in (p.grad for p in group["params"])]
 
     def compute(self, group, info, gather_list, rank):
-        weights, mom, var, chunk, tile, compact = self.groups[id(group)]
+        weights, mom, var, chunk, tile, compact, w, m, v = self.groups[id(group)]
         b,r,c = weights.shape
         steps = group["ns_steps"]
         if rank or len(info)!=b or not 1 <= steps <= len(self.coeff)//3 or any(
@@ -111,7 +131,9 @@ class Engine:
                  and self.updates[id(group)] >= POLAR_START)
         if polar:
             chunk = 5
-        w, m, v, work = map(pointer, (weights, mom, var, self.work))
+        work = self.work_ptr
+        compact_mode = int(compact) * (1 + self.tc_level)
+        grad_scale = float(self.grad_scale)
         for start in range(0, b, tile):
             part = info[start:start+tile]
             grads = (P*64)(*(pointer(g) for g in part))
@@ -119,7 +141,7 @@ class Engine:
             status = self.lib.muon(self.handle, grads, w+offset, m+offset, v+4*start*max(r,c),
                                    work, len(part), r,c,group["momentum"],group["beta2"],
                                    group["lr"]*max(1,r/c)**0.5,group["weight_decay"],self.coeff,
-                                   steps, chunk, int(self.symmetric), int(compact)*(1+int(self.tc)), int(polar))
+                                   steps, chunk, int(self.symmetric), compact_mode, int(polar), grad_scale)
             if status:
                 raise RuntimeError(f"CUDA Muon failed ({status})")
         self.updates[id(group)] += 1

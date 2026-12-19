@@ -5,6 +5,7 @@ pub mod conv_pool;
 pub mod dropin_ops;
 pub mod elementwise;
 pub mod fft;
+pub mod flex_sparse;
 pub mod fp8_gemm;
 pub mod fused;
 pub mod grid_pool_adv;
@@ -19,7 +20,6 @@ pub mod scan_transform;
 pub mod spatial_ext;
 pub mod special_ops;
 pub mod surface_ops;
-pub mod wave14_ops;
 
 use std::sync::Arc;
 

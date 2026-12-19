@@ -60,6 +60,24 @@ pub struct Strided1Meta {
     pub _pad: u32,
 }
 
+/// Maximum number of parameter quadruples dispatched in one `fire_cuda_adamw_f32_multi_step` launch.
+pub const ADAMW_MULTI_MAX_BATCH: usize = 16;
+
+/// By-value multi-tensor AdamW batch descriptor passed to `fire_cuda_adamw_f32_multi_step`.
+///
+/// Exact C ABI layout: `1152` bytes, `8`-byte aligned with zero padding.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct FireAdamwBatch {
+    pub param: [u64; ADAMW_MULTI_MAX_BATCH],
+    pub grad: [u64; ADAMW_MULTI_MAX_BATCH],
+    pub first: [u64; ADAMW_MULTI_MAX_BATCH],
+    pub second: [u64; ADAMW_MULTI_MAX_BATCH],
+    pub n: [u64; ADAMW_MULTI_MAX_BATCH],
+    pub coeffs: [[f32; 7]; ADAMW_MULTI_MAX_BATCH],
+    pub first_block: [u32; ADAMW_MULTI_MAX_BATCH],
+}
+
 /// Maps NanoChat native floating-point [`DType`] (`F32`, `F16`, `BF16`) to the core kernel
 /// dtype code (`0=F32, 1=F16, 2=BF16`).
 #[inline]
@@ -1109,13 +1127,13 @@ pub const CUDA_MLP_RESIDUAL_SRC: &str = concat!(
     r#"
 extern "C" __global__ void fire_mlp_residual4(
     const float* stream, const unsigned char* projection, unsigned char* out,
-    unsigned long long so, unsigned long long po, unsigned long long n) {
+    unsigned long long so, unsigned long long po, unsigned long long n, int projection_dtype) {
     unsigned long long stride = (unsigned long long)blockDim.x * gridDim.x;
     for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
          i < n; i += stride) {
         float x = stream[so + i];
         if (projection) {
-            float v = fire_load_elem(projection, po + i, 1);
+            float v = fire_load_elem(projection, po + i, projection_dtype);
             ((float*)out)[i] = __fadd_rn(x, __fmul_rn(v, 4.f));
         } else {
             fire_store_elem(out, i, 1, __fmul_rn(x, 4.f));
@@ -1446,6 +1464,102 @@ extern "C" __global__ void fire_cuda_embedding_bwd(
 "#
 );
 
+/// Single-block shared-memory bitonic sort (`fire_cuda_embedding_bwd_sort`) ordering up to 4096
+/// `(token_id, row_index)` pairs ascending for deterministic zero-atomic embedding backward.
+pub const CUDA_NANOCHAT_EMBEDDING_BWD_SORT_SRC: &str = r#"
+extern "C" __global__ void fire_cuda_embedding_bwd_sort(
+    const unsigned char* __restrict__ indices,
+    unsigned long long idx_off,
+    unsigned long long num_indices,
+    unsigned int p2,
+    unsigned long long vocab_size,
+    int idx_is_i64,
+    unsigned long long* __restrict__ sorted_kv
+) {
+    __shared__ unsigned long long kv[4096];
+    unsigned int tid = threadIdx.x;
+    for (unsigned int i = tid; i < p2; i += blockDim.x) {
+        unsigned long long entry = 0xFFFFFFFFFFFFFFFFULL;
+        if ((unsigned long long)i < num_indices) {
+            long long raw_idx = (idx_is_i64 != 0)
+                ? ((const long long*)indices)[idx_off + (unsigned long long)i]
+                : (long long)(((const int*)indices)[idx_off + (unsigned long long)i]);
+            if (raw_idx >= 0LL && (unsigned long long)raw_idx < vocab_size) {
+                entry = (((unsigned long long)(unsigned int)raw_idx) << 32)
+                      | (unsigned long long)(unsigned int)i;
+            }
+        }
+        kv[i] = entry;
+    }
+    __syncthreads();
+
+    for (unsigned int k = 2u; k <= p2; k <<= 1u) {
+        for (unsigned int j = k >> 1u; j > 0u; j >>= 1u) {
+            for (unsigned int i = tid; i < p2; i += blockDim.x) {
+                unsigned int ixj = i ^ j;
+                if (ixj > i) {
+                    unsigned long long a = kv[i];
+                    unsigned long long b = kv[ixj];
+                    int asc = ((i & k) == 0u);
+                    if ((asc && a > b) || (!asc && a < b)) {
+                        kv[i] = b;
+                        kv[ixj] = a;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    for (unsigned int i = tid; (unsigned long long)i < num_indices; i += blockDim.x) {
+        sorted_kv[i] = kv[i];
+    }
+}
+"#;
+
+/// Deterministic zero-atomic embedding backward kernel (`fire_cuda_embedding_bwd_det`) reducing
+/// each unique token's sorted occurrences sequentially into `F32` `grad_weight_f32`.
+pub const CUDA_NANOCHAT_EMBEDDING_BWD_DET_SRC: &str = concat!(
+    cuda_dtype_header_str!(),
+    r#"
+extern "C" __global__ void fire_cuda_embedding_bwd_det(
+    const unsigned char* __restrict__ grad_out,
+    const unsigned long long* __restrict__ sorted_kv,
+    float* __restrict__ grad_weight_f32,
+    unsigned long long go_off,
+    unsigned long long num_indices,
+    unsigned long long embed_dim,
+    int dtype_code
+) {
+    unsigned long long total = num_indices * embed_dim;
+    unsigned long long step = (unsigned long long)gridDim.x * (unsigned long long)blockDim.x;
+    for (unsigned long long gid = (unsigned long long)blockIdx.x * (unsigned long long)blockDim.x + (unsigned long long)threadIdx.x;
+         gid < total;
+         gid += step) {
+        unsigned long long s = gid / embed_dim;
+        unsigned long long col = gid - s * embed_dim;
+        unsigned long long tok = sorted_kv[s] >> 32;
+        if (tok == 0xFFFFFFFFULL) {
+            continue;
+        }
+        if (s > 0ULL && (sorted_kv[s - 1ULL] >> 32) == tok) {
+            continue;
+        }
+        float acc = 0.0f;
+        for (unsigned long long k = s; k < num_indices; ++k) {
+            unsigned long long entry = sorted_kv[k];
+            if ((entry >> 32) != tok) {
+                break;
+            }
+            unsigned long long row = entry & 0xFFFFFFFFULL;
+            acc += fire_load_elem(grad_out, go_off + row * embed_dim + col, dtype_code);
+        }
+        grad_weight_f32[tok * embed_dim + col] = acc;
+    }
+}
+"#
+);
+
 // ============================================================================
 // 8. Half-Split RoPE Forward & Backward (`fire_cuda_apply_rope_fwd`, `fire_cuda_apply_rope_bwd`)
 // ============================================================================
@@ -1711,6 +1825,76 @@ extern "C" __global__ void fire_cuda_adamw_f32_step(
 }
 "#;
 
+/// Batched in-place FP32 AdamW step with fused gradient scaling across up to 16 parameter sets.
+pub const CUDA_NANOCHAT_ADAMW_F32_MULTI_SRC: &str = r#"
+struct FireAdamwBatch {
+    unsigned long long param[16];
+    unsigned long long grad[16];
+    unsigned long long first[16];
+    unsigned long long second[16];
+    unsigned long long n[16];
+    float coeffs[16][7];
+    unsigned int first_block[16];
+};
+
+__device__ __forceinline__ float fire_adamw_lerp(float start, float end, float weight) {
+    float delta = __fsub_rn(end, start);
+    return fabsf(weight) < 0.5f
+        ? fmaf(weight, delta, start)
+        : fmaf(-__fsub_rn(1.0f, weight), delta, end);
+}
+
+extern "C" __global__ void fire_cuda_adamw_f32_multi_step(
+    FireAdamwBatch batch,
+    int count
+) {
+    if (count <= 0) {
+        return;
+    }
+    int lo = 0;
+    int hi = count;
+    while (lo + 1 < hi) {
+        int mid = (lo + hi) >> 1;
+        if (batch.first_block[mid] <= blockIdx.x) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    unsigned long long n = batch.n[lo];
+    unsigned long long start =
+        (unsigned long long)(blockIdx.x - batch.first_block[lo])
+        * (unsigned long long)blockDim.x * 4ULL;
+    float* __restrict__ param = (float*)batch.param[lo];
+    const float* __restrict__ grad = (const float*)batch.grad[lo];
+    float* __restrict__ first = (float*)batch.first[lo];
+    float* __restrict__ second = (float*)batch.second[lo];
+    float decay = batch.coeffs[lo][0];
+    float first_weight = batch.coeffs[lo][1];
+    float second_weight = batch.coeffs[lo][2];
+    float bias2 = batch.coeffs[lo][3];
+    float epsilon = batch.coeffs[lo][4];
+    float negative_step_size = batch.coeffs[lo][5];
+    float grad_scale = batch.coeffs[lo][6];
+
+    #pragma unroll
+    for (unsigned long long j = 0ULL; j < 4ULL; ++j) {
+        unsigned long long i = start + (unsigned long long)threadIdx.x + j * (unsigned long long)blockDim.x;
+        if (i < n) {
+            float g = (grad_scale == 1.0f) ? grad[i] : __fmul_rn(grad[i], grad_scale);
+            float p = __fmul_rn(param[i], decay);
+            float m = fire_adamw_lerp(first[i], g, first_weight);
+            float v = fire_adamw_lerp(second[i], __fmul_rn(g, g), second_weight);
+            float denom = __fadd_rn(__fsqrt_rn(__fdiv_rn(v, bias2)), epsilon);
+            float update = __fmul_rn(negative_step_size, __fdiv_rn(m, denom));
+            param[i] = __fadd_rn(p, update);
+            first[i] = m;
+            second[i] = v;
+        }
+    }
+}
+"#;
+
 /// Catalog of standalone NanoChat NVRTC `(entry_symbol_name, cuda_cpp_source)` pairs.
 pub fn nanochat_cuda_kernel_catalog() -> &'static [(&'static str, &'static str)] {
     &[
@@ -1745,6 +1929,14 @@ pub fn nanochat_cuda_kernel_catalog() -> &'static [(&'static str, &'static str)]
         ),
         ("fire_cuda_embedding_fwd", CUDA_NANOCHAT_EMBEDDING_FWD_SRC),
         ("fire_cuda_embedding_bwd", CUDA_NANOCHAT_EMBEDDING_BWD_SRC),
+        (
+            "fire_cuda_embedding_bwd_sort",
+            CUDA_NANOCHAT_EMBEDDING_BWD_SORT_SRC,
+        ),
+        (
+            "fire_cuda_embedding_bwd_det",
+            CUDA_NANOCHAT_EMBEDDING_BWD_DET_SRC,
+        ),
         ("fire_cuda_apply_rope_fwd", CUDA_NANOCHAT_APPLY_ROPE_FWD_SRC),
         ("fire_cuda_apply_rope_bwd", CUDA_NANOCHAT_APPLY_ROPE_BWD_SRC),
         ("fire_cuda_fill_strided", CUDA_NANOCHAT_FILL_STRIDED_SRC),
@@ -1754,6 +1946,10 @@ pub fn nanochat_cuda_kernel_catalog() -> &'static [(&'static str, &'static str)]
         ),
         ("fire_cuda_axpy_strided", CUDA_NANOCHAT_AXPY_STRIDED_SRC),
         ("fire_cuda_adamw_f32_step", CUDA_NANOCHAT_ADAMW_F32_SRC),
+        (
+            "fire_cuda_adamw_f32_multi_step",
+            CUDA_NANOCHAT_ADAMW_F32_MULTI_SRC,
+        ),
     ]
 }
 
@@ -1819,7 +2015,7 @@ mod tests {
     #[test]
     fn nanochat_cuda_catalog_has_standalone_balanced_kernels() {
         let catalog = nanochat_cuda_kernel_catalog();
-        assert_eq!(catalog.len(), 22);
+        assert_eq!(catalog.len(), 25);
         let mut seen = HashSet::new();
         for &(entry, src) in catalog {
             assert!(seen.insert(entry), "duplicate kernel '{entry}'");
@@ -1852,6 +2048,15 @@ mod tests {
         assert_eq!(align_of::<Broadcast3Meta>(), 8);
         assert_eq!(size_of::<Strided1Meta>(), 136);
         assert_eq!(align_of::<Strided1Meta>(), 8);
+        assert_eq!(size_of::<FireAdamwBatch>(), 1152);
+        assert_eq!(align_of::<FireAdamwBatch>(), 8);
+        assert_eq!(std::mem::offset_of!(FireAdamwBatch, param), 0);
+        assert_eq!(std::mem::offset_of!(FireAdamwBatch, grad), 128);
+        assert_eq!(std::mem::offset_of!(FireAdamwBatch, first), 256);
+        assert_eq!(std::mem::offset_of!(FireAdamwBatch, second), 384);
+        assert_eq!(std::mem::offset_of!(FireAdamwBatch, n), 512);
+        assert_eq!(std::mem::offset_of!(FireAdamwBatch, coeffs), 640);
+        assert_eq!(std::mem::offset_of!(FireAdamwBatch, first_block), 1088);
     }
 
     #[test]

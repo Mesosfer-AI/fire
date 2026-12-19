@@ -27,7 +27,10 @@ impl GradNode for ResidualAddBackward {
     fn backward(&self, grad: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
         let (x, branch) = self.0.get()?;
         let gx = x.requires_grad().then(|| grad.clone());
-        let gb = branch.requires_grad().then(|| grad.to_dtype(branch.dtype())).transpose()?;
+        let gb = branch
+            .requires_grad()
+            .then(|| grad.to_dtype(branch.dtype()))
+            .transpose()?;
         Ok(vec![gx, gb])
     }
 
@@ -40,19 +43,26 @@ struct MlpResidualBackward(SavedSlot<(Tensor, Tensor)>);
 
 impl GradNode for MlpResidualBackward {
     fn inputs(&self) -> Vec<Tensor> {
-        self.0.with_ref(|(x, p)| vec![x.clone(), p.clone()]).unwrap_or_default()
+        self.0
+            .with_ref(|(x, p)| vec![x.clone(), p.clone()])
+            .unwrap_or_default()
     }
 
     fn backward(&self, grad: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
         let (x, projection) = self.0.get()?;
         let dp = if !projection.requires_grad() {
             None
-        } else if is_grad_enabled() {
+        } else if is_grad_enabled() || projection.dtype() == fire_types::DType::F32 {
+            // The dedicated half-gradient kernel rounds to FP16 on store.
             let scale = super::scalar_const_like(4., grad)?;
             Some(grad.mul(&scale)?.to_dtype(projection.dtype())?)
         } else {
             let buf = grad.with_view(|g| fire_backend::run_mlp_residual4_cuda(g, None))?;
-            Some(Tensor::from_storage_buffer(buf, projection.shape().clone(), projection.dtype()))
+            Some(Tensor::from_storage_buffer(
+                buf,
+                projection.shape().clone(),
+                projection.dtype(),
+            ))
         };
         Ok(vec![x.requires_grad().then(|| grad.clone()), dp])
     }
@@ -182,22 +192,35 @@ impl Tensor {
     }
 
     /// Mix two FP32 streams using device scalar weights, then normalize to FP16.
-    pub fn mix_rms768(&self, branch: &Tensor, a: &Tensor, b: &Tensor, eps: f32) -> FireResult<(Self, Self)> {
+    pub fn mix_rms768(
+        &self,
+        branch: &Tensor,
+        a: &Tensor,
+        b: &Tensor,
+        eps: f32,
+    ) -> FireResult<(Self, Self)> {
         self.residual_rms_impl(branch, eps, Some((a, b)))
     }
 
-    fn residual_rms_impl(&self, branch: &Tensor, eps: f32, scales: Option<(&Tensor, &Tensor)>) -> FireResult<(Self, Self)> {
+    fn residual_rms_impl(
+        &self,
+        branch: &Tensor,
+        eps: f32,
+        scales: Option<(&Tensor, &Tensor)>,
+    ) -> FireResult<(Self, Self)> {
         use fire_types::DType;
         let (sum, norm) = if let Some((a, b)) = scales {
             Self::with_views(&[self, branch, a, b], |v| {
                 fire_backend::run_weighted_residual_rms768_cuda(v[0], v[1], eps, Some([v[2], v[3]]))
             })?
         } else {
-            Self::with_two_views(self, branch, |x, b| fire_backend::run_residual_rms768_cuda(x, b, eps))?
+            Self::with_two_views(self, branch, |x, b| {
+                fire_backend::run_residual_rms768_cuda(x, b, eps)
+            })?
         };
         let mut stream = Self::from_storage_buffer(sum, self.shape().clone(), DType::F32);
         let mut y = Self::from_storage_buffer(norm, self.shape().clone(), DType::F16);
-        let train_weights = scales.is_some_and(|(a,b)| a.requires_grad() || b.requires_grad());
+        let train_weights = scales.is_some_and(|(a, b)| a.requires_grad() || b.requires_grad());
         if is_grad_enabled() && (self.requires_grad() || branch.requires_grad() || train_weights) {
             // Keep independent multiply edges in the same order as eager.
             // In particular the shared embedding receives its contributions
