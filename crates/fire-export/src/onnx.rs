@@ -26,7 +26,7 @@ pub const ONNX_IR_VERSION: i64 = 9;
 pub const DEFAULT_ONNX_OPSET: i64 = 18;
 
 const PRODUCER_NAME: &str = "fire";
-const PRODUCER_VERSION: &str = "0.1.0";
+const PRODUCER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_GRAPH_NAME: &str = "fire_exported_graph";
 
 /// Upper bound on nodes / initializers inspected in [`inspect_onnx_bytes`] to cap memory use.

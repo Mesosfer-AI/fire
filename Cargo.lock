@@ -10,7 +10,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "fire"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fire-alloc",
  "fire-backend",
@@ -30,14 +30,14 @@ dependencies = [
 
 [[package]]
 name = "fire-alloc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fire-types",
 ]
 
 [[package]]
 name = "fire-backend"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fire-alloc",
  "fire-types",
@@ -46,7 +46,7 @@ dependencies = [
 
 [[package]]
 name = "fire-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fire-backend",
  "fire-compile",
@@ -65,7 +65,7 @@ dependencies = [
 
 [[package]]
 name = "fire-compile"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fire-backend",
  "fire-tensor",
@@ -74,7 +74,7 @@ dependencies = [
 
 [[package]]
 name = "fire-data"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fire-tensor",
  "fire-types",
@@ -82,7 +82,7 @@ dependencies = [
 
 [[package]]
 name = "fire-distributed"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fire-nn",
  "fire-optim",
@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "fire-distributions"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fire-backend",
  "fire-tensor",
@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "fire-export"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fire-backend",
  "fire-compile",
@@ -113,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "fire-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fire-alloc",
  "fire-backend",
@@ -133,7 +133,7 @@ dependencies = [
 
 [[package]]
 name = "fire-func"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fire-backend",
  "fire-nn",
@@ -143,7 +143,7 @@ dependencies = [
 
 [[package]]
 name = "fire-nn"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fire-backend",
  "fire-tensor",
@@ -153,7 +153,7 @@ dependencies = [
 
 [[package]]
 name = "fire-optim"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fire-tensor",
  "fire-types",
@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "fire-sparse"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fire-backend",
  "fire-tensor",
@@ -170,7 +170,7 @@ dependencies = [
 
 [[package]]
 name = "fire-tensor"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fire-alloc",
  "fire-backend",
@@ -179,7 +179,7 @@ dependencies = [
 
 [[package]]
 name = "fire-types"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "smallvec",
 ]

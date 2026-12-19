@@ -34,6 +34,16 @@ def _make_tensor(vals: list[float], shape: list[int] | None = None, *, requires_
     return t.detach().requires_grad_(requires_grad)
 
 
+class VersionConsistencyTests(unittest.TestCase):
+    def test_wheel_version_matches_cargo_workspace(self) -> None:
+        cargo = (REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8")
+        match = re.search(r'\[workspace\.package\][^\[]*?^version = "([^"]+)"', cargo, re.M | re.S)
+        self.assertIsNotNone(match, "workspace.package.version missing from Cargo.toml")
+        self.assertEqual(fire.__version__, match.group(1))
+        pinned = set(re.findall(r'^fire-[a-z-]+ = \{ path = "[^"]+", version = "([^"]+)" \}', cargo, re.M))
+        self.assertEqual(pinned, {fire.__version__}, "workspace.dependencies fire-* pins drifted")
+
+
 class CudaLibHintsTests(unittest.TestCase):
     def test_configure_cuda_lib_hints_discovers_site_dirs_and_windows_dlls(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
