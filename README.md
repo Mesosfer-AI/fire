@@ -1,13 +1,13 @@
 # Fire
 
-![Status: Private Beta v0.2.0-beta.1](https://img.shields.io/badge/status-private%20beta%20%28v0.2.0--beta.1%29-blue)
+![Status: Private Beta v0.2.0-beta.2](https://img.shields.io/badge/status-private%20beta%20%28v0.2.0--beta.2%29-blue)
 
 > [!NOTE]
-> **Private Beta (`v0.2.0-beta.1` / Research Preview):** Fire is an active research deep learning engine entering Private Beta for early CUDA (`sm_75+`), OpenCL 3.0 iGPU, and CPU testing. APIs and kernel internals may still evolve before `v1.0`. See the [Private Beta onboarding guide](docs/private-beta.md) to get started.
+> **Private Beta (`v0.2.0-beta.2` / Research Preview):** Fire is an active research deep learning engine entering Private Beta for early CUDA (`sm_75+`), OpenCL 3.0 iGPU, and CPU testing. APIs and kernel internals may still evolve before `v1.0`. See the [Private Beta onboarding guide](docs/private-beta.md) to get started.
 
 **Fire** is a fast-compiling, memory-efficient deep learning framework written in Rust with a PyTorch-compatible Python SDK and native CPU, CUDA 12/13, ROCm, and OpenCL 3.0 iGPU backends.
 
-- [Private Beta (`v0.2.0-beta.1`) Onboarding Guide](docs/private-beta.md) — supported hardware matrix, prebuilt wheel install, and tester verification checklist.
+- [Private Beta (`v0.2.0-beta.2`) Onboarding Guide](docs/private-beta.md) — supported hardware matrix, prebuilt wheel install, and tester verification checklist.
 - [Python Wheel & API Guide](docs/python-release.md) — wheel builds, native `AdamW` / `GradScaler` APIs, CUDA 12/13 auto-discovery, and GPU regression probes.
 - [Checkpoint Recovery Guide](docs/recovery.md) — bit-exact cross-process checkpoint recovery and D12 stability tests.
 
@@ -112,9 +112,27 @@ scaler.load_state_dict(ckpt["scaler"])
 
 ## Verified GPU Benchmarks (Google Colab Tesla T4 `sm_75`, CUDA 13.0 — NanoChat D12, 286.26M params)
 
-2-seed counterbalanced averages (Seeds 73 & 42, 1,000 updates each, `[4, 512]` = `2,048` tokens/step) from the [v2 Tesla T4 benchmark & audit report](report/banchmark%20pytorch%20vs%20fire/d12_stable_colab_t4_report.md):
+### End-to-End NanoChat D12 vs PyTorch `torch.compile` (`v0.2.0-beta.2`)
 
-| Variant | Step Median | Throughput | Speedup vs. PyTorch | `val@1000` | Reserved Pool VRAM | CPU Fallbacks |
+Same live Colab T4 session, `float16`, zero `FIRE_CUDA_*` env vars. PyTorch `2.14.1+cu130` runs `torch.compile` + Triton with fused AdamW/Muon. Full report with per-stage timeline and chat samples: [`fire-v0.2.0-beta.2-vs-pytorch-t4-benchmark.pdf`](https://github.com/Mesosfer-AI/fire/releases/download/v0.2.0-beta.2/fire-v0.2.0-beta.2-vs-pytorch-t4-benchmark.pdf).
+
+| Stage | Fire `v0.2.0-beta.2` | PyTorch `torch.compile` | Result |
+|---|---:|---:|---|
+| Pretrain, 1,200 steps (4.9M tokens) | **7,386 tok/s** · 12m 36s | 5,380 tok/s · 17m 04s | **Fire 1.35x faster** |
+| SFT, 1,500 steps (6.1M tokens, 3-dataset mix) | **7,324 tok/s** · 15m 13s | 5,436 tok/s · 19m 37s | **Fire 1.29x faster** |
+| Final SFT `val_bpb` (lower is better) | **1.0135** | 1.0243 | Fire better |
+| Peak allocated VRAM (training) | 7,685 MiB | **5,277 MiB** | PyTorch lower |
+| Inference decode, `B=1 / 4 / 16` | 42 / 133 / 400 tok/s | **66 / 265 / 993 tok/s** | PyTorch 1.56–2.48x faster |
+| Startup (no compile warmup) | **< 1 s** | 52–83 s Inductor compile | Fire |
+
+> [!WARNING]
+> **Known gap:** KV-cache inference decode and prefill are still slower than PyTorch, and training peak VRAM is higher. Both are the main targets for `v0.2.0-beta.3`.
+
+### Training-Step Micro-Benchmark vs PyTorch Eager (`v0.2.0-beta.1`)
+
+Isolated training-step throughput against an **eager** (non-compiled) PyTorch baseline. These numbers are not end-to-end; see the table above for the `torch.compile` comparison. 2-seed counterbalanced averages (Seeds 73 & 42, 1,000 updates each, `[4, 512]` = `2,048` tokens/step) from the [v2 Tesla T4 benchmark & audit report](report/banchmark%20pytorch%20vs%20fire/d12_stable_colab_t4_report.md):
+
+| Variant | Step Median | Throughput | Speedup vs. PyTorch eager | `val@1000` | Reserved Pool VRAM | CPU Fallbacks |
 |---|---:|---:|---:|---:|---:|---:|
 | **Fire `full_tc2`** (`TC=2` + P1–P4 deferred unscale) | **342.62 ms/step** | **5,977.5 tok/s** | **2.40x** | **5.91771** | **3,605.6 MiB** (`-43.84%`) | **0** / 3,598,720 |
 | **Fire `full`** (`TC=1` + P1–P4 deferred unscale) | **384.41 ms/step** | **5,327.6 tok/s** | **2.14x** | **5.93005** | **3,605.6 MiB** (`-43.84%`) | **0** / 3,598,720 |

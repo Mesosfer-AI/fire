@@ -646,7 +646,7 @@ def collect_versions() -> dict[str, str]:
         "rustc": cmd_out(["rustc", "--version"]),
         "cargo": cmd_out(["cargo", "--version"]),
         "pytorch": torch.__version__,
-        "fire": "0.1.0",
+        "fire": fire.__version__,
         "igpu_device": fire.device_name("igpu") if fire.igpu_is_available() else "unavailable",
     }
 
