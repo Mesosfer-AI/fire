@@ -343,7 +343,7 @@ impl GradNode for Softcap15Backward {
             let y = logits.div(&cap)?.tanh()?;
             let one = scalar_const_like(1.0, &y)?;
             let dx = grad.mul(&cap)?.mul(&one.sub(&y.square()?)?)?.div(&cap)?;
-            return Ok(vec![Some(dx.to_dtype(DType::F16)?)]);
+            return Ok(vec![Some(dx.to_dtype(x.dtype())?)]);
         }
         let buf = Tensor::with_two_views(x, grad, |vx, vg| {
             fire_backend::run_softcap15_cuda(vx, Some(vg))
@@ -351,7 +351,7 @@ impl GradNode for Softcap15Backward {
         Ok(vec![Some(Tensor::from_storage_buffer(
             buf,
             x.shape().clone(),
-            DType::F16,
+            x.dtype(),
         ))])
     }
 
@@ -845,7 +845,7 @@ impl Tensor {
         self.unary_op(UnaryOp::Cos, "cos")
     }
 
-    /// Convert CUDA FP16 logits to FP32 and apply 15 * tanh(x / 15).
+    /// Convert CUDA FP16/BF16 logits to FP32 and apply 15 * tanh(x / 15).
     pub fn softcap15(&self) -> FireResult<Self> {
         let buf = self.with_view(|vx| fire_backend::run_softcap15_cuda(vx, None))?;
         let out = Self::from_storage_buffer(buf, self.shape().clone(), DType::F32);
@@ -1438,6 +1438,46 @@ mod tests {
             "acosh''(2.0): got {}, expected {expected_d2}",
             g2_2[0]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn softcap15_requires_cuda_and_higher_order_preserves_f16_bf16_dtype() -> FireResult<()> {
+        use super::Softcap15Backward;
+        use crate::autograd::{GradNode, SavedSlot, SavedTensor};
+        use fire_types::DType;
+
+        for dt in [DType::F16, DType::BF16] {
+            let x = Tensor::from_f32(&[-30.0, -3.0, 0.0, 4.5, 25.0], &[5], Device::Cpu)?
+                .to_dtype(dt)?
+                .with_requires_grad(true);
+            assert!(matches!(x.softcap15(), Err(FireError::DeviceMismatch(_))));
+
+            let grad = Tensor::from_f32(&[0.5, -1.25, 2.0, 0.75, -0.5], &[5], Device::Cpu)?;
+            let node = Softcap15Backward(SavedSlot::new((x.clone(), SavedTensor::save(&x)?)));
+            let out = node.backward(&grad)?[0]
+                .clone()
+                .ok_or_else(|| FireError::BackendError("missing softcap15 grad".into()))?;
+            assert_eq!(out.dtype(), dt);
+            assert_eq!(out.dims(), &[5]);
+
+            let x32 = x.to_f32_vec()?;
+            let g32 = grad.to_f32_vec()?;
+            let expected: Vec<f32> = x32
+                .iter()
+                .zip(&g32)
+                .map(|(&xv, &gv)| {
+                    let y = (xv / 15.0).tanh();
+                    gv * (1.0 - y * y)
+                })
+                .collect();
+            assert_close(
+                "softcap15.higher_order",
+                &out.to_f32_vec()?,
+                &expected,
+                2e-2,
+            );
+        }
         Ok(())
     }
 }

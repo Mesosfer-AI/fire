@@ -389,6 +389,97 @@ class TestFusedTransformerCPU(unittest.TestCase):
                 F.logit_softcap(fire.zeros((2, 4)), cap=bad)  # type: ignore[arg-type]
             self.assertEqual(ctx.exception.code, "INVALID_ARGUMENT")
 
+    def test_logit_softcap_and_cross_entropy_bf16_cpu_and_cuda(self) -> None:
+        rng = np.random.default_rng(29)
+        x_np = (rng.standard_normal((2, 3, 17)) * 20.0).astype(np.float32)
+        targets_np = np.array([0, 5, -100, 16, 2, 1], dtype=np.int64)
+
+        x_bf16 = fire.from_numpy(x_np).to(dtype=fire.bfloat16).detach().requires_grad_(True)
+        x_ref_np = x_bf16.detach().float().numpy()
+        targets = fire.from_numpy(targets_np)
+
+        y = F.logit_softcap(x_bf16, cap=15.0)
+        self.assertEqual(tuple(y.shape), (2, 3, 17))
+        self.assertEqual(str(y.dtype), "f32")
+        t = np.tanh(x_ref_np / 15.0)
+        ref_y = 15.0 * t
+        np.testing.assert_allclose(y.detach().numpy(), ref_y, atol=1e-4, rtol=1e-4)
+
+        loss = F.cross_entropy(y.reshape(6, 17), targets, ignore_index=-100)
+        self.assertEqual(tuple(loss.shape), ())
+        self.assertEqual(str(loss.dtype), "f32")
+        loss.backward()
+        self.assertIsNotNone(x_bf16.grad)
+        self.assertEqual(tuple(x_bf16.grad.shape), (2, 3, 17))
+        self.assertEqual(str(x_bf16.grad.dtype), "bf16")
+
+        ref_logits = ref_y.reshape(6, 17)
+        shifted = ref_logits - ref_logits.max(axis=1, keepdims=True)
+        probs = np.exp(shifted) / np.exp(shifted).sum(axis=1, keepdims=True)
+        valid_mask = targets_np != -100
+        ref_loss = float(
+            -np.log(probs[valid_mask, targets_np[valid_mask]]).mean()
+        )
+        self.assertAlmostEqual(float(loss.item()), ref_loss, places=4)
+
+        d_logits = probs.copy()
+        d_logits[valid_mask, targets_np[valid_mask]] -= 1.0
+        d_logits[valid_mask] /= float(valid_mask.sum())
+        d_logits[~valid_mask] = 0.0
+        ref_dx = d_logits.reshape(2, 3, 17) * (1.0 - t * t)
+        got_dx = x_bf16.grad.detach().float().numpy()
+        np.testing.assert_allclose(got_dx, ref_dx, atol=2e-2, rtol=2e-2)
+        np.testing.assert_allclose(got_dx.reshape(6, 17)[2], 0.0, atol=0.0)
+
+        x_cap30 = fire.from_numpy(x_np).to(dtype=fire.bfloat16).detach().requires_grad_(True)
+        y30 = F.logit_softcap(x_cap30, cap=30.0)
+        self.assertEqual(str(y30.dtype), "f32")
+        y30.sum().backward()
+        self.assertEqual(str(x_cap30.grad.dtype), "bf16")
+
+        if fire.cuda.is_available():
+            x_cuda = fire.from_numpy(x_np).to(device="cuda:0", dtype=fire.bfloat16).detach().requires_grad_(True)
+            x_eager = x_cuda.detach().clone().requires_grad_(True)
+            t_cuda = fire.from_numpy(targets_np).to(device="cuda:0")
+
+            y_fused = F.logit_softcap(x_cuda, cap=15.0)
+            self.assertEqual(str(y_fused.dtype), "f32")
+            loss_fused = F.cross_entropy(y_fused.reshape(6, 17), t_cuda, ignore_index=-100)
+            loss_fused.backward()
+
+            y_eager = (x_eager.float() / 15.0).tanh() * 15.0
+            loss_eager = F.cross_entropy(y_eager.reshape(6, 17), t_cuda, ignore_index=-100)
+            loss_eager.backward()
+
+            self.assertEqual(str(x_cuda.grad.dtype), "bf16")
+            self.assertEqual(tuple(x_cuda.grad.shape), (2, 3, 17))
+            np.testing.assert_allclose(
+                y_fused.detach().to(device="cpu").numpy(),
+                y_eager.detach().to(device="cpu").numpy(),
+                atol=1e-4,
+                rtol=1e-4,
+            )
+            self.assertAlmostEqual(float(loss_fused.item()), float(loss_eager.item()), places=4)
+            np.testing.assert_allclose(
+                x_cuda.grad.detach().float().to(device="cpu").numpy(),
+                x_eager.grad.detach().float().to(device="cpu").numpy(),
+                atol=2e-2,
+                rtol=2e-2,
+            )
+
+            x_sc = fire.from_numpy(x_np).to(device="cuda:0", dtype=fire.bfloat16).detach().requires_grad_(True)
+            x_sc_ref = x_sc.detach().clone().requires_grad_(True)
+            go_cuda = fire.from_numpy(rng.standard_normal((2, 3, 17)).astype(np.float32)).to(device="cuda:0")
+            F.logit_softcap(x_sc, cap=15.0).backward(go_cuda)
+            ((x_sc_ref.float() / 15.0).tanh() * 15.0).backward(go_cuda)
+            self.assertEqual(str(x_sc.grad.dtype), "bf16")
+            np.testing.assert_allclose(
+                x_sc.grad.detach().float().to(device="cpu").numpy(),
+                x_sc_ref.grad.detach().float().to(device="cpu").numpy(),
+                atol=2e-2,
+                rtol=2e-2,
+            )
+
     def test_install_fp32_linear_weights_and_shared_submodules(self) -> None:
         class _ToyNet(nn.Module):
             def __init__(self) -> None:
@@ -520,11 +611,28 @@ class TestMockCudaFastPath(unittest.TestCase):
         self.assertEqual(log, [("softcap15", ((2, 8, 128),))])
 
         log.clear()
+        cap15_bf16 = F.logit_softcap(_MockCudaTensor((2, 8, 128), dtype="bf16", log=log), cap=15.0)
+        self.assertEqual(cap15_bf16.dtype, "f32")
+        self.assertEqual(log, [("softcap15", ((2, 8, 128),))])
+
+        log.clear()
         cap30 = F.logit_softcap(_MockCudaTensor((2, 8, 128), dtype="f16", log=log), cap=30.0)
         self.assertEqual(cap30.dtype, "f32")
         self.assertFalse(any(op == "softcap15" for op, _ in log))
         self.assertIn(("truediv", (30.0,)), log)
         self.assertIn(("tanh", ()), log)
+
+        log.clear()
+        cap30_bf16 = F.logit_softcap(_MockCudaTensor((2, 8, 128), dtype="bf16", log=log), cap=30.0)
+        self.assertEqual(cap30_bf16.dtype, "f32")
+        self.assertFalse(any(op == "softcap15" for op, _ in log))
+        self.assertIn(("truediv", (30.0,)), log)
+        self.assertIn(("tanh", ()), log)
+
+        log.clear()
+        cap15_f32 = F.logit_softcap(_MockCudaTensor((2, 8, 128), dtype="f32", log=log), cap=15.0)
+        self.assertEqual(cap15_f32.dtype, "f32")
+        self.assertFalse(any(op == "softcap15" for op, _ in log))
 
         log.clear()
         lin = nn.Linear.from_tensors(_MockCudaTensor((64, 128), dtype="f32", log=log), None)
