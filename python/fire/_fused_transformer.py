@@ -285,12 +285,12 @@ def install_fp32_linear_weights(module: Any, *, fp32_out_modules: Iterable[Any] 
     return patched
 
 from ._fused_transformer_v2 import (
-    embedding_cast, fp8_quantize, qk_rope_rms_norm, qkv_linear_fp32_grad, softcap_cross_entropy,
+    embedding_cast, fp8_linear, fp8_qkv_linear, fp8_quantize, qk_rope_rms_norm, qkv_linear_fp32_grad, softcap_cross_entropy,
 )
 
 __all__ = [
     "linear_fp32_grad", "matmul_fp32_out", "relu2", "scaled_relu2", "mlp_residual4",
     "residual_rms_norm", "mix_rms_norm", "logit_softcap", "rope_rms_norm",
     "sigmoid_gated_add", "install_fp32_linear_weights",
-    "softcap_cross_entropy", "embedding_cast", "qkv_linear_fp32_grad", "qk_rope_rms_norm", "fp8_quantize",
+    "softcap_cross_entropy", "embedding_cast", "qkv_linear_fp32_grad", "qk_rope_rms_norm", "fp8_quantize", "fp8_linear", "fp8_qkv_linear",
 ]

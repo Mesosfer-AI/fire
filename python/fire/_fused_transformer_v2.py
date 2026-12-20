@@ -243,9 +243,99 @@ def fp8_quantize(input: Tensor, fp8_dtype: Any, *, transpose: bool = False) -> t
     return (q_out, inv_out)
 
 
+def fp8_linear(
+    input: Tensor,
+    weight: Tensor,
+    bias: Tensor | None = None,
+    *,
+    out_dtype: Any = None,
+) -> Tensor:
+    """Dynamic tensorwise FP8 linear transform via native `fire_fp8_linear`."""
+    op = "fp8_linear"
+    x = _check_tensor(input, "input", op)
+    w = _check_tensor(weight, "weight", op)
+    b = None if bias is None else _check_tensor(bias, "bias", op)
+    if x.ndim < 1 or w.ndim != 2 or x.shape[-1] != w.shape[1]:
+        raise _ffi.FireError(
+            f"{op}: incompatible shapes input={tuple(x.shape)} weight={tuple(w.shape)}",
+            code="SHAPE_MISMATCH",
+        )
+    if b is not None and (b.ndim != 1 or b.shape[0] != w.shape[0]):
+        raise _ffi.FireError(
+            f"{op}: bias must be 1D [{w.shape[0]}], got {tuple(b.shape)}",
+            code="SHAPE_MISMATCH",
+        )
+    if out_dtype is None:
+        dt_code = -1
+    else:
+        canon_dt = str(types_surface.normalize_dtype(out_dtype))
+        if canon_dt not in ("f16", "bf16", "f32"):
+            raise _ffi.FireError(
+                f"{op}: out_dtype must be float16, bfloat16, or float32, got {out_dtype!r}",
+                code="DTYPE_MISMATCH",
+            )
+        dt_code = _ffi.parse_dtype(canon_dt)
+    fn = getattr(_ffi.get_lib(), "fire_fp8_linear", None)
+    if fn is None:
+        raise _ffi.FireError(f"{op}: native symbol 'fire_fp8_linear' is unavailable", code="BACKEND_UNAVAILABLE")
+    return Tensor._from_handle(fn(x._handle, w._handle, 0 if b is None else b._handle, dt_code))
+
+
+def fp8_qkv_linear(
+    input: Tensor,
+    w_q: Tensor,
+    w_k: Tensor,
+    w_v: Tensor,
+    bias_q: Tensor | None = None,
+    bias_k: Tensor | None = None,
+    bias_v: Tensor | None = None,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Fused Q/K/V dynamic FP8 linear projections via native `fire_fp8_qkv_linear`."""
+    op = "fp8_qkv_linear"
+    x = _check_tensor(input, "input", op)
+    wq = _check_tensor(w_q, "w_q", op)
+    wk = _check_tensor(w_k, "w_k", op)
+    wv = _check_tensor(w_v, "w_v", op)
+    bq = None if bias_q is None else _check_tensor(bias_q, "bias_q", op)
+    bk = None if bias_k is None else _check_tensor(bias_k, "bias_k", op)
+    bv = None if bias_v is None else _check_tensor(bias_v, "bias_v", op)
+    if x.ndim < 1 or any(w.ndim != 2 or w.shape[1] != x.shape[-1] for w in (wq, wk, wv)):
+        raise _ffi.FireError(
+            f"{op}: incompatible shapes input={tuple(x.shape)} w_q={tuple(wq.shape)} w_k={tuple(wk.shape)} w_v={tuple(wv.shape)}",
+            code="SHAPE_MISMATCH",
+        )
+    for b_name, b_t, w_t in (("bias_q", bq, wq), ("bias_k", bk, wk), ("bias_v", bv, wv)):
+        if b_t is None:
+            continue
+        if b_t.ndim != 1 or b_t.shape[0] != w_t.shape[0]:
+            raise _ffi.FireError(
+                f"{op}: {b_name} must be 1D [{w_t.shape[0]}], got {tuple(b_t.shape)}",
+                code="SHAPE_MISMATCH",
+            )
+        if not types_surface.normalize_dtype(b_t.dtype).is_floating_point:
+            raise _ffi.FireError(
+                f"{op}: '{b_name}' must have a floating-point dtype, got {b_t.dtype}",
+                code="DTYPE_MISMATCH",
+            )
+        if str(b_t.device) != str(x.device):
+            raise _ffi.FireError(
+                f"{op}: '{b_name}' device {b_t.device} does not match input device {x.device}",
+                code="DEVICE_MISMATCH",
+            )
+    fn = getattr(_ffi.get_lib(), "fire_fp8_qkv_linear", None)
+    if fn is None:
+        raise _ffi.FireError(f"{op}: native symbol 'fire_fp8_qkv_linear' is unavailable", code="BACKEND_UNAVAILABLE")
+    out_k, out_v = c_uint64(0), c_uint64(0)
+    h_q = fn(x._handle, wq._handle, wk._handle, wv._handle, byref(out_k), byref(out_v))
+    q, k, v = _ffi.wrap_handles_safe((h_q, out_k.value, out_v.value), Tensor._from_handle)
+    return (_add_bias(q, bq), _add_bias(k, bk), _add_bias(v, bv))
+
+
 Tensor.softcap_cross_entropy = softcap_cross_entropy  # type: ignore[attr-defined]
 Tensor.qkv_linear_fp32_grad = qkv_linear_fp32_grad  # type: ignore[attr-defined]
 Tensor.fp8_quantize = fp8_quantize  # type: ignore[attr-defined]
+Tensor.fp8_linear = fp8_linear  # type: ignore[attr-defined]
+Tensor.fp8_qkv_linear = fp8_qkv_linear  # type: ignore[attr-defined]
 
 __all__ = [
     "softcap_cross_entropy",
@@ -253,4 +343,6 @@ __all__ = [
     "qkv_linear_fp32_grad",
     "qk_rope_rms_norm",
     "fp8_quantize",
+    "fp8_linear",
+    "fp8_qkv_linear",
 ]

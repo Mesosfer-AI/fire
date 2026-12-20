@@ -7,7 +7,7 @@ from typing import Any, Sequence
 
 from . import _ffi, _ffi_longtail_tensor as _lt_ffi, functional_spatial as _fs, grid_metric_ops as _gm, types_surface
 from ._fused_transformer import (
-    embedding_cast, fp8_quantize, install_fp32_linear_weights, linear_fp32_grad, logit_softcap,
+    embedding_cast, fp8_linear, fp8_qkv_linear, fp8_quantize, install_fp32_linear_weights, linear_fp32_grad, logit_softcap,
     matmul_fp32_out, mix_rms_norm, mlp_residual4, qk_rope_rms_norm, qkv_linear_fp32_grad,
     relu2, residual_rms_norm, rope_rms_norm, scaled_relu2, sigmoid_gated_add, softcap_cross_entropy,
 )
@@ -277,5 +277,5 @@ __all__ = [
     "linear_fp32_grad", "matmul_fp32_out", "relu2", "scaled_relu2", "mlp_residual4",
     "residual_rms_norm", "mix_rms_norm", "logit_softcap", "rope_rms_norm",
     "sigmoid_gated_add", "install_fp32_linear_weights",
-    "softcap_cross_entropy", "embedding_cast", "qkv_linear_fp32_grad", "qk_rope_rms_norm", "fp8_quantize",
+    "softcap_cross_entropy", "embedding_cast", "qkv_linear_fp32_grad", "qk_rope_rms_norm", "fp8_quantize", "fp8_linear", "fp8_qkv_linear",
 ]

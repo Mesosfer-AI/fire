@@ -173,6 +173,7 @@ class TestExports(unittest.TestCase):
             "linear_fp32_grad", "matmul_fp32_out", "relu2", "scaled_relu2", "mlp_residual4",
             "residual_rms_norm", "mix_rms_norm", "logit_softcap", "sigmoid_gated_add", "install_fp32_linear_weights",
             "softcap_cross_entropy", "embedding_cast", "qkv_linear_fp32_grad", "qk_rope_rms_norm", "fp8_quantize",
+            "fp8_linear", "fp8_qkv_linear",
         )
         for name in expected_f:
             self.assertTrue(hasattr(F, name), f"missing fire.nn.functional.{name}")
@@ -185,6 +186,8 @@ class TestExports(unittest.TestCase):
         self.assertTrue(callable(getattr(fire.Tensor, "softcap_cross_entropy", None)))
         self.assertTrue(callable(getattr(fire.Tensor, "qkv_linear_fp32_grad", None)))
         self.assertTrue(callable(getattr(fire.Tensor, "fp8_quantize", None)))
+        self.assertTrue(callable(getattr(fire.Tensor, "fp8_linear", None)))
+        self.assertTrue(callable(getattr(fire.Tensor, "fp8_qkv_linear", None)))
 
         self.assertIs(fire.Tensor.residual_rms_norm, fire.Tensor.residual_rms768)
         self.assertIs(fire.Tensor.mix_rms_norm, fire.Tensor.mix_rms768)
@@ -1388,6 +1391,403 @@ class TestPerfV5FusedSdkCPU(unittest.TestCase):
         with self.assertRaises(_ffi.FireError) as ctx:
             F.fp8_quantize("not_a_tensor", fire.float8_e4m3fn)  # type: ignore[arg-type]
         self.assertEqual(ctx.exception.code, "INVALID_ARGUMENT")
+
+    @staticmethod
+    def _ref_fp8_linear_np(
+        x: fire.Tensor, w: fire.Tensor, b: fire.Tensor | None, go: fire.Tensor
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+        x2d = x.detach().reshape(-1, x.shape[-1])
+        xq, xi = F.fp8_quantize(x2d, fire.float8_e4m3fn)
+        wq, wi = F.fp8_quantize(w.detach(), fire.float8_e4m3fn)
+        go2d = go.detach().reshape(-1, w.shape[0])
+        goq, goi = F.fp8_quantize(go2d, fire.float8_e5m2)
+        xf = xq.float().numpy() * float(xi.item())
+        wf = wq.float().numpy() * float(wi.item())
+        gof = goq.float().numpy() * float(goi.item())
+        y = (xf @ wf.T).reshape(*x.shape[:-1], w.shape[0])
+        if b is not None:
+            y = y + b.detach().float().numpy()
+        dx = (gof @ wf).reshape(x.shape)
+        dw = gof.T @ xf
+        db = go.detach().float().numpy().reshape(-1, w.shape[0]).sum(axis=0) if b is not None else None
+        return y, dx, dw, db
+
+    def test_fp8_linear_ranks_bias_out_dtype_mixed_precision_and_validation(self) -> None:
+        rng = np.random.default_rng(127)
+        # 1D, 2D, and 3D inputs with optional bias and out_dtype=fire.float32.
+        for in_shape in ((8,), (4, 8), (2, 3, 8)):
+            for with_bias in (False, True):
+                for out_dt in (None, fire.float32):
+                    x_np = rng.standard_normal(in_shape).astype(np.float16)
+                    w_np = rng.standard_normal((6, 8)).astype(np.float32)
+                    b_np = rng.standard_normal((6,)).astype(np.float32) if with_bias else None
+
+                    x = fire.from_numpy(x_np).requires_grad_(True)
+                    w = fire.from_numpy(w_np).requires_grad_(True)
+                    b = fire.from_numpy(b_np).requires_grad_(True) if b_np is not None else None
+
+                    y = F.fp8_linear(x, w, b, out_dtype=out_dt)
+                    exp_dt = "f32" if out_dt is not None else "f16"
+                    self.assertEqual(tuple(y.shape), (*in_shape[:-1], 6))
+                    self.assertEqual(str(y.dtype), exp_dt)
+
+                    go_np = rng.standard_normal(y.shape).astype(np.float32)
+                    go = fire.from_numpy(go_np if exp_dt == "f32" else go_np.astype(np.float16))
+                    ref_y, ref_dx, ref_dw, ref_db = self._ref_fp8_linear_np(x, w, b, go)
+                    np.testing.assert_allclose(y.detach().float().numpy(), ref_y, atol=3e-2, rtol=3e-2)
+
+                    y.backward(go)
+                    self.assertEqual(str(x.grad.dtype), "f16")
+                    self.assertEqual(str(w.grad.dtype), "f32")
+                    np.testing.assert_allclose(x.grad.detach().float().numpy(), ref_dx, atol=3e-2, rtol=3e-2)
+                    np.testing.assert_allclose(w.grad.detach().numpy(), ref_dw, atol=3e-2, rtol=3e-2)
+                    if b is not None:
+                        self.assertEqual(str(b.grad.dtype), "f32")
+                        np.testing.assert_allclose(b.grad.detach().numpy(), ref_db, atol=3e-2, rtol=3e-2)
+
+        # BF16 input + F32 weight mixed precision: BF16 dx and F32 dw/db.
+        for out_dt, exp_dt in ((None, "bf16"), (fire.float32, "f32")):
+            x_bf = fire.from_numpy(rng.standard_normal((2, 4, 8)).astype(np.float32)).to(dtype="bf16").detach().requires_grad_(True)
+            w_f32 = fire.from_numpy(rng.standard_normal((6, 8)).astype(np.float32)).requires_grad_(True)
+            b_f32 = fire.from_numpy(rng.standard_normal((6,)).astype(np.float32)).requires_grad_(True)
+            y_bf = F.fp8_linear(x_bf, w_f32, b_f32, out_dtype=out_dt)
+            self.assertEqual((tuple(y_bf.shape), str(y_bf.dtype)), ((2, 4, 6), exp_dt))
+            go_bf = fire.from_numpy(rng.standard_normal((2, 4, 6)).astype(np.float32)).to(dtype=exp_dt)
+            ref_y, ref_dx, ref_dw, ref_db = self._ref_fp8_linear_np(x_bf, w_f32, b_f32, go_bf)
+            np.testing.assert_allclose(y_bf.detach().float().numpy(), ref_y, atol=6e-2, rtol=6e-2)
+            y_bf.backward(go_bf)
+            self.assertEqual(str(x_bf.grad.dtype), "bf16")
+            self.assertEqual(str(w_f32.grad.dtype), "f32")
+            self.assertEqual(str(b_f32.grad.dtype), "f32")
+            np.testing.assert_allclose(x_bf.grad.detach().float().numpy(), ref_dx, atol=6e-2, rtol=6e-2)
+            np.testing.assert_allclose(w_f32.grad.detach().numpy(), ref_dw, atol=6e-2, rtol=6e-2)
+            np.testing.assert_allclose(b_f32.grad.detach().numpy(), ref_db, atol=6e-2, rtol=6e-2)
+
+        # Partial requires_grad combinations.
+        x_base = rng.standard_normal((3, 8)).astype(np.float32)
+        w_base = rng.standard_normal((5, 8)).astype(np.float32)
+        b_base = rng.standard_normal((5,)).astype(np.float32)
+        go_p = fire.from_numpy(rng.standard_normal((3, 5)).astype(np.float32))
+        for req_x, req_w, req_b in ((False, True, False), (True, False, False), (False, False, True), (False, False, False)):
+            xp = fire.from_numpy(x_base).requires_grad_(req_x)
+            wp = fire.from_numpy(w_base).requires_grad_(req_w)
+            bp = fire.from_numpy(b_base).requires_grad_(req_b) if req_b else None
+            yp = F.fp8_linear(xp, wp, bp)
+            self.assertEqual(yp.requires_grad, req_x or req_w or req_b)
+            if yp.requires_grad:
+                _, ref_dx, ref_dw, ref_db = self._ref_fp8_linear_np(xp, wp, bp, go_p)
+                yp.backward(go_p)
+                if req_x:
+                    np.testing.assert_allclose(xp.grad.detach().numpy(), ref_dx, atol=1e-3, rtol=1e-3)
+                else:
+                    self.assertIsNone(xp.grad)
+                if req_w:
+                    np.testing.assert_allclose(wp.grad.detach().numpy(), ref_dw, atol=1e-3, rtol=1e-3)
+                else:
+                    self.assertIsNone(wp.grad)
+                if bp is not None:
+                    np.testing.assert_allclose(bp.grad.detach().numpy(), ref_db, atol=1e-3, rtol=1e-3)
+
+        # Tensor method binding matches F.fp8_linear.
+        xm = fire.from_numpy(x_base)
+        wm = fire.from_numpy(w_base)
+        bm = fire.from_numpy(b_base)
+        np.testing.assert_allclose(
+            xm.fp8_linear(wm, bm, out_dtype=fire.float32).numpy(),
+            F.fp8_linear(xm, wm, bm, out_dtype=fire.float32).numpy(),
+            atol=0.0,
+        )
+
+        # Validation guards.
+        for bad_args in (("bad", wm, None), (xm, "bad", None), (xm, wm, "bad")):
+            with self.assertRaises(_ffi.FireError) as ctx:
+                F.fp8_linear(*bad_args)  # type: ignore[arg-type]
+            self.assertEqual(ctx.exception.code, "INVALID_ARGUMENT")
+        for bad_x, bad_w, bad_b in (
+            (fire.tensor(1.0), fire.zeros((4, 1)), None),
+            (fire.zeros((2, 4)), fire.zeros((2, 3, 4)), None),
+            (fire.zeros((2, 5)), fire.zeros((6, 4)), None),
+            (fire.zeros((2, 4)), fire.zeros((6, 4)), fire.zeros((5,))),
+            (fire.zeros((2, 4)), fire.zeros((6, 4)), fire.zeros((1, 6))),
+        ):
+            with self.assertRaises(_ffi.FireError) as ctx:
+                F.fp8_linear(bad_x, bad_w, bad_b)
+            self.assertEqual(ctx.exception.code, "SHAPE_MISMATCH")
+        for bad_dt in (fire.int32, fire.float64, fire.float8_e4m3fn):
+            with self.assertRaises(_ffi.FireError) as ctx:
+                F.fp8_linear(xm, wm, out_dtype=bad_dt)
+            self.assertEqual(ctx.exception.code, "DTYPE_MISMATCH")
+        real_lib = _ffi.get_lib()
+        missing_fp8_lin = type(
+            "_Lib",
+            (),
+            {"__getattr__": lambda _s, name: (_ for _ in ()).throw(AttributeError(name)) if name == "fire_fp8_linear" else getattr(real_lib, name)},
+        )()
+        with patch.object(_ffi, "get_lib", return_value=missing_fp8_lin):
+            with self.assertRaises(_ffi.FireError) as ctx:
+                F.fp8_linear(xm, wm)
+            self.assertEqual(ctx.exception.code, "BACKEND_UNAVAILABLE")
+
+    def test_fp8_qkv_linear_mha_gqa_partial_backward_method_and_validation(self) -> None:
+        rng = np.random.default_rng(131)
+
+        def unit_amax(arr: np.ndarray) -> np.ndarray:
+            return (arr / np.max(np.abs(arr))).astype(np.float32)
+
+        # MHA (8/8/8) and GQA (8/4/4) across f32 and bf16+f32 mixed precision.
+        for (dq, dk, dv), in_dt, with_all_bias, tol in (
+            ((8, 8, 8), "f32", True, 1e-3),
+            ((8, 4, 4), "bf16", False, 6e-2),
+        ):
+            x_np = rng.standard_normal((2, 3, 8)).astype(np.float32)
+            wq_np = unit_amax(rng.standard_normal((dq, 8)).astype(np.float32))
+            wk_np = unit_amax(rng.standard_normal((dk, 8)).astype(np.float32))
+            wv_np = unit_amax(rng.standard_normal((dv, 8)).astype(np.float32))
+            bq_np = rng.standard_normal((dq,)).astype(np.float32)
+            bk_np = rng.standard_normal((dk,)).astype(np.float32) if with_all_bias else None
+            bv_np = rng.standard_normal((dv,)).astype(np.float32) if with_all_bias else None
+
+            x1 = fire.from_numpy(x_np).to(dtype=in_dt).detach().requires_grad_(True)
+            wq1 = fire.from_numpy(wq_np).requires_grad_(True)
+            wk1 = fire.from_numpy(wk_np).requires_grad_(True)
+            wv1 = fire.from_numpy(wv_np).requires_grad_(True)
+            bq1 = fire.from_numpy(bq_np).requires_grad_(True)
+            bk1 = fire.from_numpy(bk_np).requires_grad_(True) if bk_np is not None else None
+            bv1 = fire.from_numpy(bv_np).requires_grad_(True) if bv_np is not None else None
+
+            x2 = x1.detach().clone().requires_grad_(True)
+            wq2 = fire.from_numpy(wq_np).requires_grad_(True)
+            wk2 = fire.from_numpy(wk_np).requires_grad_(True)
+            wv2 = fire.from_numpy(wv_np).requires_grad_(True)
+            bq2 = fire.from_numpy(bq_np).requires_grad_(True)
+            bk2 = fire.from_numpy(bk_np).requires_grad_(True) if bk_np is not None else None
+            bv2 = fire.from_numpy(bv_np).requires_grad_(True) if bv_np is not None else None
+
+            q1, k1, v1 = F.fp8_qkv_linear(x1, wq1, wk1, wv1, bias_q=bq1, bias_k=bk1, bias_v=bv1)
+            q2 = F.fp8_linear(x2, wq2, bq2)
+            k2 = F.fp8_linear(x2, wk2, bk2)
+            v2 = F.fp8_linear(x2, wv2, bv2)
+
+            self.assertEqual((tuple(q1.shape), tuple(k1.shape), tuple(v1.shape)), ((2, 3, dq), (2, 3, dk), (2, 3, dv)))
+            for a, b in ((q1, q2), (k1, k2), (v1, v2)):
+                self.assertEqual(str(a.dtype), in_dt)
+                np.testing.assert_allclose(a.detach().float().numpy(), b.detach().float().numpy(), atol=tol, rtol=tol)
+
+            gq = fire.from_numpy(unit_amax(rng.standard_normal((2, 3, dq)).astype(np.float32))).to(dtype=in_dt)
+            gk = fire.from_numpy(unit_amax(rng.standard_normal((2, 3, dk)).astype(np.float32))).to(dtype=in_dt)
+            gv = fire.from_numpy(unit_amax(rng.standard_normal((2, 3, dv)).astype(np.float32))).to(dtype=in_dt)
+            ((q1 * gq).float().sum() + (k1 * gk).float().sum() + (v1 * gv).float().sum()).backward()
+            ((q2 * gq).float().sum() + (k2 * gk).float().sum() + (v2 * gv).float().sum()).backward()
+
+            self.assertEqual(str(x1.grad.dtype), in_dt)
+            self.assertEqual((str(wq1.grad.dtype), str(wk1.grad.dtype), str(wv1.grad.dtype)), ("f32", "f32", "f32"))
+            pairs = [(x1.grad, x2.grad), (wq1.grad, wq2.grad), (wk1.grad, wk2.grad), (wv1.grad, wv2.grad), (bq1.grad, bq2.grad)]
+            if bk1 is not None and bk2 is not None and bv1 is not None and bv2 is not None:
+                pairs.extend([(bk1.grad, bk2.grad), (bv1.grad, bv2.grad)])
+            for g1, g2 in pairs:
+                np.testing.assert_allclose(g1.detach().float().numpy(), g2.detach().float().numpy(), atol=tol, rtol=tol)
+
+        # Partial unused output backward (loss uses only Q and V; K branch is unused).
+        x_np = rng.standard_normal((2, 3, 8)).astype(np.float32)
+        wq_np = unit_amax(rng.standard_normal((6, 8)).astype(np.float32))
+        wk_np = unit_amax(rng.standard_normal((4, 8)).astype(np.float32))
+        wv_np = unit_amax(rng.standard_normal((4, 8)).astype(np.float32))
+        gq_f = fire.from_numpy(unit_amax(rng.standard_normal((2, 3, 6)).astype(np.float32)))
+        gv_f = fire.from_numpy(unit_amax(rng.standard_normal((2, 3, 4)).astype(np.float32)))
+        for wk_req in (True, False):
+            xp1 = fire.from_numpy(x_np).requires_grad_(True)
+            wqp1 = fire.from_numpy(wq_np).requires_grad_(True)
+            wkp1 = fire.from_numpy(wk_np).requires_grad_(wk_req)
+            wvp1 = fire.from_numpy(wv_np).requires_grad_(True)
+            xp2 = fire.from_numpy(x_np).requires_grad_(True)
+            wqp2 = fire.from_numpy(wq_np).requires_grad_(True)
+            wvp2 = fire.from_numpy(wv_np).requires_grad_(True)
+
+            qp1, _kp1, vp1 = F.fp8_qkv_linear(xp1, wqp1, wkp1, wvp1)
+            qp2 = F.fp8_linear(xp2, wqp2)
+            vp2 = F.fp8_linear(xp2, wvp2)
+            ((qp1 * gq_f).sum() + (vp1 * gv_f).sum()).backward()
+            ((qp2 * gq_f).sum() + (vp2 * gv_f).sum()).backward()
+
+            if not wk_req:
+                self.assertIsNone(wkp1.grad)
+            elif wkp1.grad is not None:
+                np.testing.assert_allclose(wkp1.grad.detach().numpy(), 0.0, atol=0.0)
+            for g1, g2 in ((xp1.grad, xp2.grad), (wqp1.grad, wqp2.grad), (wvp1.grad, wvp2.grad)):
+                np.testing.assert_allclose(g1.detach().numpy(), g2.detach().numpy(), atol=1e-3, rtol=1e-3)
+
+        # Tensor.fp8_qkv_linear matches F.fp8_qkv_linear.
+        xm = fire.from_numpy(x_np)
+        wqm, wkm, wvm = fire.from_numpy(wq_np), fire.from_numpy(wk_np), fire.from_numpy(wv_np)
+        qm, km, vm = xm.fp8_qkv_linear(wqm, wkm, wvm)
+        qf, kf, vf = F.fp8_qkv_linear(xm, wqm, wkm, wvm)
+        for a, b in ((qm, qf), (km, kf), (vm, vf)):
+            np.testing.assert_allclose(a.numpy(), b.numpy(), atol=0.0)
+
+        # Validation guards.
+        with self.assertRaises(_ffi.FireError) as ctx:
+            F.fp8_qkv_linear("bad", wqm, wkm, wvm)  # type: ignore[arg-type]
+        self.assertEqual(ctx.exception.code, "INVALID_ARGUMENT")
+        for bad_call in (
+            (fire.tensor(1.0), fire.zeros((4, 1)), fire.zeros((4, 1)), fire.zeros((4, 1))),
+            (fire.zeros((2, 8)), fire.zeros((6, 7)), fire.zeros((4, 8)), fire.zeros((4, 8))),
+            (fire.zeros((2, 8)), fire.zeros((6, 8)), fire.zeros((4, 8)), fire.zeros((4, 8)), fire.zeros((5,))),
+        ):
+            with self.assertRaises(_ffi.FireError) as ctx:
+                F.fp8_qkv_linear(*bad_call)
+            self.assertEqual(ctx.exception.code, "SHAPE_MISMATCH")
+        real_lib = _ffi.get_lib()
+        missing_fp8_qkv = type(
+            "_Lib",
+            (),
+            {"__getattr__": lambda _s, name: (_ for _ in ()).throw(AttributeError(name)) if name == "fire_fp8_qkv_linear" else getattr(real_lib, name)},
+        )()
+        with patch.object(_ffi, "get_lib", return_value=missing_fp8_qkv):
+            with self.assertRaises(_ffi.FireError) as ctx:
+                F.fp8_qkv_linear(xm, wqm, wkm, wvm)
+            self.assertEqual(ctx.exception.code, "BACKEND_UNAVAILABLE")
+
+    def test_float8_linear_fp32_out_f16_vs_bf16_and_from_linear(self) -> None:
+        rng = np.random.default_rng(137)
+        x_np = rng.standard_normal((2, 3, 8)).astype(np.float32)
+
+        lin = fire.Float8Linear(8, 6, bias=True, seed=7, fp32_out=True)
+        self.assertTrue(lin.fp32_out)
+
+        # float16 input with fp32_out=True produces float32 output and preserves f16 dx / f32 dw.
+        x_f16 = fire.from_numpy(x_np.astype(np.float16)).requires_grad_(True)
+        y_f16 = lin(x_f16)
+        self.assertEqual((tuple(y_f16.shape), str(y_f16.dtype)), ((2, 3, 6), "f32"))
+        ref_f16 = F.fp8_linear(x_f16.detach(), lin.weight.detach(), lin.bias.detach(), out_dtype=fire.float32)
+        np.testing.assert_allclose(y_f16.detach().numpy(), ref_f16.numpy(), atol=0.0)
+        y_f16.sum().backward()
+        self.assertEqual(str(x_f16.grad.dtype), "f16")
+        self.assertEqual(str(lin.weight.grad.dtype), "f32")
+        self.assertEqual(str(lin.bias.grad.dtype), "f32")
+
+        # bfloat16 input with fp32_out=True keeps bfloat16 output (no unnecessary FP32 cast).
+        lin.zero_grad()
+        x_bf16 = fire.from_numpy(x_np).to(dtype="bf16").detach().requires_grad_(True)
+        y_bf16 = lin(x_bf16)
+        self.assertEqual((tuple(y_bf16.shape), str(y_bf16.dtype)), ((2, 3, 6), "bf16"))
+        ref_bf16 = F.fp8_linear(x_bf16.detach(), lin.weight.detach(), lin.bias.detach())
+        np.testing.assert_allclose(y_bf16.detach().float().numpy(), ref_bf16.float().numpy(), atol=0.0)
+        y_bf16.float().sum().backward()
+        self.assertEqual(str(x_bf16.grad.dtype), "bf16")
+        self.assertEqual(str(lin.weight.grad.dtype), "f32")
+        self.assertEqual(str(lin.bias.grad.dtype), "f32")
+
+        # Default fp32_out=False keeps float16 output on float16 input.
+        lin_default = fire.Float8Linear(8, 6, bias=False, seed=7)
+        self.assertFalse(lin_default.fp32_out)
+        self.assertEqual(str(lin_default(fire.from_numpy(x_np.astype(np.float16))).dtype), "f16")
+
+        # from_tensors & from_linear propagate fp32_out.
+        w_t = fire.from_numpy(rng.standard_normal((6, 8)).astype(np.float32)).requires_grad_(True)
+        b_t = fire.from_numpy(rng.standard_normal((6,)).astype(np.float32)).requires_grad_(True)
+        ft = fire.Float8Linear.from_tensors(w_t, b_t, fp32_out=True)
+        self.assertTrue(ft.fp32_out)
+        self.assertEqual(str(ft(fire.from_numpy(x_np.astype(np.float16))).dtype), "f32")
+        self.assertEqual(str(ft(fire.from_numpy(x_np).to(dtype="bf16")).dtype), "bf16")
+
+        base_plain = nn.Linear(8, 6, bias=True, seed=3)
+        self.assertFalse(fire.Float8Linear.from_linear(base_plain).fp32_out)
+        base_fp32 = nn.Linear(8, 6, bias=True, seed=4)
+        base_fp32.fp32_out = True  # type: ignore[attr-defined]
+        conv_fp32 = fire.Float8Linear.from_linear(base_fp32)
+        self.assertTrue(conv_fp32.fp32_out)
+        self.assertEqual(str(conv_fp32(fire.from_numpy(x_np.astype(np.float16))).dtype), "f32")
+        self.assertEqual(str(conv_fp32(fire.from_numpy(x_np).to(dtype="bf16")).dtype), "bf16")
+
+        # Weight/bias attribute validation.
+        bad_lin = fire.Float8Linear(4, 3, bias=False, seed=1)
+        bad_lin.weight = "not_a_tensor"  # type: ignore[assignment]
+        with self.assertRaises(_ffi.FireError) as ctx:
+            bad_lin(fire.zeros((2, 4)))
+        self.assertEqual(ctx.exception.code, "INVALID_ARGUMENT")
+        bad_lin2 = fire.Float8Linear(4, 3, bias=False, seed=1)
+        bad_lin2.bias = "not_a_tensor"  # type: ignore[assignment]
+        with self.assertRaises(_ffi.FireError) as ctx:
+            bad_lin2(fire.zeros((2, 4)))
+        self.assertEqual(ctx.exception.code, "INVALID_ARGUMENT")
+
+    def test_float8_linear_releases_native_handle_and_validates_inputs(self) -> None:
+        lin = fire.Float8Linear(4, 3, bias=True, seed=7)
+        self.assertEqual(lin._handle, 0)
+        self.assertEqual((lin.in_features, lin.out_features), (4, 3))
+
+        lin.to(dtype="bf16")
+        self.assertEqual(lin._handle, 0)
+        self.assertEqual(str(lin.weight.dtype), "bf16")
+        self.assertEqual(str(lin.bias.dtype), "bf16")
+        self.assertTrue(lin.weight.requires_grad)
+        self.assertTrue(lin.bias.requires_grad)
+        y_bf = lin(fire.ones((2, 4), dtype="bf16"))
+        self.assertEqual((tuple(y_bf.shape), str(y_bf.dtype)), ((2, 3), "bf16"))
+
+        w = fire.zeros((3, 4), dtype="f32").requires_grad_(True)
+        b = fire.zeros((3,), dtype="f32").requires_grad_(True)
+        ft = fire.Float8Linear.from_tensors(w, b)
+        self.assertEqual(ft._handle, 0)
+        self.assertEqual((ft.in_features, ft.out_features), (4, 3))
+
+        with self.assertRaises(_ffi.FireError) as ctx:
+            fire.Float8Linear.from_tensors("bad")  # type: ignore[arg-type]
+        self.assertEqual(ctx.exception.code, "INVALID_ARGUMENT")
+        with self.assertRaises(_ffi.FireError) as ctx:
+            fire.Float8Linear.from_tensors(w, "bad")  # type: ignore[arg-type]
+        self.assertEqual(ctx.exception.code, "INVALID_ARGUMENT")
+
+        for bad_w_dt in ("f64", "f8e4m3fn", "i32"):
+            with self.assertRaises(_ffi.FireError) as ctx:
+                fire.Float8Linear.from_tensors(fire.zeros((3, 4), dtype=bad_w_dt))
+            self.assertEqual(ctx.exception.code, "DTYPE_MISMATCH")
+
+        ft.weight = fire.zeros((2, 3, 4), dtype="f32")
+        with self.assertRaises(_ffi.FireError) as ctx:
+            ft(fire.zeros((2, 4), dtype="f32"))
+        self.assertEqual(ctx.exception.code, "SHAPE_MISMATCH")
+        self.assertEqual((ft.in_features, ft.out_features), (4, 3))
+
+    def test_fp8_qkv_linear_prevalidates_bias_dtype_and_device(self) -> None:
+        x = fire.zeros((2, 8), dtype="f32")
+        wq = fire.zeros((6, 8), dtype="f32")
+        wk = fire.zeros((4, 8), dtype="f32")
+        wv = fire.zeros((4, 8), dtype="f32")
+        bad_dtypes = {
+            (kw, bad_dt): fire.zeros((dim,), dtype=bad_dt)
+            for bad_dt in ("i32", "bool", "c64")
+            for kw, dim in (("bias_q", 6), ("bias_k", 4), ("bias_v", 4))
+        }
+        meta_biases = {
+            kw: fire.zeros((dim,), dtype="f32", device="meta")
+            for kw, dim in (("bias_q", 6), ("bias_k", 4), ("bias_v", 4))
+        }
+
+        def _fail_native(*_args: object) -> int:
+            raise AssertionError("fire_fp8_qkv_linear must not execute on invalid bias")
+
+        real_lib = _ffi.get_lib()
+        spy_lib = type(
+            "_SpyLib",
+            (),
+            {
+                "__getattr__": lambda _s, name: (
+                    _fail_native if name == "fire_fp8_qkv_linear" else getattr(real_lib, name)
+                )
+            },
+        )()
+
+        with patch.object(_ffi, "get_lib", return_value=spy_lib):
+            for (kw, _bad_dt), b_bad in bad_dtypes.items():
+                with self.assertRaises(_ffi.FireError) as ctx:
+                    F.fp8_qkv_linear(x, wq, wk, wv, **{kw: b_bad})
+                self.assertEqual(ctx.exception.code, "DTYPE_MISMATCH")
+
+            for kw, b_meta in meta_biases.items():
+                with self.assertRaises(_ffi.FireError) as ctx:
+                    F.fp8_qkv_linear(x, wq, wk, wv, **{kw: b_meta})
+                self.assertEqual(ctx.exception.code, "DEVICE_MISMATCH")
 
     def test_dup_handle_and_optimizer_load_state_dict_dtype_cast(self) -> None:
         x = fire.from_numpy(np.array([1.0, 2.0, 3.0], dtype=np.float32)).requires_grad_(True)

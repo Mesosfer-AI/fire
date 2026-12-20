@@ -424,11 +424,11 @@ impl GradNode for SigmoidGatedAddBackward {
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
         let (v_orig, ve_orig, gate_orig, saved_ve, saved_gate) = self.state.get()?;
+        let need_dv = v_orig.requires_grad();
         let need_dve = ve_orig.requires_grad();
         let need_dgate = gate_orig.requires_grad();
-        let dv = v_orig.requires_grad().then(|| grad_output.clone());
         if !need_dve && !need_dgate {
-            return Ok(vec![dv, None, None]);
+            return Ok(vec![need_dv.then(|| grad_output.clone()), None, None]);
         }
         let gate = saved_gate
             .as_ref()
@@ -451,6 +451,7 @@ impl GradNode for SigmoidGatedAddBackward {
             None
         };
         if is_grad_enabled() {
+            let dv = need_dv.then(|| grad_output.clone());
             let to_f32 = |t: &Tensor| -> FireResult<Tensor> {
                 if t.dtype() == DType::F32 {
                     Ok(t.clone())
@@ -489,8 +490,13 @@ impl GradNode for SigmoidGatedAddBackward {
             return Ok(vec![dv, dve, dgate]);
         }
 
+        // Materialize non-contiguous grad_output once and reuse for both the CUDA kernel and dv.
+        let go_c = (!grad_output.is_contiguous())
+            .then(|| grad_output.contiguous())
+            .transpose()?;
+        let go_ref = go_c.as_ref().unwrap_or(grad_output);
         let (dve_buf, dgate_buf) = match ve {
-            Some(ve_t) => Tensor::with_three_views(grad_output, ve_t, gate, |vg, vve, vgate| {
+            Some(ve_t) => Tensor::with_three_views(go_ref, ve_t, gate, |vg, vve, vgate| {
                 fire_backend::run_sigmoid_gated_add_bwd_cuda(
                     vg,
                     Some(vve),
@@ -500,12 +506,13 @@ impl GradNode for SigmoidGatedAddBackward {
                     self.scale,
                 )
             })?,
-            None => Tensor::with_two_views(grad_output, gate, |vg, vgate| {
+            None => Tensor::with_two_views(go_ref, gate, |vg, vgate| {
                 fire_backend::run_sigmoid_gated_add_bwd_cuda(
                     vg, None, vgate, need_dve, need_dgate, self.scale,
                 )
             })?,
         };
+        let dv = need_dv.then(|| go_c.unwrap_or_else(|| grad_output.clone()));
         let dve = dve_buf
             .map(|buf| Tensor::from_storage_buffer(buf, ve_orig.shape().clone(), ve_orig.dtype()));
         let dgate = dgate_buf.map(|buf| {
@@ -1992,6 +1999,69 @@ mod tests {
         let dot = 2.0f32 * 1.5f32 + (-3.0f32) * (-2.0f32);
         assert_close("sga.d2_ve_g", &d2_ve_g, &[2.0 * dsig, -3.0 * dsig], 1e-4);
         assert_close("sga.d2_gg", &d2_gg, &[dot * dsig * (1.0 - 2.0 * sig)], 1e-4);
+
+        // Non-contiguous grad_output materializes once and propagates a contiguous dv,
+        // while contiguous grad_output forwards dv without copying.
+        let v_nc_base = Tensor::from_f32(&v_raw, &[12], dev)?.with_requires_grad(true);
+        let v_nc = v_nc_base.reshape(&[3, 4])?;
+        let ve_nc = Tensor::from_f32(&ve_raw, &[3, 4], dev)?.with_requires_grad(true);
+        let g_nc = Tensor::from_f32(&g_raw, &[3], dev)?.with_requires_grad(true);
+        let y_nc = v_nc.sigmoid_gated_add(&ve_nc, &g_nc, scale)?;
+        let go_nc = Tensor::from_f32(&go_raw, &[4, 3], dev)?.transpose(0, 1)?;
+        assert!(!go_nc.is_contiguous());
+        let go_nc_contig = go_nc.contiguous()?;
+        y_nc.backward_with_grad(go_nc)?;
+
+        let dv_nc = v_nc_base.grad().expect("dv_nc");
+        let dve_nc = ve_nc.grad().expect("dve_nc");
+        let dg_nc = g_nc.grad().expect("dg_nc");
+        assert!(dv_nc.is_contiguous());
+        assert_eq!(dv_nc.dims(), &[12]);
+
+        let v_ref = Tensor::from_f32(&v_raw, &[3, 4], dev)?.with_requires_grad(true);
+        let ve_ref = Tensor::from_f32(&ve_raw, &[3, 4], dev)?.with_requires_grad(true);
+        let g_ref = Tensor::from_f32(&g_raw, &[3], dev)?.with_requires_grad(true);
+        let y_ref = v_ref.sigmoid_gated_add(&ve_ref, &g_ref, scale)?;
+        let go_contig_sid = go_nc_contig.storage_id();
+        y_ref.backward_with_grad(go_nc_contig)?;
+
+        let dv_ref = v_ref.grad().expect("dv_ref");
+        let dve_ref = ve_ref.grad().expect("dve_ref");
+        let dg_ref = g_ref.grad().expect("dg_ref");
+        assert!(dv_ref.is_contiguous());
+        assert_eq!(dv_ref.storage_id(), go_contig_sid);
+        assert_close(
+            "sga.nc.dv",
+            &dv_nc.to_device(Device::Cpu)?.to_f32_vec()?,
+            &dv_ref.to_device(Device::Cpu)?.to_f32_vec()?,
+            1e-5,
+        );
+        assert_close(
+            "sga.nc.dve",
+            &dve_nc.to_device(Device::Cpu)?.to_f32_vec()?,
+            &dve_ref.to_device(Device::Cpu)?.to_f32_vec()?,
+            1e-5,
+        );
+        assert_close(
+            "sga.nc.dgate",
+            &dg_nc.to_device(Device::Cpu)?.to_f32_vec()?,
+            &dg_ref.to_device(Device::Cpu)?.to_f32_vec()?,
+            1e-5,
+        );
+
+        // Direct leaf v also receives a contiguous dv when grad_output is non-contiguous.
+        let v_leaf_nc = Tensor::from_f32(&v_raw, &[3, 4], dev)?.with_requires_grad(true);
+        let ve_leaf_nc = Tensor::from_f32(&ve_raw, &[3, 4], dev)?.with_requires_grad(true);
+        let g_leaf_nc = Tensor::from_f32(&g_raw, &[3], dev)?.with_requires_grad(true);
+        let go_leaf_nc = Tensor::from_f32(&go_raw, &[4, 3], dev)?.transpose(0, 1)?;
+        assert!(!go_leaf_nc.is_contiguous());
+        let go_leaf_sid = go_leaf_nc.storage_id();
+        v_leaf_nc
+            .sigmoid_gated_add(&ve_leaf_nc, &g_leaf_nc, scale)?
+            .backward_with_grad(go_leaf_nc)?;
+        let dv_leaf_nc = v_leaf_nc.grad().expect("dv_leaf_nc");
+        assert!(dv_leaf_nc.is_contiguous());
+        assert_ne!(dv_leaf_nc.storage_id(), go_leaf_sid);
         Ok(())
     }
 }

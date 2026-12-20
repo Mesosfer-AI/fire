@@ -1709,6 +1709,66 @@ pub fn run_scaled_mm_device_scales(
     run_scaled_mm(a, b, sa, sb, bias, out_dtype, use_fast_accum)
 }
 
+/// Returns `(q_row_major [rows, cols], q_transposed_row_major [cols, rows], inv_scale [1] F32)`.
+pub fn run_fp8_quantize_dual_cuda(
+    x: TensorView<'_>,
+    fp8_dtype: DType,
+) -> FireResult<(StorageBuffer, StorageBuffer, StorageBuffer)> {
+    let Device::Cuda(ordinal) = x.device() else {
+        return Err(FireError::DeviceMismatch(
+            "fp8_quantize_dual expects CUDA".into(),
+        ));
+    };
+    let (q, qt, inv_scale) =
+        cuda::cuda_context_for_ordinal(ordinal)?.run_fp8_quantize_dual(x, fp8_dtype)?;
+    record_cuda_op(ordinal);
+    Ok((
+        StorageBuffer::Cuda(q),
+        StorageBuffer::Cuda(qt),
+        StorageBuffer::Cuda(inv_scale),
+    ))
+}
+
+/// Output tuple for [`run_fp8_quantize_pair_cuda`]:
+/// `(a_q, a_qt_opt, a_inv, b_q, b_qt_opt, b_inv)`.
+pub type Fp8QuantizePairOut = (
+    StorageBuffer,
+    Option<StorageBuffer>,
+    StorageBuffer,
+    StorageBuffer,
+    Option<StorageBuffer>,
+    StorageBuffer,
+);
+
+/// Quantizes `a` and `b` on the same CUDA device into `fp8_dtype` using 1 shared 8-byte zeroed
+/// amax buffer and 1 `fire_cuda_fp8_amax_pair` launch.
+/// Returns `(a_q, a_qt_opt, a_inv, b_q, b_qt_opt, b_inv)`.
+pub fn run_fp8_quantize_pair_cuda(
+    a: TensorView<'_>,
+    b: TensorView<'_>,
+    fp8_dtype: DType,
+    need_a_t: bool,
+    need_b_t: bool,
+) -> FireResult<Fp8QuantizePairOut> {
+    ensure_same_device(a.device(), b.device(), "fp8_quantize_pair")?;
+    let Device::Cuda(ordinal) = a.device() else {
+        return Err(FireError::DeviceMismatch(
+            "fp8_quantize_pair expects CUDA".into(),
+        ));
+    };
+    let (a_q, a_qt, a_inv, b_q, b_qt, b_inv) = cuda::cuda_context_for_ordinal(ordinal)?
+        .run_fp8_quantize_pair(a, b, fp8_dtype, need_a_t, need_b_t)?;
+    record_cuda_op(ordinal);
+    Ok((
+        StorageBuffer::Cuda(a_q),
+        a_qt.map(StorageBuffer::Cuda),
+        StorageBuffer::Cuda(a_inv),
+        StorageBuffer::Cuda(b_q),
+        b_qt.map(StorageBuffer::Cuda),
+        StorageBuffer::Cuda(b_inv),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2243,5 +2303,134 @@ mod tests {
                 "k=0 with Inf scale must yield 0.0*Inf = NaN on {dev}, got {out_inf:?}"
             );
         }
+    }
+
+    #[test]
+    fn fp8_quantize_dual_and_pair_cuda_dispatch_validation_and_mock_parity() {
+        use crate::cuda::ops_dispatch::{new_mock_cuda_context, MockCudaContextGuard};
+        use fire_types::Strides;
+
+        let ord = 971usize;
+        let ord_other = 972usize;
+        let ctx = new_mock_cuda_context(ord).expect("mock cuda 971");
+        let _guard = MockCudaContextGuard::install(ord, ctx.clone());
+        let ctx_other = new_mock_cuda_context(ord_other).expect("mock cuda 972");
+        let _guard_other = MockCudaContextGuard::install(ord_other, ctx_other.clone());
+
+        let shape = Shape::new(&[4, 6]);
+        let strides = Strides::contiguous(&shape);
+        let a_bytes: Vec<u8> = (0..24)
+            .flat_map(|i| ((i as f32) * 0.5 - 5.0).to_le_bytes())
+            .collect();
+        let b_bytes: Vec<u8> = (0..24)
+            .flat_map(|i| ((i as f32) * -0.75 + 4.0).to_le_bytes())
+            .collect();
+
+        let cpu_buf = StorageBuffer::from_bytes(Device::Cpu, &a_bytes).expect("cpu");
+        let cuda_a = StorageBuffer::Cuda(ctx.alloc_from_bytes(&a_bytes).expect("cuda a"));
+        let cuda_b = StorageBuffer::Cuda(ctx.alloc_from_bytes(&b_bytes).expect("cuda b"));
+        let cuda_other =
+            StorageBuffer::Cuda(ctx_other.alloc_from_bytes(&b_bytes).expect("cuda other"));
+
+        let v_cpu = TensorView {
+            buf: &cpu_buf,
+            shape: &shape,
+            strides: &strides,
+            offset: 0,
+            dtype: DType::F32,
+        };
+        let v_a = TensorView {
+            buf: &cuda_a,
+            shape: &shape,
+            strides: &strides,
+            offset: 0,
+            dtype: DType::F32,
+        };
+        let v_b = TensorView {
+            buf: &cuda_b,
+            shape: &shape,
+            strides: &strides,
+            offset: 0,
+            dtype: DType::F32,
+        };
+        let v_other = TensorView {
+            buf: &cuda_other,
+            shape: &shape,
+            strides: &strides,
+            offset: 0,
+            dtype: DType::F32,
+        };
+
+        assert!(matches!(
+            run_fp8_quantize_dual_cuda(v_cpu, DType::F8E4M3Fn),
+            Err(FireError::DeviceMismatch(_))
+        ));
+        assert!(matches!(
+            run_fp8_quantize_pair_cuda(v_cpu, v_cpu, DType::F8E4M3Fn, false, false),
+            Err(FireError::DeviceMismatch(_))
+        ));
+        assert!(matches!(
+            run_fp8_quantize_pair_cuda(v_a, v_other, DType::F8E4M3Fn, false, false),
+            Err(FireError::DeviceMismatch(_))
+        ));
+
+        let (ref_aq, ref_ainv) =
+            crate::run_fp8_quantize_cuda(v_a, DType::F8E4M3Fn, false).expect("ref aq");
+        let (ref_aqt, _) =
+            crate::run_fp8_quantize_cuda(v_a, DType::F8E4M3Fn, true).expect("ref aqt");
+        let (ref_bq, ref_binv) =
+            crate::run_fp8_quantize_cuda(v_b, DType::F8E4M3Fn, false).expect("ref bq");
+        let (ref_bqt, _) =
+            crate::run_fp8_quantize_cuda(v_b, DType::F8E4M3Fn, true).expect("ref bqt");
+
+        let ops_before = crate::execution_stats().cuda_ops;
+        let (dq, dqt, dinv) =
+            run_fp8_quantize_dual_cuda(v_a, DType::F8E4M3Fn).expect("dual dispatch");
+        assert_eq!(dq.device(), Device::Cuda(ord));
+        assert_eq!(dqt.device(), Device::Cuda(ord));
+        assert_eq!(dinv.device(), Device::Cuda(ord));
+        assert_eq!(
+            dq.copy_to_host_bytes().expect("dq"),
+            ref_aq.copy_to_host_bytes().expect("ref aq")
+        );
+        assert_eq!(
+            dqt.copy_to_host_bytes().expect("dqt"),
+            ref_aqt.copy_to_host_bytes().expect("ref aqt")
+        );
+        assert_eq!(
+            dinv.copy_to_host_bytes().expect("dinv"),
+            ref_ainv.copy_to_host_bytes().expect("ref ainv")
+        );
+
+        let (aq, aqt, ainv, bq, bqt, binv) =
+            run_fp8_quantize_pair_cuda(v_a, v_b, DType::F8E4M3Fn, true, true)
+                .expect("pair dispatch");
+        assert_eq!(aq.device(), Device::Cuda(ord));
+        assert_eq!(bq.device(), Device::Cuda(ord));
+        assert_eq!(
+            aq.copy_to_host_bytes().expect("aq"),
+            ref_aq.copy_to_host_bytes().expect("ref aq")
+        );
+        assert_eq!(
+            aqt.expect("aqt").copy_to_host_bytes().expect("aqt d2h"),
+            ref_aqt.copy_to_host_bytes().expect("ref aqt")
+        );
+        assert_eq!(
+            ainv.copy_to_host_bytes().expect("ainv"),
+            ref_ainv.copy_to_host_bytes().expect("ref ainv")
+        );
+        assert_eq!(
+            bq.copy_to_host_bytes().expect("bq"),
+            ref_bq.copy_to_host_bytes().expect("ref bq")
+        );
+        assert_eq!(
+            bqt.expect("bqt").copy_to_host_bytes().expect("bqt d2h"),
+            ref_bqt.copy_to_host_bytes().expect("ref bqt")
+        );
+        assert_eq!(
+            binv.copy_to_host_bytes().expect("binv"),
+            ref_binv.copy_to_host_bytes().expect("ref binv")
+        );
+        assert!(crate::execution_stats().cuda_ops >= ops_before + 2);
     }
 }

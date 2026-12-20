@@ -250,6 +250,36 @@ impl CudaSlabPool {
         })
     }
 
+    /// Allocates a zero-initialized pooled CUDA VRAM buffer bypassing `plan::poll`.
+    /// Used for context-owned persistent scratch rings that outlive single training steps.
+    pub(crate) fn alloc_zeroed_unplanned(self: &Arc<Self>, bytes: usize) -> FireResult<CudaBuffer> {
+        if bytes == 0 {
+            self.tracker.record_alloc(0, false);
+            return Ok(CudaBuffer {
+                ordinal: self.handle.ordinal,
+                byte_len: 0,
+                ptr: 0,
+                capacity: 0,
+                slot: None,
+                pool: Arc::clone(self),
+            });
+        }
+        let (ptr, cap, hit) = self.checkout_ptr(bytes)?;
+        if let Err(err) = self.memset_zero(ptr, bytes) {
+            self.free_ptr_raw(ptr);
+            return Err(err);
+        }
+        self.tracker.record_alloc(bytes, hit);
+        Ok(CudaBuffer {
+            ordinal: self.handle.ordinal,
+            byte_len: bytes,
+            ptr,
+            capacity: cap,
+            slot: None,
+            pool: Arc::clone(self),
+        })
+    }
+
     /// Allocates a pooled CUDA VRAM buffer initialized from host slice `data`.
     pub fn alloc_from_bytes(self: &Arc<Self>, data: &[u8]) -> FireResult<CudaBuffer> {
         let bytes = data.len();

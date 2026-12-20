@@ -1634,6 +1634,60 @@ pub unsafe extern "C" fn fire_fp8_quantize(
     })
 }
 
+/// Differentiable dynamic tensorwise FP8 linear projection `input @ weight^T + bias`.
+///
+/// Pass `bias == 0` for no bias and `out_dtype < 0` to inherit `x`'s dtype.
+#[no_mangle]
+pub extern "C" fn fire_fp8_linear(x: u64, weight: u64, bias: u64, out_dtype: i32) -> u64 {
+    catch_handle(|| {
+        let tx = get_tensor(x)?;
+        let tw = get_tensor(weight)?;
+        let tb = get_opt_tensor(bias)?;
+        let dt_opt = if out_dtype < 0 {
+            None
+        } else {
+            Some(decode_dtype(out_dtype)?)
+        };
+        insert_tensor(tx.fp8_linear(&tw, tb.as_ref(), dt_opt)?)
+    })
+}
+
+/// Fused differentiable dynamic tensorwise FP8 Q/K/V linear projection.
+///
+/// Writes K and V tensor handles to `*out_k` and `*out_v` and returns the Q tensor handle (`0` on
+/// error, rolling back all handles cleanly on partial failure).
+///
+/// # Safety
+/// `out_k` and `out_v` must be non-null, disjoint, aligned, and writable for one `u64`.
+#[no_mangle]
+pub unsafe extern "C" fn fire_fp8_qkv_linear(
+    x: u64,
+    w_q: u64,
+    w_k: u64,
+    w_v: u64,
+    out_k: *mut u64,
+    out_v: *mut u64,
+) -> u64 {
+    catch_handle(|| {
+        let sz = validate_out_ptr(out_k, 1, "out_k")?;
+        validate_out_ptr(out_v, 1, "out_v")?;
+        check_disjoint_ranges(&[("out_k", out_k as usize, sz), ("out_v", out_v as usize, sz)])?;
+        let tx = get_tensor(x)?;
+        let twq = get_tensor(w_q)?;
+        let twk = get_tensor(w_k)?;
+        let twv = get_tensor(w_v)?;
+        let (q, k, v) = tx.fp8_qkv_linear(&twq, &twk, &twv)?;
+        let (hq, hk, hv) = insert_tensor_triple(q, k, v)?;
+        // SAFETY: `out_k` and `out_v` were validated non-null, aligned, non-wrapping, and disjoint
+        // above; caller guarantees each is writable for one `u64`.
+        unsafe {
+            write_out_scalar(out_k, hk);
+            write_out_scalar(out_v, hv);
+        }
+        Ok(hq)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::CStr;
@@ -2344,6 +2398,114 @@ mod tests {
             h_emb_bf16, h_x, h_wq, h_wk, h_wv, h_q, h_k, h_cos, h_sin, h_yq, h_yk, h_fp8_in, h_q8,
             h_s8, h_q8_t, h_s8_t,
         ] {
+            assert_eq!(fire_tensor_free(h), 0);
+        }
+    }
+
+    #[test]
+    fn test_fp8_linear_and_qkv_ffi() {
+        let sin_handle = |dims: &[usize], seed: f64, scale: f64| {
+            let t = Tensor::deterministic_sin(dims, seed, scale, Device::Cpu).unwrap();
+            insert_tensor(t).unwrap()
+        };
+
+        let h_x_f32 = sin_handle(&[2, 4], 11.0, 0.5);
+        let x_f16 = Tensor::deterministic_sin(&[2, 3, 4], 12.0, 0.5, Device::Cpu).unwrap();
+        let h_x_f16 = insert_tensor(x_f16.to_dtype(DType::F16).unwrap()).unwrap();
+        let h_w = sin_handle(&[5, 4], 13.0, 0.4);
+        let h_b = sin_handle(&[5], 14.0, 0.2);
+
+        let h_y_nobias = fire_fp8_linear(h_x_f32, h_w, 0, -1);
+        assert_ne!(h_y_nobias, 0);
+        let y_nobias = get_tensor(h_y_nobias).unwrap();
+        assert_eq!(y_nobias.dims(), &[2, 5]);
+        assert_eq!(y_nobias.dtype(), DType::F32);
+        assert!(y_nobias.to_f32_vec().unwrap().iter().all(|v| v.is_finite()));
+
+        let h_y_bias = fire_fp8_linear(h_x_f32, h_w, h_b, -1);
+        assert_ne!(h_y_bias, 0);
+        let y_bias = get_tensor(h_y_bias).unwrap();
+        assert_eq!(y_bias.dims(), &[2, 5]);
+        assert_eq!(y_bias.dtype(), DType::F32);
+        assert!(y_bias.to_f32_vec().unwrap().iter().all(|v| v.is_finite()));
+
+        let h_y_f16 = fire_fp8_linear(h_x_f16, h_w, h_b, -1);
+        assert_ne!(h_y_f16, 0);
+        let y_f16 = get_tensor(h_y_f16).unwrap();
+        assert_eq!(y_f16.dims(), &[2, 3, 5]);
+        assert_eq!(y_f16.dtype(), DType::F16);
+
+        let h_y_f32_out = fire_fp8_linear(h_x_f16, h_w, h_b, 0);
+        assert_ne!(h_y_f32_out, 0);
+        let y_f32_out = get_tensor(h_y_f32_out).unwrap();
+        assert_eq!(y_f32_out.dims(), &[2, 3, 5]);
+        assert_eq!(y_f32_out.dtype(), DType::F32);
+        assert!(y_f32_out
+            .to_f32_vec()
+            .unwrap()
+            .iter()
+            .all(|v| v.is_finite()));
+
+        assert_eq!(fire_fp8_linear(h_x_f32, h_w, 0, 99), 0);
+        assert_eq!(fire_fp8_linear(h_x_f32, h_w, 0, 3), 0);
+        assert_eq!(fire_fp8_linear(0, h_w, 0, -1), 0);
+
+        let h_xq = sin_handle(&[2, 3, 8], 21.0, 0.5);
+        let h_wq = sin_handle(&[8, 8], 22.0, 0.4);
+        let h_wk = sin_handle(&[8, 8], 23.0, 0.4);
+        let h_wv = sin_handle(&[8, 8], 24.0, 0.4);
+        let h_wk_gqa = sin_handle(&[4, 8], 25.0, 0.4);
+        let h_wv_gqa = sin_handle(&[4, 8], 26.0, 0.4);
+
+        let mut out_k = MaybeUninit::<u64>::uninit();
+        let mut out_v = MaybeUninit::<u64>::uninit();
+        let (pk, pv) = (out_k.as_mut_ptr(), out_v.as_mut_ptr());
+        let null = ptr::null_mut();
+
+        // SAFETY: Null/aliased output pointers are validated and rejected before dereferencing.
+        unsafe {
+            assert_eq!(fire_fp8_qkv_linear(h_xq, h_wq, h_wk, h_wv, null, pv), 0);
+            assert_eq!(fire_fp8_qkv_linear(h_xq, h_wq, h_wk, h_wv, pk, null), 0);
+            assert_eq!(fire_fp8_qkv_linear(h_xq, h_wq, h_wk, h_wv, pk, pk), 0);
+            assert_eq!(fire_fp8_qkv_linear(0, h_wq, h_wk, h_wv, pk, pv), 0);
+        }
+
+        // SAFETY: `pk` and `pv` are non-null, disjoint, aligned, and writable for one `u64`.
+        let h_qm = unsafe { fire_fp8_qkv_linear(h_xq, h_wq, h_wk, h_wv, pk, pv) };
+        assert_ne!(h_qm, 0);
+        // SAFETY: `fire_fp8_qkv_linear` initialized `out_k` and `out_v` on success.
+        let (h_km, h_vm) = unsafe { (out_k.assume_init(), out_v.assume_init()) };
+        assert_ne!(h_km, 0);
+        assert_ne!(h_vm, 0);
+        for h in [h_qm, h_km, h_vm] {
+            let t = get_tensor(h).unwrap();
+            assert_eq!(t.dims(), &[2, 3, 8]);
+            assert_eq!(t.dtype(), DType::F32);
+            assert!(t.to_f32_vec().unwrap().iter().all(|v| v.is_finite()));
+        }
+
+        // SAFETY: `pk` and `pv` are non-null, disjoint, aligned, and writable for one `u64`.
+        let h_qg = unsafe { fire_fp8_qkv_linear(h_xq, h_wq, h_wk_gqa, h_wv_gqa, pk, pv) };
+        assert_ne!(h_qg, 0);
+        // SAFETY: `fire_fp8_qkv_linear` initialized `out_k` and `out_v` on success.
+        let (h_kg, h_vg) = unsafe { (out_k.assume_init(), out_v.assume_init()) };
+        assert_ne!(h_kg, 0);
+        assert_ne!(h_vg, 0);
+        assert_eq!(get_tensor(h_qg).unwrap().dims(), &[2, 3, 8]);
+        assert_eq!(get_tensor(h_kg).unwrap().dims(), &[2, 3, 4]);
+        assert_eq!(get_tensor(h_vg).unwrap().dims(), &[2, 3, 4]);
+        for h in [h_qg, h_kg, h_vg] {
+            let t = get_tensor(h).unwrap();
+            assert_eq!(t.dtype(), DType::F32);
+            assert!(t.to_f32_vec().unwrap().iter().all(|v| v.is_finite()));
+        }
+
+        let mut handles = Vec::new();
+        handles.extend([h_x_f32, h_x_f16, h_w, h_b]);
+        handles.extend([h_y_nobias, h_y_bias, h_y_f16, h_y_f32_out]);
+        handles.extend([h_xq, h_wq, h_wk, h_wv, h_wk_gqa, h_wv_gqa]);
+        handles.extend([h_qm, h_km, h_vm, h_qg, h_kg, h_vg]);
+        for h in handles {
             assert_eq!(fire_tensor_free(h), 0);
         }
     }

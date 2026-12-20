@@ -14,6 +14,7 @@ pub mod dropin_scatter_blas;
 pub mod dropin_stats_math;
 pub mod flex_attn;
 pub mod foreach;
+pub mod fp8_linear;
 pub mod fp8_ops;
 pub mod gradcheck;
 pub mod gradgradcheck;

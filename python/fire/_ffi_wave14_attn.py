@@ -1,4 +1,4 @@
-"""Wave 14 Tensor, Attention, Sobol & Sparse C-ABI ctypes signatures (54 `fire_w14_*` + 5 fused v2 symbols)."""
+"""Wave 14 Tensor, Attention, Sobol & Sparse C-ABI ctypes signatures (54 `fire_w14_*` + 7 fused v2 / FP8 symbols)."""
 
 from __future__ import annotations
 
@@ -71,12 +71,14 @@ _SPECS: tuple[tuple[str, list[Any], Any], ...] = (
     ("fire_w14_sparse_semi_mm", [_U, _U], _U),
     ("fire_w14_sparse_semi_linear", [_U, _U, _U], _U),
     ("fire_w14_sparse_semi_free", [_U], _I),
-    # Fused transformer v2 & FP8 quantization primitives (5)
+    # Fused transformer v2 & FP8 primitives (7)
     ("fire_softcap15_cross_entropy", [_U, _U, _I64, _I, _F], _U),
     ("fire_embedding_cast", [_U, _U, _I], _U),
     ("fire_qkv_linear_fp32_grad", [_U, _U, _U, _U, _PU, _PU], _U),
     ("fire_qk_rope_rms_norm", [_U, _U, _U, _U, _F, _F, _F, _I, _PU], _U),
     ("fire_fp8_quantize", [_U, _I, _I, _PU], _U),
+    ("fire_fp8_linear", [_U, _U, _U, _I], _U),
+    ("fire_fp8_qkv_linear", [_U, _U, _U, _U, _PU, _PU], _U),
 )
 
 WAVE14_ATTN_SYMBOLS: tuple[str, ...] = tuple(name for name, _, _ in _SPECS)

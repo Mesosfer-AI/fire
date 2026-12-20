@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from . import _ffi
+from ._fused_transformer_v2 import fp8_linear
 from .nn import Linear, Module
 from .tensor import Tensor, tensor
 
@@ -120,11 +121,15 @@ class Float8Linear(Module):
         *,
         seed: int = 0,
         device: str = "cpu",
+        fp32_out: bool = False,
     ) -> None:
         self.in_features = int(in_features)
         self.out_features = int(out_features)
-        self._handle = _ffi.check_handle(
-            _ffi.get_lib().fire_float8_linear_new(
+        self.fp32_out = bool(fp32_out)
+        self._handle = 0
+        lib = _ffi.get_lib()
+        h = _ffi.check_handle(
+            lib.fire_float8_linear_new(
                 self.in_features,
                 self.out_features,
                 int(bool(bias)),
@@ -132,61 +137,51 @@ class Float8Linear(Module):
                 _ffi.parse_device(device),
             )
         )
-        self._bind_params()
+        try:
+            self._bind_params(h)
+        finally:
+            lib.fire_float8_linear_free(h)
 
-    def _bind_params(self) -> None:
+    def _bind_params(self, handle: int) -> None:
         lib = _ffi.get_lib()
-        w = Tensor._from_handle(lib.fire_float8_linear_weight(self._handle))
-        b = _optional_tensor(int(lib.fire_float8_linear_bias(self._handle)))
+        w = Tensor._from_handle(lib.fire_float8_linear_weight(handle))
+        b = _optional_tensor(int(lib.fire_float8_linear_bias(handle)))
         self.register_parameter("weight", w)
         self.register_parameter("bias", b)
-        self._cached_w_handle = w.handle
-        self._cached_b_handle = 0 if b is None else b.handle
-
-    def _sync_native_handle(self) -> None:
-        """Lazily rebuilds native `Float8Linear` if `weight`/`bias` changed (e.g. via `.to()`)."""
-        w = getattr(self, "weight", None)
-        if not isinstance(w, Tensor):
-            raise _ffi.FireError("Float8Linear.weight must be a Tensor", code="INVALID_ARGUMENT")
-        b = getattr(self, "bias", None)
-        if b is not None and not isinstance(b, Tensor):
-            raise _ffi.FireError("Float8Linear.bias must be a Tensor or None", code="INVALID_ARGUMENT")
-        w_h = w.handle
-        b_h = 0 if b is None else b.handle
-        if (
-            self._handle
-            and w_h == getattr(self, "_cached_w_handle", 0)
-            and b_h == getattr(self, "_cached_b_handle", -1)
-        ):
-            return
-        lib = _ffi.get_lib()
-        new_h = _ffi.check_handle(lib.fire_float8_linear_from_linear(w_h, b_h))
-        old_h = self._handle
-        self._handle = new_h
-        self._cached_w_handle = w_h
-        self._cached_b_handle = b_h
-        w_shape = w.shape
-        if len(w_shape) >= 2:
-            self.out_features, self.in_features = int(w_shape[0]), int(w_shape[1])
-        if old_h:
-            lib.fire_float8_linear_free(old_h)
 
     @classmethod
-    def from_tensors(cls, weight: Tensor, bias: Tensor | None = None) -> Float8Linear:
+    def from_tensors(
+        cls,
+        weight: Tensor,
+        bias: Tensor | None = None,
+        *,
+        fp32_out: bool = False,
+    ) -> Float8Linear:
+        if not isinstance(weight, Tensor):
+            raise _ffi.FireError("Float8Linear.weight must be a Tensor", code="INVALID_ARGUMENT")
+        if bias is not None and not isinstance(bias, Tensor):
+            raise _ffi.FireError("Float8Linear.bias must be a Tensor or None", code="INVALID_ARGUMENT")
+        lib = _ffi.get_lib()
         bh = 0 if bias is None else bias.handle
-        handle = _ffi.check_handle(_ffi.get_lib().fire_float8_linear_from_linear(weight.handle, bh))
-        obj = cls.__new__(cls)
-        obj._handle = handle
-        w_shape = weight.shape
-        obj.out_features = int(w_shape[0]) if len(w_shape) >= 2 else 0
-        obj.in_features = int(w_shape[1]) if len(w_shape) >= 2 else 0
-        obj._bind_params()
+        handle = _ffi.check_handle(lib.fire_float8_linear_from_linear(weight.handle, bh))
+        try:
+            obj = cls.__new__(cls)
+            obj._handle = 0
+            obj.fp32_out = bool(fp32_out)
+            w_shape = weight.shape
+            obj.out_features = int(w_shape[0]) if len(w_shape) == 2 else 0
+            obj.in_features = int(w_shape[1]) if len(w_shape) == 2 else 0
+            obj._bind_params(handle)
+        finally:
+            lib.fire_float8_linear_free(handle)
         return obj
 
     @classmethod
     def from_linear(cls, linear: Linear) -> Float8Linear:
         """Creates a `Float8Linear` sharing `linear`'s weight and bias tensors."""
-        return cls.from_tensors(linear.weight, linear.bias)
+        return cls.from_tensors(
+            linear.weight, linear.bias, fp32_out=bool(getattr(linear, "fp32_out", False))
+        )
 
     from_float = from_linear
 
@@ -200,8 +195,21 @@ class Float8Linear(Module):
                 pass
 
     def forward(self, x: Tensor) -> Tensor:
-        self._sync_native_handle()
-        return Tensor._from_handle(_ffi.get_lib().fire_float8_linear_forward(self._handle, x.handle))
+        w = getattr(self, "weight", None)
+        if not isinstance(w, Tensor):
+            raise _ffi.FireError("Float8Linear.weight must be a Tensor", code="INVALID_ARGUMENT")
+        b = getattr(self, "bias", None)
+        if b is not None and not isinstance(b, Tensor):
+            raise _ffi.FireError("Float8Linear.bias must be a Tensor or None", code="INVALID_ARGUMENT")
+        w_shape = w.shape
+        if len(w_shape) == 2:
+            self.out_features, self.in_features = int(w_shape[0]), int(w_shape[1])
+        out_dt = (
+            "f32"
+            if (bool(getattr(self, "fp32_out", False)) and isinstance(x, Tensor) and str(x.dtype) == "f16")
+            else None
+        )
+        return fp8_linear(x, w, b, out_dtype=out_dt)
 
 
 class Float8LinearConfig:

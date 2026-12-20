@@ -108,6 +108,19 @@ impl Slot {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn begin_capture_for_pool(pool: Arc<CudaSlabPool>) {
+    PLAN.with(|state| {
+        state.replace(Some((
+            pool,
+            Plan {
+                running: true,
+                ..Plan::default()
+            },
+        )))
+    });
+}
+
 /// Commands: 0 release, 1 capture, 2 freeze, 3 begin replay, 4 pause, 5 stats.
 /// The owning thread must finish its backward pass before freezing the plan.
 pub fn training_plan(command: i32) -> FireResult<[usize; 6]> {
