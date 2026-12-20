@@ -11,7 +11,7 @@ from .tensor import Tensor
 
 def _f32(val: float) -> float: return c_float(float(val)).value
 def _is_f32(t: Any, f32_dt: Any) -> bool: return t.dtype == f32_dt or str(t.dtype) in ("f32", "float32", "torch.float32")
-
+def _is_supported_adamw_dtype(t: Any, f32_dt: Any) -> bool: return t.dtype == f32_dt or str(t.dtype) in ("f32", "float32", "torch.float32", "bf16", "bfloat16", "torch.bfloat16", "f16", "float16", "torch.float16")
 def _lookup_param_state(saved_state: Mapping[Any, Any], key: Any) -> Any:
     if key in saved_state: return saved_state[key]
     if isinstance(key, int) and not isinstance(key, bool): return saved_state.get(str(key))
@@ -122,7 +122,7 @@ def adamw_fp32_coeffs(
 def _eligible_cuda_grad(tensors: tuple[Any, ...], scalars: tuple[Any, ...], f32_dt: Any) -> tuple[Any, bool] | None:
     p, grad = tensors[0], tensors[1]
     dev = str(p.device)
-    if not ((dev == "cuda" or dev.startswith("cuda:")) and all(_is_f32(t, f32_dt) and str(t.device) == dev for t in tensors) and all(_is_f32(t, f32_dt) and t.ndim == 0 and str(t.device) == "cpu" for t in scalars)):
+    if not ((dev == "cuda" or dev.startswith("cuda:")) and all(_is_supported_adamw_dtype(t, f32_dt) and str(t.device) == dev for t in tensors) and all(_is_f32(t, f32_dt) and t.ndim == 0 and str(t.device) == "cpu" for t in scalars)):
         return None
     pack = not grad.is_contiguous() and grad.shape == p.shape
     if pack and len({t.storage_id for t in tensors}) != len(tensors): return None
@@ -174,7 +174,7 @@ def install_multi_adamw(
     multi = getattr(ffi.get_lib(), "fire_adamw_f32_cuda_multi_step", None)
     if multi is None or not callable(getattr(target_opt, "_compute_adamw", None)): return empty
     adamw_groups = [g for g in target_opt.param_groups if g.get("kind", "adamw") == "adamw"]
-    param_ids = {id(p) for g in adamw_groups for p in g["params"] if _is_f32(p, f32_dt) and str(p.device).startswith("cuda")}
+    param_ids = {id(p) for g in adamw_groups for p in g["params"] if _is_supported_adamw_dtype(p, f32_dt) and str(p.device).startswith("cuda")}
     eligible_groups = [g for g in adamw_groups if any(id(p) in param_ids for p in g["params"])]
     if not eligible_groups: return empty
     if target_module is None: from nanochat import optim as target_module
@@ -195,7 +195,7 @@ def install_multi_adamw(
         if status != 0: raise _ffi.FireError(f"Unexpected multi-AdamW status {status}", code="BACKEND_ERROR")
         for p, g, m, v, sc, sv, _ng, _ic, gs in batch:
             stats["fallbacks"] += 1
-            fb_g = g * gs if (gs != 1.0 and _is_f32(g, f32_dt)) else g
+            fb_g = g * gs if (gs != 1.0 and _is_supported_adamw_dtype(g, f32_dt)) else g
             prev_step(p, fb_g, m, v, *(_clone_scalar(t, val) for t, val in zip(sc, sv)))
     @functools.wraps(prev_step)
     def step(p: Any, grad: Any, exp_avg: Any, exp_avg_sq: Any, *scalars: Any) -> Any:
@@ -207,7 +207,7 @@ def install_multi_adamw(
                 pending.append((p, grad, exp_avg, exp_avg_sq, scalars, sv, elig[0], (*adamw_fp32_coeffs(*sv), gs), gs))
                 return None
             stats["fallbacks"] += 1
-            if _is_f32(grad, f32_dt):
+            if _is_supported_adamw_dtype(grad, f32_dt):
                 gs = float(grad_scale_getter()) if grad_scale_getter is not None else 1.0
                 if gs != 1.0: grad = grad * gs
         return prev_step(p, grad, exp_avg, exp_avg_sq, *scalars)

@@ -33,6 +33,7 @@ pub(crate) struct CudaAdamwF32MultiItem<'a> {
     pub(crate) grad: &'a CudaBuffer,
     pub(crate) first: &'a mut CudaBuffer,
     pub(crate) second: &'a mut CudaBuffer,
+    pub(crate) dtypes: [DType; 4],
     pub(crate) numel: usize,
     pub(crate) coefficients: [f32; 7],
 }
@@ -667,25 +668,31 @@ impl CudaContext {
         }
     }
 
-    /// Updates separate dense CUDA FP32 parameter and moment buffers in a single kernel.
+    /// Updates separate dense CUDA `F32`/`F16`/`BF16` parameter and moment buffers in one kernel.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn launch_adamw_f32_step(
         &self,
         param: &mut CudaBuffer,
         grad: &CudaBuffer,
         first: &mut CudaBuffer,
         second: &mut CudaBuffer,
+        dtypes: [DType; 4],
         numel: usize,
         coefficients: [f32; 6],
     ) -> FireResult<PtxCacheHit> {
         const OP: &str = "CudaContext::launch_adamw_f32_step";
-        let required = checked_elem_bytes(numel, DType::F32.byte_size(), OP, "numel")?;
-        for (buf, label) in [
-            (&*param, "param"),
-            (grad, "grad"),
-            (&*first, "first"),
-            (&*second, "second"),
+        let mut param_dt = cuda_nanochat_float_dtype_code(dtypes[0])?;
+        let mut grad_dt = cuda_nanochat_float_dtype_code(dtypes[1])?;
+        let mut first_dt = cuda_nanochat_float_dtype_code(dtypes[2])?;
+        let mut second_dt = cuda_nanochat_float_dtype_code(dtypes[3])?;
+        for ((buf, dt), label) in [
+            ((&*param, dtypes[0]), "param"),
+            ((grad, dtypes[1]), "grad"),
+            ((&*first, dtypes[2]), "first"),
+            ((&*second, dtypes[3]), "second"),
         ] {
             self.ensure_pool_nc(buf, OP, label)?;
+            let required = checked_elem_bytes(numel, dt.byte_size(), OP, label)?;
             ensure_buf_capacity(buf, required, OP, label)?;
         }
         if coefficients.iter().any(|x| !x.is_finite())
@@ -728,9 +735,13 @@ impl CudaContext {
             arg_ptr(&mut bias2),
             arg_ptr(&mut epsilon),
             arg_ptr(&mut negative_step_size),
+            arg_ptr(&mut param_dt),
+            arg_ptr(&mut grad_dt),
+            arg_ptr(&mut first_dt),
+            arg_ptr(&mut second_dt),
         ];
-        // SAFETY: The four disjoint buffers belong to this pool and hold `numel` FP32 values.
-        // Arguments match `fire_cuda_adamw_f32_step`.
+        // SAFETY: The four disjoint buffers belong to this pool and hold `numel` values of their
+        // validated `dtypes`. Arguments match `fire_cuda_adamw_f32_step`.
         unsafe {
             self.launch_cached_kernel(
                 "fire_cuda_adamw_f32_step",
@@ -771,7 +782,7 @@ impl CudaContext {
         }
     }
 
-    /// Updates packed CUDA FP32 parameter and moment buffers in batched kernel launches.
+    /// Updates packed CUDA `F32`/`F16`/`BF16` parameter and moment buffers in batched kernel launches.
     pub(crate) fn launch_adamw_f32_multi_step(
         &self,
         items: &mut [CudaAdamwF32MultiItem<'_>],
@@ -784,16 +795,23 @@ impl CudaContext {
         let mut write_ptrs = Vec::with_capacity(items.len() * 3);
         let mut read_ptrs = Vec::with_capacity(items.len());
         let mut item_blocks = Vec::with_capacity(items.len());
+        let mut item_dtypes = Vec::with_capacity(items.len());
 
         for item in items.iter() {
-            let required = checked_elem_bytes(item.numel, DType::F32.byte_size(), OP, "numel")?;
-            for (buf, label) in [
-                (&*item.param, "param"),
-                (item.grad, "grad"),
-                (&*item.first, "first"),
-                (&*item.second, "second"),
+            let dt_codes = [
+                cuda_nanochat_float_dtype_code(item.dtypes[0])? as u8,
+                cuda_nanochat_float_dtype_code(item.dtypes[1])? as u8,
+                cuda_nanochat_float_dtype_code(item.dtypes[2])? as u8,
+                cuda_nanochat_float_dtype_code(item.dtypes[3])? as u8,
+            ];
+            for ((buf, dt), label) in [
+                ((&*item.param, item.dtypes[0]), "param"),
+                ((item.grad, item.dtypes[1]), "grad"),
+                ((&*item.first, item.dtypes[2]), "first"),
+                ((&*item.second, item.dtypes[3]), "second"),
             ] {
                 self.ensure_pool_nc(buf, OP, label)?;
+                let required = checked_elem_bytes(item.numel, dt.byte_size(), OP, label)?;
                 ensure_buf_capacity(buf, required, OP, label)?;
             }
             if item.coefficients.iter().any(|x| !x.is_finite())
@@ -804,6 +822,7 @@ impl CudaContext {
                     "{OP}: coefficients must be finite, with positive bias correction and nonnegative epsilon"
                 )));
             }
+            item_dtypes.push(dt_codes);
             if item.numel == 0 {
                 item_blocks.push(0u64);
                 continue;
@@ -846,7 +865,7 @@ impl CudaContext {
         let mut total_blocks = 0u64;
         let mut launches = 0usize;
 
-        for (item, blocks) in items.iter().zip(item_blocks) {
+        for ((item, blocks), dt_codes) in items.iter().zip(item_blocks).zip(item_dtypes) {
             if item.numel == 0 {
                 continue;
             }
@@ -866,6 +885,7 @@ impl CudaContext {
             batch.n[count] = checked_u64(item.numel, OP, "numel")?;
             batch.coeffs[count] = item.coefficients;
             batch.first_block[count] = total_blocks as u32;
+            batch.dtypes[count] = dt_codes;
             count += 1;
             total_blocks += blocks;
         }

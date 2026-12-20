@@ -1537,7 +1537,7 @@ pub(super) unsafe fn try_eval_mock_nanochat_kernel(
             true
         }
         "fire_cuda_adamw_f32_step" => {
-            // SAFETY: Matches the four pointers, element count, and six FP32 scalars in the ABI.
+            // SAFETY: Matches the 4 pointers, count, 6 FP32 scalars, and 4 dtype codes in the ABI.
             let [Some(param), Some(grad), Some(first), Some(second), Some(n)] =
                 [0, 1, 2, 3, 4].map(|i| unsafe { read_arg::<u64>(params, i) })
             else {
@@ -1545,6 +1545,11 @@ pub(super) unsafe fn try_eval_mock_nanochat_kernel(
             };
             let [Some(decay), Some(m_weight), Some(v_weight), Some(bias2), Some(eps), Some(step)] =
                 [5, 6, 7, 8, 9, 10].map(|i| unsafe { read_arg::<f32>(params, i) })
+            else {
+                return true;
+            };
+            let [Some(p_dt), Some(g_dt), Some(m_dt), Some(v_dt)] =
+                [11, 12, 13, 14].map(|i| unsafe { read_arg::<i32>(params, i) })
             else {
                 return true;
             };
@@ -1563,15 +1568,15 @@ pub(super) unsafe fn try_eval_mock_nanochat_kernel(
                     }
                 };
                 for i in 0..n as usize {
-                    let g = read_f32_le(&g, i);
-                    let decayed = read_f32_le(&p, i) * decay;
-                    let m_new = lerp(read_f32_le(&m, i), g, m_weight);
-                    let v_new = lerp(read_f32_le(&v, i), g * g, v_weight);
+                    let g = load_float_elem(&g, i, g_dt);
+                    let decayed = load_float_elem(&p, i, p_dt) * decay;
+                    let m_new = lerp(load_float_elem(&m, i, m_dt), g, m_weight);
+                    let v_new = lerp(load_float_elem(&v, i, v_dt), g * g, v_weight);
                     let denom = (v_new / bias2).sqrt() + eps;
                     let update = step * (m_new / denom);
-                    write_f32_le(&mut p, i, decayed + update);
-                    write_f32_le(&mut m, i, m_new);
-                    write_f32_le(&mut v, i, v_new);
+                    store_float_elem(&mut p, i, p_dt, decayed + update);
+                    store_float_elem(&mut m, i, m_dt, m_new);
+                    store_float_elem(&mut v, i, v_dt, v_new);
                 }
                 write_vram(param, &p);
                 write_vram(first, &m);
@@ -1605,6 +1610,7 @@ pub(super) unsafe fn try_eval_mock_nanochat_kernel(
                 let second = batch.second[s];
                 let n = batch.n[s] as usize;
                 let [decay, m_weight, v_weight, bias2, eps, step, grad_scale] = batch.coeffs[s];
+                let [p_dt, g_dt, m_dt, v_dt] = batch.dtypes[s].map(i32::from);
                 if let (Some(mut p), Some(g), Some(mut m), Some(mut v)) = (
                     clone_vram(param),
                     clone_vram(grad),
@@ -1612,20 +1618,20 @@ pub(super) unsafe fn try_eval_mock_nanochat_kernel(
                     clone_vram(second),
                 ) {
                     for i in 0..n {
-                        let raw_g = read_f32_le(&g, i);
+                        let raw_g = load_float_elem(&g, i, g_dt);
                         let gv = if grad_scale == 1.0 {
                             raw_g
                         } else {
                             raw_g * grad_scale
                         };
-                        let decayed = read_f32_le(&p, i) * decay;
-                        let m_new = lerp(read_f32_le(&m, i), gv, m_weight);
-                        let v_new = lerp(read_f32_le(&v, i), gv * gv, v_weight);
+                        let decayed = load_float_elem(&p, i, p_dt) * decay;
+                        let m_new = lerp(load_float_elem(&m, i, m_dt), gv, m_weight);
+                        let v_new = lerp(load_float_elem(&v, i, v_dt), gv * gv, v_weight);
                         let denom = (v_new / bias2).sqrt() + eps;
                         let update = step * (m_new / denom);
-                        write_f32_le(&mut p, i, decayed + update);
-                        write_f32_le(&mut m, i, m_new);
-                        write_f32_le(&mut v, i, v_new);
+                        store_float_elem(&mut p, i, p_dt, decayed + update);
+                        store_float_elem(&mut m, i, m_dt, m_new);
+                        store_float_elem(&mut v, i, v_dt, v_new);
                     }
                     write_vram(param, &p);
                     write_vram(first, &m);

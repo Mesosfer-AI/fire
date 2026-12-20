@@ -43,6 +43,7 @@ fn check_adamw_f32_step(ctx: &super::super::CudaContext) -> FireResult<()> {
             &grad,
             &mut first,
             &mut second,
+            [DType::F32; 4],
             values.len() + 1,
             [1.0, 0.2, 0.01, 1.0, 1e-8, -0.01]
         ),
@@ -54,6 +55,7 @@ fn check_adamw_f32_step(ctx: &super::super::CudaContext) -> FireResult<()> {
             &grad,
             &mut first,
             &mut second,
+            [DType::F32; 4],
             values.len(),
             [1.0, 0.2, 0.01, 0.0, 1e-8, -0.01]
         ),
@@ -76,6 +78,7 @@ fn check_adamw_f32_step(ctx: &super::super::CudaContext) -> FireResult<()> {
             &grad,
             &mut first,
             &mut second,
+            [DType::F32; 4],
             expected_param.len(),
             coefficients,
         )?;
@@ -123,9 +126,10 @@ fn cuda_adamw_f32_step_real_device_matches_reference_without_allocating() -> Fir
 }
 
 fn check_adamw_f32_multi_step(ctx: &super::super::CudaContext) -> FireResult<()> {
-    assert_eq!(std::mem::size_of::<FireAdamwBatch>(), 1152);
+    assert_eq!(std::mem::size_of::<FireAdamwBatch>(), 1216);
     assert_eq!(std::mem::align_of::<FireAdamwBatch>(), 8);
     assert_eq!(std::mem::offset_of!(FireAdamwBatch, first_block), 1088);
+    assert_eq!(std::mem::offset_of!(FireAdamwBatch, dtypes), 1152);
 
     let upload = |data: &[f32]| {
         ctx.alloc_from_bytes(&f32_bytes(data))
@@ -153,6 +157,7 @@ fn check_adamw_f32_multi_step(ctx: &super::super::CudaContext) -> FireResult<()>
                 grad: &g,
                 first: &mut m,
                 second: &mut v,
+                dtypes: [DType::F32; 4],
                 numel: 5,
                 coefficients: [0.99, 0.1, 0.01, 1.0, 1e-8, -0.01, 1.0],
             }]),
@@ -170,6 +175,7 @@ fn check_adamw_f32_multi_step(ctx: &super::super::CudaContext) -> FireResult<()>
                     grad: &g,
                     first: &mut m,
                     second: &mut v,
+                    dtypes: [DType::F32; 4],
                     numel: 4,
                     coefficients: bad_coeffs,
                 }]),
@@ -239,6 +245,7 @@ fn check_adamw_f32_multi_step(ctx: &super::super::CudaContext) -> FireResult<()>
                 grad: &f.g_multi,
                 first: &mut f.m_multi,
                 second: &mut f.v_multi,
+                dtypes: [DType::F32; 4],
                 numel: f.numel,
                 coefficients: f.coeffs7,
             })
@@ -261,6 +268,7 @@ fn check_adamw_f32_multi_step(ctx: &super::super::CudaContext) -> FireResult<()>
             &f.g_single,
             &mut f.m_single,
             &mut f.v_single,
+            [DType::F32; 4],
             f.numel,
             c6,
         )?;
@@ -298,6 +306,209 @@ fn cuda_adamw_f32_multi_step_matches_single_bit_for_bit() -> FireResult<()> {
 fn cuda_adamw_f32_multi_step_real_device_matches_single_bit_for_bit() -> FireResult<()> {
     let ctx = crate::cuda::cuda_context_for_ordinal(0)?;
     check_adamw_f32_multi_step(&ctx)
+}
+
+#[test]
+fn cuda_adamw_multi_dtype_bf16_f16_and_mixed_matches_single_and_validates() -> FireResult<()> {
+    let ordinal = 920;
+    let ctx = new_mock_cuda_context(ordinal)?;
+    let _guard = MockCudaContextGuard::install(ordinal, ctx.clone());
+
+    let upload_typed = |vals: &[f32], dtype: DType| -> FireResult<StorageBuffer> {
+        let raw = match dtype {
+            DType::F32 => f32_bytes(vals),
+            DType::F16 => f16_bytes(vals),
+            DType::BF16 => bf16_bytes(vals),
+            other => unreachable!("unsupported test dtype {other}"),
+        };
+        ctx.alloc_from_bytes(&raw).map(StorageBuffer::Cuda)
+    };
+    let read_typed = |buf: &StorageBuffer, dtype: DType| -> Vec<f32> {
+        match dtype {
+            DType::F32 => buf.copy_to_host_f32().expect("d2h f32"),
+            DType::F16 => read_f16s(buf),
+            DType::BF16 => read_bf16s(buf),
+            other => unreachable!("unsupported test dtype {other}"),
+        }
+    };
+
+    // Per-buffer byte capacity validation (2-byte BF16 vs 4-byte F32) and dtype rejection.
+    {
+        let mut p_bf16 = upload_typed(&[1.0, 2.0, 3.0, 4.0], DType::BF16)?;
+        let g_bf16 = upload_typed(&[0.5, -0.5, 0.25, -0.25], DType::BF16)?;
+        let mut m_small = upload_typed(&[0.0; 4], DType::BF16)?;
+        let mut v_f32 = upload_typed(&[0.0; 4], DType::F32)?;
+        assert!(matches!(
+            crate::run_adamw_f32_cuda(
+                &mut p_bf16,
+                &g_bf16,
+                &mut m_small,
+                &mut v_f32,
+                [DType::BF16, DType::BF16, DType::F32, DType::F32],
+                4,
+                [0.99, 0.2, 0.05, 0.1, 1e-8, -0.01],
+            ),
+            Err(FireError::ShapeMismatch(_))
+        ));
+        assert!(matches!(
+            crate::run_adamw_f32_cuda(
+                &mut p_bf16,
+                &g_bf16,
+                &mut m_small,
+                &mut v_f32,
+                [DType::I32, DType::BF16, DType::BF16, DType::F32],
+                4,
+                [0.99, 0.2, 0.05, 0.1, 1e-8, -0.01],
+            ),
+            Err(FireError::DTypeMismatch(_))
+        ));
+        assert!(matches!(
+            crate::run_adamw_f32_multi_cuda(&mut [crate::AdamwF32MultiItem {
+                param: &mut p_bf16,
+                grad: &g_bf16,
+                first: &mut m_small,
+                second: &mut v_f32,
+                dtypes: [DType::BF16, DType::F64, DType::BF16, DType::F32],
+                numel: 4,
+                coefficients: [0.99, 0.2, 0.05, 0.1, 1e-8, -0.01, 1.0],
+            }]),
+            Err(FireError::DTypeMismatch(_))
+        ));
+    }
+
+    // Batched multi-dtype execution across BF16, F16, F32, and mixed quadruples with zero allocs.
+    let cases: [([DType; 4], usize, [f32; 7]); 4] = [
+        (
+            [DType::BF16; 4],
+            19,
+            [0.998, 0.2, 0.05, 0.09, 1e-8, -0.01, 1.0],
+        ),
+        (
+            [DType::F16; 4],
+            17,
+            [0.997, 0.7, 0.04, 0.08, 1e-8, -0.015, 0.5],
+        ),
+        (
+            [DType::BF16, DType::BF16, DType::F32, DType::F32],
+            23,
+            [0.999, 0.2, 0.6, 0.12, 1e-8, -0.02, 1.0 / 256.0],
+        ),
+        (
+            [DType::F32; 4],
+            15,
+            [0.996, 0.3, 0.02, 0.1, 1e-8, -0.012, 1.0],
+        ),
+    ];
+
+    struct MultiDtypeFixture {
+        p_multi: StorageBuffer,
+        g_multi: StorageBuffer,
+        m_multi: StorageBuffer,
+        v_multi: StorageBuffer,
+        p_single: StorageBuffer,
+        g_single: StorageBuffer,
+        m_single: StorageBuffer,
+        v_single: StorageBuffer,
+        dtypes: [DType; 4],
+        numel: usize,
+        coeffs7: [f32; 7],
+    }
+
+    let mut fixtures = Vec::with_capacity(cases.len());
+    for (idx, (dtypes, n, coeffs7)) in cases.into_iter().enumerate() {
+        let p_vals: Vec<f32> = (0..n)
+            .map(|i| ((i + idx * 5) as f32 - 9.0) * 0.25)
+            .collect();
+        let g_vals: Vec<f32> = (0..n)
+            .map(|i| ((i * 3 + idx) % 13) as f32 * 0.25 - 1.5)
+            .collect();
+        let m_vals: Vec<f32> = (0..n).map(|i| (i % 5) as f32 * 0.02).collect();
+        let v_vals: Vec<f32> = (0..n).map(|i| (i % 4 + 1) as f32 * 0.01).collect();
+        let grad_scale = coeffs7[6];
+        // Pre-quantize gradient in g_dtype, scale in FP32, then pass as F32 for single-step parity.
+        let g_single_vals: Vec<f32> = g_vals
+            .iter()
+            .map(|&x| {
+                let q = match dtypes[1] {
+                    DType::F32 => x,
+                    DType::F16 => DType::f16_bits_to_f32(DType::f32_to_f16_bits(x)),
+                    DType::BF16 => DType::bf16_bits_to_f32(DType::f32_to_bf16_bits(x)),
+                    _ => x,
+                };
+                if grad_scale == 1.0 {
+                    q
+                } else {
+                    q * grad_scale
+                }
+            })
+            .collect();
+        fixtures.push(MultiDtypeFixture {
+            p_multi: upload_typed(&p_vals, dtypes[0])?,
+            g_multi: upload_typed(&g_vals, dtypes[1])?,
+            m_multi: upload_typed(&m_vals, dtypes[2])?,
+            v_multi: upload_typed(&v_vals, dtypes[3])?,
+            p_single: upload_typed(&p_vals, dtypes[0])?,
+            g_single: upload_typed(&g_single_vals, DType::F32)?,
+            m_single: upload_typed(&m_vals, dtypes[2])?,
+            v_single: upload_typed(&v_vals, dtypes[3])?,
+            dtypes,
+            numel: n,
+            coeffs7,
+        });
+    }
+
+    let allocs = ctx.memory_stats().alloc_calls;
+    {
+        let mut items: Vec<crate::AdamwF32MultiItem<'_>> = fixtures
+            .iter_mut()
+            .map(|f| crate::AdamwF32MultiItem {
+                param: &mut f.p_multi,
+                grad: &f.g_multi,
+                first: &mut f.m_multi,
+                second: &mut f.v_multi,
+                dtypes: f.dtypes,
+                numel: f.numel,
+                coefficients: f.coeffs7,
+            })
+            .collect();
+        crate::run_adamw_f32_multi_cuda(&mut items)?;
+    }
+    assert_eq!(ctx.memory_stats().alloc_calls, allocs);
+
+    for f in &mut fixtures {
+        let c6 = [
+            f.coeffs7[0],
+            f.coeffs7[1],
+            f.coeffs7[2],
+            f.coeffs7[3],
+            f.coeffs7[4],
+            f.coeffs7[5],
+        ];
+        let single_dtypes = [f.dtypes[0], DType::F32, f.dtypes[2], f.dtypes[3]];
+        crate::run_adamw_f32_cuda(
+            &mut f.p_single,
+            &f.g_single,
+            &mut f.m_single,
+            &mut f.v_single,
+            single_dtypes,
+            f.numel,
+            c6,
+        )?;
+    }
+    ctx.synchronize()?;
+
+    for (idx, f) in fixtures.iter().enumerate() {
+        for (label, dt, got, exp) in [
+            ("param", f.dtypes[0], &f.p_multi, &f.p_single),
+            ("first", f.dtypes[2], &f.m_multi, &f.m_single),
+            ("second", f.dtypes[3], &f.v_multi, &f.v_single),
+        ] {
+            let got_bits: Vec<u32> = read_typed(got, dt).iter().map(|v| v.to_bits()).collect();
+            let exp_bits: Vec<u32> = read_typed(exp, dt).iter().map(|v| v.to_bits()).collect();
+            assert_eq!(got_bits, exp_bits, "mismatch item {idx} {label} ({dt})");
+        }
+    }
+    Ok(())
 }
 
 #[test]
