@@ -65,7 +65,7 @@ pub const ADAMW_MULTI_MAX_BATCH: usize = 16;
 
 /// By-value multi-tensor AdamW batch descriptor passed to `fire_cuda_adamw_f32_multi_step`.
 ///
-/// Exact C ABI layout: `1152` bytes, `8`-byte aligned with zero padding.
+/// Exact C ABI layout: `1216` bytes, `8`-byte aligned with zero padding.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct FireAdamwBatch {
@@ -76,6 +76,7 @@ pub struct FireAdamwBatch {
     pub n: [u64; ADAMW_MULTI_MAX_BATCH],
     pub coeffs: [[f32; 7]; ADAMW_MULTI_MAX_BATCH],
     pub first_block: [u32; ADAMW_MULTI_MAX_BATCH],
+    pub dtypes: [[u8; 4]; ADAMW_MULTI_MAX_BATCH],
 }
 
 /// Maps NanoChat native floating-point [`DType`] (`F32`, `F16`, `BF16`) to the core kernel
@@ -1084,20 +1085,25 @@ pub const CUDA_RESIDUAL_RMS768_SRC: &str = concat!(
     cuda_dtype_header_str!(),
     r#"
 extern "C" __global__ void fire_residual_rms768(
-    const float* x, const unsigned char* branch, float* residual, unsigned char* normalized,
-    unsigned long long xo, unsigned long long bo, unsigned long long rows, int branch_dtype,
-    float eps, const float* sx, const float* sb) {
+    const unsigned char* x, const unsigned char* branch, unsigned char* residual, unsigned char* normalized,
+    unsigned long long xo, unsigned long long bo, unsigned long long rows,
+    int x_dtype, int branch_dtype, int norm_dtype, float eps,
+    const unsigned char* sx, unsigned long long sx_off, int sx_dtype,
+    const unsigned char* sb, unsigned long long sb_off, int sb_dtype) {
     __shared__ float sums[8];
     unsigned int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    float s_a = sx ? fire_load_elem(sx, sx_off, sx_dtype) : 1.f;
+    float s_b = sb ? fire_load_elem(sb, sb_off, sb_dtype) : 1.f;
     for (unsigned long long row = blockIdx.x; row < rows; row += gridDim.x) {
         float v[3], ss = 0.f;
         #pragma unroll
         for (int j = 0; j < 3; ++j) {
             unsigned long long i = row * 768 + t + j * 256;
-            float a = x[xo + i], b = fire_load_elem(branch, bo + i, branch_dtype);
+            float a = fire_load_elem(x, xo + i, x_dtype);
+            float b = fire_load_elem(branch, bo + i, branch_dtype);
             // Match the two eager FP32 products. Do not contract into FMA.
-            v[j] = sx ? __fadd_rn(__fmul_rn(a, *sx), __fmul_rn(b, *sb)) : a + b;
-            residual[i] = v[j];
+            v[j] = sx ? __fadd_rn(__fmul_rn(a, s_a), __fmul_rn(b, s_b)) : a + b;
+            fire_store_elem(residual, i, x_dtype, v[j]);
             ss += v[j] * v[j];
         }
         for (int d = 16; d; d >>= 1)
@@ -1114,25 +1120,30 @@ extern "C" __global__ void fire_residual_rms768(
         float inv = sums[0];
         #pragma unroll
         for (int j = 0; j < 3; ++j)
-            fire_store_elem(normalized, row * 768 + t + j * 256, 1, v[j] * inv);
+            fire_store_elem(normalized, row * 768 + t + j * 256, norm_dtype, v[j] * inv);
         __syncthreads();
     }
 }
 
 extern "C" __global__ void fire_residual_rms_norm(
-    const float* x, const unsigned char* branch, float* residual, unsigned char* normalized,
+    const unsigned char* x, const unsigned char* branch, unsigned char* residual, unsigned char* normalized,
     unsigned long long xo, unsigned long long bo, unsigned long long rows, unsigned long long dim,
-    int branch_dtype, float eps, const float* sx, const float* sb) {
+    int x_dtype, int branch_dtype, int norm_dtype, float eps,
+    const unsigned char* sx, unsigned long long sx_off, int sx_dtype,
+    const unsigned char* sb, unsigned long long sb_off, int sb_dtype) {
     __shared__ float sums[8];
     unsigned int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    float s_a = sx ? fire_load_elem(sx, sx_off, sx_dtype) : 1.f;
+    float s_b = sb ? fire_load_elem(sb, sb_off, sb_dtype) : 1.f;
     for (unsigned long long row = blockIdx.x; row < rows; row += gridDim.x) {
         unsigned long long base = row * dim;
         float ss = 0.f;
         for (unsigned long long col = t; col < dim; col += 256ULL) {
             unsigned long long i = base + col;
-            float a = x[xo + i], b = fire_load_elem(branch, bo + i, branch_dtype);
-            float val = sx ? __fadd_rn(__fmul_rn(a, *sx), __fmul_rn(b, *sb)) : a + b;
-            residual[i] = val;
+            float a = fire_load_elem(x, xo + i, x_dtype);
+            float b = fire_load_elem(branch, bo + i, branch_dtype);
+            float val = sx ? __fadd_rn(__fmul_rn(a, s_a), __fmul_rn(b, s_b)) : a + b;
+            fire_store_elem(residual, i, x_dtype, val);
             ss += val * val;
         }
         for (int d = 16; d; d >>= 1)
@@ -1149,7 +1160,8 @@ extern "C" __global__ void fire_residual_rms_norm(
         float inv = sums[0];
         for (unsigned long long col = t; col < dim; col += 256ULL) {
             unsigned long long i = base + col;
-            fire_store_elem(normalized, i, 1, residual[i] * inv);
+            float val = fire_load_elem(residual, i, x_dtype);
+            fire_store_elem(normalized, i, norm_dtype, val * inv);
         }
         __syncthreads();
     }
@@ -1157,43 +1169,45 @@ extern "C" __global__ void fire_residual_rms_norm(
 "#
 );
 
-/// Restore the scaled MLP projection in FP32. Null projection selects dProjection.
+/// Restore the scaled MLP projection in FP32 math. Null projection selects dProjection.
 pub const CUDA_MLP_RESIDUAL_SRC: &str = concat!(
     cuda_dtype_header_str!(),
     r#"
 extern "C" __global__ void fire_mlp_residual4(
-    const float* stream, const unsigned char* projection, unsigned char* out,
-    unsigned long long so, unsigned long long po, unsigned long long n, int projection_dtype) {
+    const unsigned char* stream, const unsigned char* projection, unsigned char* out,
+    unsigned long long so, unsigned long long po, unsigned long long n,
+    int stream_dtype, int projection_dtype, int out_dtype) {
     unsigned long long stride = (unsigned long long)blockDim.x * gridDim.x;
     for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
          i < n; i += stride) {
-        float x = stream[so + i];
+        float x = fire_load_elem(stream, so + i, stream_dtype);
         if (projection) {
             float v = fire_load_elem(projection, po + i, projection_dtype);
-            ((float*)out)[i] = __fadd_rn(x, __fmul_rn(v, 4.f));
+            fire_store_elem(out, i, out_dtype, __fadd_rn(x, __fmul_rn(v, 4.f)));
         } else {
-            fire_store_elem(out, i, 1, __fmul_rn(x, 4.f));
+            fire_store_elem(out, i, out_dtype, __fmul_rn(x, 4.f));
         }
     }
 }
 "#
 );
 
-/// FP16 storage, FP32 intermediates. A null gradient selects the forward pass.
+/// F16/BF16/F32 storage, FP32 intermediates. A null gradient selects the forward pass.
 pub const CUDA_SCALED_RELU2_SRC: &str = concat!(
     cuda_dtype_header_str!(),
     r#"
 extern "C" __global__ void fire_scaled_relu2(
     const unsigned char* x, const unsigned char* grad, unsigned char* out,
-    unsigned long long xo, unsigned long long go, unsigned long long n) {
+    unsigned long long xo, unsigned long long go, unsigned long long n,
+    int dtype_code, float scale) {
     const unsigned long long stride = (unsigned long long)blockDim.x * gridDim.x;
     for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
          i < n; i += stride) {
-        float v = fire_load_elem(x, xo + i, 1);
-        // Preserve NaNs. d/dx (relu(x)/2)^2 = relu(x)/2.
-        float h = v <= 0.f ? 0.f : v * 0.5f;
-        float y = grad ? h * fire_load_elem(grad, go + i, 1) : h * h;
-        fire_store_elem(out, i, 1, y);
+        float v = fire_load_elem(x, xo + i, dtype_code);
+        // Preserve NaNs. d/dx (scale * relu(x))^2 = (2 * scale) * (scale * relu(x)).
+        float h = v <= 0.f ? 0.f : v * scale;
+        float y = grad ? (2.f * scale) * h * fire_load_elem(grad, go + i, dtype_code) : h * h;
+        fire_store_elem(out, i, dtype_code, y);
     }
 }
 "#
@@ -1820,8 +1834,10 @@ extern "C" __global__ void fire_cuda_axpy_strided(
 "#
 );
 
-/// One in-place FP32 AdamW step over dense parameter, gradient, and moment buffers.
-pub const CUDA_NANOCHAT_ADAMW_F32_SRC: &str = r#"
+/// One in-place AdamW step over dense `F32`/`F16`/`BF16` parameter, gradient, and moment buffers.
+pub const CUDA_NANOCHAT_ADAMW_F32_SRC: &str = concat!(
+    cuda_dtype_header_str!(),
+    r#"
 __device__ __forceinline__ float fire_adamw_lerp(float start, float end, float weight) {
     float delta = __fsub_rn(end, start);
     return fabsf(weight) < 0.5f
@@ -1830,39 +1846,66 @@ __device__ __forceinline__ float fire_adamw_lerp(float start, float end, float w
 }
 
 extern "C" __global__ void fire_cuda_adamw_f32_step(
-    float* __restrict__ param,
-    const float* __restrict__ grad,
-    float* __restrict__ first,
-    float* __restrict__ second,
+    unsigned char* __restrict__ param,
+    const unsigned char* __restrict__ grad,
+    unsigned char* __restrict__ first,
+    unsigned char* __restrict__ second,
     unsigned long long n,
     float decay,
     float first_weight,
     float second_weight,
     float bias2,
     float epsilon,
-    float negative_step_size
+    float negative_step_size,
+    int param_dt,
+    int grad_dt,
+    int first_dt,
+    int second_dt
 ) {
     unsigned long long stride = (unsigned long long)gridDim.x * blockDim.x;
+    if ((param_dt | grad_dt | first_dt | second_dt) == 0) {
+        float* __restrict__ pf = (float*)param;
+        const float* __restrict__ gf = (const float*)grad;
+        float* __restrict__ mf = (float*)first;
+        float* __restrict__ vf = (float*)second;
+        for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+             i < n;
+             i += stride) {
+            // Lerp contracts inside the eager kernel. Tensor.add_(alpha=...) rounds the
+            // scaled update before adding it to the parameter, using two eager kernels.
+            float g = gf[i];
+            float p = __fmul_rn(pf[i], decay);
+            float m = fire_adamw_lerp(mf[i], g, first_weight);
+            float v = fire_adamw_lerp(vf[i], __fmul_rn(g, g), second_weight);
+            float denom = __fadd_rn(__fsqrt_rn(__fdiv_rn(v, bias2)), epsilon);
+            float update = __fmul_rn(negative_step_size, __fdiv_rn(m, denom));
+            pf[i] = __fadd_rn(p, update);
+            mf[i] = m;
+            vf[i] = v;
+        }
+        return;
+    }
     for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
          i < n;
          i += stride) {
-        // Lerp contracts inside the eager kernel. Tensor.add_(alpha=...) rounds the
-        // scaled update before adding it to the parameter, using two eager kernels.
-        float g = grad[i];
-        float p = __fmul_rn(param[i], decay);
-        float m = fire_adamw_lerp(first[i], g, first_weight);
-        float v = fire_adamw_lerp(second[i], __fmul_rn(g, g), second_weight);
+        float g = fire_load_elem(grad, i, grad_dt);
+        float p = __fmul_rn(fire_load_elem(param, i, param_dt), decay);
+        float m = fire_adamw_lerp(fire_load_elem(first, i, first_dt), g, first_weight);
+        float v = fire_adamw_lerp(fire_load_elem(second, i, second_dt), __fmul_rn(g, g), second_weight);
         float denom = __fadd_rn(__fsqrt_rn(__fdiv_rn(v, bias2)), epsilon);
         float update = __fmul_rn(negative_step_size, __fdiv_rn(m, denom));
-        param[i] = __fadd_rn(p, update);
-        first[i] = m;
-        second[i] = v;
+        fire_store_elem(param, i, param_dt, __fadd_rn(p, update));
+        fire_store_elem(first, i, first_dt, m);
+        fire_store_elem(second, i, second_dt, v);
     }
 }
-"#;
+"#
+);
 
-/// Batched in-place FP32 AdamW step with fused gradient scaling across up to 16 parameter sets.
-pub const CUDA_NANOCHAT_ADAMW_F32_MULTI_SRC: &str = r#"
+/// Batched in-place AdamW step (`F32`/`F16`/`BF16`) with fused gradient scaling across up to 16 parameter sets.
+pub const CUDA_NANOCHAT_ADAMW_F32_MULTI_SRC: &str = concat!(
+    cuda_dtype_header_str!(),
+    r#"
 struct FireAdamwBatch {
     unsigned long long param[16];
     unsigned long long grad[16];
@@ -1871,6 +1914,7 @@ struct FireAdamwBatch {
     unsigned long long n[16];
     float coeffs[16][7];
     unsigned int first_block[16];
+    unsigned char dtypes[16][4];
 };
 
 __device__ __forceinline__ float fire_adamw_lerp(float start, float end, float weight) {
@@ -1901,10 +1945,6 @@ extern "C" __global__ void fire_cuda_adamw_f32_multi_step(
     unsigned long long start =
         (unsigned long long)(blockIdx.x - batch.first_block[lo])
         * (unsigned long long)blockDim.x * 4ULL;
-    float* __restrict__ param = (float*)batch.param[lo];
-    const float* __restrict__ grad = (const float*)batch.grad[lo];
-    float* __restrict__ first = (float*)batch.first[lo];
-    float* __restrict__ second = (float*)batch.second[lo];
     float decay = batch.coeffs[lo][0];
     float first_weight = batch.coeffs[lo][1];
     float second_weight = batch.coeffs[lo][2];
@@ -1912,24 +1952,59 @@ extern "C" __global__ void fire_cuda_adamw_f32_multi_step(
     float epsilon = batch.coeffs[lo][4];
     float negative_step_size = batch.coeffs[lo][5];
     float grad_scale = batch.coeffs[lo][6];
+    int p_dt = (int)batch.dtypes[lo][0];
+    int g_dt = (int)batch.dtypes[lo][1];
+    int m_dt = (int)batch.dtypes[lo][2];
+    int v_dt = (int)batch.dtypes[lo][3];
+
+    if ((p_dt | g_dt | m_dt | v_dt) == 0) {
+        float* __restrict__ param = (float*)batch.param[lo];
+        const float* __restrict__ grad = (const float*)batch.grad[lo];
+        float* __restrict__ first = (float*)batch.first[lo];
+        float* __restrict__ second = (float*)batch.second[lo];
+
+        #pragma unroll
+        for (unsigned long long j = 0ULL; j < 4ULL; ++j) {
+            unsigned long long i = start + (unsigned long long)threadIdx.x + j * (unsigned long long)blockDim.x;
+            if (i < n) {
+                float g = (grad_scale == 1.0f) ? grad[i] : __fmul_rn(grad[i], grad_scale);
+                float p = __fmul_rn(param[i], decay);
+                float m = fire_adamw_lerp(first[i], g, first_weight);
+                float v = fire_adamw_lerp(second[i], __fmul_rn(g, g), second_weight);
+                float denom = __fadd_rn(__fsqrt_rn(__fdiv_rn(v, bias2)), epsilon);
+                float update = __fmul_rn(negative_step_size, __fdiv_rn(m, denom));
+                param[i] = __fadd_rn(p, update);
+                first[i] = m;
+                second[i] = v;
+            }
+        }
+        return;
+    }
+
+    unsigned char* __restrict__ param = (unsigned char*)batch.param[lo];
+    const unsigned char* __restrict__ grad = (const unsigned char*)batch.grad[lo];
+    unsigned char* __restrict__ first = (unsigned char*)batch.first[lo];
+    unsigned char* __restrict__ second = (unsigned char*)batch.second[lo];
 
     #pragma unroll
     for (unsigned long long j = 0ULL; j < 4ULL; ++j) {
         unsigned long long i = start + (unsigned long long)threadIdx.x + j * (unsigned long long)blockDim.x;
         if (i < n) {
-            float g = (grad_scale == 1.0f) ? grad[i] : __fmul_rn(grad[i], grad_scale);
-            float p = __fmul_rn(param[i], decay);
-            float m = fire_adamw_lerp(first[i], g, first_weight);
-            float v = fire_adamw_lerp(second[i], __fmul_rn(g, g), second_weight);
+            float raw_g = fire_load_elem(grad, i, g_dt);
+            float g = (grad_scale == 1.0f) ? raw_g : __fmul_rn(raw_g, grad_scale);
+            float p = __fmul_rn(fire_load_elem(param, i, p_dt), decay);
+            float m = fire_adamw_lerp(fire_load_elem(first, i, m_dt), g, first_weight);
+            float v = fire_adamw_lerp(fire_load_elem(second, i, v_dt), __fmul_rn(g, g), second_weight);
             float denom = __fadd_rn(__fsqrt_rn(__fdiv_rn(v, bias2)), epsilon);
             float update = __fmul_rn(negative_step_size, __fdiv_rn(m, denom));
-            param[i] = __fadd_rn(p, update);
-            first[i] = m;
-            second[i] = v;
+            fire_store_elem(param, i, p_dt, __fadd_rn(p, update));
+            fire_store_elem(first, i, m_dt, m);
+            fire_store_elem(second, i, v_dt, v);
         }
     }
 }
-"#;
+"#
+);
 
 /// Catalog of standalone NanoChat NVRTC `(entry_symbol_name, cuda_cpp_source)` pairs.
 pub fn nanochat_cuda_kernel_catalog() -> &'static [(&'static str, &'static str)] {
@@ -2084,7 +2159,7 @@ mod tests {
         assert_eq!(align_of::<Broadcast3Meta>(), 8);
         assert_eq!(size_of::<Strided1Meta>(), 136);
         assert_eq!(align_of::<Strided1Meta>(), 8);
-        assert_eq!(size_of::<FireAdamwBatch>(), 1152);
+        assert_eq!(size_of::<FireAdamwBatch>(), 1216);
         assert_eq!(align_of::<FireAdamwBatch>(), 8);
         assert_eq!(std::mem::offset_of!(FireAdamwBatch, param), 0);
         assert_eq!(std::mem::offset_of!(FireAdamwBatch, grad), 128);
@@ -2093,6 +2168,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(FireAdamwBatch, n), 512);
         assert_eq!(std::mem::offset_of!(FireAdamwBatch, coeffs), 640);
         assert_eq!(std::mem::offset_of!(FireAdamwBatch, first_block), 1088);
+        assert_eq!(std::mem::offset_of!(FireAdamwBatch, dtypes), 1152);
     }
 
     #[test]

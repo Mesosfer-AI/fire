@@ -1,5 +1,5 @@
-//! FP16 NanoChat logits to FP32 loss input. Recompute tanh from the saved
-//! half input in backward to avoid keeping a full FP32 activation alive.
+//! FP16/BF16 NanoChat logits to FP32 loss input. Recompute tanh from the saved
+//! 16-bit input in backward to avoid keeping a full FP32 activation alive.
 use super::*;
 use crate::cuda::kernels::cuda_dtype_header_str;
 use crate::cuda::kernels_nanochat::CUDA_NANOCHAT_COUNT_VALID_TARGETS_SRC;
@@ -10,16 +10,17 @@ const SOFTCAP: &str = concat!(
     r#"
 extern "C" __global__ void fire_softcap15(
     const unsigned char* x, const float* grad, unsigned char* out,
-    unsigned long long xo, unsigned long long go, unsigned long long n) {
+    unsigned long long xo, unsigned long long go, unsigned long long n,
+    int logits_dtype) {
     const unsigned long long stride = (unsigned long long)blockDim.x * gridDim.x;
     for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
          i < n; i += stride) {
-        float y = tanhf(__fdiv_rn(fire_load_elem(x, xo + i, 1), 15.f));
+        float y = tanhf(__fdiv_rn(fire_load_elem(x, xo + i, logits_dtype), 15.f));
         if (grad) {
             // Preserve each FP32 rounding boundary of eager backward.
             float dy = __fsub_rn(1.f, __fmul_rn(y, y));
             float g = __fmul_rn(__fmul_rn(grad[go + i], 15.f), dy);
-            fire_store_elem(out, i, 1, __fdiv_rn(g, 15.f));
+            fire_store_elem(out, i, logits_dtype, __fdiv_rn(g, 15.f));
         } else {
             ((float*)out)[i] = __fmul_rn(y, 15.f);
         }
@@ -35,9 +36,11 @@ impl crate::cuda::CudaContext {
         grad: Option<TensorView<'_>>,
     ) -> FireResult<CudaBuffer> {
         const OP: &str = "softcap15";
-        if x.dtype != DType::F16 || grad.is_some_and(|g| g.dtype != DType::F32) {
+        if !matches!(x.dtype, DType::F16 | DType::BF16)
+            || grad.is_some_and(|g| g.dtype != DType::F32)
+        {
             return Err(FireError::DTypeMismatch(
-                "softcap15 requires FP16 logits and FP32 gradient".into(),
+                "softcap15 requires FP16 or BF16 logits and FP32 gradient".into(),
             ));
         }
         if grad.is_some_and(|g| g.shape != x.shape) {
@@ -65,6 +68,11 @@ impl crate::cuda::CudaContext {
         let mut xo = checked_u64(offset, OP, "offset")?;
         let mut go = checked_u64(grad_offset, OP, "grad_offset")?;
         let mut count = checked_u64(n, OP, "n")?;
+        let mut logits_dt: i32 = match x.dtype {
+            DType::F16 => 1,
+            DType::BF16 => 2,
+            _ => unreachable!(),
+        };
         let mut args = [
             arg_ptr(&mut xp),
             arg_ptr(&mut gp),
@@ -72,6 +80,7 @@ impl crate::cuda::CudaContext {
             arg_ptr(&mut xo),
             arg_ptr(&mut go),
             arg_ptr(&mut count),
+            arg_ptr(&mut logits_dt),
         ];
         // SAFETY: contiguous views have checked capacities and offsets. Null gp selects forward.
         unsafe {
@@ -88,7 +97,7 @@ impl crate::cuda::CudaContext {
         Ok(out)
     }
 
-    /// Fused CUDA backward for `cross_entropy(softcap15(raw_fp16), targets)` writing FP16
+    /// Fused CUDA backward for `cross_entropy(softcap15(raw), targets)` writing FP16/BF16
     /// gradients directly without materializing full FP32 logits or FP32 `grad_softcap`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_softcap15_ce_ext_backward_scaled(
@@ -108,9 +117,9 @@ impl crate::cuda::CudaContext {
                 grad_out.dtype
             )));
         }
-        if raw_logits.dtype != DType::F16 {
+        if !matches!(raw_logits.dtype, DType::F16 | DType::BF16) {
             return Err(FireError::DTypeMismatch(format!(
-                "{OP}: raw_logits must be F16, got {}",
+                "{OP}: raw_logits must be F16 or BF16, got {}",
                 raw_logits.dtype
             )));
         }
@@ -231,6 +240,11 @@ impl crate::cuda::CudaContext {
         let mut ext_scale = scale;
         let mut rmode = red_mode;
         let mut is_i64 = idx_is_i64;
+        let mut logits_dt: i32 = match raw_logits.dtype {
+            DType::F16 => 1,
+            DType::BF16 => 2,
+            _ => unreachable!(),
+        };
         let mut args = [
             arg_ptr(&mut go_ptr),
             arg_ptr(&mut l_ptr),
@@ -247,6 +261,7 @@ impl crate::cuda::CudaContext {
             arg_ptr(&mut ext_scale),
             arg_ptr(&mut rmode),
             arg_ptr(&mut is_i64),
+            arg_ptr(&mut logits_dt),
         ];
         // SAFETY: Validated pool buffers; `args` matches `fire_cuda_softcap15_ce_ext_bwd`.
         unsafe {
@@ -288,7 +303,8 @@ extern "C" __global__ void fire_cuda_softcap15_ce_ext_bwd(
     float label_smoothing,
     float ext_scale,
     unsigned int red_mode,
-    int idx_is_i64
+    int idx_is_i64,
+    int logits_dtype
 ) {
     __shared__ float s_buf[8];
     __shared__ float s_sum[8];
@@ -311,7 +327,7 @@ extern "C" __global__ void fire_cuda_softcap15_ce_ext_bwd(
             || (unsigned long long)target >= vocab
             || (red_mode == 1u && valid_count == 0ULL)) {
             for (unsigned long long c = (unsigned long long)tid; c < vocab; c += 256ULL) {
-                fire_store_elem(grad_raw_logits, out_base + c, 1, 0.0f);
+                fire_store_elem(grad_raw_logits, out_base + c, logits_dtype, 0.0f);
             }
             __syncthreads();
             continue;
@@ -322,7 +338,7 @@ extern "C" __global__ void fire_cuda_softcap15_ce_ext_bwd(
         // Pass 1: warp-shuffle row max over softcapped FP32 logits with NaN propagation.
         float local_max = __uint_as_float(0xFF800000u);
         for (unsigned long long c = (unsigned long long)tid; c < vocab; c += 256ULL) {
-            float y = tanhf(__fdiv_rn(fire_load_elem(raw_logits, in_base + c, 1), 15.f));
+            float y = tanhf(__fdiv_rn(fire_load_elem(raw_logits, in_base + c, logits_dtype), 15.f));
             float z = __fmul_rn(y, 15.f);
             local_max = fire_sc15_max_nan(local_max, z);
         }
@@ -348,7 +364,7 @@ extern "C" __global__ void fire_cuda_softcap15_ce_ext_bwd(
         // Pass 2: warp-shuffle sum_exp.
         float local_sum = 0.0f;
         for (unsigned long long c = (unsigned long long)tid; c < vocab; c += 256ULL) {
-            float y = tanhf(__fdiv_rn(fire_load_elem(raw_logits, in_base + c, 1), 15.f));
+            float y = tanhf(__fdiv_rn(fire_load_elem(raw_logits, in_base + c, logits_dtype), 15.f));
             float z = __fmul_rn(y, 15.f);
             local_sum += expf(z - row_max);
         }
@@ -385,19 +401,49 @@ extern "C" __global__ void fire_cuda_softcap15_ce_ext_bwd(
         float target_w = 1.0f - label_smoothing;
         unsigned long long target_u = (unsigned long long)target;
 
-        // Pass 3: fused CE + softcap15 derivative directly to FP16 matching unfused rounding.
+        // Pass 3: fused CE + softcap15 derivative directly to FP16/BF16 matching unfused rounding.
         for (unsigned long long c = (unsigned long long)tid; c < vocab; c += 256ULL) {
-            float y = tanhf(__fdiv_rn(fire_load_elem(raw_logits, in_base + c, 1), 15.f));
+            float y = tanhf(__fdiv_rn(fire_load_elem(raw_logits, in_base + c, logits_dtype), 15.f));
             float z = __fmul_rn(y, 15.f);
             float p = expf(z - row_max) * inv_sum;
             float q = (c == target_u) ? (smooth_w + target_w) : smooth_w;
             float g_ce = row_scale * (p - q);
             float dy = __fsub_rn(1.f, __fmul_rn(y, y));
             float g = __fmul_rn(__fmul_rn(g_ce, 15.f), dy);
-            fire_store_elem(grad_raw_logits, out_base + c, 1, __fdiv_rn(g, 15.f));
+            fire_store_elem(grad_raw_logits, out_base + c, logits_dtype, __fdiv_rn(g, 15.f));
         }
         __syncthreads();
     }
 }
 "#
 );
+
+#[cfg(test)]
+mod tests {
+    use super::{SOFTCAP, SOFTCAP15_CE_BWD};
+
+    #[test]
+    fn softcap_kernels_parameterize_logits_dtype_without_hardcoded_f16() {
+        assert!(SOFTCAP.contains("int logits_dtype"));
+        assert!(SOFTCAP.contains("fire_load_elem(x, xo + i, logits_dtype)"));
+        assert!(SOFTCAP.contains("fire_store_elem(out, i, logits_dtype,"));
+        assert!(!SOFTCAP.contains("fire_load_elem(x, xo + i, 1)"));
+        assert!(!SOFTCAP.contains("fire_store_elem(out, i, 1,"));
+
+        assert!(SOFTCAP15_CE_BWD.contains("int logits_dtype"));
+        assert_eq!(
+            SOFTCAP15_CE_BWD
+                .matches("fire_load_elem(raw_logits, in_base + c, logits_dtype)")
+                .count(),
+            3
+        );
+        assert_eq!(
+            SOFTCAP15_CE_BWD
+                .matches("fire_store_elem(grad_raw_logits, out_base + c, logits_dtype,")
+                .count(),
+            2
+        );
+        assert!(!SOFTCAP15_CE_BWD.contains("fire_load_elem(raw_logits, in_base + c, 1)"));
+        assert!(!SOFTCAP15_CE_BWD.contains("fire_store_elem(grad_raw_logits, out_base + c, 1,"));
+    }
+}

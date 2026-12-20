@@ -101,7 +101,7 @@ fn cuda_matmul_nd_with_ctx(
     cuda_matmul_with_output(ctx, a, b, alpha, a.dtype)
 }
 
-/// CUDA half matrix product with no rounding of the result to half.
+/// CUDA FP16/BF16 matrix product with FP32 accumulation and output.
 pub fn run_matmul_fp32_out(
     a: TensorView<'_>,
     b: TensorView<'_>,
@@ -116,9 +116,12 @@ pub fn run_matmul_fp32_out(
             "matmul_fp32_out requires one device".into(),
         ));
     }
-    if a.dtype != DType::F16 || b.dtype != DType::F16 {
+    if !matches!(
+        (a.dtype, b.dtype),
+        (DType::F16, DType::F16) | (DType::BF16, DType::BF16)
+    ) {
         return Err(FireError::DTypeMismatch(
-            "matmul_fp32_out requires two FP16 inputs".into(),
+            "matmul_fp32_out requires two matching FP16 or BF16 inputs".into(),
         ));
     }
     if a.shape.rank() != 2 || b.shape.rank() != 2 {
@@ -1135,4 +1138,95 @@ pub(crate) fn run_cuda_pad(
 
     record_cuda_op(ord);
     Ok((out_shape, StorageBuffer::Cuda(out)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::upload_to_discrete_gpu;
+    use super::*;
+    use crate::cuda::ops_dispatch::{new_mock_cuda_context, MockCudaContextGuard};
+
+    fn bf16_bytes(vals: &[f32]) -> Vec<u8> {
+        vals.iter()
+            .flat_map(|&v| DType::f32_to_bf16_bits(v).to_le_bytes())
+            .collect()
+    }
+
+    fn f16_bytes(vals: &[f32]) -> Vec<u8> {
+        vals.iter()
+            .flat_map(|&v| DType::f32_to_f16_bits(v).to_le_bytes())
+            .collect()
+    }
+
+    fn f32_bytes(vals: &[f32]) -> Vec<u8> {
+        vals.iter().flat_map(|&v| v.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn run_matmul_fp32_out_bf16_and_dtype_guards() -> FireResult<()> {
+        let ord = 891usize;
+        let dev = Device::Cuda(ord);
+        let _guard = MockCudaContextGuard::install(ord, new_mock_cuda_context(ord)?);
+        let shape = Shape::new(&[2, 2]);
+        let strides = Strides::contiguous(&shape);
+
+        let a_bf16 = upload_to_discrete_gpu(dev, &bf16_bytes(&[256.0, 1.0, 2.0, 3.0]))?;
+        let b_bf16 = upload_to_discrete_gpu(dev, &bf16_bytes(&[1.0, 0.5, 1.0, -0.25]))?;
+        let a_view = TensorView {
+            buf: &a_bf16,
+            shape: &shape,
+            strides: &strides,
+            offset: 0,
+            dtype: DType::BF16,
+        };
+        let b_view = TensorView {
+            buf: &b_bf16,
+            shape: &shape,
+            strides: &strides,
+            offset: 0,
+            dtype: DType::BF16,
+        };
+        let (out_shape, out_buf) = run_matmul_fp32_out(a_view, b_view)?;
+        assert_eq!(out_shape, shape);
+        let out_bytes = out_buf.copy_to_host_bytes()?;
+        assert_eq!(out_bytes.len(), 4 * DType::F32.byte_size());
+        let got: Vec<f32> = out_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect();
+        assert_eq!(got, vec![257.0, 127.75, 5.0, 0.25]);
+
+        let a_f16 = upload_to_discrete_gpu(dev, &f16_bytes(&[1.0, 2.0, 3.0, 4.0]))?;
+        let a_f16_view = TensorView {
+            buf: &a_f16,
+            shape: &shape,
+            strides: &strides,
+            offset: 0,
+            dtype: DType::F16,
+        };
+        assert!(matches!(
+            run_matmul_fp32_out(a_f16_view, b_view),
+            Err(FireError::DTypeMismatch(_))
+        ));
+        assert!(matches!(
+            run_matmul_fp32_out(a_view, a_f16_view),
+            Err(FireError::DTypeMismatch(_))
+        ));
+
+        let a_f32 = upload_to_discrete_gpu(dev, &f32_bytes(&[1.0, 2.0, 3.0, 4.0]))?;
+        let a_f32_view = TensorView {
+            buf: &a_f32,
+            shape: &shape,
+            strides: &strides,
+            offset: 0,
+            dtype: DType::F32,
+        };
+        assert!(matches!(
+            run_matmul_fp32_out(a_f32_view, a_f32_view),
+            Err(FireError::DTypeMismatch(_))
+        ));
+        Ok(())
+    }
 }

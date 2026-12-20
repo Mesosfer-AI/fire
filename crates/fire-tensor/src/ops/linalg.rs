@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use fire_types::{DType, Device, FireError, FireResult, Shape};
 
-use crate::autograd::{is_grad_enabled, reduce_grad_to_shape, GradNode, SavedSlot, SavedTensor};
+use crate::autograd::{
+    is_grad_enabled, no_grad, reduce_grad_to_shape, GradNode, SavedSlot, SavedTensor,
+};
 use crate::ops::amp::autocast_low_precision;
 use crate::ops::linalg_complex::reduce_complex_grad_to_shape;
 use crate::ops::{
@@ -50,12 +52,13 @@ impl GradNode for MatmulBackward {
         let (a, b, saved_a, saved_b) = self.state.get()?;
         // Backward GEMMs use the original operand precision.
         let half_grad;
-        let grad_output = if a.dtype() == DType::F16 && grad_output.dtype() == DType::F32 {
-            half_grad = grad_output.to_dtype(DType::F16)?;
-            &half_grad
-        } else {
-            grad_output
-        };
+        let grad_output =
+            if matches!(a.dtype(), DType::F16 | DType::BF16) && grad_output.dtype() == DType::F32 {
+                half_grad = grad_output.to_dtype(a.dtype())?;
+                &half_grad
+            } else {
+                grad_output
+            };
         let ra = a.rank();
         let rb = b.rank();
         let need_a = a.requires_grad();
@@ -425,37 +428,65 @@ impl GradNode for OuterBackward {
     }
 }
 
+fn recast_linear_bwd_enabled() -> bool {
+    std::env::var_os("FIRE_CUDA_RECAST_LINEAR_BWD").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
+type LinearFp32GradSavedState = (
+    Tensor,
+    Tensor,
+    Option<SavedTensor>,
+    Option<SavedTensor>,
+    Option<SavedTensor>,
+);
+
 struct LinearFp32GradBackward {
-    state: SavedSlot<(Tensor, Tensor, Option<SavedTensor>, Option<SavedTensor>)>,
+    state: SavedSlot<LinearFp32GradSavedState>,
 }
 
 impl GradNode for LinearFp32GradBackward {
     fn inputs(&self) -> Vec<Tensor> {
         self.state
-            .with_ref(|(x, w, _, _)| vec![x.clone(), w.clone()])
+            .with_ref(|(x, w, _, _, _)| vec![x.clone(), w.clone()])
             .unwrap_or_default()
     }
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
-        let (x, w, saved_x, saved_w) = self.state.get()?;
-        let dy = grad_output.to_dtype(DType::F16)?;
+        let (x, w, saved_x, saved_low_w, saved_master_w) = self.state.get()?;
+        let act_dt = x.dtype();
+        let dy_cast;
+        let dy = if grad_output.dtype() == act_dt {
+            grad_output
+        } else {
+            dy_cast = grad_output.to_dtype(act_dt)?;
+            &dy_cast
+        };
         let dx = if x.requires_grad() {
-            // Re-cast FP32 master weight on the fly so forward never retains duplicate FP16 weights.
-            let half_w = saved_w
+            let master_w = saved_master_w
                 .as_ref()
                 .ok_or_else(|| {
                     FireError::BackendError("Missing saved weight in LinearFp32GradBackward".into())
                 })?
-                .check_and_get()?
-                .to_dtype(DType::F16)?;
-            let out = dy.matmul(&half_w)?;
-            drop(half_w);
-            Some(out)
+                .check_and_get()?;
+            match (is_grad_enabled(), saved_low_w.as_ref()) {
+                (false, Some(saved_low_w)) => {
+                    let low_w = saved_low_w.check_and_get()?;
+                    Some(dy.matmul(low_w)?)
+                }
+                _ => {
+                    // Re-cast FP32 master weight for higher-order AD (`create_graph=true`) or
+                    // when `FIRE_CUDA_RECAST_LINEAR_BWD=1` opted out of caching `low_w`.
+                    let low_w = master_w.to_dtype(act_dt)?;
+                    let out = dy.matmul(&low_w)?;
+                    drop(low_w);
+                    Some(out)
+                }
+            }
         } else {
             None
         };
         let dw = if w.requires_grad() {
-            // Write [M,K] directly into FP32, bypassing the half-weight cast node.
+            // Write [out_features, in_features] directly into FP32, bypassing the half-weight cast node.
             let x_val = saved_x
                 .as_ref()
                 .ok_or_else(|| {
@@ -475,7 +506,7 @@ impl GradNode for LinearFp32GradBackward {
 }
 
 impl Tensor {
-    /// CUDA linear layer with FP16 GEMM operands and an FP32 master weight gradient.
+    /// CUDA linear layer with FP16 or BF16 GEMM operands and an FP32 master weight gradient.
     pub fn linear_fp32_grad(&self, weight: &Tensor, fp32_out: bool) -> FireResult<Self> {
         validate_same_device("linear_fp32_grad", self, weight)?;
         if !matches!(self.device(), Device::Cuda(_)) {
@@ -483,9 +514,9 @@ impl Tensor {
                 "linear_fp32_grad requires CUDA".into(),
             ));
         }
-        if self.dtype() != DType::F16 || weight.dtype() != DType::F32 {
+        if !matches!(self.dtype(), DType::F16 | DType::BF16) || weight.dtype() != DType::F32 {
             return Err(FireError::DTypeMismatch(
-                "linear_fp32_grad requires FP16 input and FP32 weight".into(),
+                "linear_fp32_grad requires FP16 or BF16 input and FP32 weight".into(),
             ));
         }
         if weight.rank() != 2 {
@@ -535,8 +566,21 @@ impl Tensor {
     }
 
     fn linear_fp32_grad_2d(&self, weight: &Tensor, fp32_out: bool) -> FireResult<Self> {
-        let half_w = weight.to_dtype(DType::F16)?;
-        let wt = half_w.transpose(0, 1)?;
+        self.linear_fp32_grad_2d_with_recast(weight, fp32_out, recast_linear_bwd_enabled())
+    }
+
+    pub(crate) fn linear_fp32_grad_2d_with_recast(
+        &self,
+        weight: &Tensor,
+        fp32_out: bool,
+        recast_bwd: bool,
+    ) -> FireResult<Self> {
+        let act_dt = self.dtype();
+        let (low_w, wt) = no_grad(|| -> FireResult<(Tensor, Tensor)> {
+            let low_w = weight.to_dtype(act_dt)?;
+            let wt = low_w.transpose(0, 1)?;
+            Ok((low_w, wt))
+        })?;
         let (shape, buf) = if fp32_out {
             Tensor::with_two_views(
                 self,
@@ -548,28 +592,35 @@ impl Tensor {
         };
         let grad_fn: Option<Arc<dyn GradNode>> =
             if is_grad_enabled() && (self.requires_grad() || weight.requires_grad()) {
+                let saved_x = weight
+                    .requires_grad()
+                    .then(|| SavedTensor::save(self))
+                    .transpose()?;
+                let saved_low_w = (self.requires_grad() && !recast_bwd)
+                    .then(|| SavedTensor::save(&low_w))
+                    .transpose()?;
+                let saved_master_w = self
+                    .requires_grad()
+                    .then(|| SavedTensor::save(weight))
+                    .transpose()?;
                 Some(Arc::new(LinearFp32GradBackward {
                     state: SavedSlot::new((
                         self.clone(),
                         weight.clone(),
-                        weight
-                            .requires_grad()
-                            .then(|| SavedTensor::save(self))
-                            .transpose()?,
-                        self.requires_grad()
-                            .then(|| SavedTensor::save(weight))
-                            .transpose()?,
+                        saved_x,
+                        saved_low_w,
+                        saved_master_w,
                     )),
                 }))
             } else {
                 None
             };
-        drop((wt, half_w));
-        let dtype = if fp32_out { DType::F32 } else { DType::F16 };
+        drop((wt, low_w));
+        let dtype = if fp32_out { DType::F32 } else { act_dt };
         Ok(Self::from_buffer_with_grad(buf, shape, dtype, grad_fn))
     }
 
-    /// CUDA FP16 matrices with FP32 accumulation and output.
+    /// CUDA FP16 or BF16 matrices with FP32 accumulation and output.
     pub fn matmul_fp32_out(&self, other: &Tensor) -> FireResult<Self> {
         let (shape, buf) = Tensor::with_two_views(
             self,

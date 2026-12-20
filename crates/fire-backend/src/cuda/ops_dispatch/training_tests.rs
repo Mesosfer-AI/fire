@@ -43,6 +43,7 @@ fn check_adamw_f32_step(ctx: &super::super::CudaContext) -> FireResult<()> {
             &grad,
             &mut first,
             &mut second,
+            [DType::F32; 4],
             values.len() + 1,
             [1.0, 0.2, 0.01, 1.0, 1e-8, -0.01]
         ),
@@ -54,6 +55,7 @@ fn check_adamw_f32_step(ctx: &super::super::CudaContext) -> FireResult<()> {
             &grad,
             &mut first,
             &mut second,
+            [DType::F32; 4],
             values.len(),
             [1.0, 0.2, 0.01, 0.0, 1e-8, -0.01]
         ),
@@ -76,6 +78,7 @@ fn check_adamw_f32_step(ctx: &super::super::CudaContext) -> FireResult<()> {
             &grad,
             &mut first,
             &mut second,
+            [DType::F32; 4],
             expected_param.len(),
             coefficients,
         )?;
@@ -123,9 +126,10 @@ fn cuda_adamw_f32_step_real_device_matches_reference_without_allocating() -> Fir
 }
 
 fn check_adamw_f32_multi_step(ctx: &super::super::CudaContext) -> FireResult<()> {
-    assert_eq!(std::mem::size_of::<FireAdamwBatch>(), 1152);
+    assert_eq!(std::mem::size_of::<FireAdamwBatch>(), 1216);
     assert_eq!(std::mem::align_of::<FireAdamwBatch>(), 8);
     assert_eq!(std::mem::offset_of!(FireAdamwBatch, first_block), 1088);
+    assert_eq!(std::mem::offset_of!(FireAdamwBatch, dtypes), 1152);
 
     let upload = |data: &[f32]| {
         ctx.alloc_from_bytes(&f32_bytes(data))
@@ -153,6 +157,7 @@ fn check_adamw_f32_multi_step(ctx: &super::super::CudaContext) -> FireResult<()>
                 grad: &g,
                 first: &mut m,
                 second: &mut v,
+                dtypes: [DType::F32; 4],
                 numel: 5,
                 coefficients: [0.99, 0.1, 0.01, 1.0, 1e-8, -0.01, 1.0],
             }]),
@@ -170,6 +175,7 @@ fn check_adamw_f32_multi_step(ctx: &super::super::CudaContext) -> FireResult<()>
                     grad: &g,
                     first: &mut m,
                     second: &mut v,
+                    dtypes: [DType::F32; 4],
                     numel: 4,
                     coefficients: bad_coeffs,
                 }]),
@@ -239,6 +245,7 @@ fn check_adamw_f32_multi_step(ctx: &super::super::CudaContext) -> FireResult<()>
                 grad: &f.g_multi,
                 first: &mut f.m_multi,
                 second: &mut f.v_multi,
+                dtypes: [DType::F32; 4],
                 numel: f.numel,
                 coefficients: f.coeffs7,
             })
@@ -261,6 +268,7 @@ fn check_adamw_f32_multi_step(ctx: &super::super::CudaContext) -> FireResult<()>
             &f.g_single,
             &mut f.m_single,
             &mut f.v_single,
+            [DType::F32; 4],
             f.numel,
             c6,
         )?;
@@ -298,6 +306,209 @@ fn cuda_adamw_f32_multi_step_matches_single_bit_for_bit() -> FireResult<()> {
 fn cuda_adamw_f32_multi_step_real_device_matches_single_bit_for_bit() -> FireResult<()> {
     let ctx = crate::cuda::cuda_context_for_ordinal(0)?;
     check_adamw_f32_multi_step(&ctx)
+}
+
+#[test]
+fn cuda_adamw_multi_dtype_bf16_f16_and_mixed_matches_single_and_validates() -> FireResult<()> {
+    let ordinal = 920;
+    let ctx = new_mock_cuda_context(ordinal)?;
+    let _guard = MockCudaContextGuard::install(ordinal, ctx.clone());
+
+    let upload_typed = |vals: &[f32], dtype: DType| -> FireResult<StorageBuffer> {
+        let raw = match dtype {
+            DType::F32 => f32_bytes(vals),
+            DType::F16 => f16_bytes(vals),
+            DType::BF16 => bf16_bytes(vals),
+            other => unreachable!("unsupported test dtype {other}"),
+        };
+        ctx.alloc_from_bytes(&raw).map(StorageBuffer::Cuda)
+    };
+    let read_typed = |buf: &StorageBuffer, dtype: DType| -> Vec<f32> {
+        match dtype {
+            DType::F32 => buf.copy_to_host_f32().expect("d2h f32"),
+            DType::F16 => read_f16s(buf),
+            DType::BF16 => read_bf16s(buf),
+            other => unreachable!("unsupported test dtype {other}"),
+        }
+    };
+
+    // Per-buffer byte capacity validation (2-byte BF16 vs 4-byte F32) and dtype rejection.
+    {
+        let mut p_bf16 = upload_typed(&[1.0, 2.0, 3.0, 4.0], DType::BF16)?;
+        let g_bf16 = upload_typed(&[0.5, -0.5, 0.25, -0.25], DType::BF16)?;
+        let mut m_small = upload_typed(&[0.0; 4], DType::BF16)?;
+        let mut v_f32 = upload_typed(&[0.0; 4], DType::F32)?;
+        assert!(matches!(
+            crate::run_adamw_f32_cuda(
+                &mut p_bf16,
+                &g_bf16,
+                &mut m_small,
+                &mut v_f32,
+                [DType::BF16, DType::BF16, DType::F32, DType::F32],
+                4,
+                [0.99, 0.2, 0.05, 0.1, 1e-8, -0.01],
+            ),
+            Err(FireError::ShapeMismatch(_))
+        ));
+        assert!(matches!(
+            crate::run_adamw_f32_cuda(
+                &mut p_bf16,
+                &g_bf16,
+                &mut m_small,
+                &mut v_f32,
+                [DType::I32, DType::BF16, DType::BF16, DType::F32],
+                4,
+                [0.99, 0.2, 0.05, 0.1, 1e-8, -0.01],
+            ),
+            Err(FireError::DTypeMismatch(_))
+        ));
+        assert!(matches!(
+            crate::run_adamw_f32_multi_cuda(&mut [crate::AdamwF32MultiItem {
+                param: &mut p_bf16,
+                grad: &g_bf16,
+                first: &mut m_small,
+                second: &mut v_f32,
+                dtypes: [DType::BF16, DType::F64, DType::BF16, DType::F32],
+                numel: 4,
+                coefficients: [0.99, 0.2, 0.05, 0.1, 1e-8, -0.01, 1.0],
+            }]),
+            Err(FireError::DTypeMismatch(_))
+        ));
+    }
+
+    // Batched multi-dtype execution across BF16, F16, F32, and mixed quadruples with zero allocs.
+    let cases: [([DType; 4], usize, [f32; 7]); 4] = [
+        (
+            [DType::BF16; 4],
+            19,
+            [0.998, 0.2, 0.05, 0.09, 1e-8, -0.01, 1.0],
+        ),
+        (
+            [DType::F16; 4],
+            17,
+            [0.997, 0.7, 0.04, 0.08, 1e-8, -0.015, 0.5],
+        ),
+        (
+            [DType::BF16, DType::BF16, DType::F32, DType::F32],
+            23,
+            [0.999, 0.2, 0.6, 0.12, 1e-8, -0.02, 1.0 / 256.0],
+        ),
+        (
+            [DType::F32; 4],
+            15,
+            [0.996, 0.3, 0.02, 0.1, 1e-8, -0.012, 1.0],
+        ),
+    ];
+
+    struct MultiDtypeFixture {
+        p_multi: StorageBuffer,
+        g_multi: StorageBuffer,
+        m_multi: StorageBuffer,
+        v_multi: StorageBuffer,
+        p_single: StorageBuffer,
+        g_single: StorageBuffer,
+        m_single: StorageBuffer,
+        v_single: StorageBuffer,
+        dtypes: [DType; 4],
+        numel: usize,
+        coeffs7: [f32; 7],
+    }
+
+    let mut fixtures = Vec::with_capacity(cases.len());
+    for (idx, (dtypes, n, coeffs7)) in cases.into_iter().enumerate() {
+        let p_vals: Vec<f32> = (0..n)
+            .map(|i| ((i + idx * 5) as f32 - 9.0) * 0.25)
+            .collect();
+        let g_vals: Vec<f32> = (0..n)
+            .map(|i| ((i * 3 + idx) % 13) as f32 * 0.25 - 1.5)
+            .collect();
+        let m_vals: Vec<f32> = (0..n).map(|i| (i % 5) as f32 * 0.02).collect();
+        let v_vals: Vec<f32> = (0..n).map(|i| (i % 4 + 1) as f32 * 0.01).collect();
+        let grad_scale = coeffs7[6];
+        // Pre-quantize gradient in g_dtype, scale in FP32, then pass as F32 for single-step parity.
+        let g_single_vals: Vec<f32> = g_vals
+            .iter()
+            .map(|&x| {
+                let q = match dtypes[1] {
+                    DType::F32 => x,
+                    DType::F16 => DType::f16_bits_to_f32(DType::f32_to_f16_bits(x)),
+                    DType::BF16 => DType::bf16_bits_to_f32(DType::f32_to_bf16_bits(x)),
+                    _ => x,
+                };
+                if grad_scale == 1.0 {
+                    q
+                } else {
+                    q * grad_scale
+                }
+            })
+            .collect();
+        fixtures.push(MultiDtypeFixture {
+            p_multi: upload_typed(&p_vals, dtypes[0])?,
+            g_multi: upload_typed(&g_vals, dtypes[1])?,
+            m_multi: upload_typed(&m_vals, dtypes[2])?,
+            v_multi: upload_typed(&v_vals, dtypes[3])?,
+            p_single: upload_typed(&p_vals, dtypes[0])?,
+            g_single: upload_typed(&g_single_vals, DType::F32)?,
+            m_single: upload_typed(&m_vals, dtypes[2])?,
+            v_single: upload_typed(&v_vals, dtypes[3])?,
+            dtypes,
+            numel: n,
+            coeffs7,
+        });
+    }
+
+    let allocs = ctx.memory_stats().alloc_calls;
+    {
+        let mut items: Vec<crate::AdamwF32MultiItem<'_>> = fixtures
+            .iter_mut()
+            .map(|f| crate::AdamwF32MultiItem {
+                param: &mut f.p_multi,
+                grad: &f.g_multi,
+                first: &mut f.m_multi,
+                second: &mut f.v_multi,
+                dtypes: f.dtypes,
+                numel: f.numel,
+                coefficients: f.coeffs7,
+            })
+            .collect();
+        crate::run_adamw_f32_multi_cuda(&mut items)?;
+    }
+    assert_eq!(ctx.memory_stats().alloc_calls, allocs);
+
+    for f in &mut fixtures {
+        let c6 = [
+            f.coeffs7[0],
+            f.coeffs7[1],
+            f.coeffs7[2],
+            f.coeffs7[3],
+            f.coeffs7[4],
+            f.coeffs7[5],
+        ];
+        let single_dtypes = [f.dtypes[0], DType::F32, f.dtypes[2], f.dtypes[3]];
+        crate::run_adamw_f32_cuda(
+            &mut f.p_single,
+            &f.g_single,
+            &mut f.m_single,
+            &mut f.v_single,
+            single_dtypes,
+            f.numel,
+            c6,
+        )?;
+    }
+    ctx.synchronize()?;
+
+    for (idx, f) in fixtures.iter().enumerate() {
+        for (label, dt, got, exp) in [
+            ("param", f.dtypes[0], &f.p_multi, &f.p_single),
+            ("first", f.dtypes[2], &f.m_multi, &f.m_single),
+            ("second", f.dtypes[3], &f.v_multi, &f.v_single),
+        ] {
+            let got_bits: Vec<u32> = read_typed(got, dt).iter().map(|v| v.to_bits()).collect();
+            let exp_bits: Vec<u32> = read_typed(exp, dt).iter().map(|v| v.to_bits()).collect();
+            assert_eq!(got_bits, exp_bits, "mismatch item {idx} {label} ({dt})");
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -1044,6 +1255,577 @@ fn cuda_unscale_check_inf_batch_dtypes_offsets_readonly_overflow_and_overlap() -
     assert_eq!(many_launches, 2);
     assert_eq!(read_f32s(&many_bufs[0]), vec![2.0]);
     assert!(read_f32s(&many_bufs[64])[0].is_infinite());
+
+    Ok(())
+}
+
+#[test]
+fn cuda_bf16_f16_f32_fused_residual_rms_weighted_bwd_mlp4_and_relu2_parity() -> FireResult<()> {
+    let ordinal = 932;
+    let ctx = new_mock_cuda_context(ordinal)?;
+    let _guard = MockCudaContextGuard::install(ordinal, ctx.clone());
+
+    let upload_typed = |vals: &[f32], dt: DType| -> FireResult<StorageBuffer> {
+        let raw = match dt {
+            DType::F32 => f32_bytes(vals),
+            DType::F16 => f16_bytes(vals),
+            DType::BF16 => bf16_bytes(vals),
+            other => unreachable!("unexpected dtype {other}"),
+        };
+        ctx.alloc_from_bytes(&raw).map(StorageBuffer::Cuda)
+    };
+    let read_typed = |buf: &StorageBuffer, dt: DType| -> Vec<f32> {
+        match dt {
+            DType::F32 => buf.copy_to_host_f32().expect("d2h f32"),
+            DType::F16 => read_f16s(buf),
+            DType::BF16 => read_bf16s(buf),
+            other => unreachable!("unexpected dtype {other}"),
+        }
+    };
+    let quant = |v: f32, dt: DType| -> f32 {
+        match dt {
+            DType::F32 => v,
+            DType::F16 => DType::f16_bits_to_f32(DType::f32_to_f16_bits(v)),
+            DType::BF16 => DType::bf16_bits_to_f32(DType::f32_to_bf16_bits(v)),
+            other => unreachable!("unexpected dtype {other}"),
+        }
+    };
+
+    // 1-D [12] scale bank exercising non-zero element offsets (index 5 and index 9).
+    let scale_bank: Vec<f32> = (0..12).map(|i| 0.25 + (i as f32) * 0.125).collect();
+    let scalar_shape = Shape::scalar();
+    let scalar_strides = Strides::contiguous(&scalar_shape);
+    let scale_f32_sb = upload_typed(&scale_bank, DType::F32)?;
+    let scale_bf16_sb = upload_typed(&scale_bank, DType::BF16)?;
+
+    // 1. residual_rms768 (dim=768) & residual_rms_norm (dim=64) across BF16, F16, F32.
+    for &(dim, x_dt, b_dt, norm_dt, tol) in &[
+        (64usize, DType::BF16, DType::BF16, DType::BF16, 2e-2f32),
+        (768usize, DType::BF16, DType::BF16, DType::BF16, 2e-2f32),
+        (64usize, DType::F32, DType::BF16, DType::BF16, 2e-2f32),
+        (768usize, DType::F32, DType::F16, DType::F16, 5e-3f32),
+        (64usize, DType::F16, DType::F16, DType::F16, 5e-3f32),
+        (64usize, DType::F32, DType::F32, DType::F32, 1e-5f32),
+    ] {
+        let rows = 2usize;
+        let n = rows * dim;
+        let shape = Shape::new(&[rows, dim]);
+        let strides = Strides::contiguous(&shape);
+        let x_vals: Vec<f32> = (0..n).map(|i| ((i % 17) as f32 - 8.0) * 0.25).collect();
+        let b_vals: Vec<f32> = (0..n).map(|i| ((i % 13) as f32 - 6.0) * 0.2).collect();
+        let x_sb = upload_typed(&x_vals, x_dt)?;
+        let b_sb = upload_typed(&b_vals, b_dt)?;
+        let vx = TensorView {
+            buf: &x_sb,
+            shape: &shape,
+            strides: &strides,
+            offset: 0,
+            dtype: x_dt,
+        };
+        let vb = TensorView {
+            buf: &b_sb,
+            shape: &shape,
+            strides: &strides,
+            offset: 0,
+            dtype: b_dt,
+        };
+        let (sx_buf, sx_dt) = if x_dt == DType::BF16 {
+            (&scale_bf16_sb, DType::BF16)
+        } else {
+            (&scale_f32_sb, DType::F32)
+        };
+        let vsx = TensorView {
+            buf: sx_buf,
+            shape: &scalar_shape,
+            strides: &scalar_strides,
+            offset: 5,
+            dtype: sx_dt,
+        };
+        let vsb = TensorView {
+            buf: &scale_f32_sb,
+            shape: &scalar_shape,
+            strides: &scalar_strides,
+            offset: 9,
+            dtype: DType::F32,
+        };
+
+        let eps = 1e-5f32;
+        let sa = quant(scale_bank[5], sx_dt);
+        let sb_val = scale_bank[9];
+
+        // Weighted forward
+        let (res_w, norm_w) =
+            crate::run_weighted_residual_rms768_cuda(vx, vb, eps, norm_dt, Some([vsx, vsb]))?;
+        let got_res = read_typed(&res_w, x_dt);
+        let got_norm = read_typed(&norm_w, norm_dt);
+        for r in 0..rows {
+            let base = r * dim;
+            let mut ss = 0.0f32;
+            let mut row_ref = vec![0.0f32; dim];
+            for col in 0..dim {
+                let val =
+                    quant(x_vals[base + col], x_dt) * sa + quant(b_vals[base + col], b_dt) * sb_val;
+                row_ref[col] = val;
+                ss += val * val;
+                assert!(
+                    (got_res[base + col] - quant(val, x_dt)).abs() <= tol,
+                    "res mismatch dim={dim} ({x_dt},{b_dt})[{col}]"
+                );
+            }
+            let inv = 1.0f32 / (ss / (dim as f32) + eps).sqrt();
+            for col in 0..dim {
+                let exp_n = row_ref[col] * inv;
+                assert!(
+                    (got_norm[base + col] - exp_n).abs() <= tol,
+                    "norm mismatch dim={dim} ({x_dt},{b_dt}->{norm_dt})[{col}]: {} vs {exp_n}",
+                    got_norm[base + col]
+                );
+            }
+        }
+
+        // Unweighted forward
+        let (res_u, norm_u) = crate::run_residual_rms768_cuda(vx, vb, eps, norm_dt)?;
+        let got_res_u = read_typed(&res_u, x_dt);
+        let got_norm_u = read_typed(&norm_u, norm_dt);
+        for r in 0..rows {
+            let base = r * dim;
+            let mut ss = 0.0f32;
+            let mut row_ref = vec![0.0f32; dim];
+            for col in 0..dim {
+                let val = quant(x_vals[base + col], x_dt) + quant(b_vals[base + col], b_dt);
+                row_ref[col] = val;
+                ss += val * val;
+                assert!((got_res_u[base + col] - quant(val, x_dt)).abs() <= tol);
+            }
+            let inv = 1.0f32 / (ss / (dim as f32) + eps).sqrt();
+            for col in 0..dim {
+                assert!((got_norm_u[base + col] - row_ref[col] * inv).abs() <= tol);
+            }
+        }
+    }
+
+    // 2. fire_weighted_residual_bwd across BF16, F16, F32 with sliced scalar offsets.
+    for &(grad_dt, x_dt, b_dt, tol) in &[
+        (DType::BF16, DType::BF16, DType::BF16, 2e-2f32),
+        (DType::F32, DType::F32, DType::F32, 1e-4f32),
+        (DType::F16, DType::F16, DType::F16, 2e-2f32),
+    ] {
+        let sh = Shape::new(&[4, 16]);
+        let st = Strides::contiguous(&sh);
+        let n = 64usize;
+        let g_vals: Vec<f32> = (0..n).map(|i| ((i % 9) as f32 - 4.0) * 0.25).collect();
+        let x_vals: Vec<f32> = (0..n).map(|i| ((i % 7) as f32 - 3.0) * 0.5).collect();
+        let b_vals: Vec<f32> = (0..n).map(|i| ((i % 11) as f32 - 5.0) * 0.25).collect();
+        let g_sb = upload_typed(&g_vals, grad_dt)?;
+        let x_sb = upload_typed(&x_vals, x_dt)?;
+        let b_sb = upload_typed(&b_vals, b_dt)?;
+        let vg = TensorView {
+            buf: &g_sb,
+            shape: &sh,
+            strides: &st,
+            offset: 0,
+            dtype: grad_dt,
+        };
+        let vx = TensorView {
+            buf: &x_sb,
+            shape: &sh,
+            strides: &st,
+            offset: 0,
+            dtype: x_dt,
+        };
+        let vb = TensorView {
+            buf: &b_sb,
+            shape: &sh,
+            strides: &st,
+            offset: 0,
+            dtype: b_dt,
+        };
+        let vsx = TensorView {
+            buf: &scale_f32_sb,
+            shape: &scalar_shape,
+            strides: &scalar_strides,
+            offset: 5,
+            dtype: DType::F32,
+        };
+        let vsb = TensorView {
+            buf: &scale_f32_sb,
+            shape: &scalar_shape,
+            strides: &scalar_strides,
+            offset: 9,
+            dtype: DType::F32,
+        };
+        let (dx, db, dsx, dsb) = crate::run_weighted_residual_bwd_cuda(
+            vg,
+            Some(vx),
+            Some(vb),
+            Some(vsx),
+            Some(vsb),
+            true,
+            true,
+            true,
+            true,
+            x_dt,
+            b_dt,
+        )?;
+        let dx_v = read_typed(dx.as_ref().expect("dx"), x_dt);
+        let db_v = read_typed(db.as_ref().expect("db"), b_dt);
+        let dsx_v = dsx.as_ref().expect("dsx").copy_to_host_f32()?[0];
+        let dsb_v = dsb.as_ref().expect("dsb").copy_to_host_f32()?[0];
+        let mut exp_dsx = 0.0f32;
+        let mut exp_dsb = 0.0f32;
+        for i in 0..n {
+            let gq = quant(g_vals[i], grad_dt);
+            let xq = quant(x_vals[i], x_dt);
+            let bq = quant(b_vals[i], b_dt);
+            assert!((dx_v[i] - gq * scale_bank[5]).abs() <= tol);
+            assert!((db_v[i] - gq * scale_bank[9]).abs() <= tol);
+            exp_dsx += gq * xq;
+            exp_dsb += gq * bq;
+        }
+        assert!((dsx_v - exp_dsx).abs() <= 1e-3, "dsx {dsx_v} vs {exp_dsx}");
+        assert!((dsb_v - exp_dsb).abs() <= 1e-3, "dsb {dsb_v} vs {exp_dsb}");
+    }
+
+    // 3. fire_mlp_residual4 forward & backward across BF16, F16, F32.
+    for &(s_dt, p_dt, tol) in &[
+        (DType::BF16, DType::BF16, 2e-2f32),
+        (DType::F32, DType::BF16, 2e-2f32),
+        (DType::F32, DType::F16, 1e-2f32),
+        (DType::F16, DType::F16, 2e-2f32),
+    ] {
+        let sh = Shape::new(&[2, 8]);
+        let st = Strides::contiguous(&sh);
+        let s_vals: Vec<f32> = (0..16).map(|i| (i as f32 - 8.0) * 0.25).collect();
+        let p_vals: Vec<f32> = (0..16).map(|i| (i as f32 - 7.0) * 0.125).collect();
+        let s_sb = upload_typed(&s_vals, s_dt)?;
+        let p_sb = upload_typed(&p_vals, p_dt)?;
+        let vs = TensorView {
+            buf: &s_sb,
+            shape: &sh,
+            strides: &st,
+            offset: 0,
+            dtype: s_dt,
+        };
+        let vp = TensorView {
+            buf: &p_sb,
+            shape: &sh,
+            strides: &st,
+            offset: 0,
+            dtype: p_dt,
+        };
+        let fwd = crate::run_mlp_residual4_cuda(vs, Some(vp), s_dt)?;
+        let fwd_v = read_typed(&fwd, s_dt);
+        let bwd = crate::run_mlp_residual4_cuda(vs, None, p_dt)?;
+        let bwd_v = read_typed(&bwd, p_dt);
+        for i in 0..16 {
+            let exp_f = quant(s_vals[i], s_dt) + 4.0 * quant(p_vals[i], p_dt);
+            let exp_b = 4.0 * quant(s_vals[i], s_dt);
+            assert!((fwd_v[i] - exp_f).abs() <= tol);
+            assert!((bwd_v[i] - exp_b).abs() <= tol);
+        }
+    }
+
+    // 4. fire_scaled_relu2 (scale=0.5) & fire_relu2 (scale=1.0) across BF16, F16, F32 + NaN.
+    for &(dt, tol) in &[
+        (DType::BF16, 2e-2f32),
+        (DType::F16, 2e-2f32),
+        (DType::F32, 1e-5f32),
+    ] {
+        let sh = Shape::new(&[6]);
+        let st = Strides::contiguous(&sh);
+        let x_vals = [-3.0f32, -0.5, 0.0, 1.5, 4.0, f32::NAN];
+        let g_vals = [1.0f32, 2.0, 3.0, 0.5, -1.25, 1.0];
+        let x_sb = upload_typed(&x_vals, dt)?;
+        let g_sb = upload_typed(&g_vals, dt)?;
+        let vx = TensorView {
+            buf: &x_sb,
+            shape: &sh,
+            strides: &st,
+            offset: 0,
+            dtype: dt,
+        };
+        let vg = TensorView {
+            buf: &g_sb,
+            shape: &sh,
+            strides: &st,
+            offset: 0,
+            dtype: dt,
+        };
+        let sr_fwd = read_typed(&crate::run_scaled_relu2_cuda(vx, None)?, dt);
+        let sr_bwd = read_typed(&crate::run_scaled_relu2_cuda(vx, Some(vg))?, dt);
+        let r2_fwd = read_typed(&crate::run_relu2_cuda(vx, None)?, dt);
+        let r2_bwd = read_typed(&crate::run_relu2_cuda(vx, Some(vg))?, dt);
+
+        assert!(sr_fwd[5].is_nan() && sr_bwd[5].is_nan());
+        assert!(r2_fwd[5].is_nan() && r2_bwd[5].is_nan());
+        for i in 0..5 {
+            let xq = quant(x_vals[i], dt);
+            let gq = quant(g_vals[i], dt);
+            let r = xq.max(0.0);
+            assert!((sr_fwd[i] - (0.5 * r) * (0.5 * r)).abs() <= tol);
+            assert!((sr_bwd[i] - 0.5 * r * gq).abs() <= tol);
+            assert!((r2_fwd[i] - r * r).abs() <= tol);
+            assert!((r2_bwd[i] - 2.0 * r * gq).abs() <= tol);
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn cuda_sigmoid_gated_add_fwd_bwd_dtypes_partial_empty_and_guards() -> FireResult<()> {
+    let ordinal = 947;
+    let ctx = new_mock_cuda_context(ordinal)?;
+    let _guard = MockCudaContextGuard::install(ordinal, ctx.clone());
+
+    let upload_typed = |vals: &[f32], dt: DType| -> FireResult<StorageBuffer> {
+        let raw = match dt {
+            DType::F32 => f32_bytes(vals),
+            DType::F16 => f16_bytes(vals),
+            DType::BF16 => bf16_bytes(vals),
+            other => unreachable!("unexpected dtype {other}"),
+        };
+        ctx.alloc_from_bytes(&raw).map(StorageBuffer::Cuda)
+    };
+    let read_typed = |buf: &StorageBuffer, dt: DType| -> Vec<f32> {
+        match dt {
+            DType::F32 => buf.copy_to_host_f32().expect("d2h f32"),
+            DType::F16 => read_f16s(buf),
+            DType::BF16 => read_bf16s(buf),
+            other => unreachable!("unexpected dtype {other}"),
+        }
+    };
+    let quant = |v: f32, dt: DType| -> f32 {
+        match dt {
+            DType::F32 => v,
+            DType::F16 => DType::f16_bits_to_f32(DType::f32_to_f16_bits(v)),
+            DType::BF16 => DType::bf16_bits_to_f32(DType::f32_to_bf16_bits(v)),
+            other => unreachable!("unexpected dtype {other}"),
+        }
+    };
+
+    let shape = Shape::new(&[2, 3, 5]);
+    let strides = Strides::contiguous(&shape);
+    let gate_shape = Shape::new(&[2, 3]);
+    let gate_strides = Strides::contiguous(&gate_shape);
+    let rows = 6usize;
+    let dim = 5usize;
+    let n = rows * dim;
+    let scale = 3.0f32;
+    let v_vals: Vec<f32> = (0..n).map(|i| ((i % 11) as f32 - 5.0) * 0.25).collect();
+    let ve_vals: Vec<f32> = (0..n).map(|i| ((i % 7) as f32 - 3.0) * 0.2).collect();
+    let go_vals: Vec<f32> = (0..n).map(|i| ((i % 9) as f32 - 4.0) * 0.15).collect();
+    let gate_vals: Vec<f32> = [-2.5, -0.75, 0.0, 0.5, 1.25, 3.0].to_vec();
+
+    for &(dt, g_dt, tol) in &[
+        (DType::F32, DType::F32, 1e-5f32),
+        (DType::F16, DType::F16, 1e-2f32),
+        (DType::BF16, DType::BF16, 4e-2f32),
+        (DType::BF16, DType::F32, 4e-2f32),
+        (DType::F16, DType::F32, 1e-2f32),
+    ] {
+        let v_sb = upload_typed(&v_vals, dt)?;
+        let ve_sb = upload_typed(&ve_vals, dt)?;
+        let go_sb = upload_typed(&go_vals, dt)?;
+        let g_sb = upload_typed(&gate_vals, g_dt)?;
+        let vv = TensorView {
+            buf: &v_sb,
+            shape: &shape,
+            strides: &strides,
+            offset: 0,
+            dtype: dt,
+        };
+        let vve = TensorView {
+            buf: &ve_sb,
+            shape: &shape,
+            strides: &strides,
+            offset: 0,
+            dtype: dt,
+        };
+        let vgo = TensorView {
+            buf: &go_sb,
+            shape: &shape,
+            strides: &strides,
+            offset: 0,
+            dtype: dt,
+        };
+        let vg = TensorView {
+            buf: &g_sb,
+            shape: &gate_shape,
+            strides: &gate_strides,
+            offset: 0,
+            dtype: g_dt,
+        };
+
+        let out_sb = crate::run_sigmoid_gated_add_fwd_cuda(vv, vve, vg, scale)?;
+        let out_v = read_typed(&out_sb, dt);
+        let (dve_sb, dg_sb) =
+            crate::run_sigmoid_gated_add_bwd_cuda(vgo, Some(vve), vg, true, true, scale)?;
+        let dve_v = read_typed(dve_sb.as_ref().expect("dve"), dt);
+        let dg_v = read_typed(dg_sb.as_ref().expect("dgate"), g_dt);
+
+        for r in 0..rows {
+            let gl = quant(gate_vals[r], g_dt);
+            let sig = 1.0f32 / (1.0f32 + (-gl).exp());
+            let g = scale * sig;
+            let mut dot = 0.0f32;
+            for d in 0..dim {
+                let i = r * dim + d;
+                let vq = quant(v_vals[i], dt);
+                let veq = quant(ve_vals[i], dt);
+                let goq = quant(go_vals[i], dt);
+                let exp_y = quant(vq + g * veq, dt);
+                let exp_dve = quant(goq * g, dt);
+                assert!(
+                    (out_v[i] - exp_y).abs() <= tol,
+                    "fwd mismatch ({dt},{g_dt})[{i}]: {} vs {exp_y}",
+                    out_v[i]
+                );
+                assert!(
+                    (dve_v[i] - exp_dve).abs() <= tol,
+                    "dve mismatch ({dt},{g_dt})[{i}]: {} vs {exp_dve}",
+                    dve_v[i]
+                );
+                dot += goq * veq;
+            }
+            let exp_dg = quant(dot * g * (1.0f32 - sig), g_dt);
+            assert!(
+                (dg_v[r] - exp_dg).abs() <= tol,
+                "dgate mismatch ({dt},{g_dt})[{r}]: {} vs {exp_dg}",
+                dg_v[r]
+            );
+        }
+
+        // Partial backward masks: dve-only (without ve), dgate-only, and neither.
+        let (dve_only, dg_none) =
+            crate::run_sigmoid_gated_add_bwd_cuda(vgo, None, vg, true, false, scale)?;
+        assert!(dg_none.is_none());
+        assert_eq!(read_typed(dve_only.as_ref().expect("dve_only"), dt), dve_v);
+
+        let (dve_none, dg_only) =
+            crate::run_sigmoid_gated_add_bwd_cuda(vgo, Some(vve), vg, false, true, scale)?;
+        assert!(dve_none.is_none());
+        assert_eq!(read_typed(dg_only.as_ref().expect("dg_only"), g_dt), dg_v);
+
+        let (n1, n2) = crate::run_sigmoid_gated_add_bwd_cuda(vgo, None, vg, false, false, scale)?;
+        assert!(n1.is_none() && n2.is_none());
+    }
+
+    // Zero-row early return (`n == 0` with `dim >= 1`).
+    let empty_sh = Shape::new(&[0, 4]);
+    let empty_st = Strides::contiguous(&empty_sh);
+    let empty_g_sh = Shape::new(&[0]);
+    let empty_g_st = Strides::contiguous(&empty_g_sh);
+    let empty_sb = StorageBuffer::Cuda(ctx.alloc_zeroed(0)?);
+    let ve_empty = TensorView {
+        buf: &empty_sb,
+        shape: &empty_sh,
+        strides: &empty_st,
+        offset: 0,
+        dtype: DType::F32,
+    };
+    let vg_empty = TensorView {
+        buf: &empty_sb,
+        shape: &empty_g_sh,
+        strides: &empty_g_st,
+        offset: 0,
+        dtype: DType::F32,
+    };
+    let out_empty = crate::run_sigmoid_gated_add_fwd_cuda(ve_empty, ve_empty, vg_empty, 3.0)?;
+    assert_eq!(out_empty.byte_len(), 0);
+    let (dve_e, dg_e) =
+        crate::run_sigmoid_gated_add_bwd_cuda(ve_empty, Some(ve_empty), vg_empty, true, true, 3.0)?;
+    assert_eq!(dve_e.expect("dve_e").byte_len(), 0);
+    assert_eq!(dg_e.expect("dg_e").byte_len(), 0);
+
+    // Shape, dtype, scale, and missing-ve guards.
+    let v_ok_sb = upload_typed(&v_vals, DType::F32)?;
+    let g_ok_sb = upload_typed(&gate_vals, DType::F32)?;
+    let v_ok = TensorView {
+        buf: &v_ok_sb,
+        shape: &shape,
+        strides: &strides,
+        offset: 0,
+        dtype: DType::F32,
+    };
+    let g_ok = TensorView {
+        buf: &g_ok_sb,
+        shape: &gate_shape,
+        strides: &gate_strides,
+        offset: 0,
+        dtype: DType::F32,
+    };
+    let v_bf16_sb = upload_typed(&v_vals, DType::BF16)?;
+    let v_bf16 = TensorView {
+        buf: &v_bf16_sb,
+        shape: &shape,
+        strides: &strides,
+        offset: 0,
+        dtype: DType::BF16,
+    };
+    assert!(matches!(
+        crate::run_sigmoid_gated_add_fwd_cuda(v_ok, v_bf16, g_ok, 3.0),
+        Err(FireError::DTypeMismatch(_))
+    ));
+    assert!(matches!(
+        crate::run_sigmoid_gated_add_fwd_cuda(v_ok, v_ok, g_ok, f32::NAN),
+        Err(FireError::InvalidArgument(_))
+    ));
+    let bad_rank_sh = Shape::new(&[6]);
+    let bad_rank_st = Strides::contiguous(&bad_rank_sh);
+    let v_1d = TensorView {
+        buf: &g_ok_sb,
+        shape: &bad_rank_sh,
+        strides: &bad_rank_st,
+        offset: 0,
+        dtype: DType::F32,
+    };
+    assert!(matches!(
+        crate::run_sigmoid_gated_add_fwd_cuda(v_1d, v_1d, g_ok, 3.0),
+        Err(FireError::ShapeMismatch(_))
+    ));
+    let zero_dim_sh = Shape::new(&[2, 0]);
+    let zero_dim_st = Strides::contiguous(&zero_dim_sh);
+    let g_2_sh = Shape::new(&[2]);
+    let g_2_st = Strides::contiguous(&g_2_sh);
+    let v_zdim = TensorView {
+        buf: &empty_sb,
+        shape: &zero_dim_sh,
+        strides: &zero_dim_st,
+        offset: 0,
+        dtype: DType::F32,
+    };
+    let g_2 = TensorView {
+        buf: &g_ok_sb,
+        shape: &g_2_sh,
+        strides: &g_2_st,
+        offset: 0,
+        dtype: DType::F32,
+    };
+    assert!(matches!(
+        crate::run_sigmoid_gated_add_fwd_cuda(v_zdim, v_zdim, g_2, 3.0),
+        Err(FireError::ShapeMismatch(_))
+    ));
+    assert!(matches!(
+        crate::run_sigmoid_gated_add_fwd_cuda(v_ok, v_ok, g_2, 3.0),
+        Err(FireError::ShapeMismatch(_))
+    ));
+    assert!(matches!(
+        crate::run_sigmoid_gated_add_bwd_cuda(v_ok, None, g_ok, false, true, 3.0),
+        Err(FireError::InvalidArgument(_))
+    ));
+    let f64_sb = StorageBuffer::Cuda(ctx.alloc_zeroed(n * 8)?);
+    let v_f64 = TensorView {
+        buf: &f64_sb,
+        shape: &shape,
+        strides: &strides,
+        offset: 0,
+        dtype: DType::F64,
+    };
+    assert!(matches!(
+        crate::run_sigmoid_gated_add_fwd_cuda(v_f64, v_f64, g_ok, 3.0),
+        Err(FireError::DTypeMismatch(_))
+    ));
 
     Ok(())
 }

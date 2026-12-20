@@ -242,7 +242,7 @@ fn channels_last_3d_strides(dims: &[usize]) -> [usize; 5] {
 const P3_CUBLAS_ATTN_MAX_SCORES: usize = 16_777_216;
 
 #[inline]
-fn is_p3_cublas_attn_eligible(
+pub(crate) fn is_p3_cublas_attn_eligible(
     q: &TensorView<'_>,
     k: &TensorView<'_>,
     v: &TensorView<'_>,
@@ -266,7 +266,9 @@ fn is_p3_cublas_attn_eligible(
     }
     let (batch, hq, seq_q, hd) = (qd[0], qd[1], qd[2], qd[3]);
     let (hkv, seq_k, hdv) = (kd[1], kd[2], vd[3]);
-    if kd[0] != batch
+    if batch == 0
+        || batch > 65_535
+        || kd[0] != batch
         || vd != kd
         || hd == 0
         || hdv != hd
@@ -276,9 +278,8 @@ fn is_p3_cublas_attn_eligible(
     {
         return false;
     }
-    let scores_ok = batch
-        .checked_mul(hq)
-        .and_then(|x| x.checked_mul(seq_q))
+    let scores_ok = hq
+        .checked_mul(seq_q)
         .and_then(|x| x.checked_mul(seq_k))
         .is_some_and(|n| n > 0 && n <= P3_CUBLAS_ATTN_MAX_SCORES);
     if !scores_ok {
@@ -378,6 +379,19 @@ pub(crate) fn cuda_rocm_flex_attention_fwd(
 
     match q.device() {
         Device::Cuda(ord) => run_cuda_wave14(ord, |ctx| {
+            if block_mask.is_none() && doc_ids.is_none() {
+                if let Some((out_buf, lse_buf)) = ctx.try_run_tc_attn_fwd_sm75(
+                    q,
+                    k,
+                    v,
+                    bias,
+                    u32::from(score_mod_code),
+                    scale,
+                    window_size,
+                )? {
+                    return Ok((StorageBuffer::Cuda(out_buf), StorageBuffer::Cuda(lse_buf)));
+                }
+            }
             if ctx.has_cublas()
                 && is_p3_cublas_attn_eligible(
                     &q,
@@ -535,6 +549,27 @@ pub(crate) fn cuda_rocm_flex_attention_bwd(
 
     match q.device() {
         Device::Cuda(ord) => run_cuda_wave14(ord, |ctx| {
+            if !need_dbias && block_mask.is_none() && doc_ids.is_none() {
+                if let Some((dq, dk, dv)) = ctx.try_run_tc_attn_bwd_sm75(
+                    grad_out,
+                    q,
+                    k,
+                    v,
+                    out,
+                    lse,
+                    bias,
+                    u32::from(score_mod_code),
+                    scale,
+                    window_size,
+                )? {
+                    return Ok((
+                        StorageBuffer::Cuda(dq),
+                        StorageBuffer::Cuda(dk),
+                        StorageBuffer::Cuda(dv),
+                        None,
+                    ));
+                }
+            }
             if !need_dbias
                 && grad_out.dtype == orig_dtype
                 && out.dtype == orig_dtype

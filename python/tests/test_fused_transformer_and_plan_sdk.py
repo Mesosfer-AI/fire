@@ -101,11 +101,15 @@ class _MockCudaTensor(fire.Tensor):
     def linear_fp32_grad(self, weight: _MockCudaTensor, fp32_out: bool = False) -> _MockCudaTensor:
         self._log.append(("linear_fp32_grad", (self._shape, weight._shape, fp32_out)))
         out_shape = (*self._shape[:-1], weight._shape[0])
-        return _MockCudaTensor(out_shape, device=self._device, dtype="f32" if fp32_out else "f16", log=self._log)
+        return _MockCudaTensor(out_shape, device=self._device, dtype="f32" if fp32_out else self._dtype, log=self._log)
 
     def matmul_fp32_out(self, other: _MockCudaTensor) -> _MockCudaTensor:
         self._log.append(("matmul_fp32_out", (self._shape, other._shape)))
         return _MockCudaTensor((self._shape[0], other._shape[1]), device=self._device, dtype="f32", log=self._log)
+
+    def relu2(self) -> _MockCudaTensor:
+        self._log.append(("relu2", (self._shape, self._dtype)))
+        return _MockCudaTensor(self._shape, device=self._device, dtype=self._dtype, log=self._log)
 
     def scaled_relu2(self) -> _MockCudaTensor:
         self._log.append(("scaled_relu2", (self._shape,)))
@@ -113,27 +117,39 @@ class _MockCudaTensor(fire.Tensor):
 
     def mlp_residual4(self, projection: _MockCudaTensor) -> _MockCudaTensor:
         self._log.append(("mlp_residual4", (self._shape, projection._dtype)))
-        return _MockCudaTensor(self._shape, device=self._device, dtype="f32", log=self._log)
+        return _MockCudaTensor(self._shape, device=self._device, dtype=self._dtype, log=self._log)
 
     def residual_rms768(self, branch: _MockCudaTensor, eps: float = 1e-5) -> tuple[_MockCudaTensor, _MockCudaTensor]:
         self._log.append(("residual_rms768", (self._shape, branch._dtype, eps)))
+        norm_dt = "bf16" if (self._dtype == "bf16" or (self._dtype == "f32" and branch._dtype == "bf16")) else "f16"
         return (
-            _MockCudaTensor(self._shape, device=self._device, dtype="f32", log=self._log),
-            _MockCudaTensor(self._shape, device=self._device, dtype="f16", log=self._log),
+            _MockCudaTensor(self._shape, device=self._device, dtype=self._dtype, log=self._log),
+            _MockCudaTensor(self._shape, device=self._device, dtype=norm_dt, log=self._log),
         )
 
     def mix_rms768(
         self, branch: _MockCudaTensor, a: _MockCudaTensor, b: _MockCudaTensor, eps: float = 1e-5
     ) -> tuple[_MockCudaTensor, _MockCudaTensor]:
         self._log.append(("mix_rms768", (self._shape, a._shape, b._shape, eps)))
+        norm_dt = "bf16" if (self._dtype == "bf16" or (self._dtype == "f32" and branch._dtype == "bf16")) else "f16"
         return (
-            _MockCudaTensor(self._shape, device=self._device, dtype="f32", log=self._log),
-            _MockCudaTensor(self._shape, device=self._device, dtype="f16", log=self._log),
+            _MockCudaTensor(self._shape, device=self._device, dtype=self._dtype, log=self._log),
+            _MockCudaTensor(self._shape, device=self._device, dtype=norm_dt, log=self._log),
         )
 
     def softcap15(self) -> _MockCudaTensor:
         self._log.append(("softcap15", (self._shape,)))
         return _MockCudaTensor(self._shape, device=self._device, dtype="f32", log=self._log)
+
+    def unsqueeze(self, dim: int) -> _MockCudaTensor:
+        self._log.append(("unsqueeze", (dim,)))
+        idx = dim if dim >= 0 else len(self._shape) + 1 + dim
+        out_shape = (*self._shape[:idx], 1, *self._shape[idx:])
+        return _MockCudaTensor(out_shape, device=self._device, dtype=self._dtype, contiguous=self._contiguous, log=self._log)
+
+    def sigmoid_gated_add(self, ve: _MockCudaTensor, gate: _MockCudaTensor, scale: float = 3.0) -> _MockCudaTensor:
+        self._log.append(("sigmoid_gated_add", (self._shape, ve._shape, gate._shape, self._dtype, gate._dtype, scale)))
+        return _MockCudaTensor(self._shape, device=self._device, dtype=self._dtype, log=self._log)
 
 
 def _rms_norm_np(x: np.ndarray, eps: float = 1e-5) -> np.ndarray:
@@ -154,14 +170,17 @@ def _rms_norm_backward_np(x: np.ndarray, grad_out: np.ndarray, eps: float = 1e-5
 class TestExports(unittest.TestCase):
     def test_functional_tensor_and_cuda_exports(self) -> None:
         expected_f = (
-            "linear_fp32_grad", "matmul_fp32_out", "scaled_relu2", "mlp_residual4",
-            "residual_rms_norm", "mix_rms_norm", "logit_softcap", "install_fp32_linear_weights",
+            "linear_fp32_grad", "matmul_fp32_out", "relu2", "scaled_relu2", "mlp_residual4",
+            "residual_rms_norm", "mix_rms_norm", "logit_softcap", "sigmoid_gated_add", "install_fp32_linear_weights",
         )
         for name in expected_f:
             self.assertTrue(hasattr(F, name), f"missing fire.nn.functional.{name}")
             self.assertTrue(hasattr(fire.F, name), f"missing fire.F.{name}")
             self.assertIn(name, F.__all__)
             self.assertIn(name, fire.functional_longtail.__all__)
+
+        self.assertTrue(callable(getattr(fire.Tensor, "relu2", None)))
+        self.assertTrue(callable(getattr(fire.Tensor, "sigmoid_gated_add", None)))
 
         self.assertIs(fire.Tensor.residual_rms_norm, fire.Tensor.residual_rms768)
         self.assertIs(fire.Tensor.mix_rms_norm, fire.Tensor.mix_rms768)
@@ -389,6 +408,97 @@ class TestFusedTransformerCPU(unittest.TestCase):
                 F.logit_softcap(fire.zeros((2, 4)), cap=bad)  # type: ignore[arg-type]
             self.assertEqual(ctx.exception.code, "INVALID_ARGUMENT")
 
+    def test_logit_softcap_and_cross_entropy_bf16_cpu_and_cuda(self) -> None:
+        rng = np.random.default_rng(29)
+        x_np = (rng.standard_normal((2, 3, 17)) * 20.0).astype(np.float32)
+        targets_np = np.array([0, 5, -100, 16, 2, 1], dtype=np.int64)
+
+        x_bf16 = fire.from_numpy(x_np).to(dtype=fire.bfloat16).detach().requires_grad_(True)
+        x_ref_np = x_bf16.detach().float().numpy()
+        targets = fire.from_numpy(targets_np)
+
+        y = F.logit_softcap(x_bf16, cap=15.0)
+        self.assertEqual(tuple(y.shape), (2, 3, 17))
+        self.assertEqual(str(y.dtype), "f32")
+        t = np.tanh(x_ref_np / 15.0)
+        ref_y = 15.0 * t
+        np.testing.assert_allclose(y.detach().numpy(), ref_y, atol=1e-4, rtol=1e-4)
+
+        loss = F.cross_entropy(y.reshape(6, 17), targets, ignore_index=-100)
+        self.assertEqual(tuple(loss.shape), ())
+        self.assertEqual(str(loss.dtype), "f32")
+        loss.backward()
+        self.assertIsNotNone(x_bf16.grad)
+        self.assertEqual(tuple(x_bf16.grad.shape), (2, 3, 17))
+        self.assertEqual(str(x_bf16.grad.dtype), "bf16")
+
+        ref_logits = ref_y.reshape(6, 17)
+        shifted = ref_logits - ref_logits.max(axis=1, keepdims=True)
+        probs = np.exp(shifted) / np.exp(shifted).sum(axis=1, keepdims=True)
+        valid_mask = targets_np != -100
+        ref_loss = float(
+            -np.log(probs[valid_mask, targets_np[valid_mask]]).mean()
+        )
+        self.assertAlmostEqual(float(loss.item()), ref_loss, places=4)
+
+        d_logits = probs.copy()
+        d_logits[valid_mask, targets_np[valid_mask]] -= 1.0
+        d_logits[valid_mask] /= float(valid_mask.sum())
+        d_logits[~valid_mask] = 0.0
+        ref_dx = d_logits.reshape(2, 3, 17) * (1.0 - t * t)
+        got_dx = x_bf16.grad.detach().float().numpy()
+        np.testing.assert_allclose(got_dx, ref_dx, atol=2e-2, rtol=2e-2)
+        np.testing.assert_allclose(got_dx.reshape(6, 17)[2], 0.0, atol=0.0)
+
+        x_cap30 = fire.from_numpy(x_np).to(dtype=fire.bfloat16).detach().requires_grad_(True)
+        y30 = F.logit_softcap(x_cap30, cap=30.0)
+        self.assertEqual(str(y30.dtype), "f32")
+        y30.sum().backward()
+        self.assertEqual(str(x_cap30.grad.dtype), "bf16")
+
+        if fire.cuda.is_available():
+            x_cuda = fire.from_numpy(x_np).to(device="cuda:0", dtype=fire.bfloat16).detach().requires_grad_(True)
+            x_eager = x_cuda.detach().clone().requires_grad_(True)
+            t_cuda = fire.from_numpy(targets_np).to(device="cuda:0")
+
+            y_fused = F.logit_softcap(x_cuda, cap=15.0)
+            self.assertEqual(str(y_fused.dtype), "f32")
+            loss_fused = F.cross_entropy(y_fused.reshape(6, 17), t_cuda, ignore_index=-100)
+            loss_fused.backward()
+
+            y_eager = (x_eager.float() / 15.0).tanh() * 15.0
+            loss_eager = F.cross_entropy(y_eager.reshape(6, 17), t_cuda, ignore_index=-100)
+            loss_eager.backward()
+
+            self.assertEqual(str(x_cuda.grad.dtype), "bf16")
+            self.assertEqual(tuple(x_cuda.grad.shape), (2, 3, 17))
+            np.testing.assert_allclose(
+                y_fused.detach().to(device="cpu").numpy(),
+                y_eager.detach().to(device="cpu").numpy(),
+                atol=1e-4,
+                rtol=1e-4,
+            )
+            self.assertAlmostEqual(float(loss_fused.item()), float(loss_eager.item()), places=4)
+            np.testing.assert_allclose(
+                x_cuda.grad.detach().float().to(device="cpu").numpy(),
+                x_eager.grad.detach().float().to(device="cpu").numpy(),
+                atol=2e-2,
+                rtol=2e-2,
+            )
+
+            x_sc = fire.from_numpy(x_np).to(device="cuda:0", dtype=fire.bfloat16).detach().requires_grad_(True)
+            x_sc_ref = x_sc.detach().clone().requires_grad_(True)
+            go_cuda = fire.from_numpy(rng.standard_normal((2, 3, 17)).astype(np.float32)).to(device="cuda:0")
+            F.logit_softcap(x_sc, cap=15.0).backward(go_cuda)
+            ((x_sc_ref.float() / 15.0).tanh() * 15.0).backward(go_cuda)
+            self.assertEqual(str(x_sc.grad.dtype), "bf16")
+            np.testing.assert_allclose(
+                x_sc.grad.detach().float().to(device="cpu").numpy(),
+                x_sc_ref.grad.detach().float().to(device="cpu").numpy(),
+                atol=2e-2,
+                rtol=2e-2,
+            )
+
     def test_install_fp32_linear_weights_and_shared_submodules(self) -> None:
         class _ToyNet(nn.Module):
             def __init__(self) -> None:
@@ -429,6 +539,154 @@ class TestFusedTransformerCPU(unittest.TestCase):
 
         solo = nn.Linear(4, 3, seed=5)
         self.assertEqual(F.install_fp32_linear_weights(_CustomModulesContainer(solo)), 1)
+
+    def test_relu2_and_bf16_fused_sdk_cpu_parity_and_backward(self) -> None:
+        rng = np.random.default_rng(43)
+
+        # 1. relu2 across f32, f16, bf16
+        x_raw = np.array([-3.0, -0.5, 0.0, 1.5, 3.0], dtype=np.float32)
+        g_raw = np.array([1.0, 2.0, 3.0, 0.5, -1.25], dtype=np.float32)
+        for dt, tol in (("f32", 1e-5), ("f16", 2e-2), ("bf16", 4e-2)):
+            x = fire.from_numpy(x_raw).to(dtype=dt).detach().requires_grad_(True)
+            xq = x.detach().float().numpy()
+            y = F.relu2(x)
+            self.assertEqual(str(y.dtype), dt)
+            np.testing.assert_allclose(y.detach().float().numpy(), np.square(np.maximum(xq, 0.0)), atol=tol, rtol=tol)
+            y.backward(fire.from_numpy(g_raw).to(dtype=dt))
+            self.assertEqual(str(x.grad.dtype), dt)
+            np.testing.assert_allclose(
+                x.grad.detach().float().numpy(), 2.0 * np.maximum(xq, 0.0) * g_raw, atol=tol, rtol=tol
+            )
+
+        # 2. BF16 scaled_relu2 & mlp_residual4
+        x_bf = fire.from_numpy(x_raw).to(dtype="bf16").detach().requires_grad_(True)
+        y_sr = F.scaled_relu2(x_bf)
+        self.assertEqual(str(y_sr.dtype), "bf16")
+        y_sr.sum().backward()
+        self.assertEqual(str(x_bf.grad.dtype), "bf16")
+        np.testing.assert_allclose(
+            x_bf.grad.detach().float().numpy(), 0.5 * np.maximum(x_bf.detach().float().numpy(), 0.0), atol=4e-2
+        )
+
+        s_np = rng.standard_normal((3, 16)).astype(np.float32)
+        p_np = rng.standard_normal((3, 16)).astype(np.float32)
+        s_bf = fire.from_numpy(s_np).to(dtype="bf16").detach().requires_grad_(True)
+        p_bf = fire.from_numpy(p_np).to(dtype="bf16").detach().requires_grad_(True)
+        y_mlp = F.mlp_residual4(s_bf, p_bf)
+        self.assertEqual(str(y_mlp.dtype), "bf16")
+        y_mlp.sum().backward()
+        self.assertEqual(str(s_bf.grad.dtype), "bf16")
+        self.assertEqual(str(p_bf.grad.dtype), "bf16")
+        np.testing.assert_allclose(p_bf.grad.detach().float().numpy(), np.full((3, 16), 4.0), atol=5e-2)
+
+        # 3. BF16 residual_rms_norm & mix_rms_norm with F32 0-D Tensor scales
+        s_r = fire.from_numpy(s_np).to(dtype="bf16").detach().requires_grad_(True)
+        b_r = fire.from_numpy(p_np).to(dtype="bf16").detach().requires_grad_(True)
+        res_r, norm_r = F.residual_rms_norm(s_r, b_r, eps=1e-5)
+        self.assertEqual((str(res_r.dtype), str(norm_r.dtype)), ("bf16", "bf16"))
+        (res_r.float().sum() + norm_r.float().sum()).backward()
+        self.assertEqual((str(s_r.grad.dtype), str(b_r.grad.dtype)), ("bf16", "bf16"))
+
+        s_f32 = fire.from_numpy(s_np).requires_grad_(True)
+        b_bf_in = fire.from_numpy(p_np).to(dtype="bf16").detach().requires_grad_(True)
+        res_m, norm_m = F.residual_rms_norm(s_f32, b_bf_in, eps=1e-5)
+        self.assertEqual((str(res_m.dtype), str(norm_m.dtype)), ("f32", "bf16"))
+
+        s_mix = fire.from_numpy(s_np).to(dtype="bf16").detach().requires_grad_(True)
+        b_mix = fire.from_numpy(p_np).to(dtype="bf16").detach().requires_grad_(True)
+        sa = fire.tensor(0.75, dtype="f32", requires_grad=True)
+        sb = fire.tensor(0.35, dtype="f32", requires_grad=True)
+        res_x, norm_x = F.mix_rms_norm(s_mix, b_mix, sa, sb, eps=1e-5)
+        self.assertEqual((str(res_x.dtype), str(norm_x.dtype)), ("bf16", "bf16"))
+        (res_x.float().sum() + norm_x.float().sum()).backward()
+        self.assertEqual((str(s_mix.grad.dtype), str(b_mix.grad.dtype)), ("bf16", "bf16"))
+        self.assertEqual((str(sa.grad.dtype), str(sb.grad.dtype)), ("f32", "f32"))
+
+        # 4. BF16 linear_fp32_grad, install_fp32_linear_weights, & matmul_fp32_out
+        x_lin = fire.from_numpy(rng.standard_normal((2, 4, 8)).astype(np.float32)).to(dtype="bf16").detach().requires_grad_(True)
+        w_lin = fire.from_numpy(rng.standard_normal((6, 8)).astype(np.float32)).requires_grad_(True)
+        for fp32_out in (False, True):
+            y_lin = F.linear_fp32_grad(x_lin, w_lin, fp32_out=fp32_out)
+            self.assertEqual(str(y_lin.dtype), "f32" if fp32_out else "bf16")
+            y_lin.float().sum().backward()
+            self.assertEqual(str(w_lin.grad.dtype), "f32")
+            self.assertEqual(str(x_lin.grad.dtype), "bf16")
+
+        lin = nn.Linear(8, 4, bias=False, seed=9)
+        self.assertEqual(F.install_fp32_linear_weights(lin), 1)
+        out_bf = lin(fire.from_numpy(rng.standard_normal((2, 8)).astype(np.float32)).to(dtype="bf16"))
+        self.assertEqual(str(out_bf.dtype), "bf16")
+
+        a_bf = fire.from_numpy(rng.standard_normal((2, 3, 8)).astype(np.float32)).to(dtype="bf16").detach().requires_grad_(True)
+        b_bf = fire.from_numpy(rng.standard_normal((8, 5)).astype(np.float32)).to(dtype="bf16").detach().requires_grad_(True)
+        m_bf = F.matmul_fp32_out(a_bf, b_bf)
+        self.assertEqual((tuple(m_bf.shape), str(m_bf.dtype)), ((2, 3, 5), "f32"))
+        m_bf.sum().backward()
+        self.assertEqual((str(a_bf.grad.dtype), str(b_bf.grad.dtype)), ("bf16", "bf16"))
+
+    def test_sigmoid_gated_add_cpu_parity_backward_and_validation(self) -> None:
+        rng = np.random.default_rng(53)
+        for v_shape, dt, g_dt, scale, tol in (
+            ((4, 8), "f32", "f32", 3.0, 1e-5),
+            ((2, 3, 2, 8), "f16", "f16", 3.0, 3e-2),
+            ((2, 3, 2, 8), "bf16", "bf16", 2.0, 6e-2),
+            ((2, 3, 2, 8), "bf16", "f32", 3.0, 6e-2),
+            ((3, 6), "f32", "f32", 1.0, 1e-5),
+        ):
+            g_shape = v_shape[:-1]
+            v = fire.from_numpy(rng.standard_normal(v_shape).astype(np.float32)).to(dtype=dt).detach().requires_grad_(True)
+            ve = fire.from_numpy(rng.standard_normal(v_shape).astype(np.float32)).to(dtype=dt).detach().requires_grad_(True)
+            gl = fire.from_numpy(rng.standard_normal(g_shape).astype(np.float32)).to(dtype=g_dt).detach().requires_grad_(True)
+            go = fire.from_numpy(rng.standard_normal(v_shape).astype(np.float32)).to(dtype=dt)
+
+            y = F.sigmoid_gated_add(v, ve, gl, scale=scale)
+            self.assertEqual(tuple(y.shape), v_shape)
+            self.assertEqual(str(y.dtype), dt)
+            y.backward(go)
+
+            vq = v.detach().float().numpy()
+            veq = ve.detach().float().numpy()
+            glq = gl.detach().float().numpy()
+            goq = go.detach().float().numpy()
+            sig = 1.0 / (1.0 + np.exp(-glq))
+            g = scale * sig
+            ref_y = vq + g[..., None] * veq
+            ref_dve = goq * g[..., None]
+            ref_dgl = (goq * veq).sum(axis=-1) * g * (1.0 - sig)
+
+            np.testing.assert_allclose(y.detach().float().numpy(), ref_y, atol=tol, rtol=tol)
+            self.assertEqual((str(v.grad.dtype), str(ve.grad.dtype), str(gl.grad.dtype)), (dt, dt, g_dt))
+            np.testing.assert_allclose(v.grad.detach().float().numpy(), goq, atol=tol, rtol=tol)
+            np.testing.assert_allclose(ve.grad.detach().float().numpy(), ref_dve, atol=tol, rtol=tol)
+            np.testing.assert_allclose(gl.grad.detach().float().numpy(), ref_dgl, atol=tol, rtol=tol)
+
+        # Positional scale works identically to keyword scale.
+        vp = fire.ones((2, 4), dtype="f32")
+        vep = fire.ones((2, 4), dtype="f32")
+        glp = fire.zeros((2,), dtype="f32")
+        np.testing.assert_allclose(
+            F.sigmoid_gated_add(vp, vep, glp, 2.0).numpy(),
+            F.sigmoid_gated_add(vp, vep, glp, scale=2.0).numpy(),
+            atol=1e-6,
+        )
+
+        # Validation guards.
+        for bad_scale in (True, float("nan"), float("inf"), "3.0"):
+            with self.assertRaises(_ffi.FireError) as ctx:
+                F.sigmoid_gated_add(vp, vep, glp, scale=bad_scale)  # type: ignore[arg-type]
+            self.assertEqual(ctx.exception.code, "INVALID_ARGUMENT")
+        with self.assertRaises(_ffi.FireError) as ctx:
+            F.sigmoid_gated_add("not_a_tensor", vep, glp)  # type: ignore[arg-type]
+        self.assertEqual(ctx.exception.code, "INVALID_ARGUMENT")
+        for bad_v, bad_ve, bad_gl in (
+            (fire.zeros((2, 4)), fire.zeros((2, 3)), fire.zeros((2,))),
+            (fire.zeros((4,)), fire.zeros((4,)), fire.zeros(())),
+            (fire.zeros((2, 0)), fire.zeros((2, 0)), fire.zeros((2,))),
+            (fire.zeros((2, 4)), fire.zeros((2, 4)), fire.zeros((3,))),
+        ):
+            with self.assertRaises(_ffi.FireError) as ctx:
+                F.sigmoid_gated_add(bad_v, bad_ve, bad_gl)
+            self.assertEqual(ctx.exception.code, "SHAPE_MISMATCH")
 
 
 class TestMockCudaFastPath(unittest.TestCase):
@@ -520,6 +778,11 @@ class TestMockCudaFastPath(unittest.TestCase):
         self.assertEqual(log, [("softcap15", ((2, 8, 128),))])
 
         log.clear()
+        cap15_bf16 = F.logit_softcap(_MockCudaTensor((2, 8, 128), dtype="bf16", log=log), cap=15.0)
+        self.assertEqual(cap15_bf16.dtype, "f32")
+        self.assertEqual(log, [("softcap15", ((2, 8, 128),))])
+
+        log.clear()
         cap30 = F.logit_softcap(_MockCudaTensor((2, 8, 128), dtype="f16", log=log), cap=30.0)
         self.assertEqual(cap30.dtype, "f32")
         self.assertFalse(any(op == "softcap15" for op, _ in log))
@@ -527,11 +790,146 @@ class TestMockCudaFastPath(unittest.TestCase):
         self.assertIn(("tanh", ()), log)
 
         log.clear()
+        cap30_bf16 = F.logit_softcap(_MockCudaTensor((2, 8, 128), dtype="bf16", log=log), cap=30.0)
+        self.assertEqual(cap30_bf16.dtype, "f32")
+        self.assertFalse(any(op == "softcap15" for op, _ in log))
+        self.assertIn(("truediv", (30.0,)), log)
+        self.assertIn(("tanh", ()), log)
+
+        log.clear()
+        cap15_f32 = F.logit_softcap(_MockCudaTensor((2, 8, 128), dtype="f32", log=log), cap=15.0)
+        self.assertEqual(cap15_f32.dtype, "f32")
+        self.assertFalse(any(op == "softcap15" for op, _ in log))
+
+        log.clear()
         lin = nn.Linear.from_tensors(_MockCudaTensor((64, 128), dtype="f32", log=log), None)
         self.assertEqual(F.install_fp32_linear_weights(lin, fp32_out_modules=(lin,)), 1)
         out_patched = lin(_MockCudaTensor((2, 8, 128), dtype="f16", log=log))
         self.assertEqual((out_patched.shape, out_patched.dtype), ((2, 8, 64), "f32"))
         self.assertIn(("linear_fp32_grad", ((2, 8, 128), (64, 128), True)), log)
+
+    def test_bf16_and_relu2_dispatch_cuda_methods(self) -> None:
+        log: list[tuple[str, tuple[object, ...]]] = []
+
+        # relu2 and scaled_relu2 on CUDA f16/bf16/f32
+        for dt in ("f16", "bf16", "f32"):
+            log.clear()
+            r = F.relu2(_MockCudaTensor((4, 64), dtype=dt, log=log))
+            self.assertEqual(r.dtype, dt)
+            self.assertEqual(log, [("relu2", ((4, 64), dt))])
+
+            log.clear()
+            sr = F.scaled_relu2(_MockCudaTensor((4, 64), dtype=dt, log=log))
+            self.assertEqual(sr.dtype, dt)
+            self.assertEqual(log, [("scaled_relu2", ((4, 64),))])
+
+        # mlp_residual4 on BF16 / F32 / F16
+        for s_dt, p_dt in (("bf16", "bf16"), ("f32", "bf16"), ("f16", "f16")):
+            log.clear()
+            out = F.mlp_residual4(
+                _MockCudaTensor((8, 64), dtype=s_dt, log=log),
+                _MockCudaTensor((8, 64), dtype=p_dt, log=log),
+            )
+            self.assertEqual(out.dtype, s_dt)
+            self.assertEqual(log, [("mlp_residual4", ((8, 64), p_dt))])
+
+        # residual_rms_norm on BF16 / F32+BF16 / F16
+        for s_dt, b_dt, out_dt, exp_norm_dt in (
+            ("bf16", "bf16", None, "bf16"),
+            ("bf16", "f32", "bf16", "bf16"),
+            ("f32", "bf16", None, "bf16"),
+            ("f16", "f16", None, "f16"),
+        ):
+            log.clear()
+            rs, rn = F.residual_rms_norm(
+                _MockCudaTensor((8, 64), dtype=s_dt, log=log),
+                _MockCudaTensor((8, 64), dtype=b_dt, log=log),
+                eps=1e-5,
+                out_dtype=out_dt,
+            )
+            self.assertEqual((rs.dtype, rn.dtype), (s_dt, exp_norm_dt))
+            self.assertEqual(log, [("residual_rms768", ((8, 64), b_dt, 1e-5))])
+
+        # mix_rms_norm on BF16/F16 with F32 & BF16 0-D scalar scales
+        for s_dt, b_dt, sc_dt, exp_norm_dt in (
+            ("bf16", "bf16", "f32", "bf16"),
+            ("bf16", "f32", "bf16", "bf16"),
+            ("f16", "f16", "f32", "f16"),
+            ("f32", "f32", "bf16", "f16"),
+        ):
+            log.clear()
+            ms, mn = F.mix_rms_norm(
+                _MockCudaTensor((8, 64), dtype=s_dt, log=log),
+                _MockCudaTensor((8, 64), dtype=b_dt, log=log),
+                _MockCudaTensor((), dtype=sc_dt, log=log),
+                _MockCudaTensor((), dtype=sc_dt, log=log),
+                eps=1e-5,
+            )
+            self.assertEqual((ms.dtype, mn.dtype), (s_dt, exp_norm_dt))
+            self.assertEqual(log, [("mix_rms768", ((8, 64), (), (), 1e-5))])
+
+        # linear_fp32_grad, install_fp32_linear_weights, & matmul_fp32_out on BF16 CUDA
+        log.clear()
+        x_bf = _MockCudaTensor((2, 8, 128), dtype="bf16", log=log)
+        w_f32 = _MockCudaTensor((64, 128), dtype="f32", log=log)
+        out_bf = F.linear_fp32_grad(x_bf, w_f32, fp32_out=False)
+        self.assertEqual((out_bf.shape, out_bf.dtype), ((2, 8, 64), "bf16"))
+        self.assertIn(("linear_fp32_grad", ((2, 8, 128), (64, 128), False)), log)
+
+        log.clear()
+        lin = nn.Linear.from_tensors(_MockCudaTensor((64, 128), dtype="f32", log=log), None)
+        self.assertEqual(F.install_fp32_linear_weights(lin), 1)
+        out_lin = lin(_MockCudaTensor((2, 8, 128), dtype="bf16", log=log))
+        self.assertEqual((out_lin.shape, out_lin.dtype), ((2, 8, 64), "bf16"))
+        self.assertIn(("linear_fp32_grad", ((2, 8, 128), (64, 128), False)), log)
+
+        log.clear()
+        a_bf = _MockCudaTensor((2, 5, 64), dtype="bf16", contiguous=False, log=log)
+        b_bf = _MockCudaTensor((64, 32), dtype="bf16", log=log)
+        m_bf = F.matmul_fp32_out(a_bf, b_bf)
+        self.assertEqual((m_bf.shape, m_bf.dtype), ((2, 5, 32), "f32"))
+        self.assertIn(("matmul_fp32_out", ((10, 64), (64, 32))), log)
+
+        # sigmoid_gated_add on CUDA across bf16/f16/f32 and mixed gate dtypes
+        for v_dt, g_dt, sc in (
+            ("bf16", "bf16", 3.0),
+            ("bf16", "f32", 3.0),
+            ("f16", "f16", 2.0),
+            ("f16", "f32", 1.0),
+            ("f32", "f32", 3.0),
+        ):
+            log.clear()
+            out_sg = F.sigmoid_gated_add(
+                _MockCudaTensor((2, 4, 8, 64), dtype=v_dt, log=log),
+                _MockCudaTensor((2, 4, 8, 64), dtype=v_dt, log=log),
+                _MockCudaTensor((2, 4, 8), dtype=g_dt, log=log),
+                scale=sc,
+            )
+            self.assertEqual((out_sg.shape, out_sg.dtype), ((2, 4, 8, 64), v_dt))
+            self.assertEqual(
+                log,
+                [("sigmoid_gated_add", ((2, 4, 8, 64), (2, 4, 8, 64), (2, 4, 8), v_dt, g_dt, sc))],
+            )
+
+        # Ineligible CUDA dtypes (f64) fall back to composed ops instead of fused kernel.
+        log.clear()
+        with patch.object(
+            fire.ops,
+            "sigmoid",
+            side_effect=lambda t: (
+                log.append(("ops.sigmoid", (t.shape, t.dtype))),
+                _MockCudaTensor(t.shape, device=t.device, dtype=t.dtype, log=log),
+            )[1],
+        ):
+            out_fb = F.sigmoid_gated_add(
+                _MockCudaTensor((2, 8), dtype="f64", log=log),
+                _MockCudaTensor((2, 8), dtype="f64", log=log),
+                _MockCudaTensor((2,), dtype="f64", log=log),
+                scale=3.0,
+            )
+        self.assertEqual((out_fb.shape, out_fb.dtype), ((2, 8), "f64"))
+        self.assertFalse(any(op == "sigmoid_gated_add" for op, _ in log))
+        self.assertIn(("ops.sigmoid", ((2,), "f64")), log)
 
 
 class TestTrainingPlanAndBf16(unittest.TestCase):

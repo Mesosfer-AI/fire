@@ -649,7 +649,8 @@ extern "C" __global__ void fire_cuda_attn_softmax512(
     unsigned int seq_q, unsigned int seq_k, unsigned int mask, unsigned int window_size,
     int has_bias, int scores_dtype_code, int probs_dtype_code, int bias_dtype_code,
     unsigned long long bs, unsigned long long hs, unsigned long long qs,
-    unsigned long long ks, unsigned int query_start, unsigned int full_seq_q
+    unsigned long long ks, unsigned int query_start, unsigned int full_seq_q,
+    unsigned long long lse_off
 ) {
     __shared__ float maxima[8], sums[8];
     const unsigned t = threadIdx.x, warp = t >> 5, lane = t & 31;
@@ -707,9 +708,11 @@ extern "C" __global__ void fire_cuda_attn_softmax512(
     sum = sums[0];
     const bool empty = mx == fire_p2_neg_inf();
     const float inv = empty ? 0.f : 1.f/sum;
-    if (!t) lse[row] = empty ? fire_p2_neg_inf() : mx + logf(sum);
-    probs[offset] = fire_f32_to_f16(valid[0] ? a*inv : 0.f);
-    probs[offset+256] = fire_f32_to_f16(valid[1] ? b*inv : 0.f);
+    if (!t) lse[lse_off + row] = empty ? fire_p2_neg_inf() : mx + logf(sum);
+    float p0 = valid[0] ? a*inv : 0.f;
+    float p1 = valid[1] ? b*inv : 0.f;
+    probs[offset] = (probs_dtype_code == 2) ? fire_f32_to_bf16(p0) : fire_f32_to_f16(p0);
+    probs[offset+256] = (probs_dtype_code == 2) ? fire_f32_to_bf16(p1) : fire_f32_to_f16(p1);
 }
 
 extern "C" __global__ void fire_cuda_attn_softmax_fwd_p3(
@@ -733,7 +736,8 @@ extern "C" __global__ void fire_cuda_attn_softmax_fwd_p3(
     unsigned long long bias_q_stride,
     unsigned long long bias_k_stride,
     unsigned int query_start,
-    unsigned int full_seq_q
+    unsigned int full_seq_q,
+    unsigned long long lse_off
 ) {
     __shared__ float s_val[8];
     __shared__ float s_sum[8];
@@ -856,7 +860,7 @@ extern "C" __global__ void fire_cuda_attn_softmax_fwd_p3(
                 fire_store_elem(probs, row_base + (unsigned long long)kv_idx, probs_dtype_code, 0.0f);
             }
             if (tid == 0u) {
-                lse[full_row] = fire_p2_neg_inf();
+                lse[lse_off + full_row] = fire_p2_neg_inf();
             }
             __syncthreads();
             continue;
@@ -923,7 +927,7 @@ extern "C" __global__ void fire_cuda_attn_softmax_fwd_p3(
         int valid_out = (sum_exp > 0.0f || isnan(sum_exp) || isnan(row_max)) ? 1 : 0;
         float inv_sum = (valid_out != 0) ? (1.0f / sum_exp) : 0.0f;
         if (tid == 0u) {
-            lse[full_row] = (valid_out != 0) ? (row_max + logf(sum_exp)) : fire_p2_neg_inf();
+            lse[lse_off + full_row] = (valid_out != 0) ? (row_max + logf(sum_exp)) : fire_p2_neg_inf();
         }
 
         if (seq_k <= 1024u) {
@@ -1031,8 +1035,8 @@ extern "C" __global__ void fire_cuda_attn_softmax_bwd_p3(
         if (q_float != nullptr) {
             for (unsigned int d=tid; d<head_dim; d+=256u) {
                 unsigned long long i=o_row_base+d;
-                q_float[i]=fire_f16_to_f32(q_half[q_off+i]);
-                k_float[i]=fire_f16_to_f32(k_half[k_off+i]);
+                q_float[i]=(q_dtype_code==2) ? fire_bf16_to_f32(q_half[q_off+i]) : fire_f16_to_f32(q_half[q_off+i]);
+                k_float[i]=(q_dtype_code==2) ? fire_bf16_to_f32(k_half[k_off+i]) : fire_f16_to_f32(k_half[k_off+i]);
             }
         }
         float local_dot = 0.0f;

@@ -96,14 +96,14 @@ impl GradNode for Softcap15CrossEntropyBackward {
             let y = logits.div(&cap)?.tanh()?;
             let one = crate::ops::scalar_const_like(1.0, &y)?;
             let dx = grad_sc.mul(&cap)?.mul(&one.sub(&y.square()?)?)?.div(&cap)?;
-            return Ok(vec![Some(dx.to_dtype(DType::F16)?)]);
+            return Ok(vec![Some(dx.to_dtype(raw_x.dtype())?)]);
         }
         let grad_buf = Tensor::with_views(&[grad_output, raw_x, targets], |views| {
             fire_backend::run_softcap15_ce_ext_backward_cuda(
                 views[0], views[1], views[2], self.opts, self.rows, self.vocab, 1.0,
             )
         })?;
-        let grad_raw = Tensor::from_storage_buffer(grad_buf, raw_x.shape().clone(), DType::F16);
+        let grad_raw = Tensor::from_storage_buffer(grad_buf, raw_x.shape().clone(), raw_x.dtype());
         Ok(vec![Some(grad_raw)])
     }
 
@@ -393,7 +393,7 @@ impl Tensor {
                     .grad_fn()
                     .and_then(|gf| gf.softcap15_source())
                     .filter(|(raw_x, _)| {
-                        raw_x.dtype() == DType::F16
+                        matches!(raw_x.dtype(), DType::F16 | DType::BF16)
                             && raw_x.device() == logits.device()
                             && raw_x.numel() == logits.numel()
                     })
@@ -702,5 +702,96 @@ impl Tensor {
             self.dtype(),
             grad_fn,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use fire_backend::{CrossEntropyOpts, ReductionMode};
+    use fire_types::{DType, Device, FireResult};
+
+    use crate::tensor::Tensor;
+
+    #[test]
+    fn loss_cross_entropy_bf16_and_f16_with_ignore_index() -> FireResult<()> {
+        for dt in [DType::F16, DType::BF16] {
+            let raw = Tensor::from_f32(
+                &[
+                    1.0, -2.0, 3.0, 0.5, // row 0
+                    -1.0, 4.0, 0.0, 2.0, // row 1 (ignored)
+                    0.25, 0.5, -0.5, 1.5, // row 2
+                ],
+                &[3, 4],
+                Device::Cpu,
+            )?
+            .to_dtype(dt)?
+            .with_requires_grad(true);
+            let targets = Tensor::from_i64(&[2, -100, 3], &[3], Device::Cpu)?;
+            let opts = CrossEntropyOpts {
+                ignore_index: -100,
+                reduction: ReductionMode::Mean,
+                label_smoothing: 0.0,
+            };
+            let loss = raw
+                .to_dtype(DType::F32)?
+                .cross_entropy_ext(&targets, opts)?;
+            assert_eq!(loss.dtype(), DType::F32);
+            loss.backward()?;
+            let g = raw.grad().expect("raw grad");
+            assert_eq!(g.dtype(), dt);
+            assert_eq!(g.dims(), &[3, 4]);
+            let gv = g.to_f32_vec()?;
+            assert_eq!(&gv[4..8], &[0.0, 0.0, 0.0, 0.0]);
+            assert!(gv.iter().all(|v| v.is_finite()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn softcap15_cross_entropy_cuda_bf16_and_f16_fused_parity() -> FireResult<()> {
+        let dev = Device::Cuda(0);
+        let data = [
+            -25.0, 2.0, 14.0, -1.5, // row 0
+            3.0, -18.0, 0.5, 7.5, // row 1 (ignored)
+            0.25, 12.0, -6.0, 4.0, // row 2
+        ];
+        let targets = Tensor::from_i64(&[2, -100, 1], &[3], dev)?;
+        let opts = CrossEntropyOpts {
+            ignore_index: -100,
+            reduction: ReductionMode::Mean,
+            label_smoothing: 0.1,
+        };
+        for dt in [DType::F16, DType::BF16] {
+            let x_fused = Tensor::from_f32(&data, &[3, 4], dev)?
+                .to_dtype(dt)?
+                .with_requires_grad(true);
+            let x_eager = Tensor::from_f32(&data, &[3, 4], dev)?
+                .to_dtype(dt)?
+                .with_requires_grad(true);
+
+            let loss_fused = x_fused.softcap15()?.cross_entropy_ext(&targets, opts)?;
+            loss_fused.backward()?;
+
+            let cap = Tensor::full_with_dtype(&[], 15.0, DType::F32, dev)?;
+            let sc_eager = x_eager.to_dtype(DType::F32)?.div(&cap)?.tanh()?.mul(&cap)?;
+            let loss_eager = sc_eager.cross_entropy_ext(&targets, opts)?;
+            loss_eager.backward()?;
+
+            let g_fused = x_fused.grad().expect("fused grad");
+            let g_eager = x_eager.grad().expect("eager grad");
+            assert_eq!(g_fused.dtype(), dt);
+            assert_eq!(g_eager.dtype(), dt);
+            let fv = g_fused.to_f32_vec()?;
+            let ev = g_eager.to_f32_vec()?;
+            assert_eq!(&fv[4..8], &[0.0, 0.0, 0.0, 0.0]);
+            for (i, (&a, &b)) in fv.iter().zip(&ev).enumerate() {
+                assert!(
+                    (a - b).abs() <= 2e-2,
+                    "{dt:?} grad[{i}]: fused={a}, eager={b}"
+                );
+            }
+        }
+        Ok(())
     }
 }

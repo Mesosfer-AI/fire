@@ -15,9 +15,19 @@ use crate::tensor::Tensor;
 type RmsNormSavedState = (Tensor, Option<Tensor>, SavedTensor, Option<SavedTensor>);
 type LayerNormSavedState = (Tensor, Tensor, Tensor, SavedTensor, SavedTensor);
 type RopeRmsNormSavedState = (Tensor, SavedTensor, SavedTensor, SavedTensor, SavedTensor);
+type WeightedResidualSavedState = (
+    Tensor,
+    Tensor,
+    Tensor,
+    Tensor,
+    Option<SavedTensor>,
+    Option<SavedTensor>,
+    Option<SavedTensor>,
+    Option<SavedTensor>,
+);
 
-// Keep the two graph edges: gradients from the skip path and RMSNorm must
-// accumulate in FP32 before casting the branch gradient back to its input dtype.
+// Keep the two graph edges: gradients from the skip path and RMSNorm accumulate
+// on the residual stream before casting to each input's dtype.
 struct ResidualAddBackward(SavedSlot<(Tensor, Tensor)>);
 
 impl GradNode for ResidualAddBackward {
@@ -29,12 +39,180 @@ impl GradNode for ResidualAddBackward {
 
     fn backward(&self, grad: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
         let (x, branch) = self.0.get()?;
-        let gx = x.requires_grad().then(|| grad.clone());
+        let gx = x
+            .requires_grad()
+            .then(|| {
+                if grad.dtype() == x.dtype() {
+                    Ok(grad.clone())
+                } else {
+                    grad.to_dtype(x.dtype())
+                }
+            })
+            .transpose()?;
         let gb = branch
             .requires_grad()
-            .then(|| grad.to_dtype(branch.dtype()))
+            .then(|| {
+                if grad.dtype() == branch.dtype() {
+                    Ok(grad.clone())
+                } else {
+                    grad.to_dtype(branch.dtype())
+                }
+            })
             .transpose()?;
         Ok(vec![gx, gb])
+    }
+
+    fn release_variables(&self) {
+        self.0.release();
+    }
+}
+
+struct WeightedResidualBackward(SavedSlot<WeightedResidualSavedState>);
+
+impl GradNode for WeightedResidualBackward {
+    fn inputs(&self) -> Vec<Tensor> {
+        self.0
+            .with_ref(|(x, b, a, sb, _, _, _, _)| vec![x.clone(), b.clone(), a.clone(), sb.clone()])
+            .unwrap_or_default()
+    }
+
+    fn backward(&self, grad: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
+        let (x_orig, b_orig, a_orig, sb_orig, saved_x, saved_b, saved_a, saved_sb) =
+            self.0.get()?;
+        let need_dx = x_orig.requires_grad();
+        let need_db = b_orig.requires_grad();
+        let need_dsa = a_orig.requires_grad();
+        let need_dsb = sb_orig.requires_grad();
+        let x_val = saved_x
+            .as_ref()
+            .map(SavedTensor::check_and_get)
+            .transpose()?;
+        let b_val = saved_b
+            .as_ref()
+            .map(SavedTensor::check_and_get)
+            .transpose()?;
+        let a_val = saved_a
+            .as_ref()
+            .map(SavedTensor::check_and_get)
+            .transpose()?;
+        let sb_val = saved_sb
+            .as_ref()
+            .map(SavedTensor::check_and_get)
+            .transpose()?;
+
+        if is_grad_enabled() {
+            let to_f32 = |t: &Tensor| -> FireResult<Tensor> {
+                if t.dtype() == DType::F32 {
+                    Ok(t.clone())
+                } else {
+                    t.to_dtype(DType::F32)
+                }
+            };
+            let cast_back = |t: Tensor, dt: DType| -> FireResult<Tensor> {
+                if t.dtype() == dt {
+                    Ok(t)
+                } else {
+                    t.to_dtype(dt)
+                }
+            };
+            let g32 = to_f32(grad)?;
+            let dx = if need_dx {
+                let a = a_val.ok_or_else(|| {
+                    FireError::BackendError("Missing saved a in WeightedResidualBackward".into())
+                })?;
+                Some(cast_back(g32.mul(&to_f32(a)?)?, x_orig.dtype())?)
+            } else {
+                None
+            };
+            let db = if need_db {
+                let b = sb_val.ok_or_else(|| {
+                    FireError::BackendError("Missing saved b in WeightedResidualBackward".into())
+                })?;
+                Some(cast_back(g32.mul(&to_f32(b)?)?, b_orig.dtype())?)
+            } else {
+                None
+            };
+            let dsa = if need_dsa {
+                let xv = x_val.ok_or_else(|| {
+                    FireError::BackendError("Missing saved x in WeightedResidualBackward".into())
+                })?;
+                let sum = g32.mul(&to_f32(xv)?)?.sum_dims(&[], false)?;
+                Some(cast_back(sum, a_orig.dtype())?)
+            } else {
+                None
+            };
+            let dsb = if need_dsb {
+                let bv = b_val.ok_or_else(|| {
+                    FireError::BackendError(
+                        "Missing saved branch in WeightedResidualBackward".into(),
+                    )
+                })?;
+                let sum = g32.mul(&to_f32(bv)?)?.sum_dims(&[], false)?;
+                Some(cast_back(sum, sb_orig.dtype())?)
+            } else {
+                None
+            };
+            return Ok(vec![dx, db, dsa, dsb]);
+        }
+
+        let mut refs: Vec<&Tensor> = Vec::with_capacity(5);
+        refs.push(grad);
+        let x_idx = x_val.map(|t| {
+            let idx = refs.len();
+            refs.push(t);
+            idx
+        });
+        let b_idx = b_val.map(|t| {
+            let idx = refs.len();
+            refs.push(t);
+            idx
+        });
+        let a_idx = a_val.map(|t| {
+            let idx = refs.len();
+            refs.push(t);
+            idx
+        });
+        let sb_idx = sb_val.map(|t| {
+            let idx = refs.len();
+            refs.push(t);
+            idx
+        });
+        let (dx_buf, db_buf, dsa_buf, dsb_buf) = Tensor::with_views(&refs, |views| {
+            fire_backend::run_weighted_residual_bwd_cuda(
+                views[0],
+                x_idx.map(|i| views[i]),
+                b_idx.map(|i| views[i]),
+                a_idx.map(|i| views[i]),
+                sb_idx.map(|i| views[i]),
+                need_dx,
+                need_db,
+                need_dsa,
+                need_dsb,
+                x_orig.dtype(),
+                b_orig.dtype(),
+            )
+        })?;
+        let dx = dx_buf
+            .map(|buf| Tensor::from_storage_buffer(buf, x_orig.shape().clone(), x_orig.dtype()));
+        let db = db_buf
+            .map(|buf| Tensor::from_storage_buffer(buf, b_orig.shape().clone(), b_orig.dtype()));
+        let wrap_scalar = |buf_opt: Option<fire_backend::StorageBuffer>,
+                           dt: DType|
+         -> FireResult<Option<Tensor>> {
+            buf_opt
+                .map(|buf| {
+                    let t = Tensor::from_storage_buffer(buf, Shape::scalar(), DType::F32);
+                    if dt == DType::F32 {
+                        Ok(t)
+                    } else {
+                        t.to_dtype(dt)
+                    }
+                })
+                .transpose()
+        };
+        let dsa = wrap_scalar(dsa_buf, a_orig.dtype())?;
+        let dsb = wrap_scalar(dsb_buf, sb_orig.dtype())?;
+        Ok(vec![dx, db, dsa, dsb])
     }
 
     fn release_variables(&self) {
@@ -53,21 +231,36 @@ impl GradNode for MlpResidualBackward {
 
     fn backward(&self, grad: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
         let (x, projection) = self.0.get()?;
+        let gx = x
+            .requires_grad()
+            .then(|| {
+                if grad.dtype() == x.dtype() {
+                    Ok(grad.clone())
+                } else {
+                    grad.to_dtype(x.dtype())
+                }
+            })
+            .transpose()?;
         let dp = if !projection.requires_grad() {
             None
-        } else if is_grad_enabled() || projection.dtype() == fire_types::DType::F32 {
-            // The dedicated half-gradient kernel rounds to FP16 on store.
+        } else if is_grad_enabled() {
             let scale = super::scalar_const_like(4., grad)?;
-            Some(grad.mul(&scale)?.to_dtype(projection.dtype())?)
+            let scaled = grad.mul(&scale)?;
+            Some(if scaled.dtype() == projection.dtype() {
+                scaled
+            } else {
+                scaled.to_dtype(projection.dtype())?
+            })
         } else {
-            let buf = grad.with_view(|g| fire_backend::run_mlp_residual4_cuda(g, None))?;
+            let buf = grad
+                .with_view(|g| fire_backend::run_mlp_residual4_cuda(g, None, projection.dtype()))?;
             Some(Tensor::from_storage_buffer(
                 buf,
                 projection.shape().clone(),
                 projection.dtype(),
             ))
         };
-        Ok(vec![x.requires_grad().then(|| grad.clone()), dp])
+        Ok(vec![gx, dp])
     }
 
     fn release_variables(&self) {
@@ -263,12 +456,12 @@ impl GradNode for LayerNormBackward {
 }
 
 impl Tensor {
-    /// CUDA D12 residual addition and unweighted RMSNorm with FP16 branch output.
+    /// CUDA residual addition and unweighted RMSNorm across F32/F16/BF16.
     pub fn residual_rms768(&self, branch: &Tensor, eps: f32) -> FireResult<(Self, Self)> {
         self.residual_rms_impl(branch, eps, None)
     }
 
-    /// Mix two FP32 streams using device scalar weights, then normalize to FP16.
+    /// Mix two residual streams using device scalar weights, then apply unweighted RMSNorm.
     pub fn mix_rms768(
         &self,
         branch: &Tensor,
@@ -285,37 +478,63 @@ impl Tensor {
         eps: f32,
         scales: Option<(&Tensor, &Tensor)>,
     ) -> FireResult<(Self, Self)> {
-        use fire_types::DType;
+        let norm_dtype = match (self.dtype(), branch.dtype()) {
+            (DType::BF16, _) | (DType::F32, DType::BF16) => DType::BF16,
+            _ => DType::F16,
+        };
         let (sum, norm) = if let Some((a, b)) = scales {
             Self::with_views(&[self, branch, a, b], |v| {
-                fire_backend::run_weighted_residual_rms768_cuda(v[0], v[1], eps, Some([v[2], v[3]]))
+                fire_backend::run_weighted_residual_rms768_cuda(
+                    v[0],
+                    v[1],
+                    eps,
+                    norm_dtype,
+                    Some([v[2], v[3]]),
+                )
             })?
         } else {
             Self::with_two_views(self, branch, |x, b| {
-                fire_backend::run_residual_rms768_cuda(x, b, eps)
+                fire_backend::run_residual_rms768_cuda(x, b, eps, norm_dtype)
             })?
         };
-        let mut stream = Self::from_storage_buffer(sum, self.shape().clone(), DType::F32);
-        let mut y = Self::from_storage_buffer(norm, self.shape().clone(), DType::F16);
+        let mut stream = Self::from_storage_buffer(sum, self.shape().clone(), self.dtype());
+        let mut y = Self::from_storage_buffer(norm, self.shape().clone(), norm_dtype);
         let train_weights = scales.is_some_and(|(a, b)| a.requires_grad() || b.requires_grad());
         if is_grad_enabled() && (self.requires_grad() || branch.requires_grad() || train_weights) {
-            // Keep independent multiply edges in the same order as eager.
-            // In particular the shared embedding receives its contributions
-            // in topological order, not when each residual addition executes.
-            // These private handles only route gradients. Neither backward
-            // reads their values, so they can share the input storage.
-            let edge = |scale: &Tensor, input: &Tensor| -> FireResult<Tensor> {
-                if !scale.requires_grad() && !input.requires_grad() {
-                    return Ok(input.clone());
-                }
-                let mul = super::binary::MulBackward::saved(scale, input)?;
-                Ok(input.attach_grad_fn(Arc::new(mul)))
-            };
-            let inputs = match scales {
-                Some((a, b)) => (edge(a, self)?, edge(b, branch)?),
-                None => (self.clone(), branch.clone()),
-            };
-            stream = stream.attach_grad_fn(Arc::new(ResidualAddBackward(SavedSlot::new(inputs))));
+            if let Some((a, b)) = scales {
+                let saved_x = a
+                    .requires_grad()
+                    .then(|| SavedTensor::save(self))
+                    .transpose()?;
+                let saved_b = b
+                    .requires_grad()
+                    .then(|| SavedTensor::save(branch))
+                    .transpose()?;
+                let saved_a = self
+                    .requires_grad()
+                    .then(|| SavedTensor::save(a))
+                    .transpose()?;
+                let saved_sb = branch
+                    .requires_grad()
+                    .then(|| SavedTensor::save(b))
+                    .transpose()?;
+                stream =
+                    stream.attach_grad_fn(Arc::new(WeightedResidualBackward(SavedSlot::new((
+                        self.clone(),
+                        branch.clone(),
+                        a.clone(),
+                        b.clone(),
+                        saved_x,
+                        saved_b,
+                        saved_a,
+                        saved_sb,
+                    )))));
+            } else {
+                stream = stream.attach_grad_fn(Arc::new(ResidualAddBackward(SavedSlot::new((
+                    self.clone(),
+                    branch.clone(),
+                )))));
+            }
             let saved = SavedTensor::save(&stream)?;
             y = y.attach_grad_fn(Arc::new(RmsNormBackward {
                 state: SavedSlot::new((stream.clone(), None, saved, None)),
@@ -325,10 +544,10 @@ impl Tensor {
         Ok((stream, y))
     }
 
-    /// Restore scaled ReLU² projection and add it directly to the FP32 stream.
+    /// Restore scaled ReLU² projection (`4 * projection`) and add it directly to the residual stream.
     pub fn mlp_residual4(&self, projection: &Tensor) -> FireResult<Self> {
         let buf = Self::with_two_views(self, projection, |s, p| {
-            fire_backend::run_mlp_residual4_cuda(s, Some(p))
+            fire_backend::run_mlp_residual4_cuda(s, Some(p), self.dtype())
         })?;
         let y = Self::from_storage_buffer(buf, self.shape().clone(), self.dtype());
         if is_grad_enabled() && (self.requires_grad() || projection.requires_grad()) {
@@ -665,6 +884,298 @@ mod rope_rms_norm_tests {
 
         loss.backward()?;
         assert!(x.grad().is_some(), "backward must populate leaf x.grad");
+        Ok(())
+    }
+
+    struct MockCudaGuard {
+        ordinal: usize,
+    }
+
+    impl MockCudaGuard {
+        fn install(ordinal: usize) -> FireResult<Self> {
+            let ctx = fire_backend::cuda::ops_dispatch::new_mock_cuda_context(ordinal)?;
+            let _ = fire_backend::cuda::ops_dispatch::install_test_cuda_context(ordinal, ctx);
+            Ok(Self { ordinal })
+        }
+    }
+
+    impl Drop for MockCudaGuard {
+        fn drop(&mut self) {
+            let _ = fire_backend::cuda::ops_dispatch::remove_test_cuda_context(self.ordinal);
+        }
+    }
+
+    fn assert_close_slice(label: &str, got: &[f32], exp: &[f32], tol: f32) {
+        assert_eq!(got.len(), exp.len(), "{label}: len mismatch");
+        for (i, (&a, &b)) in got.iter().zip(exp).enumerate() {
+            assert!(
+                (a - b).abs() <= tol,
+                "{label}[{i}]: got {a}, expected {b} (diff={}, tol={tol})",
+                (a - b).abs()
+            );
+        }
+    }
+
+    #[test]
+    fn bf16_and_f32_mix_rms768_with_sliced_lambdas_forward_backward_parity() -> FireResult<()> {
+        let _guard = MockCudaGuard::install(933)?;
+        let dev = Device::Cuda(933);
+        let eps = 1e-5f32;
+
+        for &(stream_dt, branch_dt, expected_norm_dt, tol) in &[
+            (DType::BF16, DType::BF16, DType::BF16, 4e-2f32),
+            (DType::F32, DType::F32, DType::F16, 2e-2f32),
+            (DType::F32, DType::BF16, DType::BF16, 4e-2f32),
+        ] {
+            let x_cpu =
+                Tensor::deterministic_sin(&[2, 16], 11.0, 0.8, Device::Cpu)?.to_dtype(stream_dt)?;
+            let b_cpu =
+                Tensor::deterministic_sin(&[2, 16], 17.0, 0.7, Device::Cpu)?.to_dtype(branch_dt)?;
+            let g_res_cpu =
+                Tensor::deterministic_sin(&[2, 16], 23.0, 0.5, Device::Cpu)?.to_dtype(stream_dt)?;
+            let g_norm_cpu = Tensor::deterministic_sin(&[2, 16], 29.0, 0.5, Device::Cpu)?
+                .to_dtype(expected_norm_dt)?;
+            let lambdas_data: Vec<f32> = (0..12).map(|i| 0.3 + 0.1 * (i as f32)).collect();
+            let x0_data: Vec<f32> = (0..12).map(|i| 0.2 + 0.08 * (i as f32)).collect();
+
+            // Fused CUDA path with non-zero sliced scalar views (index 5 and index 9).
+            let x_gpu = x_cpu.to_device(dev)?.detach().with_requires_grad(true);
+            let b_gpu = b_cpu.to_device(dev)?.detach().with_requires_grad(true);
+            let resid_lambdas =
+                Tensor::from_f32(&lambdas_data, &[12], dev)?.with_requires_grad(true);
+            let x0_lambdas = Tensor::from_f32(&x0_data, &[12], dev)?.with_requires_grad(true);
+            let a_view = resid_lambdas.select(0, 5)?;
+            let b_view = x0_lambdas.select(0, 9)?;
+            let (res_gpu, norm_gpu) = x_gpu.mix_rms768(&b_gpu, &a_view, &b_view, eps)?;
+            assert_eq!(res_gpu.dtype(), stream_dt);
+            assert_eq!(norm_gpu.dtype(), expected_norm_dt);
+
+            let loss_gpu = res_gpu
+                .mul(&g_res_cpu.to_device(dev)?)?
+                .to_dtype(DType::F32)?
+                .sum_dims(&[], false)?
+                .add(
+                    &norm_gpu
+                        .mul(&g_norm_cpu.to_device(dev)?)?
+                        .to_dtype(DType::F32)?
+                        .sum_dims(&[], false)?,
+                )?;
+            loss_gpu.backward()?;
+
+            // CPU FP32 reference path.
+            let x_ref = x_cpu
+                .to_dtype(DType::F32)?
+                .detach()
+                .with_requires_grad(true);
+            let b_ref = b_cpu
+                .to_dtype(DType::F32)?
+                .detach()
+                .with_requires_grad(true);
+            let a_ref =
+                Tensor::from_f32(&[lambdas_data[5]], &[], Device::Cpu)?.with_requires_grad(true);
+            let sb_ref =
+                Tensor::from_f32(&[x0_data[9]], &[], Device::Cpu)?.with_requires_grad(true);
+            let res_ref = x_ref.mul(&a_ref)?.add(&b_ref.mul(&sb_ref)?)?;
+            let norm_ref = res_ref.rms_norm_opt(None, eps)?;
+            let loss_ref = res_ref
+                .mul(&g_res_cpu.to_dtype(DType::F32)?)?
+                .sum_dims(&[], false)?
+                .add(
+                    &norm_ref
+                        .mul(&g_norm_cpu.to_dtype(DType::F32)?)?
+                        .sum_dims(&[], false)?,
+                )?;
+            loss_ref.backward()?;
+
+            assert_close_slice(
+                "mix_rms768.res",
+                &res_gpu.to_device(Device::Cpu)?.to_f32_vec()?,
+                &res_ref.to_f32_vec()?,
+                tol,
+            );
+            assert_close_slice(
+                "mix_rms768.norm",
+                &norm_gpu.to_device(Device::Cpu)?.to_f32_vec()?,
+                &norm_ref.to_f32_vec()?,
+                tol,
+            );
+            let gx_gpu = x_gpu.grad().expect("x grad");
+            let gb_gpu = b_gpu.grad().expect("b grad");
+            assert_eq!(gx_gpu.dtype(), stream_dt);
+            assert_eq!(gb_gpu.dtype(), branch_dt);
+            assert_close_slice(
+                "mix_rms768.dx",
+                &gx_gpu.to_device(Device::Cpu)?.to_f32_vec()?,
+                &x_ref.grad().expect("ref x grad").to_f32_vec()?,
+                tol,
+            );
+            assert_close_slice(
+                "mix_rms768.db",
+                &gb_gpu.to_device(Device::Cpu)?.to_f32_vec()?,
+                &b_ref.grad().expect("ref b grad").to_f32_vec()?,
+                tol,
+            );
+            let rl_grad = resid_lambdas
+                .grad()
+                .expect("resid_lambdas grad")
+                .to_device(Device::Cpu)?
+                .to_f32_vec()?;
+            let x0_grad = x0_lambdas
+                .grad()
+                .expect("x0_lambdas grad")
+                .to_device(Device::Cpu)?
+                .to_f32_vec()?;
+            let exp_da = a_ref.grad().expect("ref da").to_f32_vec()?[0];
+            let exp_db = sb_ref.grad().expect("ref db").to_f32_vec()?[0];
+            assert!(
+                (rl_grad[5] - exp_da).abs() <= 0.15,
+                "resid_lambdas.grad[5] {} vs {exp_da}",
+                rl_grad[5]
+            );
+            assert!(
+                (x0_grad[9] - exp_db).abs() <= 0.15,
+                "x0_lambdas.grad[9] {} vs {exp_db}",
+                x0_grad[9]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bf16_and_f32_residual_rms768_and_mlp_residual4_forward_backward_parity() -> FireResult<()> {
+        let _guard = MockCudaGuard::install(934)?;
+        let dev = Device::Cuda(934);
+        let eps = 1e-5f32;
+
+        // Unweighted residual_rms768 across BF16, F32+BF16, and F32+F16.
+        for &(s_dt, b_dt, norm_dt, tol) in &[
+            (DType::BF16, DType::BF16, DType::BF16, 4e-2f32),
+            (DType::F32, DType::BF16, DType::BF16, 4e-2f32),
+            (DType::F32, DType::F16, DType::F16, 2e-2f32),
+        ] {
+            let s_cpu =
+                Tensor::deterministic_sin(&[2, 16], 3.0, 0.7, Device::Cpu)?.to_dtype(s_dt)?;
+            let b_cpu =
+                Tensor::deterministic_sin(&[2, 16], 5.0, 0.6, Device::Cpu)?.to_dtype(b_dt)?;
+            let g_cpu =
+                Tensor::deterministic_sin(&[2, 16], 7.0, 0.5, Device::Cpu)?.to_dtype(norm_dt)?;
+
+            let s_gpu = s_cpu.to_device(dev)?.detach().with_requires_grad(true);
+            let b_gpu = b_cpu.to_device(dev)?.detach().with_requires_grad(true);
+            let (res, norm) = s_gpu.residual_rms768(&b_gpu, eps)?;
+            assert_eq!(res.dtype(), s_dt);
+            assert_eq!(norm.dtype(), norm_dt);
+            norm.mul(&g_cpu.to_device(dev)?)?
+                .to_dtype(DType::F32)?
+                .sum_dims(&[], false)?
+                .backward()?;
+
+            let s_ref = s_cpu
+                .to_dtype(DType::F32)?
+                .detach()
+                .with_requires_grad(true);
+            let b_ref = b_cpu
+                .to_dtype(DType::F32)?
+                .detach()
+                .with_requires_grad(true);
+            let res_ref = s_ref.add(&b_ref)?;
+            let norm_ref = res_ref.rms_norm_opt(None, eps)?;
+            norm_ref
+                .mul(&g_cpu.to_dtype(DType::F32)?)?
+                .sum_dims(&[], false)?
+                .backward()?;
+
+            assert_close_slice(
+                "residual_rms768.res",
+                &res.to_device(Device::Cpu)?.to_f32_vec()?,
+                &res_ref.to_f32_vec()?,
+                tol,
+            );
+            assert_close_slice(
+                "residual_rms768.norm",
+                &norm.to_device(Device::Cpu)?.to_f32_vec()?,
+                &norm_ref.to_f32_vec()?,
+                tol,
+            );
+            let gs = s_gpu.grad().expect("s grad");
+            let gb = b_gpu.grad().expect("b grad");
+            assert_eq!(gs.dtype(), s_dt);
+            assert_eq!(gb.dtype(), b_dt);
+            assert_close_slice(
+                "residual_rms768.ds",
+                &gs.to_device(Device::Cpu)?.to_f32_vec()?,
+                &s_ref.grad().expect("ref ds").to_f32_vec()?,
+                tol,
+            );
+            assert_close_slice(
+                "residual_rms768.db",
+                &gb.to_device(Device::Cpu)?.to_f32_vec()?,
+                &b_ref.grad().expect("ref db").to_f32_vec()?,
+                tol,
+            );
+        }
+
+        // mlp_residual4 forward & backward across BF16, F32+BF16, and F32+F16.
+        for &(s_dt, p_dt, tol) in &[
+            (DType::BF16, DType::BF16, 4e-2f32),
+            (DType::F32, DType::BF16, 4e-2f32),
+            (DType::F32, DType::F16, 2e-2f32),
+        ] {
+            let s_cpu =
+                Tensor::deterministic_sin(&[2, 12], 13.0, 0.5, Device::Cpu)?.to_dtype(s_dt)?;
+            let p_cpu =
+                Tensor::deterministic_sin(&[2, 12], 19.0, 0.4, Device::Cpu)?.to_dtype(p_dt)?;
+            let go_cpu =
+                Tensor::deterministic_sin(&[2, 12], 21.0, 0.3, Device::Cpu)?.to_dtype(s_dt)?;
+
+            let s_gpu = s_cpu.to_device(dev)?.detach().with_requires_grad(true);
+            let p_gpu = p_cpu.to_device(dev)?.detach().with_requires_grad(true);
+            let y_gpu = s_gpu.mlp_residual4(&p_gpu)?;
+            assert_eq!(y_gpu.dtype(), s_dt);
+            y_gpu
+                .mul(&go_cpu.to_device(dev)?)?
+                .to_dtype(DType::F32)?
+                .sum_dims(&[], false)?
+                .backward()?;
+
+            let s_ref = s_cpu
+                .to_dtype(DType::F32)?
+                .detach()
+                .with_requires_grad(true);
+            let p_ref = p_cpu
+                .to_dtype(DType::F32)?
+                .detach()
+                .with_requires_grad(true);
+            let four = Tensor::full_with_dtype(&[1], 4.0, DType::F32, Device::Cpu)?;
+            let y_ref = s_ref.add(&p_ref.mul(&four)?)?;
+            y_ref
+                .mul(&go_cpu.to_dtype(DType::F32)?)?
+                .sum_dims(&[], false)?
+                .backward()?;
+
+            assert_close_slice(
+                "mlp_residual4.fwd",
+                &y_gpu.to_device(Device::Cpu)?.to_f32_vec()?,
+                &y_ref.to_f32_vec()?,
+                tol,
+            );
+            let gs = s_gpu.grad().expect("s grad");
+            let gp = p_gpu.grad().expect("p grad");
+            assert_eq!(gs.dtype(), s_dt);
+            assert_eq!(gp.dtype(), p_dt);
+            assert_close_slice(
+                "mlp_residual4.ds",
+                &gs.to_device(Device::Cpu)?.to_f32_vec()?,
+                &s_ref.grad().expect("ref ds").to_f32_vec()?,
+                tol,
+            );
+            assert_close_slice(
+                "mlp_residual4.dp",
+                &gp.to_device(Device::Cpu)?.to_f32_vec()?,
+                &p_ref.grad().expect("ref dp").to_f32_vec()?,
+                tol,
+            );
+        }
         Ok(())
     }
 }

@@ -1662,13 +1662,15 @@ pub fn run_fused_pointwise(
     }
 }
 
-/// Runs a single in-place AdamW update on separate dense FP32 CUDA buffers.
+/// Runs a single in-place AdamW update on separate dense `F32`/`F16`/`BF16` CUDA buffers.
 /// Coefficients are `[decay, first_weight, second_weight, bias_correction2, epsilon, negative_step_size]`.
+#[allow(clippy::too_many_arguments)]
 pub fn run_adamw_f32_cuda(
     param: &mut StorageBuffer,
     grad: &StorageBuffer,
     first: &mut StorageBuffer,
     second: &mut StorageBuffer,
+    dtypes: [DType; 4],
     numel: usize,
     coefficients: [f32; 6],
 ) -> FireResult<()> {
@@ -1689,6 +1691,7 @@ pub fn run_adamw_f32_cuda(
         grad,
         first,
         second,
+        dtypes,
         numel,
         coefficients,
     )?;
@@ -1698,7 +1701,8 @@ pub fn run_adamw_f32_cuda(
     Ok(())
 }
 
-/// One parameter, gradient, and moment quadruple with 7 FP32 coefficients for batched CUDA AdamW.
+/// One parameter, gradient, and moment quadruple (`F32`/`F16`/`BF16`) with 7 FP32 coefficients
+/// for batched CUDA AdamW.
 ///
 /// Coefficients are `[decay, first_weight, second_weight, bias_correction2, epsilon, negative_step_size, grad_scale]`.
 pub struct AdamwF32MultiItem<'a> {
@@ -1706,11 +1710,12 @@ pub struct AdamwF32MultiItem<'a> {
     pub grad: &'a StorageBuffer,
     pub first: &'a mut StorageBuffer,
     pub second: &'a mut StorageBuffer,
+    pub dtypes: [DType; 4],
     pub numel: usize,
     pub coefficients: [f32; 7],
 }
 
-/// Runs a batched in-place scaled AdamW update across packed FP32 CUDA buffers on one device.
+/// Runs a batched in-place scaled AdamW update across packed `F32`/`F16`/`BF16` CUDA buffers on one device.
 pub fn run_adamw_f32_multi_cuda(items: &mut [AdamwF32MultiItem<'_>]) -> FireResult<()> {
     if items.is_empty() {
         return Ok(());
@@ -1749,6 +1754,7 @@ pub fn run_adamw_f32_multi_cuda(items: &mut [AdamwF32MultiItem<'_>]) -> FireResu
             grad,
             first,
             second,
+            dtypes: item.dtypes,
             numel: item.numel,
             coefficients: item.coefficients,
         });

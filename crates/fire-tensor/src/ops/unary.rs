@@ -343,7 +343,7 @@ impl GradNode for Softcap15Backward {
             let y = logits.div(&cap)?.tanh()?;
             let one = scalar_const_like(1.0, &y)?;
             let dx = grad.mul(&cap)?.mul(&one.sub(&y.square()?)?)?.div(&cap)?;
-            return Ok(vec![Some(dx.to_dtype(DType::F16)?)]);
+            return Ok(vec![Some(dx.to_dtype(x.dtype())?)]);
         }
         let buf = Tensor::with_two_views(x, grad, |vx, vg| {
             fire_backend::run_softcap15_cuda(vx, Some(vg))
@@ -351,7 +351,7 @@ impl GradNode for Softcap15Backward {
         Ok(vec![Some(Tensor::from_storage_buffer(
             buf,
             x.shape().clone(),
-            DType::F16,
+            x.dtype(),
         ))])
     }
 
@@ -364,24 +364,31 @@ impl GradNode for Softcap15Backward {
     }
 }
 
-struct ScaledRelu2Backward(SavedSlot<(Tensor, SavedTensor)>);
+struct ScaledRelu2Backward {
+    state: SavedSlot<(Tensor, SavedTensor)>,
+    scale: f32,
+}
 
 impl GradNode for ScaledRelu2Backward {
     fn inputs(&self) -> Vec<Tensor> {
-        self.0
+        self.state
             .with_ref(|(x, _)| vec![x.clone()])
             .unwrap_or_default()
     }
 
     fn backward(&self, grad: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
-        let (_inp, saved) = self.0.get()?;
+        let (_inp, saved) = self.state.get()?;
         let x = saved.check_and_get()?;
         if is_grad_enabled() {
-            let half = scalar_const_like(0.5, x)?;
-            return Ok(vec![Some(grad.mul(&x.relu()?.mul(&half)?)?)]);
+            let coeff = scalar_const_like(2.0 * self.scale * self.scale, x)?;
+            return Ok(vec![Some(grad.mul(&x.relu()?.mul(&coeff)?)?)]);
         }
         let buf = Tensor::with_two_views(x, grad, |vx, vg| {
-            fire_backend::run_scaled_relu2_cuda(vx, Some(vg))
+            if self.scale == 1.0 {
+                fire_backend::run_relu2_cuda(vx, Some(vg))
+            } else {
+                fire_backend::run_scaled_relu2_cuda(vx, Some(vg))
+            }
         })?;
         Ok(vec![Some(Tensor::from_storage_buffer(
             buf,
@@ -391,7 +398,124 @@ impl GradNode for ScaledRelu2Backward {
     }
 
     fn release_variables(&self) {
-        self.0.release();
+        self.state.release();
+    }
+}
+
+type SigmoidGatedAddState = (
+    Tensor,
+    Tensor,
+    Tensor,
+    Option<SavedTensor>,
+    Option<SavedTensor>,
+);
+
+struct SigmoidGatedAddBackward {
+    state: SavedSlot<SigmoidGatedAddState>,
+    scale: f32,
+}
+
+impl GradNode for SigmoidGatedAddBackward {
+    fn inputs(&self) -> Vec<Tensor> {
+        self.state
+            .with_ref(|(v, ve, gate, _, _)| vec![v.clone(), ve.clone(), gate.clone()])
+            .unwrap_or_default()
+    }
+
+    fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
+        let (v_orig, ve_orig, gate_orig, saved_ve, saved_gate) = self.state.get()?;
+        let need_dve = ve_orig.requires_grad();
+        let need_dgate = gate_orig.requires_grad();
+        let dv = v_orig.requires_grad().then(|| grad_output.clone());
+        if !need_dve && !need_dgate {
+            return Ok(vec![dv, None, None]);
+        }
+        let gate = saved_gate
+            .as_ref()
+            .ok_or_else(|| {
+                FireError::BackendError("Missing saved gate in SigmoidGatedAddBackward".into())
+            })?
+            .check_and_get()?;
+        let ve = if need_dgate {
+            Some(
+                saved_ve
+                    .as_ref()
+                    .ok_or_else(|| {
+                        FireError::BackendError(
+                            "Missing saved ve in SigmoidGatedAddBackward".into(),
+                        )
+                    })?
+                    .check_and_get()?,
+            )
+        } else {
+            None
+        };
+        if is_grad_enabled() {
+            let to_f32 = |t: &Tensor| -> FireResult<Tensor> {
+                if t.dtype() == DType::F32 {
+                    Ok(t.clone())
+                } else {
+                    t.to_dtype(DType::F32)
+                }
+            };
+            let cast_back = |t: Tensor, dt: DType| -> FireResult<Tensor> {
+                if t.dtype() == dt {
+                    Ok(t)
+                } else {
+                    t.to_dtype(dt)
+                }
+            };
+            let sig = to_f32(gate)?.sigmoid()?;
+            let scale_t = scalar_const_like(self.scale, &sig)?;
+            let scaled_sig = sig.mul(&scale_t)?;
+            let dy_f32 = to_f32(grad_output)?;
+            let dve = if need_dve {
+                let g_exp = scaled_sig.unsqueeze(-1)?;
+                Some(cast_back(dy_f32.mul(&g_exp)?, ve_orig.dtype())?)
+            } else {
+                None
+            };
+            let dgate = if need_dgate {
+                let ve_t = ve.ok_or_else(|| {
+                    FireError::BackendError("Missing saved ve in SigmoidGatedAddBackward".into())
+                })?;
+                let dot = dy_f32.mul(&to_f32(ve_t)?)?.sum_dim(-1, false)?;
+                let one = scalar_const_like(1.0, &sig)?;
+                let dg = dot.mul(&scaled_sig)?.mul(&one.sub(&sig)?)?;
+                Some(cast_back(dg, gate_orig.dtype())?)
+            } else {
+                None
+            };
+            return Ok(vec![dv, dve, dgate]);
+        }
+
+        let (dve_buf, dgate_buf) = match ve {
+            Some(ve_t) => Tensor::with_three_views(grad_output, ve_t, gate, |vg, vve, vgate| {
+                fire_backend::run_sigmoid_gated_add_bwd_cuda(
+                    vg,
+                    Some(vve),
+                    vgate,
+                    need_dve,
+                    need_dgate,
+                    self.scale,
+                )
+            })?,
+            None => Tensor::with_two_views(grad_output, gate, |vg, vgate| {
+                fire_backend::run_sigmoid_gated_add_bwd_cuda(
+                    vg, None, vgate, need_dve, need_dgate, self.scale,
+                )
+            })?,
+        };
+        let dve = dve_buf
+            .map(|buf| Tensor::from_storage_buffer(buf, ve_orig.shape().clone(), ve_orig.dtype()));
+        let dgate = dgate_buf.map(|buf| {
+            Tensor::from_storage_buffer(buf, gate_orig.shape().clone(), gate_orig.dtype())
+        });
+        Ok(vec![dv, dve, dgate])
+    }
+
+    fn release_variables(&self) {
+        self.state.release();
     }
 }
 
@@ -845,7 +969,7 @@ impl Tensor {
         self.unary_op(UnaryOp::Cos, "cos")
     }
 
-    /// Convert CUDA FP16 logits to FP32 and apply 15 * tanh(x / 15).
+    /// Convert CUDA FP16/BF16 logits to FP32 and apply 15 * tanh(x / 15).
     pub fn softcap15(&self) -> FireResult<Self> {
         let buf = self.with_view(|vx| fire_backend::run_softcap15_cuda(vx, None))?;
         let out = Self::from_storage_buffer(buf, self.shape().clone(), DType::F32);
@@ -856,15 +980,108 @@ impl Tensor {
         Ok(out.attach_grad_fn(Arc::new(Softcap15Backward(state))))
     }
 
-    /// CUDA FP16 (ReLU(x) / 2)^2 with FP32 arithmetic and a single output cast.
+    /// CUDA F16/BF16/F32 `(ReLU(x) / 2)^2` with FP32 arithmetic and a single output cast.
     pub fn scaled_relu2(&self) -> FireResult<Self> {
-        let buf = self.with_view(|vx| fire_backend::run_scaled_relu2_cuda(vx, None))?;
+        self.scaled_relu2_impl(0.5)
+    }
+
+    /// CUDA F16/BF16/F32 `ReLU(x)^2` with FP32 arithmetic and a single output cast.
+    pub fn relu2(&self) -> FireResult<Self> {
+        self.scaled_relu2_impl(1.0)
+    }
+
+    fn scaled_relu2_impl(&self, scale: f32) -> FireResult<Self> {
+        let buf = self.with_view(|vx| {
+            if scale == 1.0 {
+                fire_backend::run_relu2_cuda(vx, None)
+            } else {
+                fire_backend::run_scaled_relu2_cuda(vx, None)
+            }
+        })?;
         let out = Self::from_storage_buffer(buf, self.shape().clone(), self.dtype());
         if !is_grad_enabled() || !self.requires_grad() {
             return Ok(out);
         }
         let state = SavedSlot::new((self.clone(), SavedTensor::save(self)?));
-        Ok(out.attach_grad_fn(Arc::new(ScaledRelu2Backward(state))))
+        Ok(out.attach_grad_fn(Arc::new(ScaledRelu2Backward { state, scale })))
+    }
+
+    /// Fused CUDA `self + (scale * sigmoid(gate)).unsqueeze(-1) * ve` across `F32`/`F16`/`BF16`.
+    pub fn sigmoid_gated_add(&self, ve: &Tensor, gate: &Tensor, scale: f32) -> FireResult<Self> {
+        validate_same_device("sigmoid_gated_add", self, ve)?;
+        validate_same_device("sigmoid_gated_add", self, gate)?;
+        if !matches!(self.device(), Device::Cuda(_)) {
+            return Err(FireError::DeviceMismatch(format!(
+                "sigmoid_gated_add expects CUDA tensors, got {}",
+                self.device()
+            )));
+        }
+        if !scale.is_finite() {
+            return Err(FireError::InvalidArgument(format!(
+                "sigmoid_gated_add: scale must be finite, got {scale}"
+            )));
+        }
+        validate_float_dtype("sigmoid_gated_add", self)?;
+        validate_float_dtype("sigmoid_gated_add", ve)?;
+        validate_float_dtype("sigmoid_gated_add", gate)?;
+        if self.dtype() != ve.dtype() {
+            return Err(FireError::DTypeMismatch(format!(
+                "sigmoid_gated_add: input dtype {} != ve dtype {}",
+                self.dtype(),
+                ve.dtype()
+            )));
+        }
+        if !matches!(self.dtype(), DType::F32 | DType::F16 | DType::BF16)
+            || !matches!(gate.dtype(), DType::F32 | DType::F16 | DType::BF16)
+        {
+            return Err(FireError::DTypeMismatch(format!(
+                "sigmoid_gated_add supports F32/F16/BF16, got input={}, gate={}",
+                self.dtype(),
+                gate.dtype()
+            )));
+        }
+        let dims = self.dims();
+        if dims.len() < 2 || dims[dims.len() - 1] == 0 {
+            return Err(FireError::ShapeMismatch(format!(
+                "sigmoid_gated_add expects rank >= 2 with non-empty last dim, got {}",
+                self.shape()
+            )));
+        }
+        if self.shape() != ve.shape() {
+            return Err(FireError::ShapeMismatch(format!(
+                "sigmoid_gated_add: input shape {} != ve shape {}",
+                self.shape(),
+                ve.shape()
+            )));
+        }
+        if gate.dims() != &dims[..dims.len() - 1] {
+            return Err(FireError::ShapeMismatch(format!(
+                "sigmoid_gated_add: gate shape {} must match leading dims of {}",
+                gate.shape(),
+                self.shape()
+            )));
+        }
+        let buf = Tensor::with_three_views(self, ve, gate, |vv, vve, vg| {
+            fire_backend::run_sigmoid_gated_add_fwd_cuda(vv, vve, vg, scale)
+        })?;
+        let out = Self::from_storage_buffer(buf, self.shape().clone(), self.dtype());
+        if !is_grad_enabled()
+            || !(self.requires_grad() || ve.requires_grad() || gate.requires_grad())
+        {
+            return Ok(out);
+        }
+        let saved_ve = gate
+            .requires_grad()
+            .then(|| SavedTensor::save(ve))
+            .transpose()?;
+        let saved_gate = (ve.requires_grad() || gate.requires_grad())
+            .then(|| SavedTensor::save(gate))
+            .transpose()?;
+        let node = SigmoidGatedAddBackward {
+            state: SavedSlot::new((self.clone(), ve.clone(), gate.clone(), saved_ve, saved_gate)),
+            scale,
+        };
+        Ok(out.attach_grad_fn(Arc::new(node)))
     }
 
     /// Elementwise square `self * self`.
@@ -1438,6 +1655,343 @@ mod tests {
             "acosh''(2.0): got {}, expected {expected_d2}",
             g2_2[0]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn softcap15_requires_cuda_and_higher_order_preserves_f16_bf16_dtype() -> FireResult<()> {
+        use super::Softcap15Backward;
+        use crate::autograd::{GradNode, SavedSlot, SavedTensor};
+        use fire_types::DType;
+
+        for dt in [DType::F16, DType::BF16] {
+            let x = Tensor::from_f32(&[-30.0, -3.0, 0.0, 4.5, 25.0], &[5], Device::Cpu)?
+                .to_dtype(dt)?
+                .with_requires_grad(true);
+            assert!(matches!(x.softcap15(), Err(FireError::DeviceMismatch(_))));
+
+            let grad = Tensor::from_f32(&[0.5, -1.25, 2.0, 0.75, -0.5], &[5], Device::Cpu)?;
+            let node = Softcap15Backward(SavedSlot::new((x.clone(), SavedTensor::save(&x)?)));
+            let out = node.backward(&grad)?[0]
+                .clone()
+                .ok_or_else(|| FireError::BackendError("missing softcap15 grad".into()))?;
+            assert_eq!(out.dtype(), dt);
+            assert_eq!(out.dims(), &[5]);
+
+            let x32 = x.to_f32_vec()?;
+            let g32 = grad.to_f32_vec()?;
+            let expected: Vec<f32> = x32
+                .iter()
+                .zip(&g32)
+                .map(|(&xv, &gv)| {
+                    let y = (xv / 15.0).tanh();
+                    gv * (1.0 - y * y)
+                })
+                .collect();
+            assert_close(
+                "softcap15.higher_order",
+                &out.to_f32_vec()?,
+                &expected,
+                2e-2,
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn relu2_and_scaled_relu2_bf16_f16_f32_mock_cuda_forward_backward_and_nan() -> FireResult<()> {
+        use fire_types::DType;
+
+        struct MockCudaGuard(usize);
+        impl Drop for MockCudaGuard {
+            fn drop(&mut self) {
+                let _ = fire_backend::cuda::ops_dispatch::remove_test_cuda_context(self.0);
+            }
+        }
+        let ord = 935usize;
+        let ctx = fire_backend::cuda::ops_dispatch::new_mock_cuda_context(ord)?;
+        let _ = fire_backend::cuda::ops_dispatch::install_test_cuda_context(ord, ctx);
+        let _guard = MockCudaGuard(ord);
+        let dev = Device::Cuda(ord);
+
+        for &(dt, tol) in &[
+            (DType::BF16, 3e-2f32),
+            (DType::F16, 2e-2f32),
+            (DType::F32, 1e-5f32),
+        ] {
+            let raw = [-3.0f32, -0.5, 0.0, 1.5, 3.0, f32::NAN];
+            let g_raw = [1.0f32, 2.0, 3.0, 0.5, -1.25, 1.0];
+            let x_base = Tensor::from_f32(&raw, &[6], Device::Cpu)?
+                .to_dtype(dt)?
+                .to_device(dev)?;
+            let g_gpu = Tensor::from_f32(&g_raw, &[6], Device::Cpu)?
+                .to_dtype(dt)?
+                .to_device(dev)?;
+            let x_q = x_base.to_device(Device::Cpu)?.to_f32_vec()?;
+            let g_q = g_gpu.to_device(Device::Cpu)?.to_f32_vec()?;
+
+            // 1. relu2
+            let x1 = x_base.detach().clone_tensor()?.with_requires_grad(true);
+            let y1 = x1.relu2()?;
+            assert_eq!(y1.dtype(), dt);
+            let y1_v = y1.to_device(Device::Cpu)?.to_f32_vec()?;
+            assert!(y1_v[5].is_nan());
+            let exp_y1: Vec<f32> = x_q[..5].iter().map(|&v| v.max(0.0).powi(2)).collect();
+            assert_close("relu2.fwd", &y1_v[..5], &exp_y1, tol);
+            y1.backward_with_grad(g_gpu.clone())?;
+            let dx1 = x1.grad().expect("relu2 grad");
+            assert_eq!(dx1.dtype(), dt);
+            let dx1_v = dx1.to_device(Device::Cpu)?.to_f32_vec()?;
+            assert!(dx1_v[5].is_nan());
+            let exp_dx1: Vec<f32> = x_q[..5]
+                .iter()
+                .zip(&g_q[..5])
+                .map(|(&v, &g)| 2.0 * v.max(0.0) * g)
+                .collect();
+            assert_close("relu2.bwd", &dx1_v[..5], &exp_dx1, tol);
+
+            // 2. scaled_relu2
+            let x2 = x_base.detach().clone_tensor()?.with_requires_grad(true);
+            let y2 = x2.scaled_relu2()?;
+            assert_eq!(y2.dtype(), dt);
+            let y2_v = y2.to_device(Device::Cpu)?.to_f32_vec()?;
+            assert!(y2_v[5].is_nan());
+            let exp_y2: Vec<f32> = x_q[..5]
+                .iter()
+                .map(|&v| (0.5 * v.max(0.0)).powi(2))
+                .collect();
+            assert_close("scaled_relu2.fwd", &y2_v[..5], &exp_y2, tol);
+            y2.backward_with_grad(g_gpu)?;
+            let dx2 = x2.grad().expect("scaled_relu2 grad");
+            assert_eq!(dx2.dtype(), dt);
+            let dx2_v = dx2.to_device(Device::Cpu)?.to_f32_vec()?;
+            assert!(dx2_v[5].is_nan());
+            let exp_dx2: Vec<f32> = x_q[..5]
+                .iter()
+                .zip(&g_q[..5])
+                .map(|(&v, &g)| 0.5 * v.max(0.0) * g)
+                .collect();
+            assert_close("scaled_relu2.bwd", &dx2_v[..5], &exp_dx2, tol);
+        }
+
+        // Higher-order derivative check (create_graph=true) on F32: d^2/dx^2 relu2(2.0) = 2.0.
+        let xh = Tensor::from_f32(&[-1.0, 2.0], &[2], dev)?.with_requires_grad(true);
+        let yh = xh.relu2()?.sum_dims(&[], false)?;
+        let g1 = grad_ext(&[yh], std::slice::from_ref(&xh), None, false, true, false)?[0]
+            .clone()
+            .expect("relu2 g1");
+        assert_close(
+            "relu2.g1",
+            &g1.to_device(Device::Cpu)?.to_f32_vec()?,
+            &[0.0, 4.0],
+            1e-5,
+        );
+        let g2 = grad_ext(
+            &[g1.sum_dims(&[], false)?],
+            &[xh],
+            None,
+            false,
+            false,
+            false,
+        )?[0]
+            .clone()
+            .expect("relu2 g2");
+        assert_close(
+            "relu2.g2",
+            &g2.to_device(Device::Cpu)?.to_f32_vec()?,
+            &[0.0, 2.0],
+            1e-5,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sigmoid_gated_add_bf16_f16_f32_partial_and_higher_order_mock_cuda() -> FireResult<()> {
+        use fire_types::DType;
+
+        struct MockCudaGuard(usize);
+        impl Drop for MockCudaGuard {
+            fn drop(&mut self) {
+                let _ = fire_backend::cuda::ops_dispatch::remove_test_cuda_context(self.0);
+            }
+        }
+        let ord = 948usize;
+        let ctx = fire_backend::cuda::ops_dispatch::new_mock_cuda_context(ord)?;
+        let _ = fire_backend::cuda::ops_dispatch::install_test_cuda_context(ord, ctx);
+        let _guard = MockCudaGuard(ord);
+        let dev = Device::Cuda(ord);
+
+        // CPU tensors are rejected with DeviceMismatch.
+        let cpu_v = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[2, 2], Device::Cpu)?;
+        let cpu_g = Tensor::from_f32(&[0.5, -0.5], &[2], Device::Cpu)?;
+        assert!(matches!(
+            cpu_v.sigmoid_gated_add(&cpu_v, &cpu_g, 3.0),
+            Err(FireError::DeviceMismatch(_))
+        ));
+
+        let v_raw: Vec<f32> = (0..12).map(|i| (i as f32 - 5.5) * 0.25).collect();
+        let ve_raw: Vec<f32> = (0..12).map(|i| ((i * 3) % 7) as f32 * 0.2 - 0.6).collect();
+        let go_raw: Vec<f32> = (0..12).map(|i| ((i * 5) % 9) as f32 * 0.15 - 0.5).collect();
+        let g_raw = [-1.5f32, 0.25, 1.75];
+        let scale = 3.0f32;
+
+        for &(dt, g_dt, tol) in &[
+            (DType::BF16, DType::BF16, 4e-2f32),
+            (DType::BF16, DType::F32, 4e-2f32),
+            (DType::F16, DType::F16, 2e-2f32),
+            (DType::F32, DType::F32, 1e-5f32),
+        ] {
+            let v = Tensor::from_f32(&v_raw, &[3, 4], Device::Cpu)?
+                .to_dtype(dt)?
+                .to_device(dev)?
+                .detach()
+                .with_requires_grad(true);
+            let ve = Tensor::from_f32(&ve_raw, &[3, 4], Device::Cpu)?
+                .to_dtype(dt)?
+                .to_device(dev)?
+                .detach()
+                .with_requires_grad(true);
+            let gate = Tensor::from_f32(&g_raw, &[3], Device::Cpu)?
+                .to_dtype(g_dt)?
+                .to_device(dev)?
+                .detach()
+                .with_requires_grad(true);
+            let go = Tensor::from_f32(&go_raw, &[3, 4], Device::Cpu)?
+                .to_dtype(dt)?
+                .to_device(dev)?;
+
+            let v_q = v.to_device(Device::Cpu)?.to_f32_vec()?;
+            let ve_q = ve.to_device(Device::Cpu)?.to_f32_vec()?;
+            let g_q = gate.to_device(Device::Cpu)?.to_f32_vec()?;
+            let go_q = go.to_device(Device::Cpu)?.to_f32_vec()?;
+
+            let y = v.sigmoid_gated_add(&ve, &gate, scale)?;
+            assert_eq!(y.dtype(), dt);
+            assert_eq!(y.dims(), &[3, 4]);
+            y.backward_with_grad(go)?;
+
+            let y_v = y.to_device(Device::Cpu)?.to_f32_vec()?;
+            let dv = v.grad().expect("dv");
+            let dve = ve.grad().expect("dve");
+            let dgate = gate.grad().expect("dgate");
+            assert_eq!(dv.dtype(), dt);
+            assert_eq!(dve.dtype(), dt);
+            assert_eq!(dgate.dtype(), g_dt);
+
+            let mut exp_y = vec![0.0f32; 12];
+            let mut exp_dve = vec![0.0f32; 12];
+            let mut exp_dg = vec![0.0f32; 3];
+            for r in 0..3 {
+                let sig = 1.0f32 / (1.0f32 + (-g_q[r]).exp());
+                let g = scale * sig;
+                let mut dot = 0.0f32;
+                for d in 0..4 {
+                    let i = r * 4 + d;
+                    exp_y[i] = v_q[i] + g * ve_q[i];
+                    exp_dve[i] = go_q[i] * g;
+                    dot += go_q[i] * ve_q[i];
+                }
+                exp_dg[r] = dot * g * (1.0f32 - sig);
+            }
+            assert_close("sga.fwd", &y_v, &exp_y, tol);
+            assert_close(
+                "sga.dv",
+                &dv.to_device(Device::Cpu)?.to_f32_vec()?,
+                &go_q,
+                tol,
+            );
+            assert_close(
+                "sga.dve",
+                &dve.to_device(Device::Cpu)?.to_f32_vec()?,
+                &exp_dve,
+                tol,
+            );
+            assert_close(
+                "sga.dgate",
+                &dgate.to_device(Device::Cpu)?.to_f32_vec()?,
+                &exp_dg,
+                tol,
+            );
+        }
+
+        // Partial requires_grad: v-only (zero bwd kernel), ve-only, gate-only.
+        let v_only = Tensor::from_f32(&v_raw, &[3, 4], dev)?.with_requires_grad(true);
+        let ve_no = Tensor::from_f32(&ve_raw, &[3, 4], dev)?;
+        let g_no = Tensor::from_f32(&g_raw, &[3], dev)?;
+        let launches_before = fire_backend::cuda::ops_dispatch::mock_cuda_launch_count();
+        let y_vo = v_only.sigmoid_gated_add(&ve_no, &g_no, scale)?;
+        let launches_after_fwd = fire_backend::cuda::ops_dispatch::mock_cuda_launch_count();
+        assert!(launches_after_fwd > launches_before);
+        y_vo.backward_with_grad(Tensor::from_f32(&go_raw, &[3, 4], dev)?)?;
+        assert_eq!(
+            fire_backend::cuda::ops_dispatch::mock_cuda_launch_count(),
+            launches_after_fwd
+        );
+        assert_close(
+            "sga.v_only",
+            &v_only
+                .grad()
+                .expect("v_only")
+                .to_device(Device::Cpu)?
+                .to_f32_vec()?,
+            &go_raw,
+            1e-5,
+        );
+        assert!(ve_no.grad().is_none() && g_no.grad().is_none());
+
+        let v_no = Tensor::from_f32(&v_raw, &[3, 4], dev)?;
+        let ve_only = Tensor::from_f32(&ve_raw, &[3, 4], dev)?.with_requires_grad(true);
+        v_no.sigmoid_gated_add(&ve_only, &g_no, scale)?
+            .backward_with_grad(Tensor::from_f32(&go_raw, &[3, 4], dev)?)?;
+        assert!(v_no.grad().is_none() && ve_only.grad().is_some() && g_no.grad().is_none());
+
+        let g_only = Tensor::from_f32(&g_raw, &[3], dev)?.with_requires_grad(true);
+        v_no.sigmoid_gated_add(&ve_no, &g_only, scale)?
+            .backward_with_grad(Tensor::from_f32(&go_raw, &[3, 4], dev)?)?;
+        assert!(v_no.grad().is_none() && ve_no.grad().is_none() && g_only.grad().is_some());
+
+        // Higher-order derivative (create_graph=true): check d^2 L / d(gate)^2 and d^2 L / d(ve) d(gate).
+        let vh = Tensor::from_f32(&[0.5, -0.5], &[1, 2], dev)?.with_requires_grad(true);
+        let veh = Tensor::from_f32(&[1.5, -2.0], &[1, 2], dev)?.with_requires_grad(true);
+        let gh = Tensor::from_f32(&[0.6], &[1], dev)?.with_requires_grad(true);
+        let wh = Tensor::from_f32(&[2.0, -3.0], &[1, 2], dev)?;
+        let loss_h = vh
+            .sigmoid_gated_add(&veh, &gh, scale)?
+            .mul(&wh)?
+            .sum_dims(&[], false)?;
+        let g1 = grad_ext(
+            &[loss_h],
+            &[vh.clone(), veh.clone(), gh.clone()],
+            None,
+            false,
+            true,
+            false,
+        )?;
+        let dg1 = g1[2].as_ref().expect("dg1");
+        assert!(dg1.requires_grad());
+        let g2 = grad_ext(
+            &[dg1.sum_dims(&[], false)?],
+            &[veh, gh],
+            None,
+            false,
+            false,
+            false,
+        )?;
+        let d2_ve_g = g2[0]
+            .as_ref()
+            .expect("d2_ve_g")
+            .to_device(Device::Cpu)?
+            .to_f32_vec()?;
+        let d2_gg = g2[1]
+            .as_ref()
+            .expect("d2_gg")
+            .to_device(Device::Cpu)?
+            .to_f32_vec()?;
+        let sig = 1.0f32 / (1.0f32 + (-0.6f32).exp());
+        let dsig = scale * sig * (1.0f32 - sig);
+        let dot = 2.0f32 * 1.5f32 + (-3.0f32) * (-2.0f32);
+        assert_close("sga.d2_ve_g", &d2_ve_g, &[2.0 * dsig, -3.0 * dsig], 1e-4);
+        assert_close("sga.d2_gg", &d2_gg, &[dot * dsig * (1.0 - 2.0 * sig)], 1e-4);
         Ok(())
     }
 }
