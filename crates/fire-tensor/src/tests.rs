@@ -558,6 +558,236 @@ fn linear_fp32_grad_bf16_preserves_fp32_weight_grad_precision_on_mock_cuda() -> 
 }
 
 #[test]
+fn linear_fp32_grad_caches_low_w_in_first_order_and_respects_recast_opt_out() -> FireResult<()> {
+    let ordinal = 724usize;
+    let _guard = MockCudaGuard::install(ordinal)?;
+    let dev = Device::Cuda(ordinal);
+    let ctx = fire_backend::cuda::ops_dispatch::cuda_context_for_ordinal(ordinal)?;
+
+    let (rows, in_f, out_f) = (4usize, 16usize, 6usize);
+    let x_vals: Vec<f32> = (0..rows * in_f)
+        .map(|i| ((i % 7) as f32 - 3.0) * 0.25)
+        .collect();
+    let w_vals: Vec<f32> = (0..out_f * in_f)
+        .map(|i| ((i % 5) as f32 - 2.0) * 0.5)
+        .collect();
+    let dy_vals: Vec<f32> = (0..rows * out_f)
+        .map(|i| ((i % 3) as f32 - 1.0) * 0.5 + 0.25)
+        .collect();
+    let expected = linear_ref(&x_vals, &w_vals, &dy_vals, rows, in_f, out_f);
+
+    struct RunOut {
+        y: Vec<f32>,
+        dx: Vec<f32>,
+        dw: Vec<f32>,
+        active_after_fwd: usize,
+        active_after_bwd: usize,
+        bwd_allocs: u64,
+        bwd_launches: usize,
+    }
+
+    for act_dt in [DType::BF16, DType::F16] {
+        let low_w_bytes = out_f * in_f * act_dt.byte_size();
+        for fp32_out in [false, true] {
+            let run_once = |recast_bwd: bool| -> FireResult<RunOut> {
+                let x = Tensor::from_f32(&x_vals, &[rows, in_f], dev)?
+                    .to_dtype(act_dt)?
+                    .with_requires_grad(true);
+                let w = Tensor::from_f32(&w_vals, &[out_f, in_f], dev)?.with_requires_grad(true);
+                let base_active = ctx.memory_stats().active_bytes;
+
+                let y = x.linear_fp32_grad_2d_with_recast(&w, fp32_out, recast_bwd)?;
+                let active_after_fwd = ctx.memory_stats().active_bytes - base_active;
+                let dy = Tensor::from_f32(&dy_vals, &[rows, out_f], dev)?.to_dtype(y.dtype())?;
+                let allocs_before_bwd = ctx.memory_stats().alloc_calls;
+                let launches_before_bwd =
+                    fire_backend::cuda::ops_dispatch::mock_cuda_launch_count();
+
+                y.backward_with_grad(dy)?;
+
+                let bwd_launches = fire_backend::cuda::ops_dispatch::mock_cuda_launch_count()
+                    - launches_before_bwd;
+                let bwd_allocs = ctx.memory_stats().alloc_calls - allocs_before_bwd;
+                let active_after_bwd = ctx.memory_stats().active_bytes - base_active;
+
+                let dx = x.grad().expect("activation gradient");
+                let dw = w.grad().expect("weight gradient");
+                assert_eq!(dx.dtype(), act_dt);
+                assert_eq!(dw.dtype(), DType::F32);
+                Ok(RunOut {
+                    y: y.to_f32_vec()?,
+                    dx: dx.to_f32_vec()?,
+                    dw: dw.to_f32_vec()?,
+                    active_after_fwd,
+                    active_after_bwd,
+                    bwd_allocs,
+                    bwd_launches,
+                })
+            };
+
+            let cached = run_once(false)?;
+            let recast = run_once(true)?;
+
+            assert_eq!(cached.y, recast.y);
+            assert_eq!(cached.dx, recast.dx);
+            assert_eq!(cached.dw, recast.dw);
+            assert_close_slice(&cached.y, &expected.y, 1e-4, "cached y");
+            assert_close_slice(&cached.dx, &expected.dx, 1e-4, "cached dx");
+            assert_close_slice(&cached.dw, &expected.dw, 1e-4, "cached dw");
+
+            // Cached mode holds `low_w` between forward and backward, skips re-allocating it
+            // in backward, and releases it immediately via `release_variables()`.
+            assert_eq!(
+                cached.active_after_fwd,
+                recast.active_after_fwd + low_w_bytes
+            );
+            assert_eq!(recast.bwd_allocs, cached.bwd_allocs + 1);
+            assert_eq!(cached.active_after_bwd, recast.active_after_bwd);
+
+            // Take the minimum single-backward launch delta across trials so concurrent mock
+            // CUDA tests (which can only add >= 0 to the global counter) cannot cause flakiness.
+            let mut min_cached_launches = usize::MAX;
+            let mut min_recast_launches = usize::MAX;
+            for _ in 0..16 {
+                min_cached_launches = min_cached_launches.min(run_once(false)?.bwd_launches);
+                min_recast_launches = min_recast_launches.min(run_once(true)?.bwd_launches);
+            }
+            assert!(
+                min_cached_launches < min_recast_launches,
+                "expected cached backward launches ({min_cached_launches}) < recast launches ({min_recast_launches}) for {act_dt:?}, fp32_out={fp32_out}"
+            );
+        }
+
+        // When `x` does not require grad, `low_w` is dropped immediately even in cached mode.
+        let x_frozen = Tensor::from_f32(&x_vals, &[rows, in_f], dev)?.to_dtype(act_dt)?;
+        let w_only = Tensor::from_f32(&w_vals, &[out_f, in_f], dev)?.with_requires_grad(true);
+        let base_active = ctx.memory_stats().active_bytes;
+        let y_cached = x_frozen.linear_fp32_grad_2d_with_recast(&w_only, false, false)?;
+        let active_cached = ctx.memory_stats().active_bytes - base_active;
+        drop(y_cached);
+        let y_recast = x_frozen.linear_fp32_grad_2d_with_recast(&w_only, false, true)?;
+        let active_recast = ctx.memory_stats().active_bytes - base_active;
+        assert_eq!(active_cached, active_recast);
+        y_recast.backward_with_grad(
+            Tensor::from_f32(&dy_vals, &[rows, out_f], dev)?.to_dtype(act_dt)?,
+        )?;
+        assert!(x_frozen.grad().is_none());
+        assert_close_slice(
+            &w_only.grad().expect("weight-only dw").to_f32_vec()?,
+            &expected.dw,
+            1e-4,
+            "weight-only dw",
+        );
+
+        // Cached mode must still detect in-place mutations to the FP32 master weight.
+        let x_ver = Tensor::from_f32(&x_vals, &[rows, in_f], dev)?
+            .to_dtype(act_dt)?
+            .with_requires_grad(true);
+        let w_ver = Tensor::from_f32(&w_vals, &[out_f, in_f], dev)?.with_requires_grad(true);
+        let y_ver = x_ver.linear_fp32_grad_2d_with_recast(&w_ver, false, false)?;
+        w_ver.add_scaled_(&Tensor::ones(&[out_f, in_f], DType::F32, dev)?, 0.25)?;
+        let dy_ver = Tensor::ones(&[rows, out_f], act_dt, dev)?;
+        assert!(matches!(
+            y_ver.backward_with_grad(dy_ver),
+            Err(FireError::VersionMismatch(_))
+        ));
+
+        // Higher-order AD (`create_graph = true`) with `recast_bwd = false` must differentiate
+        // through the FP32 master weight, not the detached `saved_low_w`.
+        let x_ho1 = Tensor::from_f32(&[1.0, -0.5, 0.25, 0.75], &[2, 2], dev)?
+            .to_dtype(act_dt)?
+            .with_requires_grad(true);
+        let w_ho1 = Tensor::from_f32(&[0.5, -1.0], &[1, 2], dev)?.with_requires_grad(true);
+        let y_ho1 = x_ho1.linear_fp32_grad_2d_with_recast(&w_ho1, false, false)?;
+        let gx1_only = crate::autograd::grad_ext(
+            &[y_ho1.sum_dims(&[], false)?],
+            std::slice::from_ref(&x_ho1),
+            None,
+            false,
+            true,
+            false,
+        )?[0]
+            .clone()
+            .expect("1st-order dx with create_graph");
+        // For loss = sum(y), dy = 1 and dx = 1 @ W, so d(sum(dx))/dW = [rows, rows] = [2, 2].
+        let d_dx_dw = crate::autograd::grad_ext(
+            &[gx1_only.sum_dims(&[], false)?],
+            std::slice::from_ref(&w_ho1),
+            None,
+            false,
+            false,
+            false,
+        )?[0]
+            .clone()
+            .expect("2nd-order d(sum(dx))/dw");
+        assert_eq!(d_dx_dw.dtype(), DType::F32);
+        assert_eq!(d_dx_dw.to_f32_vec()?, vec![2.0, 2.0]);
+
+        // Full quadratic 2nd-order AD (`loss = sum(y^2)`) must match recast mode and exact math.
+        let run_ho_quad = |recast_bwd: bool| -> FireResult<[Vec<f32>; 4]> {
+            let x_ho = Tensor::from_f32(&[1.0, -0.5, 0.25, 0.75], &[2, 2], dev)?
+                .to_dtype(act_dt)?
+                .with_requires_grad(true);
+            let w_ho = Tensor::from_f32(&[0.5, -1.0], &[1, 2], dev)?.with_requires_grad(true);
+            let y_ho = x_ho.linear_fp32_grad_2d_with_recast(&w_ho, true, recast_bwd)?;
+            let loss_ho = y_ho.mul(&y_ho)?.sum_dims(&[], false)?;
+            let g1 = crate::autograd::grad_ext(
+                &[loss_ho],
+                &[x_ho.clone(), w_ho.clone()],
+                None,
+                false,
+                true,
+                false,
+            )?;
+            let gx1 = g1[0].as_ref().expect("1st-order dx");
+            let gw1 = g1[1].as_ref().expect("1st-order dw");
+            let g2_from_dx = crate::autograd::grad_ext(
+                &[gx1.sum_dims(&[], false)?],
+                &[x_ho.clone(), w_ho.clone()],
+                None,
+                true,
+                false,
+                false,
+            )?;
+            let g2_from_dw = crate::autograd::grad_ext(
+                &[gw1.sum_dims(&[], false)?],
+                &[x_ho, w_ho],
+                None,
+                false,
+                false,
+                false,
+            )?;
+            let dx_dw = g2_from_dx[1].as_ref().expect("d(sum(dx))/dw");
+            let dw_dw = g2_from_dw[1].as_ref().expect("d(sum(dw))/dw");
+            assert_eq!(dx_dw.dtype(), DType::F32);
+            assert_eq!(dw_dw.dtype(), DType::F32);
+            Ok([
+                g2_from_dx[0]
+                    .as_ref()
+                    .expect("d(sum(dx))/dx")
+                    .to_f32_vec()?,
+                dx_dw.to_f32_vec()?,
+                g2_from_dw[0]
+                    .as_ref()
+                    .expect("d(sum(dw))/dx")
+                    .to_f32_vec()?,
+                dw_dw.to_f32_vec()?,
+            ])
+        };
+
+        let ho_cached = run_ho_quad(false)?;
+        let ho_recast = run_ho_quad(true)?;
+        assert_eq!(ho_cached, ho_recast);
+        // X_sum = [1.25, 0.25], W = [0.5, -1.0]:
+        //   sum(W) = -0.5, X_sum . W = 0.375
+        //   d(sum(dx))/dW_k = 2 * X_sum_k * sum(W) + 2 * (X_sum . W) = [-0.5, 0.5]
+        assert_close_slice(&ho_cached[1], &[-0.5, 0.5], 1e-4, "2nd-order d(sum(dx))/dw");
+    }
+
+    Ok(())
+}
+
+#[test]
 fn matmul_fp32_out_bf16_and_dtype_guards_on_mock_cuda() -> FireResult<()> {
     let _guard = MockCudaGuard::install(723)?;
     let dev = Device::Cuda(723);
