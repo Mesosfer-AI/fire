@@ -756,6 +756,18 @@ pub extern "C" fn fire_relu2(x: u64) -> u64 {
     catch_handle(|| insert_tensor(get_tensor(x)?.relu2()?))
 }
 
+/// Computes `v + (scale * sigmoid(gate)).unsqueeze(-1) * ve` on CUDA FP16/BF16/FP32 tensors.
+#[no_mangle]
+pub extern "C" fn fire_sigmoid_gated_add(v: u64, ve: u64, gate: u64, scale: f32) -> u64 {
+    catch_handle(|| {
+        insert_tensor(get_tensor(v)?.sigmoid_gated_add(
+            &get_tensor(ve)?,
+            &get_tensor(gate)?,
+            scale,
+        )?)
+    })
+}
+
 /// Fused half-split RoPE + unweighted RMSNorm + scalar scale (`scale * rms_norm(rope(x))`).
 #[no_mangle]
 pub extern "C" fn fire_rope_rms_norm(

@@ -24,7 +24,6 @@ def _is_contiguous(t: Tensor) -> bool:
     c = t.is_contiguous
     return bool(c() if callable(c) else c)
 
-
 def _linear_general(input: Tensor, weight: Tensor, bias: Tensor | None, *, fp32_out: bool) -> Tensor:
     in_dt = str(input.dtype)
     if fp32_out or (in_dt in ("f16", "bf16") and str(weight.dtype) == "f32"):
@@ -40,7 +39,6 @@ def _linear_general(input: Tensor, weight: Tensor, bias: Tensor | None, *, fp32_
         b = bias if str(bias.dtype) == str(out.dtype) else bias.to(dtype=str(out.dtype))
         out = out + b
     return out
-
 
 def linear_fp32_grad(
     input: Tensor, weight: Tensor, bias: Tensor | None = None, *, fp32_out: bool = False
@@ -63,7 +61,6 @@ def linear_fp32_grad(
         return out
     return _linear_general(x, w, bias, fp32_out=bool(fp32_out))
 
-
 def matmul_fp32_out(input: Tensor, other: Tensor) -> Tensor:
     """Matrix multiplication with FP32 accumulation and output, using CUDA FP16/BF16 tensor cores when eligible."""
     a = _check_tensor(input, "input", "matmul_fp32_out")
@@ -77,7 +74,6 @@ def matmul_fp32_out(input: Tensor, other: Tensor) -> Tensor:
             return flat.matmul_fp32_out(b).reshape(*a.shape[:-1], b.shape[1])
     return a.float() @ b.float()
 
-
 def relu2(input: Tensor) -> Tensor:
     """Computes `ReLU(input)^2` with CUDA fusion when eligible."""
     x = _check_tensor(input, "input", "relu2")
@@ -87,7 +83,6 @@ def relu2(input: Tensor) -> Tensor:
         return ops.relu(x.float()).square().to(dtype="f16")
     return ops.relu(x).square()
 
-
 def scaled_relu2(input: Tensor) -> Tensor:
     """Computes `(ReLU(input) * 0.5)^2` with FP16-safe scaling and CUDA fusion when eligible."""
     x = _check_tensor(input, "input", "scaled_relu2")
@@ -96,7 +91,6 @@ def scaled_relu2(input: Tensor) -> Tensor:
     if str(x.dtype) == "f16":
         return (ops.relu(x.float()) * 0.5).square().to(dtype="f16")
     return (ops.relu(x) * 0.5).square()
-
 
 def mlp_residual4(stream: Tensor, projection: Tensor) -> Tensor:
     """Adds `4.0 * projection` to `stream`, using fused CUDA residual accumulation when eligible."""
@@ -111,7 +105,6 @@ def mlp_residual4(stream: Tensor, projection: Tensor) -> Tensor:
         return s.mlp_residual4(p)
     proj = p if str(p.dtype) == str(s.dtype) else p.to(dtype=str(s.dtype))
     return s + proj * 4.0
-
 
 def residual_rms_norm(
     stream: Tensor, branch: Tensor, eps: float = 1e-5, *, out_dtype: Any = None
@@ -140,7 +133,6 @@ def residual_rms_norm(
     if eff_dt is not None and str(normed.dtype) != eff_dt:
         normed = normed.to(dtype=eff_dt)
     return res, normed
-
 
 def mix_rms_norm(
     stream: Tensor, branch: Tensor, scale_stream: Tensor | float, scale_branch: Tensor | float,
@@ -179,7 +171,6 @@ def mix_rms_norm(
         normed = normed.to(dtype=eff_dt)
     return res, normed
 
-
 def logit_softcap(logits: Tensor, cap: float = 15.0) -> Tensor:
     """Applies `cap * tanh(logits.float() / cap)`, using fused CUDA `softcap15` for FP16/BF16 cap=15."""
     x = _check_tensor(logits, "logits", "logit_softcap")
@@ -189,7 +180,6 @@ def logit_softcap(logits: Tensor, cap: float = 15.0) -> Tensor:
     if _is_cuda(x) and str(x.dtype) in ("f16", "bf16") and c == 15.0:
         return x.softcap15()
     return (x.float() / c).tanh() * c
-
 
 def rope_rms_norm(
     input: Tensor, cos: Tensor, sin: Tensor, weight: Tensor | None = None,
@@ -233,6 +223,23 @@ def rope_rms_norm(
     normed = ops.rms_norm(rot, w, eps=eps_f)
     return normed if scale_f == 1.0 else normed * scale_f
 
+def sigmoid_gated_add(input: Tensor, value_embed: Tensor, gate_logits: Tensor, scale: float = 3.0) -> Tensor:
+    """Computes `input + (scale * sigmoid(gate_logits)).unsqueeze(-1) * value_embed` with CUDA fusion."""
+    v = _check_tensor(input, "input", "sigmoid_gated_add")
+    ve = _check_tensor(value_embed, "value_embed", "sigmoid_gated_add")
+    gl = _check_tensor(gate_logits, "gate_logits", "sigmoid_gated_add")
+    if isinstance(scale, bool) or not isinstance(scale, (int, float)) or not math.isfinite(float(scale)):
+        raise _ffi.FireError(f"sigmoid_gated_add: scale must be finite, got {scale!r}", code="INVALID_ARGUMENT")
+    if tuple(v.shape) != tuple(ve.shape) or v.ndim < 2 or v.shape[-1] < 1 or tuple(gl.shape) != tuple(v.shape[:-1]):
+        raise _ffi.FireError(f"sigmoid_gated_add: invalid shapes input={tuple(v.shape)} value_embed={tuple(ve.shape)} gate_logits={tuple(gl.shape)}", code="SHAPE_MISMATCH")
+    s, v_dt, ve_dt, g_dt = float(scale), str(v.dtype), str(ve.dtype), str(gl.dtype)
+    if _is_cuda(v) and _is_cuda(ve) and _is_cuda(gl) and str(v.device) == str(ve.device) == str(gl.device) and v_dt == ve_dt and v_dt in ("f16", "bf16", "f32") and g_dt in ("f16", "bf16", "f32"):
+        return v.sigmoid_gated_add(ve, gl, s)
+    g = ops.sigmoid(gl)
+    g = g if str(g.dtype) == v_dt else g.to(dtype=v_dt)
+    g = g if s == 1.0 else g * s
+    ve_c = ve if ve_dt == v_dt else ve.to(dtype=v_dt)
+    return v + g.unsqueeze(-1) * ve_c
 
 def _iter_modules(root: Any) -> Iterator[Any]:
     seen: set[int] = set()
@@ -255,13 +262,11 @@ def _iter_modules(root: Any) -> Iterator[Any]:
             for _, child in iter_children():
                 queue.append(child)
 
-
 def _fp32_weight_linear_forward(layer: Any, x: Tensor, *, fp32_out: bool) -> Tensor:
     bias = getattr(layer, "bias", None)
     if str(x.dtype) in ("f16", "bf16"):
         return linear_fp32_grad(x, layer.weight, bias, fp32_out=fp32_out)
     return _linear_general(x, layer.weight, bias, fp32_out=fp32_out)
-
 
 def install_fp32_linear_weights(module: Any, *, fp32_out_modules: Iterable[Any] = ()) -> int:
     """Patches `nn.Linear` submodules with FP32 weights to route FP16/BF16 inputs through `linear_fp32_grad`."""
@@ -279,9 +284,8 @@ def install_fp32_linear_weights(module: Any, *, fp32_out_modules: Iterable[Any] 
                 patched += 1
     return patched
 
-
 __all__ = [
     "linear_fp32_grad", "matmul_fp32_out", "relu2", "scaled_relu2", "mlp_residual4",
     "residual_rms_norm", "mix_rms_norm", "logit_softcap", "rope_rms_norm",
-    "install_fp32_linear_weights",
+    "sigmoid_gated_add", "install_fp32_linear_weights",
 ]

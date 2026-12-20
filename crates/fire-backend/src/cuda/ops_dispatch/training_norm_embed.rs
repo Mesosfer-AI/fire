@@ -77,6 +77,103 @@ extern "C" __global__ void fire_weighted_residual_bwd(
 "#
 );
 
+/// Fused forward and backward for `v + (scale * sigmoid(gate)) * ve` across `F32`/`F16`/`BF16`.
+///
+/// Uses one warp per row with warp-shuffle reduction for `dgate` (zero atomics, zero scratch).
+pub(crate) const CUDA_SIGMOID_GATED_ADD_SRC: &str = concat!(
+    cuda_dtype_header_str!(),
+    r#"
+extern "C" __global__ void fire_sigmoid_gated_add_fwd(
+    const unsigned char* v, const unsigned char* ve, const unsigned char* gate,
+    unsigned char* out,
+    unsigned long long vo, unsigned long long veo, unsigned long long go,
+    unsigned long long rows, unsigned long long dim,
+    int dt, int g_dt, float scale) {
+    unsigned int lane = threadIdx.x & 31u;
+    unsigned int warps = blockDim.x >> 5u;
+    unsigned long long step = (unsigned long long)gridDim.x * (unsigned long long)warps;
+    for (unsigned long long row = (unsigned long long)blockIdx.x * (unsigned long long)warps + (threadIdx.x >> 5u);
+         row < rows; row += step) {
+        float gl = (lane == 0u) ? fire_load_elem(gate, go + row, g_dt) : 0.f;
+        gl = __shfl_sync(0xffffffffu, gl, 0);
+        float sig = 1.f / (1.f + expf(-gl));
+        float g = scale * sig;
+        unsigned long long base = row * dim;
+        for (unsigned long long d = lane; d < dim; d += 32ULL) {
+            float val = fire_load_elem(v, vo + base + d, dt)
+                      + g * fire_load_elem(ve, veo + base + d, dt);
+            fire_store_elem(out, base + d, dt, val);
+        }
+    }
+}
+
+extern "C" __global__ void fire_sigmoid_gated_add_bwd(
+    const unsigned char* grad_out, const unsigned char* ve, const unsigned char* gate,
+    unsigned char* dve, unsigned char* dgate,
+    unsigned long long goo, unsigned long long veo, unsigned long long go,
+    unsigned long long rows, unsigned long long dim,
+    int dt, int g_dt, float scale) {
+    unsigned int lane = threadIdx.x & 31u;
+    unsigned int warps = blockDim.x >> 5u;
+    unsigned long long step = (unsigned long long)gridDim.x * (unsigned long long)warps;
+    for (unsigned long long row = (unsigned long long)blockIdx.x * (unsigned long long)warps + (threadIdx.x >> 5u);
+         row < rows; row += step) {
+        float gl = (lane == 0u) ? fire_load_elem(gate, go + row, g_dt) : 0.f;
+        gl = __shfl_sync(0xffffffffu, gl, 0);
+        float sig = 1.f / (1.f + expf(-gl));
+        float g = scale * sig;
+        float dg_factor = g * (1.f - sig);
+        float acc = 0.f;
+        unsigned long long base = row * dim;
+        for (unsigned long long d = lane; d < dim; d += 32ULL) {
+            float dy = fire_load_elem(grad_out, goo + base + d, dt);
+            if (dve) fire_store_elem(dve, base + d, dt, dy * g);
+            if (dgate) acc += dy * fire_load_elem(ve, veo + base + d, dt);
+        }
+        if (dgate) {
+            for (int off = 16; off > 0; off >>= 1) {
+                acc += __shfl_down_sync(0xffffffffu, acc, off);
+            }
+            if (lane == 0u) fire_store_elem(dgate, row, g_dt, acc * dg_factor);
+        }
+    }
+}
+"#
+);
+
+fn validate_sigmoid_gated_add_shapes(
+    main_shape: &Shape,
+    gate_shape: &Shape,
+    scale: f32,
+    op: &str,
+) -> FireResult<(usize, usize, usize)> {
+    if !scale.is_finite() {
+        return Err(FireError::InvalidArgument(format!(
+            "{op}: scale must be finite, got {scale}"
+        )));
+    }
+    let dims = main_shape.dims();
+    if dims.len() < 2 {
+        return Err(FireError::ShapeMismatch(format!(
+            "{op}: expects rank >= 2, got {main_shape}"
+        )));
+    }
+    let dim = dims[dims.len() - 1];
+    if dim == 0 {
+        return Err(FireError::ShapeMismatch(format!(
+            "{op}: last dim must be >= 1, got {main_shape}"
+        )));
+    }
+    if gate_shape.dims() != &dims[..dims.len() - 1] {
+        return Err(FireError::ShapeMismatch(format!(
+            "{op}: gate shape {gate_shape} must match leading dims of {main_shape}"
+        )));
+    }
+    let n = main_shape.checked_numel()?;
+    let rows = gate_shape.checked_numel()?;
+    Ok((rows, dim, n))
+}
+
 impl CudaContext {
     // 4. Fused Extended Cross-Entropy Forward, Backward, & Valid Target Count
 
@@ -1033,6 +1130,193 @@ impl CudaContext {
         Ok(out)
     }
 
+    pub(crate) fn run_sigmoid_gated_add_fwd(
+        &self,
+        v: TensorView<'_>,
+        ve: TensorView<'_>,
+        gate: TensorView<'_>,
+        mut scale: f32,
+    ) -> FireResult<CudaBuffer> {
+        const OP: &str = "sigmoid_gated_add";
+        let (rows, dim, n) = validate_sigmoid_gated_add_shapes(v.shape, gate.shape, scale, OP)?;
+        if v.shape != ve.shape {
+            return Err(FireError::ShapeMismatch(format!(
+                "{OP}: v shape {} != ve shape {}",
+                v.shape, ve.shape
+            )));
+        }
+        if v.dtype != ve.dtype {
+            return Err(FireError::DTypeMismatch(format!(
+                "{OP}: v dtype {} != ve dtype {}",
+                v.dtype, ve.dtype
+            )));
+        }
+        let mut dt = cuda_nanochat_float_dtype_code(v.dtype)?;
+        let mut g_dt = cuda_nanochat_float_dtype_code(gate.dtype)?;
+        let _ = self.require_cuda_buf_nc(&v, OP, "v")?;
+        let _ = self.require_cuda_buf_nc(&ve, OP, "ve")?;
+        let _ = self.require_cuda_buf_nc(&gate, OP, "gate")?;
+        let out = self
+            .pool
+            .alloc_uninit(checked_elem_bytes(n, v.dtype.byte_size(), OP, "out")?)?;
+        if n == 0 {
+            return Ok(out);
+        }
+        let (v_ref, vo_sz) = self.ensure_contiguous_cuda_nc(v, OP, "v")?;
+        let (ve_ref, veo_sz) = self.ensure_contiguous_cuda_nc(ve, OP, "ve")?;
+        let (g_ref, go_sz) = self.ensure_contiguous_cuda_nc(gate, OP, "gate")?;
+        let mut v_ptr = v_ref.device_ptr();
+        let mut ve_ptr = ve_ref.device_ptr();
+        let mut g_ptr = g_ref.device_ptr();
+        let mut out_ptr = out.device_ptr();
+        let mut vo = checked_u64(vo_sz, OP, "vo")?;
+        let mut veo = checked_u64(veo_sz, OP, "veo")?;
+        let mut go = checked_u64(go_sz, OP, "go")?;
+        let mut rows_u64 = checked_u64(rows, OP, "rows")?;
+        let mut dim_u64 = checked_u64(dim, OP, "dim")?;
+        let mut args = [
+            arg_ptr(&mut v_ptr),
+            arg_ptr(&mut ve_ptr),
+            arg_ptr(&mut g_ptr),
+            arg_ptr(&mut out_ptr),
+            arg_ptr(&mut vo),
+            arg_ptr(&mut veo),
+            arg_ptr(&mut go),
+            arg_ptr(&mut rows_u64),
+            arg_ptr(&mut dim_u64),
+            arg_ptr(&mut dt),
+            arg_ptr(&mut g_dt),
+            arg_ptr(&mut scale),
+        ];
+        // SAFETY: All input and output buffers belong to `self.pool` with validated contiguous
+        // ranges; `args` matches `fire_sigmoid_gated_add_fwd` (12 parameters).
+        unsafe {
+            self.launch_cached_kernel(
+                "fire_sigmoid_gated_add_fwd",
+                CUDA_SIGMOID_GATED_ADD_SRC,
+                &[],
+                grid_rows_strided(rows.div_ceil(8), OP)?,
+                [BLOCK_1D, 1, 1],
+                0,
+                &mut args,
+            )?;
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn run_sigmoid_gated_add_bwd(
+        &self,
+        grad_out: TensorView<'_>,
+        ve: Option<TensorView<'_>>,
+        gate: TensorView<'_>,
+        need_dve: bool,
+        need_dgate: bool,
+        mut scale: f32,
+    ) -> FireResult<(Option<CudaBuffer>, Option<CudaBuffer>)> {
+        const OP: &str = "sigmoid_gated_add_bwd";
+        let (rows, dim, n) =
+            validate_sigmoid_gated_add_shapes(grad_out.shape, gate.shape, scale, OP)?;
+        let mut dt = cuda_nanochat_float_dtype_code(grad_out.dtype)?;
+        let mut g_dt = cuda_nanochat_float_dtype_code(gate.dtype)?;
+        let _ = self.require_cuda_buf_nc(&grad_out, OP, "grad_out")?;
+        let _ = self.require_cuda_buf_nc(&gate, OP, "gate")?;
+        if need_dgate && ve.is_none() {
+            return Err(FireError::InvalidArgument(format!(
+                "{OP}: requires ve when need_dgate is true"
+            )));
+        }
+        if let Some(vev) = ve {
+            if vev.shape != grad_out.shape {
+                return Err(FireError::ShapeMismatch(format!(
+                    "{OP}: ve shape {} != grad_out shape {}",
+                    vev.shape, grad_out.shape
+                )));
+            }
+            if vev.dtype != grad_out.dtype {
+                return Err(FireError::DTypeMismatch(format!(
+                    "{OP}: ve dtype {} != grad_out dtype {}",
+                    vev.dtype, grad_out.dtype
+                )));
+            }
+            let _ = self.require_cuda_buf_nc(&vev, OP, "ve")?;
+        }
+        if !need_dve && !need_dgate {
+            return Ok((None, None));
+        }
+        let dve = need_dve
+            .then(|| {
+                self.pool.alloc_uninit(checked_elem_bytes(
+                    n,
+                    grad_out.dtype.byte_size(),
+                    OP,
+                    "dve",
+                )?)
+            })
+            .transpose()?;
+        let dgate = need_dgate
+            .then(|| {
+                self.pool.alloc_uninit(checked_elem_bytes(
+                    rows,
+                    gate.dtype.byte_size(),
+                    OP,
+                    "dgate",
+                )?)
+            })
+            .transpose()?;
+        if n == 0 {
+            return Ok((dve, dgate));
+        }
+        let (go_ref, goo_sz) = self.ensure_contiguous_cuda_nc(grad_out, OP, "grad_out")?;
+        let ve_ref = if need_dgate {
+            ve.map(|v| self.ensure_contiguous_cuda_nc(v, OP, "ve"))
+                .transpose()?
+        } else {
+            None
+        };
+        let (g_ref, go_sz) = self.ensure_contiguous_cuda_nc(gate, OP, "gate")?;
+        let mut go_ptr = go_ref.device_ptr();
+        let (mut ve_ptr, veo_sz) = ve_ref
+            .as_ref()
+            .map_or((0u64, 0usize), |(b, off)| (b.device_ptr(), *off));
+        let mut g_ptr = g_ref.device_ptr();
+        let mut dve_ptr = dve.as_ref().map_or(0u64, CudaBuffer::device_ptr);
+        let mut dg_ptr = dgate.as_ref().map_or(0u64, CudaBuffer::device_ptr);
+        let mut goo = checked_u64(goo_sz, OP, "goo")?;
+        let mut veo = checked_u64(veo_sz, OP, "veo")?;
+        let mut go = checked_u64(go_sz, OP, "go")?;
+        let mut rows_u64 = checked_u64(rows, OP, "rows")?;
+        let mut dim_u64 = checked_u64(dim, OP, "dim")?;
+        let mut args = [
+            arg_ptr(&mut go_ptr),
+            arg_ptr(&mut ve_ptr),
+            arg_ptr(&mut g_ptr),
+            arg_ptr(&mut dve_ptr),
+            arg_ptr(&mut dg_ptr),
+            arg_ptr(&mut goo),
+            arg_ptr(&mut veo),
+            arg_ptr(&mut go),
+            arg_ptr(&mut rows_u64),
+            arg_ptr(&mut dim_u64),
+            arg_ptr(&mut dt),
+            arg_ptr(&mut g_dt),
+            arg_ptr(&mut scale),
+        ];
+        // SAFETY: All non-null buffers belong to `self.pool` with validated contiguous ranges;
+        // `ve` is non-null whenever `dgate` is non-null; `args` matches `fire_sigmoid_gated_add_bwd`.
+        unsafe {
+            self.launch_cached_kernel(
+                "fire_sigmoid_gated_add_bwd",
+                CUDA_SIGMOID_GATED_ADD_SRC,
+                &[],
+                grid_rows_strided(rows.div_ceil(8), OP)?,
+                [BLOCK_1D, 1, 1],
+                0,
+                &mut args,
+            )?;
+        }
+        Ok((dve, dgate))
+    }
+
     /// Runs analytical unary backward for any [`UnaryOp`] natively on CUDA (`F32`/`F16`/`BF16`),
     /// materializing strided inputs via `run_contiguous_copy`.
     pub fn run_unary_backward(
@@ -1490,7 +1774,7 @@ impl CudaContext {
 mod residual_rms_tests {
     use fire_types::{DType, FireError, FireResult, Shape, Strides};
 
-    use super::CUDA_WEIGHTED_RESIDUAL_BWD_SRC;
+    use super::{CUDA_SIGMOID_GATED_ADD_SRC, CUDA_WEIGHTED_RESIDUAL_BWD_SRC};
     use crate::cuda::kernels_nanochat::{
         CUDA_MLP_RESIDUAL_SRC, CUDA_RESIDUAL_RMS768_SRC, CUDA_SCALED_RELU2_SRC,
     };
@@ -1506,6 +1790,16 @@ mod residual_rms_tests {
                 CUDA_WEIGHTED_RESIDUAL_BWD_SRC,
                 "fire_weighted_residual_bwd",
                 20usize,
+            ),
+            (
+                CUDA_SIGMOID_GATED_ADD_SRC,
+                "fire_sigmoid_gated_add_fwd",
+                12usize,
+            ),
+            (
+                CUDA_SIGMOID_GATED_ADD_SRC,
+                "fire_sigmoid_gated_add_bwd",
+                13usize,
             ),
             (CUDA_MLP_RESIDUAL_SRC, "fire_mlp_residual4", 9usize),
             (CUDA_SCALED_RELU2_SRC, "fire_scaled_relu2", 8usize),
