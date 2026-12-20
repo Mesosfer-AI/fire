@@ -167,12 +167,12 @@ def mix_rms_norm(
 
 
 def logit_softcap(logits: Tensor, cap: float = 15.0) -> Tensor:
-    """Applies `cap * tanh(logits.float() / cap)`, using fused CUDA `softcap15` for FP16 cap=15."""
+    """Applies `cap * tanh(logits.float() / cap)`, using fused CUDA `softcap15` for FP16/BF16 cap=15."""
     x = _check_tensor(logits, "logits", "logit_softcap")
     if isinstance(cap, bool) or not isinstance(cap, (int, float)) or not math.isfinite(float(cap)) or float(cap) <= 0.0:
         raise _ffi.FireError(f"logit_softcap: cap must be finite and > 0, got {cap!r}", code="INVALID_ARGUMENT")
     c = float(cap)
-    if _is_cuda(x) and str(x.dtype) == "f16" and c == 15.0:
+    if _is_cuda(x) and str(x.dtype) in ("f16", "bf16") and c == 15.0:
         return x.softcap15()
     return (x.float() / c).tanh() * c
 
