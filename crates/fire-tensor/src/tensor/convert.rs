@@ -221,8 +221,7 @@ impl Tensor {
                 "Cannot copy materialized data from Meta device to {target}"
             )));
         } else if self.is_dense_packed() {
-            self.storage()
-                .with_buffer(|b| b.copy_to_device_async(target, non_blocking))?
+            self.with_storage(|s| s.with_buffer(|b| b.copy_to_device_async(target, non_blocking)))?
         } else {
             let contiguous_buf = self.with_view(fire_backend::materialize_contiguous)?;
             contiguous_buf.copy_to_device_async(target, non_blocking)?
@@ -296,7 +295,7 @@ impl Tensor {
 
     fn read_packed<T>(&self, read: fn(&StorageBuffer) -> FireResult<T>) -> FireResult<T> {
         if self.is_dense_packed() {
-            self.storage().with_buffer(read)
+            self.with_storage(|s| s.with_buffer(read))
         } else {
             let buf = self.with_view(fire_backend::materialize_contiguous)?;
             read(&buf)

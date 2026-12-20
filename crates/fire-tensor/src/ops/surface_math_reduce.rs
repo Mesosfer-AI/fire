@@ -208,16 +208,11 @@ impl GradNode for ComplexInvHyperbolicBackward {
     }
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
-        let (z_orig, saved_z) = self.state.get()?;
-        let z_saved = saved_z.check_and_get()?;
-        if z_saved.device() == Device::Meta || z_saved.numel() == 0 {
-            return Ok(vec![Some(Tensor::zeros(
-                z_saved.dims(),
-                z_saved.dtype(),
-                z_saved.device(),
-            )?)]);
+        let (_z_orig, saved_z) = self.state.get()?;
+        let z = saved_z.check_and_get()?;
+        if z.device() == Device::Meta || z.numel() == 0 {
+            return Ok(vec![Some(Tensor::zeros(z.dims(), z.dtype(), z.device())?)]);
         }
-        let z = if is_grad_enabled() { &z_orig } else { z_saved };
         let denom = match self.op {
             ComplexInvHypOp::Acosh => {
                 let z_re = real(z)?;
@@ -276,8 +271,8 @@ impl GradNode for LogSumExpBackward {
         // `x_orig.logsumexp(..., true)` keeps `exp(x - lse(x))` connected to `x_orig` for 2nd-order AD.
         let (x_val, lse_keepdim) = if is_grad_enabled() && x_orig.requires_grad() {
             let dims_i: Vec<isize> = self.reduced_axes.iter().map(|&d| d as isize).collect();
-            let recomputed = x_orig.logsumexp(&dims_i, true)?;
-            (&x_orig, recomputed)
+            let recomputed = x_saved.logsumexp(&dims_i, true)?;
+            (x_saved, recomputed)
         } else {
             let y_kd = reshape_to_keepdim(y_saved, x_saved.shape(), &self.reduced_axes)?;
             (x_saved, y_kd)
@@ -311,7 +306,7 @@ impl GradNode for AmaxAminBackward {
     }
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
-        let (x_orig, saved_x, saved_y) = self.state.get()?;
+        let (_x_orig, saved_x, saved_y) = self.state.get()?;
         let x_saved = saved_x.check_and_get()?;
         let y_saved = saved_y.check_and_get()?;
         if x_saved.device() == Device::Meta || x_saved.numel() == 0 {
@@ -334,7 +329,7 @@ impl GradNode for AmaxAminBackward {
             ))]);
         }
 
-        let x_val = if is_grad_enabled() { &x_orig } else { x_saved };
+        let x_val = x_saved;
         let y_kd = reshape_to_keepdim(y_saved, x_val.shape(), &self.reduced_axes)?;
         let g_kd = reshape_to_keepdim(grad_output, x_val.shape(), &self.reduced_axes)?;
         let y_exp = y_kd.expand(x_val.dims())?;
@@ -410,7 +405,7 @@ impl GradNode for ProdBackward {
         let mut prefixes = Vec::with_capacity(n);
         prefixes.push(one_slice.clone());
         for k in 1..n {
-            let x_prev = x_orig.narrow(d_i, k - 1, 1)?;
+            let x_prev = x_saved.narrow(d_i, k - 1, 1)?;
             let next_pref = prefixes[k - 1].mul(&x_prev)?;
             prefixes.push(next_pref);
         }
@@ -419,7 +414,7 @@ impl GradNode for ProdBackward {
         suffixes_rev.push(one_slice);
         for step in 1..n {
             let next_idx = n - step;
-            let x_next = x_orig.narrow(d_i, next_idx, 1)?;
+            let x_next = x_saved.narrow(d_i, next_idx, 1)?;
             let next_suf = suffixes_rev[step - 1].mul(&x_next)?;
             suffixes_rev.push(next_suf);
         }

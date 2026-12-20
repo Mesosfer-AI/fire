@@ -40,9 +40,6 @@ impl GradNode for UnaryBackward {
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
         let (inp, saved) = self.state.get()?;
         if is_grad_enabled() {
-            if let Some(ref s) = saved {
-                let _ = s.check_and_get()?;
-            }
             if matches!(
                 self.op,
                 UnaryOp::Exp
@@ -52,127 +49,146 @@ impl GradNode for UnaryBackward {
                     | UnaryOp::Sigmoid
                     | UnaryOp::Reciprocal
             ) {
-                let cur_ver = inp.storage_version();
-                if cur_ver != self.saved_input_version {
-                    return Err(FireError::VersionMismatch(format!(
-                        "Input tensor saved for {:?} higher-order backward was modified in place (saved version {}, current version {})",
-                        self.op, self.saved_input_version, cur_ver
-                    )));
+                let checked_y = saved_ref(&saved)?;
+                if let Some(cur_ver) = inp.try_storage_version() {
+                    if cur_ver != self.saved_input_version {
+                        return Err(FireError::VersionMismatch(format!(
+                            "Input tensor saved for {:?} higher-order backward was modified in place (saved version {}, current version {})",
+                            self.op, self.saved_input_version, cur_ver
+                        )));
+                    }
                 }
+                let y = if inp.requires_grad() {
+                    checked_y.attach_grad_fn(Arc::new(UnaryBackward {
+                        op: self.op,
+                        saved_input_version: self.saved_input_version,
+                        state: SavedSlot::new((inp.clone(), Some(SavedTensor::save(checked_y)?))),
+                    }))
+                } else {
+                    checked_y.clone()
+                };
+                let gx = match self.op {
+                    UnaryOp::Exp => grad_output.mul(&y)?,
+                    UnaryOp::Sqrt => {
+                        let two = scalar_const_like(2.0, &y)?;
+                        grad_output.div(&y.mul(&two)?)?
+                    }
+                    UnaryOp::Rsqrt => {
+                        let neg_half = scalar_const_like(-0.5, &y)?;
+                        let y3 = y.mul(&y)?.mul(&y)?;
+                        grad_output.mul(&y3)?.mul(&neg_half)?
+                    }
+                    UnaryOp::Tanh => {
+                        let one = scalar_const_like(1.0, &y)?;
+                        grad_output.mul(&one.sub(&y.mul(&y)?)?)?
+                    }
+                    UnaryOp::Sigmoid => {
+                        let one = scalar_const_like(1.0, &y)?;
+                        grad_output.mul(&y)?.mul(&one.sub(&y)?)?
+                    }
+                    UnaryOp::Reciprocal => grad_output.neg()?.mul(&y.mul(&y)?)?,
+                    _ => unreachable!(),
+                };
+                return Ok(vec![Some(gx)]);
             }
             let gx = match self.op {
                 UnaryOp::Neg => grad_output.neg()?,
-                UnaryOp::Exp => grad_output.mul(&inp.exp()?)?,
-                UnaryOp::Log => grad_output.div(&inp)?,
-                UnaryOp::Sqrt => {
-                    let y = inp.sqrt()?;
-                    let two = scalar_const_like(2.0, &y)?;
-                    grad_output.div(&y.mul(&two)?)?
-                }
-                UnaryOp::Rsqrt => {
-                    let y = inp.rsqrt()?;
-                    let neg_half = scalar_const_like(-0.5, &y)?;
-                    let y3 = y.mul(&y)?.mul(&y)?;
-                    grad_output.mul(&y3)?.mul(&neg_half)?
-                }
-                UnaryOp::Tanh => {
-                    let y = inp.tanh()?;
-                    let one = scalar_const_like(1.0, &y)?;
-                    grad_output.mul(&one.sub(&y.mul(&y)?)?)?
-                }
-                UnaryOp::Sigmoid => {
-                    let y = inp.sigmoid()?;
-                    let one = scalar_const_like(1.0, &y)?;
-                    grad_output.mul(&y)?.mul(&one.sub(&y)?)?
-                }
-                UnaryOp::Silu => {
-                    let s = inp.sigmoid()?;
-                    let one = scalar_const_like(1.0, &inp)?;
-                    let deriv = s.mul(&one.add(&inp.mul(&one.sub(&s)?)?)?)?;
-                    grad_output.mul(&deriv)?
-                }
-                UnaryOp::Relu => {
-                    let pos = inp.gt_scalar(0.0)?;
-                    let zero = Tensor::zeros_like(grad_output)?;
-                    Tensor::where_cond(&pos, grad_output, &zero)?
-                }
-                UnaryOp::Abs => {
-                    let pos = inp.gt_scalar(0.0)?;
-                    let neg = inp.lt_scalar(0.0)?;
-                    let zero = Tensor::zeros_like(grad_output)?;
-                    let g_neg = grad_output.neg()?;
-                    let signed = Tensor::where_cond(
-                        &pos,
-                        grad_output,
-                        &Tensor::where_cond(&neg, &g_neg, &zero)?,
-                    )?;
-                    Tensor::where_cond(&inp.isnan()?, &inp, &signed)?
-                }
-                UnaryOp::Gelu => {
-                    const INV_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
-                    let inv_sqrt2 = scalar_const_f64_like(std::f64::consts::FRAC_1_SQRT_2, &inp)?;
-                    let half = scalar_const_f64_like(0.5, &inp)?;
-                    let neg_half = scalar_const_f64_like(-0.5, &inp)?;
-                    let one = scalar_const_f64_like(1.0, &inp)?;
-                    let inv_sqrt_2pi = scalar_const_f64_like(INV_SQRT_2PI, &inp)?;
-                    let cdf = half.mul(&one.add(&inp.mul(&inv_sqrt2)?.erf()?)?)?;
-                    let is_inf = inp.isinf()?;
-                    let safe_x = inp.masked_fill(&is_inf, 0.0)?;
-                    let pdf = safe_x.square()?.mul(&neg_half)?.exp()?.mul(&inv_sqrt_2pi)?;
-                    let x_pdf = safe_x.mul(&pdf)?.masked_fill(&is_inf, 0.0)?;
-                    grad_output.mul(&cdf.add(&x_pdf)?)?
-                }
-                UnaryOp::Sin => grad_output.mul(&inp.cos()?)?,
-                UnaryOp::Cos => grad_output.mul(&inp.sin()?.neg()?)?,
-                UnaryOp::Square => {
-                    let two = scalar_const_like(2.0, &inp)?;
-                    grad_output.mul(&inp.mul(&two)?)?
-                }
-                UnaryOp::Reciprocal => grad_output.neg()?.div(&inp.square()?)?,
-                UnaryOp::Asin => {
-                    let one = scalar_const_like(1.0, &inp)?;
-                    grad_output.mul(&one.sub(&inp.square()?)?.rsqrt()?)?
-                }
-                UnaryOp::Acos => {
-                    let one = scalar_const_like(1.0, &inp)?;
-                    grad_output.neg()?.mul(&one.sub(&inp.square()?)?.rsqrt()?)?
-                }
-                UnaryOp::Atan => {
-                    let one = scalar_const_like(1.0, &inp)?;
-                    grad_output.div(&one.add(&inp.square()?)?)?
-                }
-                UnaryOp::Sinh => grad_output.mul(&inp.cosh()?)?,
-                UnaryOp::Cosh => grad_output.mul(&inp.sinh()?)?,
-                UnaryOp::Erf => {
-                    let c = scalar_const_f64_like(std::f64::consts::FRAC_2_SQRT_PI, &inp)?;
-                    grad_output.mul(&c.mul(&inp.square()?.neg()?.exp()?)?)?
-                }
-                UnaryOp::Erfc => {
-                    let c = scalar_const_f64_like(-std::f64::consts::FRAC_2_SQRT_PI, &inp)?;
-                    grad_output.mul(&c.mul(&inp.square()?.neg()?.exp()?)?)?
-                }
-                UnaryOp::Expm1 => grad_output.mul(&inp.exp()?)?,
-                UnaryOp::Log1p => {
-                    let one = scalar_const_like(1.0, &inp)?;
-                    grad_output.div(&one.add(&inp)?)?
-                }
                 UnaryOp::Floor
                 | UnaryOp::Ceil
                 | UnaryOp::Round
                 | UnaryOp::Trunc
                 | UnaryOp::Sign => Tensor::zeros_like(grad_output)?,
-                UnaryOp::Acosh => {
-                    let one = scalar_const_like(1.0, &inp)?;
-                    let zero = scalar_const_f64_like(0.0, &inp)?;
-                    grad_output.mul(&inp.sub(&one)?.mul(&inp.add(&one)?)?.add(&zero)?.rsqrt()?)?
-                }
-                UnaryOp::Asinh => {
-                    let one = scalar_const_like(1.0, &inp)?;
-                    grad_output.mul(&inp.square()?.add(&one)?.rsqrt()?)?
-                }
-                UnaryOp::Atanh => {
-                    let one = scalar_const_like(1.0, &inp)?;
-                    grad_output.div(&one.sub(&inp.square()?)?)?
+                _ => {
+                    let x = saved_ref(&saved)?;
+                    match self.op {
+                        UnaryOp::Log => grad_output.div(x)?,
+                        UnaryOp::Silu => {
+                            let s = x.sigmoid()?;
+                            let one = scalar_const_like(1.0, x)?;
+                            let deriv = s.mul(&one.add(&x.mul(&one.sub(&s)?)?)?)?;
+                            grad_output.mul(&deriv)?
+                        }
+                        UnaryOp::Relu => {
+                            let pos = x.gt_scalar(0.0)?;
+                            let zero = Tensor::zeros_like(grad_output)?;
+                            Tensor::where_cond(&pos, grad_output, &zero)?
+                        }
+                        UnaryOp::Abs => {
+                            let pos = x.gt_scalar(0.0)?;
+                            let neg = x.lt_scalar(0.0)?;
+                            let zero = Tensor::zeros_like(grad_output)?;
+                            let g_neg = grad_output.neg()?;
+                            let signed = Tensor::where_cond(
+                                &pos,
+                                grad_output,
+                                &Tensor::where_cond(&neg, &g_neg, &zero)?,
+                            )?;
+                            Tensor::where_cond(&x.isnan()?, x, &signed)?
+                        }
+                        UnaryOp::Gelu => {
+                            const INV_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
+                            let inv_sqrt2 =
+                                scalar_const_f64_like(std::f64::consts::FRAC_1_SQRT_2, x)?;
+                            let half = scalar_const_f64_like(0.5, x)?;
+                            let neg_half = scalar_const_f64_like(-0.5, x)?;
+                            let one = scalar_const_f64_like(1.0, x)?;
+                            let inv_sqrt_2pi = scalar_const_f64_like(INV_SQRT_2PI, x)?;
+                            let cdf = half.mul(&one.add(&x.mul(&inv_sqrt2)?.erf()?)?)?;
+                            let is_inf = x.isinf()?;
+                            let safe_x = x.masked_fill(&is_inf, 0.0)?;
+                            let pdf = safe_x.square()?.mul(&neg_half)?.exp()?.mul(&inv_sqrt_2pi)?;
+                            let x_pdf = safe_x.mul(&pdf)?.masked_fill(&is_inf, 0.0)?;
+                            grad_output.mul(&cdf.add(&x_pdf)?)?
+                        }
+                        UnaryOp::Sin => grad_output.mul(&x.cos()?)?,
+                        UnaryOp::Cos => grad_output.mul(&x.sin()?.neg()?)?,
+                        UnaryOp::Square => {
+                            let two = scalar_const_like(2.0, x)?;
+                            grad_output.mul(&x.mul(&two)?)?
+                        }
+                        UnaryOp::Asin => {
+                            let one = scalar_const_like(1.0, x)?;
+                            grad_output.mul(&one.sub(&x.square()?)?.rsqrt()?)?
+                        }
+                        UnaryOp::Acos => {
+                            let one = scalar_const_like(1.0, x)?;
+                            grad_output.neg()?.mul(&one.sub(&x.square()?)?.rsqrt()?)?
+                        }
+                        UnaryOp::Atan => {
+                            let one = scalar_const_like(1.0, x)?;
+                            grad_output.div(&one.add(&x.square()?)?)?
+                        }
+                        UnaryOp::Sinh => grad_output.mul(&x.cosh()?)?,
+                        UnaryOp::Cosh => grad_output.mul(&x.sinh()?)?,
+                        UnaryOp::Erf => {
+                            let c = scalar_const_f64_like(std::f64::consts::FRAC_2_SQRT_PI, x)?;
+                            grad_output.mul(&c.mul(&x.square()?.neg()?.exp()?)?)?
+                        }
+                        UnaryOp::Erfc => {
+                            let c = scalar_const_f64_like(-std::f64::consts::FRAC_2_SQRT_PI, x)?;
+                            grad_output.mul(&c.mul(&x.square()?.neg()?.exp()?)?)?
+                        }
+                        UnaryOp::Expm1 => grad_output.mul(&x.exp()?)?,
+                        UnaryOp::Log1p => {
+                            let one = scalar_const_like(1.0, x)?;
+                            grad_output.div(&one.add(x)?)?
+                        }
+                        UnaryOp::Acosh => {
+                            let one = scalar_const_like(1.0, x)?;
+                            let zero = scalar_const_f64_like(0.0, x)?;
+                            grad_output
+                                .mul(&x.sub(&one)?.mul(&x.add(&one)?)?.add(&zero)?.rsqrt()?)?
+                        }
+                        UnaryOp::Asinh => {
+                            let one = scalar_const_like(1.0, x)?;
+                            grad_output.mul(&x.square()?.add(&one)?.rsqrt()?)?
+                        }
+                        UnaryOp::Atanh => {
+                            let one = scalar_const_like(1.0, x)?;
+                            grad_output.div(&one.sub(&x.square()?)?)?
+                        }
+                        _ => unreachable!(),
+                    }
                 }
             };
             return Ok(vec![Some(gx)]);
@@ -319,10 +335,10 @@ impl GradNode for Softcap15Backward {
     }
 
     fn backward(&self, grad: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
-        let (inp, saved) = self.0.get()?;
+        let (_inp, saved) = self.0.get()?;
         let x = saved.check_and_get()?;
         if is_grad_enabled() {
-            let logits = inp.to_dtype(DType::F32)?;
+            let logits = x.to_dtype(DType::F32)?;
             let cap = scalar_const_like(15.0, &logits)?;
             let y = logits.div(&cap)?.tanh()?;
             let one = scalar_const_like(1.0, &y)?;
@@ -342,6 +358,10 @@ impl GradNode for Softcap15Backward {
     fn release_variables(&self) {
         self.0.release();
     }
+
+    fn softcap15_source(&self) -> Option<(Tensor, SavedTensor)> {
+        self.0.with_ref(Clone::clone)
+    }
 }
 
 struct ScaledRelu2Backward(SavedSlot<(Tensor, SavedTensor)>);
@@ -354,11 +374,11 @@ impl GradNode for ScaledRelu2Backward {
     }
 
     fn backward(&self, grad: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
-        let (inp, saved) = self.0.get()?;
+        let (_inp, saved) = self.0.get()?;
         let x = saved.check_and_get()?;
         if is_grad_enabled() {
-            let half = scalar_const_like(0.5, &inp)?;
-            return Ok(vec![Some(grad.mul(&inp.relu()?.mul(&half)?)?)]);
+            let half = scalar_const_like(0.5, x)?;
+            return Ok(vec![Some(grad.mul(&x.relu()?.mul(&half)?)?)]);
         }
         let buf = Tensor::with_two_views(x, grad, |vx, vg| {
             fire_backend::run_scaled_relu2_cuda(vx, Some(vg))
@@ -500,7 +520,7 @@ impl GradNode for PowScalarBackward {
     }
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
-        let (inp, saved_x) = self.state.get()?;
+        let (_inp, saved_x) = self.state.get()?;
         let x = saved_x.check_and_get()?;
         if x.device() == Device::Meta || x.numel() == 0 {
             return Ok(vec![Some(Tensor::zeros(x.dims(), x.dtype(), x.device())?)]);
@@ -513,8 +533,8 @@ impl GradNode for PowScalarBackward {
             return Ok(vec![Some(grad_output.clone())]);
         }
         if is_grad_enabled() {
-            let exp_t = scalar_const_f64_like(self.exp, &inp)?;
-            let deriv = inp.pow_scalar(self.exp - 1.0)?.mul(&exp_t)?;
+            let exp_t = scalar_const_f64_like(self.exp, x)?;
+            let deriv = x.pow_scalar(self.exp - 1.0)?.mul(&exp_t)?;
             return Ok(vec![Some(grad_output.mul(&deriv)?)]);
         }
         if matches!(x.device(), Device::Cuda(_))

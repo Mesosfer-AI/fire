@@ -518,11 +518,11 @@ type FlexSavedState = (
     ),
     (
         SavedTensor,
-        Tensor,
+        SavedTensor,
         Option<SavedTensor>,
-        Option<Tensor>,
-        Option<Tensor>,
-        Option<Tensor>,
+        Option<SavedTensor>,
+        Option<SavedTensor>,
+        Option<SavedTensor>,
     ),
 );
 
@@ -550,34 +550,47 @@ impl GradNode for FlexAttentionBackward {
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
         let (
             (q_orig, k_orig, v_orig, bias_orig, saved_q, saved_k, saved_v),
-            (saved_out, lse, saved_bias, mask, doc_ids, slopes),
+            (saved_out, saved_lse, saved_bias, saved_mask, saved_doc_ids, saved_slopes),
         ) = self.state.get()?;
         let q = saved_q.check_and_get()?;
         let k = saved_k.check_and_get()?;
         let v = saved_v.check_and_get()?;
         let out = saved_out.check_and_get()?;
+        let lse = saved_lse.check_and_get()?;
         let bias_t = match &saved_bias {
             Some(sb) => Some(sb.check_and_get()?),
             None => None,
         };
+        let mask = match &saved_mask {
+            Some(sm) => Some(sm.check_and_get()?),
+            None => None,
+        };
+        let doc_ids = match &saved_doc_ids {
+            Some(sd) => Some(sd.check_and_get()?),
+            None => None,
+        };
+        let slopes = match &saved_slopes {
+            Some(ss) => Some(ss.check_and_get()?),
+            None => None,
+        };
 
-        let mut tensors: Vec<&Tensor> = vec![grad_output, q, k, v, out, &lse];
+        let mut tensors: Vec<&Tensor> = vec![grad_output, q, k, v, out, lse];
         let bias_idx = bias_t.map(|t| {
             let i = tensors.len();
             tensors.push(t);
             i
         });
-        let mask_idx = mask.as_ref().map(|t| {
+        let mask_idx = mask.map(|t| {
             let i = tensors.len();
             tensors.push(t);
             i
         });
-        let doc_idx = doc_ids.as_ref().map(|t| {
+        let doc_idx = doc_ids.map(|t| {
             let i = tensors.len();
             tensors.push(t);
             i
         });
-        let slopes_idx = slopes.as_ref().map(|t| {
+        let slopes_idx = slopes.map(|t| {
             let i = tensors.len();
             tensors.push(t);
             i
@@ -839,18 +852,22 @@ pub fn flex_attention_with_lse(
     let saved_k = SavedTensor::save(&k)?;
     let saved_v = SavedTensor::save(&v)?;
     let saved_out = SavedTensor::save(&raw_out)?;
+    let saved_lse = SavedTensor::save(&lse)?;
     let saved_bias = bias_owned.as_ref().map(SavedTensor::save).transpose()?;
+    let saved_mask = mask_owned.as_ref().map(SavedTensor::save).transpose()?;
+    let saved_doc_ids = doc_ids_owned.as_ref().map(SavedTensor::save).transpose()?;
+    let saved_slopes = slopes_owned.as_ref().map(SavedTensor::save).transpose()?;
 
     let node = FlexAttentionBackward {
         state: SavedSlot::new((
             (q, k, v, bias_owned, saved_q, saved_k, saved_v),
             (
                 saved_out,
-                lse.clone(),
+                saved_lse,
                 saved_bias,
-                mask_owned,
-                doc_ids_owned,
-                slopes_owned,
+                saved_mask,
+                saved_doc_ids,
+                saved_slopes,
             ),
         )),
         score_mod: kind,

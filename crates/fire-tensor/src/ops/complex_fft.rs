@@ -311,19 +311,8 @@ impl GradNode for PolarBackward {
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
         let (abs_orig, ang_orig, saved_abs, saved_ang) = self.state.get()?;
-        let grad_mode = is_grad_enabled();
-        let abs_val = if grad_mode {
-            let _ = saved_abs.check_and_get()?;
-            &abs_orig
-        } else {
-            saved_abs.check_and_get()?
-        };
-        let ang_val = if grad_mode {
-            let _ = saved_ang.check_and_get()?;
-            &ang_orig
-        } else {
-            saved_ang.check_and_get()?
-        };
+        let abs_val = saved_abs.check_and_get()?;
+        let ang_val = saved_ang.check_and_get()?;
         let gr = real(grad_output)?;
         let gi = imag(grad_output)?;
         let cos_a = ang_val.cos()?;
@@ -495,12 +484,12 @@ impl GradNode for ComplexAbsBackward {
             ))]);
         }
         // Higher-order differentiable path (`create_graph = true`).
-        let r = complex_abs(&x_orig)?;
+        let r = complex_abs(x_saved)?;
         let is_zero = r.eq_scalar(0.0)?;
         let safe_r = r.masked_fill(&is_zero, 1.0)?;
         let scale = grad_output.div(&safe_r)?.masked_fill(&is_zero, 0.0)?;
-        let gr = scale.mul(&real(&x_orig)?)?;
-        let gi = scale.mul(&imag(&x_orig)?)?;
+        let gr = scale.mul(&real(x_saved)?)?;
+        let gi = scale.mul(&imag(x_saved)?)?;
         Ok(vec![Some(complex(&gr, &gi)?)])
     }
 
@@ -542,8 +531,8 @@ impl GradNode for AngleBackward {
             ))]);
         }
         // Higher-order differentiable path (`create_graph = true`).
-        let re = real(&x_orig)?;
-        let im = imag(&x_orig)?;
+        let re = real(x_saved)?;
+        let im = imag(x_saved)?;
         let r2 = re.square()?.add(&im.square()?)?;
         let is_zero = r2.eq_scalar(0.0)?;
         let safe_r2 = r2.masked_fill(&is_zero, 1.0)?;
@@ -596,7 +585,7 @@ impl GradNode for ComplexAddSubBackward {
 }
 
 struct ComplexMulBackward {
-    state: SavedSlot<(Tensor, Tensor, SavedTensor, SavedTensor)>,
+    state: SavedSlot<(Tensor, Tensor, Option<SavedTensor>, Option<SavedTensor>)>,
 }
 
 impl GradNode for ComplexMulBackward {
@@ -608,18 +597,25 @@ impl GradNode for ComplexMulBackward {
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
         let (a, b, saved_a, saved_b) = self.state.get()?;
-        let grad_mode = is_grad_enabled();
         let ga = if a.requires_grad() {
-            let b_saved = saved_b.check_and_get()?;
-            let b_val = if grad_mode { &b } else { b_saved };
+            let b_val = saved_b
+                .as_ref()
+                .ok_or_else(|| {
+                    FireError::BackendError("Missing saved rhs in ComplexMulBackward".into())
+                })?
+                .check_and_get()?;
             let raw = complex_mul(grad_output, &conj(b_val)?)?;
             Some(reduce_complex_grad_to_shape(&raw, a.shape())?)
         } else {
             None
         };
         let gb = if b.requires_grad() {
-            let a_saved = saved_a.check_and_get()?;
-            let a_val = if grad_mode { &a } else { a_saved };
+            let a_val = saved_a
+                .as_ref()
+                .ok_or_else(|| {
+                    FireError::BackendError("Missing saved lhs in ComplexMulBackward".into())
+                })?
+                .check_and_get()?;
             let raw = complex_mul(grad_output, &conj(a_val)?)?;
             Some(reduce_complex_grad_to_shape(&raw, b.shape())?)
         } else {
@@ -634,7 +630,7 @@ impl GradNode for ComplexMulBackward {
 }
 
 struct ComplexDivBackward {
-    state: SavedSlot<(Tensor, Tensor, SavedTensor, SavedTensor)>,
+    state: SavedSlot<(Tensor, Tensor, Option<SavedTensor>, Option<SavedTensor>)>,
 }
 
 impl GradNode for ComplexDivBackward {
@@ -646,20 +642,31 @@ impl GradNode for ComplexDivBackward {
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
         let (a, b, saved_a, saved_b) = self.state.get()?;
-        let grad_mode = is_grad_enabled();
         let ga = if a.requires_grad() {
-            let b_saved = saved_b.check_and_get()?;
-            let b_val = if grad_mode { &b } else { b_saved };
+            let b_val = saved_b
+                .as_ref()
+                .ok_or_else(|| {
+                    FireError::BackendError("Missing saved rhs in ComplexDivBackward".into())
+                })?
+                .check_and_get()?;
             let raw = complex_div(grad_output, &conj(b_val)?)?;
             Some(reduce_complex_grad_to_shape(&raw, a.shape())?)
         } else {
             None
         };
         let gb = if b.requires_grad() {
-            let a_saved = saved_a.check_and_get()?;
-            let b_saved = saved_b.check_and_get()?;
-            let a_val = if grad_mode { &a } else { a_saved };
-            let b_val = if grad_mode { &b } else { b_saved };
+            let a_val = saved_a
+                .as_ref()
+                .ok_or_else(|| {
+                    FireError::BackendError("Missing saved lhs in ComplexDivBackward".into())
+                })?
+                .check_and_get()?;
+            let b_val = saved_b
+                .as_ref()
+                .ok_or_else(|| {
+                    FireError::BackendError("Missing saved rhs in ComplexDivBackward".into())
+                })?
+                .check_and_get()?;
             // Equivalent to `-grad_out * conj(a / (b * b))` while avoiding `b * b` overflow.
             let g_over_conj_b = complex_div(grad_output, &conj(b_val)?)?;
             let conj_ratio = conj(&complex_div(a_val, b_val)?)?;
@@ -1212,16 +1219,24 @@ fn complex_binary_impl(
                     state: SavedSlot::new((
                         lhs.clone(),
                         rhs.clone(),
-                        SavedTensor::save(&lhs)?,
-                        SavedTensor::save(&rhs)?,
+                        rhs.requires_grad()
+                            .then(|| SavedTensor::save(&lhs))
+                            .transpose()?,
+                        lhs.requires_grad()
+                            .then(|| SavedTensor::save(&rhs))
+                            .transpose()?,
                     )),
                 })),
                 ComplexBinaryOp::Div => Some(Arc::new(ComplexDivBackward {
                     state: SavedSlot::new((
                         lhs.clone(),
                         rhs.clone(),
-                        SavedTensor::save(&lhs)?,
-                        SavedTensor::save(&rhs)?,
+                        rhs.requires_grad()
+                            .then(|| SavedTensor::save(&lhs))
+                            .transpose()?,
+                        (lhs.requires_grad() || rhs.requires_grad())
+                            .then(|| SavedTensor::save(&rhs))
+                            .transpose()?,
                     )),
                 })),
             }

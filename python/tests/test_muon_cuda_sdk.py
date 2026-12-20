@@ -13,6 +13,7 @@ import sys
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+import weakref
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PYTHON_ROOT = REPO_ROOT / "python"
@@ -106,8 +107,14 @@ def _make_fake_fire(native_fn: object) -> SimpleNamespace:
     def fake_zeros(shape: tuple[int, ...], *, device: str = "cuda:0", dtype: str = "f32") -> _FakeCudaTensor:
         return _FakeCudaTensor(shape, device=device, dtype=dtype, fill=0.0)
 
+    empty_calls: list[tuple[tuple[int, ...], str, str]] = []
+    empty_refs: list[weakref.ref[_FakeCudaTensor]] = []
+
     def fake_empty(shape: tuple[int, ...], *, device: str = "cuda:0", dtype: str = "f32") -> _FakeCudaTensor:
-        return _FakeCudaTensor(shape, device=device, dtype=dtype)
+        out = _FakeCudaTensor(shape, device=device, dtype=dtype)
+        empty_calls.append((tuple(shape), str(device), str(dtype)))
+        empty_refs.append(weakref.ref(out))
+        return out
 
     fake_lib = SimpleNamespace(fire_muon_f32_cuda_step=native_fn)
     fake_ffi = SimpleNamespace(get_lib=lambda: fake_lib, check_nonneg=lambda s: int(s))
@@ -118,6 +125,8 @@ def _make_fake_fire(native_fn: object) -> SimpleNamespace:
         stack=fake_stack,
         zeros=fake_zeros,
         empty=fake_empty,
+        empty_calls=empty_calls,
+        empty_refs=empty_refs,
     )
 
 
@@ -207,36 +216,46 @@ class MuonWorkspacePlanTests(unittest.TestCase):
             ext_mult = 1 if compact else (4 if chunk > 1 else 2)
             stride = 2 * rows * cols + ext_mult * d * d + l + 1
             budget = (82 if compact else 56) * 1024 * 1024
-            expected_tile = min(batch, max(1, budget // (4 * stride)))
 
-            tile0, cap0 = _muon_cuda.muon_workspace_plan(batch, rows, cols, chunk, compact=compact, tc_level=0)
-            tile1, cap1 = _muon_cuda.muon_workspace_plan(batch, rows, cols, chunk, compact=compact, tc_level=1)
-            tile2, cap2 = _muon_cuda.muon_workspace_plan(batch, rows, cols, chunk, compact=compact, tc_level=2)
+            for tc_level in (0, 1, 2):
+                tile, cap = _muon_cuda.muon_workspace_plan(batch, rows, cols, chunk, compact=compact, tc_level=tc_level)
+                if tc_level == 0:
+                    exp_tile = min(batch, max(1, budget // (4 * stride)))
+                    exp_cap = exp_tile * stride
+                else:
+                    extra_s = 2 if (tc_level == 2 and chunk > 1) else 1
+                    fp16_per = (rows * cols + extra_s * d * d) // 2
+                    exp_tile = min(batch, max(1, budget // (4 * (stride + fp16_per))))
+                    exp_cap = exp_tile * (stride - 1 + fp16_per) + ((exp_tile + 7) // 8) * 8
+                    if exp_tile > 1 and 4 * exp_cap > budget:
+                        exp_tile -= 1
+                        exp_cap = exp_tile * (stride - 1 + fp16_per) + ((exp_tile + 7) // 8) * 8
+                self.assertEqual((tile, cap), (exp_tile, exp_cap))
+                if tile > 1:
+                    self.assertLessEqual(cap * 4, budget)
 
-            self.assertEqual((tile0, tile1, tile2), (expected_tile, expected_tile, expected_tile))
-            self.assertEqual(cap0, expected_tile * stride)
-            self.assertGreater(cap1, cap0)
-            expected_s2_extra = 0 if chunk == 1 else expected_tile * (d * d // 2)
-            self.assertEqual(cap2, cap1 + expected_s2_extra)
+                for sub_b in range(1, tile + 1):
+                    size = sub_b * rows * cols
+                    small = sub_b * d * d
+                    norms_off = sub_b * (stride - 1)
+                    sx_off = norms_off + ((sub_b + 7) // 8) * 8
+                    sx_bytes = sx_off * 4
+                    sm_bytes = sx_bytes + size * 2
+                    s2_bytes = sm_bytes + small * 2
+                    self.assertEqual(sx_bytes % 16, 0)
+                    self.assertEqual(sm_bytes % 16, 0)
+                    self.assertEqual(s2_bytes % 16, 0)
+                    if tc_level == 0:
+                        self.assertLessEqual(sub_b * stride, cap)
+                    else:
+                        extra_s = 2 if (tc_level == 2 and chunk > 1) else 1
+                        self.assertLessEqual(sx_off + (size + extra_s * small) // 2, cap)
 
-            for sub_b in range(1, expected_tile + 1):
-                size = sub_b * rows * cols
-                small = sub_b * d * d
-                norms_off = sub_b * (stride - 1)
-                sx_off = norms_off + ((sub_b + 7) // 8) * 8
-                sx_bytes = sx_off * 4
-                sm_bytes = sx_bytes + size * 2
-                s2_bytes = sm_bytes + small * 2
-                self.assertEqual(sx_bytes % 16, 0)
-                self.assertEqual(sm_bytes % 16, 0)
-                self.assertEqual(s2_bytes % 16, 0)
-                self.assertLessEqual(sub_b * stride, cap0)
-                self.assertLessEqual(sx_off + (size + small) // 2, cap1)
-                self.assertLessEqual(sx_off + (size + (2 if chunk > 1 else 1) * small) // 2, cap2)
-
-        # Verify known D12 exact tile counts.
-        self.assertEqual(_muon_cuda.muon_workspace_plan(12, 768, 768, 1, compact=True, tc_level=2)[0], 12)
-        self.assertEqual(_muon_cuda.muon_workspace_plan(12, 768, 3072, 3, compact=True, tc_level=2)[0], 4)
+        # Verify known D12 exact tile counts (both FP32 and budget-aware TC=2).
+        self.assertEqual(_muon_cuda.muon_workspace_plan(12, 768, 768, 1, compact=True, tc_level=0)[0], 12)
+        self.assertEqual(_muon_cuda.muon_workspace_plan(12, 768, 3072, 3, compact=True, tc_level=0)[0], 4)
+        self.assertEqual(_muon_cuda.muon_workspace_plan(12, 768, 768, 1, compact=True, tc_level=2)[0], 9)
+        self.assertEqual(_muon_cuda.muon_workspace_plan(12, 768, 3072, 3, compact=True, tc_level=2)[0], 3)
 
     def test_validation_rejects_bad_arguments(self) -> None:
         with self.assertRaises(ValueError):
@@ -280,7 +299,7 @@ class MuonInstallAndDispatchTests(unittest.TestCase):
         self.assertFalse(fire.optim.install_multi_muon(no_sym_fire, valid_opt)["enabled"])
 
     def test_dispatch_tc_flags_env_override_tiling_grad_scale_and_both_call_styles(self) -> None:
-        # Verify default tc_level=2, compact bit=4 -> mode_flags=6, tiling for 10x(768,3072) -> tile=4 (4,4,2).
+        # Verify default tc_level=2, compact bit=4 -> mode_flags=6, budget-aware tiling for 10x(768,3072) -> tile=3 (3,3,3,1).
         recorded: list[tuple[object, ...]] = []
 
         def fake_native(*args: object) -> int:
@@ -309,13 +328,17 @@ class MuonInstallAndDispatchTests(unittest.TestCase):
             self.assertEqual(stats["tc_level"], 2)
             self.assertTrue(stats["compact"])
             self.assertEqual(stats["param_ids"], {id(p) for p in params})
-            self.assertEqual(stats["layouts"], [[10, 768, 3072, 3, 4]])
+            self.assertEqual(stats["layouts"], [[10, 768, 3072, 3, 3]])
+            # Zero persistent workspace allocated at install time; transient allocation released right after step().
+            self.assertEqual(fake_fire.empty_calls, [])
             opt.step()
+            self.assertEqual(len(fake_fire.empty_calls), 1)
+            self.assertIsNone(fake_fire.empty_refs[0]())
 
         self.assertEqual(stats["calls"], 1)
         self.assertEqual(stats["gram_calls"], 1)
-        self.assertEqual(len(recorded), 3)
-        self.assertEqual([(c[5], c[6]) for c in recorded], [(4, 0), (4, 4), (2, 8)])
+        self.assertEqual(len(recorded), 4)
+        self.assertEqual([(c[5], c[6]) for c in recorded], [(3, 0), (3, 3), (3, 6), (1, 9)])
         # Check mode_flags = (1 << 2) | 2 = 6, eff_lr = 0.02 * sqrt(1.0), grad_scale = 1/256, chunk = 3.
         for call in recorded:
             self.assertEqual((call[7], call[8]), (768, 3072))

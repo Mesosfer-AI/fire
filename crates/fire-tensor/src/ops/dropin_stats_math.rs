@@ -747,11 +747,8 @@ impl GradNode for LogAddExpBackward {
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
         let (a_orig, b_orig, saved_a, saved_b) = self.state.get()?;
-        let a_saved = saved_a.check_and_get()?;
-        let b_saved = saved_b.check_and_get()?;
-        let grad_mode = is_grad_enabled();
-        let a_val = if grad_mode { &a_orig } else { a_saved };
-        let b_val = if grad_mode { &b_orig } else { b_saved };
+        let a_val = saved_a.check_and_get()?;
+        let b_val = saved_b.check_and_get()?;
 
         let ga = if a_orig.requires_grad() {
             let mut diff = a_val.sub(b_val)?;

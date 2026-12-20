@@ -135,8 +135,8 @@ impl GradNode for HypotBackward {
         let grad_mode = is_grad_enabled();
         let recomputed_out;
         let (a_val, b_val, out_val) = if grad_mode {
-            recomputed_out = hypot(&a_orig, &b_orig)?;
-            (&a_orig, &b_orig, &recomputed_out)
+            recomputed_out = hypot(a_saved, b_saved)?;
+            (a_saved, b_saved, &recomputed_out)
         } else {
             (a_saved, b_saved, out_saved)
         };

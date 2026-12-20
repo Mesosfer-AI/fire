@@ -53,18 +53,21 @@ impl GradNode for AddSubBackward {
 }
 
 pub(super) struct MulBackward {
-    state: SavedSlot<(Tensor, Tensor, SavedTensor, SavedTensor)>,
+    state: SavedSlot<(Tensor, Tensor, Option<SavedTensor>, Option<SavedTensor>)>,
 }
 
 impl MulBackward {
     pub(super) fn saved(a: &Tensor, b: &Tensor) -> FireResult<Self> {
+        let saved_a = b
+            .requires_grad()
+            .then(|| SavedTensor::save(a))
+            .transpose()?;
+        let saved_b = a
+            .requires_grad()
+            .then(|| SavedTensor::save(b))
+            .transpose()?;
         Ok(Self {
-            state: SavedSlot::new((
-                a.clone(),
-                b.clone(),
-                SavedTensor::save(a)?,
-                SavedTensor::save(b)?,
-            )),
+            state: SavedSlot::new((a.clone(), b.clone(), saved_a, saved_b)),
         })
     }
 }
@@ -78,17 +81,20 @@ impl GradNode for MulBackward {
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
         let (a, b, saved_a, saved_b) = self.state.get()?;
-        let grad_mode = is_grad_enabled();
         let ga = if a.requires_grad() {
-            let b_saved = saved_b.check_and_get()?;
-            let b_val = if grad_mode { &b } else { b_saved };
+            let b_val = saved_b
+                .as_ref()
+                .ok_or_else(|| FireError::BackendError("Missing saved rhs in MulBackward".into()))?
+                .check_and_get()?;
             Some(reduce_grad_to_shape(&grad_output.mul(b_val)?, a.shape())?)
         } else {
             None
         };
         let gb = if b.requires_grad() {
-            let a_saved = saved_a.check_and_get()?;
-            let a_val = if grad_mode { &a } else { a_saved };
+            let a_val = saved_a
+                .as_ref()
+                .ok_or_else(|| FireError::BackendError("Missing saved lhs in MulBackward".into()))?
+                .check_and_get()?;
             Some(reduce_grad_to_shape(&grad_output.mul(a_val)?, b.shape())?)
         } else {
             None
@@ -102,7 +108,7 @@ impl GradNode for MulBackward {
 }
 
 struct DivBackward {
-    state: SavedSlot<(Tensor, Tensor, SavedTensor, SavedTensor)>,
+    state: SavedSlot<(Tensor, Tensor, Option<SavedTensor>, Option<SavedTensor>)>,
 }
 
 impl GradNode for DivBackward {
@@ -114,19 +120,24 @@ impl GradNode for DivBackward {
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
         let (a, b, saved_a, saved_b) = self.state.get()?;
-        let grad_mode = is_grad_enabled();
         let ga = if a.requires_grad() {
-            let b_saved = saved_b.check_and_get()?;
-            let b_val = if grad_mode { &b } else { b_saved };
+            let b_val = saved_b
+                .as_ref()
+                .ok_or_else(|| FireError::BackendError("Missing saved rhs in DivBackward".into()))?
+                .check_and_get()?;
             Some(reduce_grad_to_shape(&grad_output.div(b_val)?, a.shape())?)
         } else {
             None
         };
         let gb = if b.requires_grad() {
-            let a_saved = saved_a.check_and_get()?;
-            let b_saved = saved_b.check_and_get()?;
-            let a_val = if grad_mode { &a } else { a_saved };
-            let b_val = if grad_mode { &b } else { b_saved };
+            let a_val = saved_a
+                .as_ref()
+                .ok_or_else(|| FireError::BackendError("Missing saved lhs in DivBackward".into()))?
+                .check_and_get()?;
+            let b_val = saved_b
+                .as_ref()
+                .ok_or_else(|| FireError::BackendError("Missing saved rhs in DivBackward".into()))?
+                .check_and_get()?;
             let b_sq = b_val.mul(b_val)?;
             let raw = grad_output.mul(a_val)?.neg()?.div(&b_sq)?;
             Some(reduce_grad_to_shape(&raw, b.shape())?)
@@ -332,15 +343,17 @@ impl GradNode for LerpScalarBackward {
     }
 }
 
+type LerpTensorSavedState = (
+    Tensor,
+    Tensor,
+    Tensor,
+    Option<SavedTensor>,
+    Option<SavedTensor>,
+    Option<SavedTensor>,
+);
+
 struct LerpTensorBackward {
-    state: SavedSlot<(
-        Tensor,
-        Tensor,
-        Tensor,
-        SavedTensor,
-        SavedTensor,
-        SavedTensor,
-    )>,
+    state: SavedSlot<LerpTensorSavedState>,
 }
 
 impl GradNode for LerpTensorBackward {
@@ -352,11 +365,14 @@ impl GradNode for LerpTensorBackward {
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
         let (start, end, weight, saved_s, saved_e, saved_w) = self.state.get()?;
-        let grad_mode = is_grad_enabled();
 
         let g_start = if start.requires_grad() {
-            let w_saved = saved_w.check_and_get()?;
-            let w_val = if grad_mode { &weight } else { w_saved };
+            let w_val = saved_w
+                .as_ref()
+                .ok_or_else(|| {
+                    FireError::BackendError("Missing saved weight in LerpTensorBackward".into())
+                })?
+                .check_and_get()?;
             let one = scalar_const_like(1.0, w_val)?;
             let raw = grad_output.mul(&one.sub(w_val)?)?;
             Some(reduce_grad_to_shape(&raw, start.shape())?)
@@ -364,18 +380,30 @@ impl GradNode for LerpTensorBackward {
             None
         };
         let g_end = if end.requires_grad() {
-            let w_saved = saved_w.check_and_get()?;
-            let w_val = if grad_mode { &weight } else { w_saved };
+            let w_val = saved_w
+                .as_ref()
+                .ok_or_else(|| {
+                    FireError::BackendError("Missing saved weight in LerpTensorBackward".into())
+                })?
+                .check_and_get()?;
             let raw = grad_output.mul(w_val)?;
             Some(reduce_grad_to_shape(&raw, end.shape())?)
         } else {
             None
         };
         let g_weight = if weight.requires_grad() {
-            let s_saved = saved_s.check_and_get()?;
-            let e_saved = saved_e.check_and_get()?;
-            let s_val = if grad_mode { &start } else { s_saved };
-            let e_val = if grad_mode { &end } else { e_saved };
+            let s_val = saved_s
+                .as_ref()
+                .ok_or_else(|| {
+                    FireError::BackendError("Missing saved start in LerpTensorBackward".into())
+                })?
+                .check_and_get()?;
+            let e_val = saved_e
+                .as_ref()
+                .ok_or_else(|| {
+                    FireError::BackendError("Missing saved end in LerpTensorBackward".into())
+                })?
+                .check_and_get()?;
             let raw = grad_output.mul(&e_val.sub(s_val)?)?;
             Some(reduce_grad_to_shape(&raw, weight.shape())?)
         } else {
@@ -485,8 +513,12 @@ impl Tensor {
                         state: SavedSlot::new((
                             lhs.clone(),
                             rhs.clone(),
-                            SavedTensor::save(&lhs)?,
-                            SavedTensor::save(&rhs)?,
+                            rhs.requires_grad()
+                                .then(|| SavedTensor::save(&lhs))
+                                .transpose()?,
+                            (lhs.requires_grad() || rhs.requires_grad())
+                                .then(|| SavedTensor::save(&rhs))
+                                .transpose()?,
                         )),
                     })),
                     BinaryOp::Maximum | BinaryOp::Minimum => None,
@@ -726,14 +758,16 @@ impl Tensor {
         let grad_fn: Option<Arc<dyn GradNode>> = if is_grad_enabled()
             && (start.requires_grad() || end.requires_grad() || weight.requires_grad())
         {
+            let need_se = weight.requires_grad();
+            let need_w = start.requires_grad() || end.requires_grad();
             Some(Arc::new(LerpTensorBackward {
                 state: SavedSlot::new((
                     start.clone(),
                     end.clone(),
                     weight.clone(),
-                    SavedTensor::save(&start)?,
-                    SavedTensor::save(&end)?,
-                    SavedTensor::save(&weight)?,
+                    need_se.then(|| SavedTensor::save(&start)).transpose()?,
+                    need_se.then(|| SavedTensor::save(&end)).transpose()?,
+                    need_w.then(|| SavedTensor::save(&weight)).transpose()?,
                 )),
             }))
         } else {

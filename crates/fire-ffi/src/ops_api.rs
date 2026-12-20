@@ -750,6 +750,27 @@ pub extern "C" fn fire_scaled_relu2(x: u64) -> u64 {
     catch_handle(|| insert_tensor(get_tensor(x)?.scaled_relu2()?))
 }
 
+/// Fused half-split RoPE + unweighted RMSNorm + scalar scale (`scale * rms_norm(rope(x))`).
+#[no_mangle]
+pub extern "C" fn fire_rope_rms_norm(
+    x: u64,
+    cos: u64,
+    sin: u64,
+    eps: f32,
+    scale: f32,
+    conj: i32,
+) -> u64 {
+    catch_handle(|| {
+        insert_tensor(get_tensor(x)?.rope_rms_norm(
+            &get_tensor(cos)?,
+            &get_tensor(sin)?,
+            eps,
+            scale,
+            conj != 0,
+        )?)
+    })
+}
+
 /// Computes elementwise `x * x`.
 #[no_mangle]
 pub extern "C" fn fire_square(x: u64) -> u64 {

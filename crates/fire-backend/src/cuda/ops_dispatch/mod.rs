@@ -18,6 +18,7 @@ mod mock_runtime;
 mod moe_longtail;
 mod muon;
 mod reduce_scatter;
+mod rope_rms_norm;
 mod spatial_bwd;
 mod spatial_fft;
 mod strided_compare;

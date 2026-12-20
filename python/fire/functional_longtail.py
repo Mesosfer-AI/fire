@@ -8,7 +8,7 @@ from typing import Any, Sequence
 from . import _ffi, _ffi_longtail_tensor as _lt_ffi, functional_spatial as _fs, grid_metric_ops as _gm, types_surface
 from ._fused_transformer import (
     install_fp32_linear_weights, linear_fp32_grad, logit_softcap, matmul_fp32_out,
-    mix_rms_norm, mlp_residual4, residual_rms_norm, scaled_relu2,
+    mix_rms_norm, mlp_residual4, residual_rms_norm, rope_rms_norm, scaled_relu2,
 )
 from .tensor import Tensor
 
@@ -274,5 +274,6 @@ __all__ = [
     "max_pool1d", "max_pool2d", "max_pool3d",
     "adaptive_max_pool1d", "adaptive_max_pool2d", "adaptive_max_pool3d",
     "linear_fp32_grad", "matmul_fp32_out", "scaled_relu2", "mlp_residual4",
-    "residual_rms_norm", "mix_rms_norm", "logit_softcap", "install_fp32_linear_weights",
+    "residual_rms_norm", "mix_rms_norm", "logit_softcap", "rope_rms_norm",
+    "install_fp32_linear_weights",
 ]

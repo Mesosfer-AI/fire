@@ -235,36 +235,36 @@ impl GradNode for SoftmaxBackward {
         let (x, saved_y) = self.state.get()?;
         let checked_y = saved_y.check_and_get()?;
         if is_grad_enabled() {
-            let cur_ver = x.storage_version();
-            if cur_ver != self.saved_input_version {
-                return Err(FireError::VersionMismatch(format!(
-                    "Input tensor saved for {} higher-order backward was modified in place (saved version {}, current version {})",
-                    if self.log { "log_softmax" } else { "softmax" },
-                    self.saved_input_version,
-                    cur_ver
-                )));
+            if let Some(cur_ver) = x.try_storage_version() {
+                if cur_ver != self.saved_input_version {
+                    return Err(FireError::VersionMismatch(format!(
+                        "Input tensor saved for {} higher-order backward was modified in place (saved version {}, current version {})",
+                        if self.log { "log_softmax" } else { "softmax" },
+                        self.saved_input_version,
+                        cur_ver
+                    )));
+                }
             }
         }
+        let y_graph;
+        let y_ref = if is_grad_enabled() && x.requires_grad() {
+            y_graph = checked_y.attach_grad_fn(Arc::new(SoftmaxBackward {
+                state: SavedSlot::new((x.clone(), SavedTensor::save(checked_y)?)),
+                saved_input_version: self.saved_input_version,
+                dim: self.dim,
+                log: self.log,
+            }));
+            &y_graph
+        } else {
+            checked_y
+        };
         let grad_in = if self.log {
             let sum_g = grad_output.sum_dim(self.dim as isize, true)?;
-            // Under `create_graph = true`, `saved_y` holds the detached pre-attachment output;
-            // recomputing `softmax(x)` keeps `exp(log_softmax(x))` connected to `x` for 2nd-order AD.
-            let probs = if is_grad_enabled() && x.requires_grad() {
-                x.softmax(self.dim as isize)?
-            } else {
-                checked_y.exp()?
-            };
+            let probs = y_ref.exp()?;
             grad_output.sub(&probs.mul(&sum_g)?)?
         } else {
-            let recomputed_y;
-            let y = if is_grad_enabled() && x.requires_grad() {
-                recomputed_y = x.softmax(self.dim as isize)?;
-                &recomputed_y
-            } else {
-                checked_y
-            };
-            let dot = grad_output.mul(y)?.sum_dim(self.dim as isize, true)?;
-            y.mul(&grad_output.sub(&dot)?)?
+            let dot = grad_output.mul(y_ref)?.sum_dim(self.dim as isize, true)?;
+            y_ref.mul(&grad_output.sub(&dot)?)?
         };
         Ok(vec![Some(grad_in)])
     }

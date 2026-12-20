@@ -822,12 +822,7 @@ impl GradNode for MatrixExpBackward {
         if a_orig.numel() == 0 {
             return Ok(vec![Some(Tensor::zeros_like(&a_orig)?)]);
         }
-        let a_val = if is_grad_enabled() {
-            let _ = saved_a.check_and_get()?;
-            &a_orig
-        } else {
-            saved_a.check_and_get()?
-        };
+        let a_val = saved_a.check_and_get()?;
         let n = a_val.dims()[a_val.rank() - 1];
         // Block-triangular Fréchet derivative identity:
         // exp([[A^H, G], [0, A^H]])[0..N, N..2N] == D exp(A)^*(G) == grad_A.

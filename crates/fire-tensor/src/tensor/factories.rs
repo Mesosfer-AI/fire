@@ -321,10 +321,12 @@ impl Tensor {
         storage_offset: usize,
         dtype: DType,
     ) -> Self {
+        let weak_storage = storage.downgrade();
+        let storage_owner = Some(crate::tensor::make_storage_owner(storage));
         Self {
             inner: Arc::new(TensorInner {
                 id: next_tensor_id(),
-                storage,
+                storage: weak_storage,
                 shape,
                 strides,
                 storage_offset,
@@ -339,6 +341,7 @@ impl Tensor {
                 grad: Mutex::new(None),
                 grad_fn: None,
             }),
+            storage_owner,
             leaf_grad_owner: None,
         }
     }
@@ -423,9 +426,8 @@ impl Tensor {
                 self.device()
             )));
         }
-        let base_ptr = self
-            .storage()
-            .with_buffer(fire_backend::storage_buffer_cpu_ptr)?;
+        let base_ptr =
+            self.with_storage(|s| s.with_buffer(fire_backend::storage_buffer_cpu_ptr))?;
         let byte_off = checked_byte_len(self.storage_offset(), self.dtype())?;
         (base_ptr as usize)
             .checked_add(byte_off)

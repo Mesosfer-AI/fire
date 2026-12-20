@@ -163,9 +163,8 @@ impl GradNode for DropinSpecialUnaryBackward {
         if !x_orig.requires_grad() {
             return Ok(vec![None]);
         }
-        let x_saved = saved_x.check_and_get()?;
+        let x = saved_x.check_and_get()?;
         let grad_mode = is_grad_enabled();
-        let x = if grad_mode { &x_orig } else { x_saved };
 
         let gx = match self.op {
             DropinSpecialUnaryOp::ModifiedBesselI0 => grad_output.mul(&modified_bessel_i1(x)?)?,
@@ -292,9 +291,8 @@ impl GradNode for DropinChebBackward {
         if !x_orig.requires_grad() {
             return Ok(vec![None]);
         }
-        let x_saved = saved_x.check_and_get()?;
+        let x = saved_x.check_and_get()?;
         let n = saved_n.check_and_get()?;
-        let x = if is_grad_enabled() { &x_orig } else { x_saved };
 
         let is_shifted = matches!(
             self.kind,

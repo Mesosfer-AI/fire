@@ -1116,6 +1116,39 @@ pub fn run_softcap15_cuda(
     Ok(StorageBuffer::Cuda(out))
 }
 
+/// Fused CUDA backward for `cross_entropy(softcap15(raw_fp16), targets)` returning FP16 gradients.
+pub fn run_softcap15_ce_ext_backward_cuda(
+    grad_out: TensorView<'_>,
+    raw_logits: TensorView<'_>,
+    targets: TensorView<'_>,
+    opts: CrossEntropyOpts,
+    rows: usize,
+    vocab: usize,
+    scale: f32,
+) -> FireResult<StorageBuffer> {
+    let Device::Cuda(ordinal) = raw_logits.device() else {
+        return Err(FireError::DeviceMismatch(
+            "softcap15_ce_ext_backward expects CUDA".into(),
+        ));
+    };
+    ensure_same_device(
+        raw_logits.device(),
+        grad_out.device(),
+        "softcap15_ce_ext_backward",
+    )?;
+    ensure_same_device(
+        raw_logits.device(),
+        targets.device(),
+        "softcap15_ce_ext_backward",
+    )?;
+    let ctx = cuda::cuda_context_for_ordinal(ordinal)?;
+    let out = ctx.run_softcap15_ce_ext_backward_scaled(
+        grad_out, raw_logits, targets, opts, rows, vocab, scale,
+    )?;
+    record_cuda_op(ordinal);
+    Ok(StorageBuffer::Cuda(out))
+}
+
 /// Fused scaled squared ReLU, or its vector-Jacobian product when grad is supplied.
 pub fn run_scaled_relu2_cuda(
     x: TensorView<'_>,
@@ -1516,4 +1549,446 @@ pub fn run_unique_igpu(
         inv.map(StorageBuffer::Igpu),
         cnt.map(StorageBuffer::Igpu),
     ))
+}
+
+fn resolve_rope_cs_strides_cpu(
+    x_dims: &[usize; 4],
+    cs: &TensorView<'_>,
+    op: &str,
+    label: &str,
+) -> FireResult<[usize; 4]> {
+    let half = x_dims[3] / 2;
+    let rank = cs.shape.rank();
+    if rank == 0 || rank > 4 {
+        return Err(FireError::ShapeMismatch(format!(
+            "{op}: '{label}' must have rank 1..=4, got {}",
+            cs.shape
+        )));
+    }
+    let cs_dims = cs.shape.dims();
+    let cs_strides = cs.strides.as_slice();
+    if cs_dims[rank - 1] != half {
+        return Err(FireError::ShapeMismatch(format!(
+            "{op}: '{label}' last dim ({}) must equal head_dim/2 ({half})",
+            cs_dims[rank - 1]
+        )));
+    }
+    let mut out = [0usize; 4];
+    out[3] = if half <= 1 { 0 } else { cs_strides[rank - 1] };
+    let pad = 4 - rank;
+    for ax in 0..3 {
+        if ax < pad {
+            out[ax] = 0;
+        } else {
+            let cs_ax = ax - pad;
+            let cd = cs_dims[cs_ax];
+            if cd == 1 {
+                out[ax] = 0;
+            } else if cd == x_dims[ax] {
+                out[ax] = cs_strides[cs_ax];
+            } else {
+                return Err(FireError::ShapeMismatch(format!(
+                    "{op}: '{label}' shape {} cannot broadcast to [{}, {}, {}, {half}]",
+                    cs.shape, x_dims[0], x_dims[1], x_dims[2]
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn validate_rope_rms_norm_common(
+    x: &TensorView<'_>,
+    cos: &TensorView<'_>,
+    sin: &TensorView<'_>,
+    eps: f32,
+    scale: f32,
+    op: &str,
+) -> FireResult<([usize; 4], [usize; 4], [usize; 4])> {
+    cpu::ensure_float_dtype(x.dtype, op)?;
+    if cos.dtype != x.dtype || sin.dtype != x.dtype {
+        return Err(FireError::DTypeMismatch(format!(
+            "{op}: dtype mismatch x={}, cos={}, sin={}",
+            x.dtype, cos.dtype, sin.dtype
+        )));
+    }
+    if cos.shape != sin.shape {
+        return Err(FireError::ShapeMismatch(format!(
+            "{op}: cos shape {} != sin shape {}",
+            cos.shape, sin.shape
+        )));
+    }
+    if x.shape.rank() != 4 {
+        return Err(FireError::ShapeMismatch(format!(
+            "{op}: input must be 4D, got {}",
+            x.shape
+        )));
+    }
+    let d = x.shape.dims();
+    if d[3] < 2 || !d[3].is_multiple_of(2) {
+        return Err(FireError::ShapeMismatch(format!(
+            "{op}: last dim must be positive and even, got {}",
+            x.shape
+        )));
+    }
+    if !eps.is_finite() || eps < 0.0 {
+        return Err(FireError::InvalidArgument(format!(
+            "{op}: eps must be finite and >= 0, got {eps}"
+        )));
+    }
+    if !scale.is_finite() {
+        return Err(FireError::InvalidArgument(format!(
+            "{op}: scale must be finite, got {scale}"
+        )));
+    }
+    let dims = [d[0], d[1], d[2], d[3]];
+    let c_st = resolve_rope_cs_strides_cpu(&dims, cos, op, "cos")?;
+    let s_st = resolve_rope_cs_strides_cpu(&dims, sin, op, "sin")?;
+    Ok((dims, c_st, s_st))
+}
+
+fn read_scalar_f64(bytes: &[u8], dtype: DType, idx: usize) -> FireResult<f64> {
+    if dtype == DType::F64 {
+        let start = idx
+            .checked_mul(8)
+            .ok_or_else(|| FireError::OutOfBounds("F64 element index overflow".into()))?;
+        let end = start + 8;
+        if end > bytes.len() {
+            return Err(FireError::OutOfBounds("F64 read out of bounds".into()));
+        }
+        Ok(f64::from_le_bytes(bytes[start..end].try_into().map_err(
+            |_| FireError::BackendError("F64 slice len".into()),
+        )?))
+    } else {
+        Ok(cpu::read_float_at(bytes, dtype, idx)? as f64)
+    }
+}
+
+fn write_scalar_f64(bytes: &mut [u8], dtype: DType, idx: usize, val: f64) -> FireResult<()> {
+    if dtype == DType::F64 {
+        let start = idx
+            .checked_mul(8)
+            .ok_or_else(|| FireError::OutOfBounds("F64 element index overflow".into()))?;
+        let end = start + 8;
+        if end > bytes.len() {
+            return Err(FireError::OutOfBounds("F64 write out of bounds".into()));
+        }
+        bytes[start..end].copy_from_slice(&val.to_le_bytes());
+        Ok(())
+    } else {
+        cpu::write_float_at(bytes, dtype, idx, val as f32)
+    }
+}
+
+fn cpu_rope_rms_norm_fwd(
+    x: TensorView<'_>,
+    cos: TensorView<'_>,
+    sin: TensorView<'_>,
+    eps: f32,
+    scale: f32,
+    conj: bool,
+) -> FireResult<(fire_alloc::PooledCpuBuffer, fire_alloc::PooledCpuBuffer)> {
+    const OP: &str = "rope_rms_norm";
+    let (dims, c_st, s_st) = validate_rope_rms_norm_common(&x, &cos, &sin, eps, scale, OP)?;
+    let xb = cpu::require_cpu_buf(&x)?.as_slice();
+    let cb = cpu::require_cpu_buf(&cos)?.as_slice();
+    let sb = cpu::require_cpu_buf(&sin)?.as_slice();
+    let x_st = x.strides.as_slice();
+    let rows = dims[0] * dims[1] * dims[2];
+    let dim = dims[3];
+    let half = dim / 2;
+    let rstd_dtype = if x.dtype == DType::F64 {
+        DType::F64
+    } else {
+        DType::F32
+    };
+    let mut out_buf = crate::cpu_pool().alloc_zeroed(rows * dim * x.dtype.byte_size())?;
+    let mut rstd_buf = crate::cpu_pool().alloc_zeroed(rows * rstd_dtype.byte_size())?;
+    let out = out_buf.as_mut_slice();
+    let rstd_bytes = rstd_buf.as_mut_slice();
+    let sin_sign: f64 = if conj { 1.0 } else { -1.0 };
+    let mut rot_row = vec![0.0f64; dim];
+
+    for i0 in 0..dims[0] {
+        for i1 in 0..dims[1] {
+            for i2 in 0..dims[2] {
+                let row = (i0 * dims[1] + i1) * dims[2] + i2;
+                let x_base = x.offset + i0 * x_st[0] + i1 * x_st[1] + i2 * x_st[2];
+                let c_base = cos.offset + i0 * c_st[0] + i1 * c_st[1] + i2 * c_st[2];
+                let s_base = sin.offset + i0 * s_st[0] + i1 * s_st[1] + i2 * s_st[2];
+                let mut sq = 0.0f64;
+                for k in 0..half {
+                    let x1 = read_scalar_f64(xb, x.dtype, x_base + k * x_st[3])?;
+                    let x2 = read_scalar_f64(xb, x.dtype, x_base + (k + half) * x_st[3])?;
+                    let c = read_scalar_f64(cb, cos.dtype, c_base + k * c_st[3])?;
+                    let s = read_scalar_f64(sb, sin.dtype, s_base + k * s_st[3])? * sin_sign;
+                    let r1 = x1 * c + x2 * s;
+                    let r2 = -x1 * s + x2 * c;
+                    rot_row[k] = r1;
+                    rot_row[k + half] = r2;
+                    sq += r1 * r1 + r2 * r2;
+                }
+                let rstd = if x.dtype == DType::F64 {
+                    1.0 / (sq / (dim as f64) + (eps as f64)).sqrt()
+                } else {
+                    (1.0f32 / ((sq as f32) / (dim as f32) + eps).sqrt()) as f64
+                };
+                write_scalar_f64(rstd_bytes, rstd_dtype, row, rstd)?;
+                let eff = rstd * (scale as f64);
+                let out_base = row * dim;
+                for (j, &rj) in rot_row.iter().enumerate() {
+                    write_scalar_f64(out, x.dtype, out_base + j, rj * eff)?;
+                }
+            }
+        }
+    }
+    Ok((out_buf, rstd_buf))
+}
+
+fn cpu_rope_rms_norm_bwd(
+    grad_out: TensorView<'_>,
+    y: TensorView<'_>,
+    rstd: TensorView<'_>,
+    cos: TensorView<'_>,
+    sin: TensorView<'_>,
+    scale: f32,
+    conj: bool,
+) -> FireResult<fire_alloc::PooledCpuBuffer> {
+    const OP: &str = "rope_rms_norm_backward";
+    let (dims, c_st, s_st) = validate_rope_rms_norm_common(&y, &cos, &sin, 0.0, scale, OP)?;
+    if grad_out.shape != y.shape {
+        return Err(FireError::ShapeMismatch(format!(
+            "{OP}: grad_out shape {} != y shape {}",
+            grad_out.shape, y.shape
+        )));
+    }
+    if grad_out.dtype != y.dtype {
+        return Err(FireError::DTypeMismatch(format!(
+            "{OP}: grad_out dtype {} != y dtype {}",
+            grad_out.dtype, y.dtype
+        )));
+    }
+    let rows = dims[0] * dims[1] * dims[2];
+    if rstd.shape.checked_numel()? != rows {
+        return Err(FireError::ShapeMismatch(format!(
+            "{OP}: rstd numel {} != rows {rows}",
+            rstd.shape
+        )));
+    }
+    let dim = dims[3];
+    let half = dim / 2;
+    let mut gx_buf = crate::cpu_pool().alloc_zeroed(rows * dim * y.dtype.byte_size())?;
+    if scale == 0.0 || rows == 0 {
+        return Ok(gx_buf);
+    }
+    let gob = cpu::require_cpu_buf(&grad_out)?.as_slice();
+    let yb = cpu::require_cpu_buf(&y)?.as_slice();
+    let rb = cpu::require_cpu_buf(&rstd)?.as_slice();
+    let cb = cpu::require_cpu_buf(&cos)?.as_slice();
+    let sb = cpu::require_cpu_buf(&sin)?.as_slice();
+    let go_st = grad_out.strides.as_slice();
+    let y_st = y.strides.as_slice();
+    let r_st = rstd.strides.as_slice();
+    let gx = gx_buf.as_mut_slice();
+    let sin_sign: f64 = if conj { 1.0 } else { -1.0 };
+    let scale_f = scale as f64;
+    let inv_scale = 1.0 / scale_f;
+
+    for i0 in 0..dims[0] {
+        for i1 in 0..dims[1] {
+            for i2 in 0..dims[2] {
+                let row = (i0 * dims[1] + i1) * dims[2] + i2;
+                let go_base = grad_out.offset + i0 * go_st[0] + i1 * go_st[1] + i2 * go_st[2];
+                let y_base = y.offset + i0 * y_st[0] + i1 * y_st[1] + i2 * y_st[2];
+                let c_base = cos.offset + i0 * c_st[0] + i1 * c_st[1] + i2 * c_st[2];
+                let s_base = sin.offset + i0 * s_st[0] + i1 * s_st[1] + i2 * s_st[2];
+                let r_idx = if rstd.shape.rank() == 3 {
+                    rstd.offset + i0 * r_st[0] + i1 * r_st[1] + i2 * r_st[2]
+                } else {
+                    rstd.offset + row
+                };
+                let rstd_val = read_scalar_f64(rb, rstd.dtype, r_idx)?;
+                let mut dot = 0.0f64;
+                for j in 0..dim {
+                    let uj = read_scalar_f64(yb, y.dtype, y_base + j * y_st[3])? * inv_scale;
+                    let gyj = read_scalar_f64(gob, grad_out.dtype, go_base + j * go_st[3])?;
+                    dot += gyj * uj;
+                }
+                let delta = dot / (dim as f64);
+                let sr = scale_f * rstd_val;
+                let gx_base = row * dim;
+                for k in 0..half {
+                    let u1 = read_scalar_f64(yb, y.dtype, y_base + k * y_st[3])? * inv_scale;
+                    let u2 =
+                        read_scalar_f64(yb, y.dtype, y_base + (k + half) * y_st[3])? * inv_scale;
+                    let gy1 = read_scalar_f64(gob, grad_out.dtype, go_base + k * go_st[3])?;
+                    let gy2 =
+                        read_scalar_f64(gob, grad_out.dtype, go_base + (k + half) * go_st[3])?;
+                    let gr1 = sr * (gy1 - u1 * delta);
+                    let gr2 = sr * (gy2 - u2 * delta);
+                    let c = read_scalar_f64(cb, cos.dtype, c_base + k * c_st[3])?;
+                    let s = read_scalar_f64(sb, sin.dtype, s_base + k * s_st[3])? * sin_sign;
+                    write_scalar_f64(gx, y.dtype, gx_base + k, gr1 * c - gr2 * s)?;
+                    write_scalar_f64(gx, y.dtype, gx_base + k + half, gr1 * s + gr2 * c)?;
+                }
+            }
+        }
+    }
+    Ok(gx_buf)
+}
+
+/// Dispatches fused half-split RoPE + unweighted RMSNorm + scale forward across CPU, CUDA, Meta,
+/// and fallback GPU backends, returning `(y, rstd)`.
+pub fn run_rope_rms_norm(
+    x: TensorView<'_>,
+    cos: TensorView<'_>,
+    sin: TensorView<'_>,
+    eps: f32,
+    scale: f32,
+    conj: bool,
+) -> FireResult<(StorageBuffer, StorageBuffer)> {
+    ensure_same_device(x.device(), cos.device(), "rope_rms_norm")?;
+    ensure_same_device(x.device(), sin.device(), "rope_rms_norm")?;
+    match x.device() {
+        Device::Cpu => {
+            let (out, rstd) = cpu_rope_rms_norm_fwd(x, cos, sin, eps, scale, conj)?;
+            record_cpu_op();
+            Ok((StorageBuffer::Cpu(out), StorageBuffer::Cpu(rstd)))
+        }
+        Device::Cuda(ord) if matches!(x.dtype, DType::F32 | DType::F16 | DType::BF16) => {
+            ensure_discrete_gpu_ready(Device::Cuda(ord))?;
+            let (out, rstd) = cuda::cuda_context_for_ordinal(ord)?
+                .run_rope_rms_norm(x, cos, sin, eps, scale, conj)?;
+            record_cuda_op(ord);
+            Ok((StorageBuffer::Cuda(out), StorageBuffer::Cuda(rstd)))
+        }
+        Device::Meta => {
+            let (dims, _, _) =
+                validate_rope_rms_norm_common(&x, &cos, &sin, eps, scale, "rope_rms_norm")?;
+            let rstd_dtype = if x.dtype == DType::F64 {
+                DType::F64
+            } else {
+                DType::F32
+            };
+            record_meta_op();
+            Ok((
+                meta::empty_output(x.shape, x.dtype),
+                meta::empty_output(&Shape::new(&dims[..3]), rstd_dtype),
+            ))
+        }
+        Device::Igpu => {
+            let hx = host_copy_buffer(x)?;
+            let hc = host_copy_buffer(cos)?;
+            let hs = host_copy_buffer(sin)?;
+            let (out, rstd) = cpu_rope_rms_norm_fwd(
+                rebind_view(x, &hx),
+                rebind_view(cos, &hc),
+                rebind_view(sin, &hs),
+                eps,
+                scale,
+                conj,
+            )?;
+            record_fallback_op();
+            Ok((
+                StorageBuffer::from_bytes(Device::Igpu, out.as_slice())?,
+                StorageBuffer::from_bytes(Device::Igpu, rstd.as_slice())?,
+            ))
+        }
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            run_discrete_gpu_host_fallback_pair(dev, || {
+                let hx = host_copy_buffer(x)?;
+                let hc = host_copy_buffer(cos)?;
+                let hs = host_copy_buffer(sin)?;
+                cpu_rope_rms_norm_fwd(
+                    rebind_view(x, &hx),
+                    rebind_view(cos, &hc),
+                    rebind_view(sin, &hs),
+                    eps,
+                    scale,
+                    conj,
+                )
+            })
+        }
+    }
+}
+
+/// Dispatches fused half-split RoPE + unweighted RMSNorm + scale backward across CPU, CUDA, Meta,
+/// and fallback GPU backends, computing `grad_x` directly from saved `(y, rstd, cos, sin)`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_rope_rms_norm_backward(
+    grad_out: TensorView<'_>,
+    y: TensorView<'_>,
+    rstd: TensorView<'_>,
+    cos: TensorView<'_>,
+    sin: TensorView<'_>,
+    scale: f32,
+    conj: bool,
+) -> FireResult<StorageBuffer> {
+    ensure_same_device(grad_out.device(), y.device(), "rope_rms_norm_backward")?;
+    ensure_same_device(y.device(), rstd.device(), "rope_rms_norm_backward")?;
+    ensure_same_device(y.device(), cos.device(), "rope_rms_norm_backward")?;
+    ensure_same_device(y.device(), sin.device(), "rope_rms_norm_backward")?;
+    match y.device() {
+        Device::Cpu => {
+            let gx = cpu_rope_rms_norm_bwd(grad_out, y, rstd, cos, sin, scale, conj)?;
+            record_cpu_op();
+            Ok(StorageBuffer::Cpu(gx))
+        }
+        Device::Cuda(ord)
+            if matches!(y.dtype, DType::F32 | DType::F16 | DType::BF16)
+                && rstd.dtype == DType::F32 =>
+        {
+            ensure_discrete_gpu_ready(Device::Cuda(ord))?;
+            let gx = cuda::cuda_context_for_ordinal(ord)?
+                .run_rope_rms_norm_backward(grad_out, y, rstd, cos, sin, scale, conj)?;
+            record_cuda_op(ord);
+            Ok(StorageBuffer::Cuda(gx))
+        }
+        Device::Meta => {
+            let _ = validate_rope_rms_norm_common(
+                &y,
+                &cos,
+                &sin,
+                0.0,
+                scale,
+                "rope_rms_norm_backward",
+            )?;
+            record_meta_op();
+            Ok(meta::empty_output(y.shape, y.dtype))
+        }
+        Device::Igpu => {
+            let hgo = host_copy_buffer(grad_out)?;
+            let hy = host_copy_buffer(y)?;
+            let hr = host_copy_buffer(rstd)?;
+            let hc = host_copy_buffer(cos)?;
+            let hs = host_copy_buffer(sin)?;
+            let gx = cpu_rope_rms_norm_bwd(
+                rebind_view(grad_out, &hgo),
+                rebind_view(y, &hy),
+                rebind_view(rstd, &hr),
+                rebind_view(cos, &hc),
+                rebind_view(sin, &hs),
+                scale,
+                conj,
+            )?;
+            record_fallback_op();
+            StorageBuffer::from_bytes(Device::Igpu, gx.as_slice())
+        }
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback(dev, || {
+            let hgo = host_copy_buffer(grad_out)?;
+            let hy = host_copy_buffer(y)?;
+            let hr = host_copy_buffer(rstd)?;
+            let hc = host_copy_buffer(cos)?;
+            let hs = host_copy_buffer(sin)?;
+            cpu_rope_rms_norm_bwd(
+                rebind_view(grad_out, &hgo),
+                rebind_view(y, &hy),
+                rebind_view(rstd, &hr),
+                rebind_view(cos, &hc),
+                rebind_view(sin, &hs),
+                scale,
+                conj,
+            )
+        }),
+    }
 }

@@ -52,6 +52,15 @@ def _linear_fp32_grad(self: Tensor, weight: Tensor, fp32_out: bool = False) -> T
     return Tensor._from_handle(_ffi.get_lib().fire_op_linear_fp32_grad(self._handle, weight._handle, int(fp32_out)))
 
 
+def _rope_rms_norm(
+    self: Tensor, cos: Tensor, sin: Tensor, eps: float = 1e-6, scale: float = 1.0, conj: bool = False
+) -> Tensor:
+    """Fused half-split RoPE + unweighted RMSNorm + scalar scale."""
+    return Tensor._from_handle(
+        _ffi.get_lib().fire_rope_rms_norm(self._handle, cos._handle, sin._handle, float(eps), float(scale), int(bool(conj)))
+    )
+
+
 def install_wave11_tensor_methods() -> None:
     """Dynamically attaches Wave 11 drop-in methods onto `fire.Tensor`."""
     global _WAVE11_INSTALLED
@@ -134,6 +143,7 @@ def install_wave11_tensor_methods() -> None:
         "scaled_relu2": _scaled_relu2,
         "matmul_fp32_out": _matmul_fp32_out,
         "linear_fp32_grad": _linear_fp32_grad,
+        "rope_rms_norm": _rope_rms_norm,
     }
     for name, fn in methods.items():
         setattr(Tensor, name, fn)

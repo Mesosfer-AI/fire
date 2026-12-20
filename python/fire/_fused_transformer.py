@@ -177,6 +177,55 @@ def logit_softcap(logits: Tensor, cap: float = 15.0) -> Tensor:
     return (x.float() / c).tanh() * c
 
 
+def rope_rms_norm(
+    input: Tensor,
+    cos: Tensor,
+    sin: Tensor,
+    weight: Tensor | None = None,
+    eps: float = 1e-6,
+    *,
+    scale: float = 1.0,
+    conj: bool = False,
+) -> Tensor:
+    """Applies fused half-split RoPE followed by RMSNorm and scalar `scale`."""
+    x = _check_tensor(input, "input", "rope_rms_norm")
+    c = _check_tensor(cos, "cos", "rope_rms_norm")
+    s = _check_tensor(sin, "sin", "rope_rms_norm")
+    if weight is not None:
+        weight = _check_tensor(weight, "weight", "rope_rms_norm")
+    if isinstance(eps, bool) or not isinstance(eps, (int, float)) or not math.isfinite(float(eps)) or float(eps) < 0.0:
+        raise _ffi.FireError(f"rope_rms_norm: eps must be finite and >= 0, got {eps!r}", code="INVALID_ARGUMENT")
+    if isinstance(scale, bool) or not isinstance(scale, (int, float)) or not math.isfinite(float(scale)):
+        raise _ffi.FireError(f"rope_rms_norm: scale must be finite, got {scale!r}", code="INVALID_ARGUMENT")
+    if x.ndim != 4 or x.shape[3] < 2 or (x.shape[3] % 2) != 0:
+        raise _ffi.FireError(
+            f"rope_rms_norm: expected 4D input with positive even last dim, got {tuple(x.shape)}",
+            code="SHAPE_MISMATCH",
+        )
+    if tuple(c.shape) != tuple(s.shape) or c.ndim < 1 or c.ndim > 4 or c.shape[-1] != x.shape[3] // 2:
+        raise _ffi.FireError(
+            f"rope_rms_norm: incompatible cos={tuple(c.shape)} sin={tuple(s.shape)} for input={tuple(x.shape)}",
+            code="SHAPE_MISMATCH",
+        )
+    if str(c.dtype) != str(x.dtype):
+        c = c.to(dtype=str(x.dtype))
+    if str(s.dtype) != str(x.dtype):
+        s = s.to(dtype=str(x.dtype))
+    eps_f, scale_f, conj_b = float(eps), float(scale), bool(conj)
+    if weight is None and not c.requires_grad and not s.requires_grad and scale_f != 0.0:
+        return x.rope_rms_norm(c, s, eps_f, scale_f, conj_b)
+    half = x.shape[3] // 2
+    x1, x2 = x[..., :half], x[..., half:]
+    if conj_b:
+        r1, r2 = x1 * c + x2 * s, x2 * c - x1 * s
+    else:
+        r1, r2 = x1 * c - x2 * s, x1 * s + x2 * c
+    rot = ops.cat([r1, r2], dim=3)
+    w = None if weight is None else (weight if str(weight.dtype) == str(x.dtype) else weight.to(dtype=str(x.dtype)))
+    normed = ops.rms_norm(rot, w, eps=eps_f)
+    return normed if scale_f == 1.0 else normed * scale_f
+
+
 def _iter_modules(root: Any) -> Iterator[Any]:
     seen: set[int] = set()
     modules_fn = getattr(root, "modules", None)
@@ -225,5 +274,6 @@ def install_fp32_linear_weights(module: Any, *, fp32_out_modules: Iterable[Any] 
 
 __all__ = [
     "linear_fp32_grad", "matmul_fp32_out", "scaled_relu2", "mlp_residual4",
-    "residual_rms_norm", "mix_rms_norm", "logit_softcap", "install_fp32_linear_weights",
+    "residual_rms_norm", "mix_rms_norm", "logit_softcap", "rope_rms_norm",
+    "install_fp32_linear_weights",
 ]
