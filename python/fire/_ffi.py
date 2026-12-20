@@ -225,6 +225,7 @@ def _configure_signatures(lib: CDLL) -> CDLL:
         ("fire_addmm", [U, U, U, D, D], U),
         ("fire_var_ext", [U, PS, Z, Z, I], U),
         ("fire_residual_rms768", [U, U, F, PU], U),
+        ("fire_rope_rms_norm", [U, U, U, F, F, I], U),
         ("fire_vector_norm", [U, D, PS, Z, I], U),
         ("fire_conv1d", [U, U, U, Z, Z, Z, Z], U),
         ("fire_conv2d", [U, U, U, Z, Z, Z, Z, Z, Z, Z], U),
