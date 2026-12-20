@@ -44,18 +44,11 @@ pub(crate) fn resolve_tc_attn_fwd_enabled(fwd_env: Option<&std::ffi::OsStr>) -> 
     fwd_env != Some(std::ffi::OsStr::new("0"))
 }
 
-pub(crate) fn build_tc_attn_fwd_options(
-    arch_opt: &str,
-    is_bf16: bool,
-    soft_fp16: bool,
-) -> Vec<String> {
-    let mut options = Vec::with_capacity(3);
+pub(crate) fn build_tc_attn_fwd_options(arch_opt: &str, is_bf16: bool) -> Vec<String> {
+    let mut options = Vec::with_capacity(2);
     options.push(arch_opt.to_owned());
     if is_bf16 {
         options.push("-DFIRE_BF16=1".to_owned());
-    }
-    if soft_fp16 {
-        options.push("-DFIRE_SOFT_FP16=1".to_owned());
     }
     options
 }
@@ -677,6 +670,128 @@ impl CudaContext {
         )
     }
 
+    /// Launches the SRAM Tensor-Core flash attention forward kernel (`fire_attention_sm75_fwd`)
+    /// without cuBLAS or an `O(T^2)` score matrix when eligible, returning `Ok(None)` otherwise.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_run_tc_attn_fwd_sm75(
+        &self,
+        q: TensorView<'_>,
+        k: TensorView<'_>,
+        v: TensorView<'_>,
+        bias: Option<TensorView<'_>>,
+        score_mod_code: u32,
+        scale: f32,
+        window_size: usize,
+    ) -> FireResult<Option<(CudaBuffer, CudaBuffer)>> {
+        const OP: &str = "CudaContext::try_run_tc_attn_fwd_sm75";
+        if !matches!(q.dtype, DType::F16 | DType::BF16)
+            || k.dtype != q.dtype
+            || v.dtype != q.dtype
+            || !matches!(score_mod_code, 0 | 1 | 2 | 7)
+            || !self.handle.driver.is_live_library()
+            || !resolve_tc_attn_bwd_dtype_ok(q.dtype, self.compute_capability(), self.device_name())
+            || !resolve_tc_attn_fwd_enabled(std::env::var_os("FIRE_CUDA_TC_ATTN_FWD").as_deref())
+        {
+            return Ok(None);
+        }
+        let (qd, kd, vd) = (q.shape.dims(), k.shape.dims(), v.shape.dims());
+        if qd.len() != 4 || kd.len() != 4 || vd.len() != 4 {
+            return Ok(None);
+        }
+        let (batch, num_heads, seq_q, head_dim) = (qd[0], qd[1], qd[2], qd[3]);
+        let (num_kv_heads, seq_k) = (kd[1], kd[2]);
+        let Some(bh_total) = batch.checked_mul(num_heads) else {
+            return Ok(None);
+        };
+        if batch == 0
+            || kd[0] != batch
+            || vd != kd
+            || head_dim != 128
+            || seq_q != seq_k
+            || seq_q < 32
+            || !seq_q.is_multiple_of(32)
+            || seq_q > 32768
+            || num_kv_heads == 0
+            || !num_heads.is_multiple_of(num_kv_heads)
+            || bh_total > 65535
+        {
+            return Ok(None);
+        }
+        if let Some(bv) = bias {
+            if !matches!(bv.dtype, DType::F32 | DType::F16 | DType::BF16) || bv.shape.rank() > 4 {
+                return Ok(None);
+            }
+        }
+        let (q_ref, q_off_sz) = self.ensure_contig_p2(q, OP, "q")?;
+        let (k_ref, k_off_sz) = self.ensure_contig_p2(k, OP, "k")?;
+        let (v_ref, v_off_sz) = self.ensure_contig_p2(v, OP, "v")?;
+        let target_4d = Shape::try_new(&[batch, num_heads, seq_q, seq_k])?;
+        let (bias_info, _) = self.resolve_flash_bias(bias, &target_4d, OP)?;
+        let out_bytes = checked_elem_bytes(q.shape.checked_numel()?, 2, OP, "out")?;
+        let lse_numel = bh_total
+            .checked_mul(seq_q)
+            .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: lse numel overflow")))?;
+        let lse_bytes = checked_elem_bytes(lse_numel, 4, OP, "lse")?;
+        let out = self.pool.alloc_uninit(out_bytes)?;
+        let lse = self.pool.alloc_uninit(lse_bytes)?;
+        let is_bf16 = q.dtype == DType::BF16;
+        let arch_opt = self.nvrtc_compute_arch_flag(if is_bf16 { (8, 0) } else { (7, 5) });
+        let options_owned = build_tc_attn_fwd_options(arch_opt.as_str(), is_bf16);
+        let options: Vec<&str> = options_owned.iter().map(String::as_str).collect();
+        let mut qp = checked_elem_device_ptr(&q_ref, q_off_sz, 2, OP)?;
+        let mut kp = checked_elem_device_ptr(&k_ref, k_off_sz, 2, OP)?;
+        let mut vp = checked_elem_device_ptr(&v_ref, v_off_sz, 2, OP)?;
+        let (mut bp, mut bias_type, [mut sb, mut sh, mut sq, mut sk]) = match &bias_info {
+            Some((buf, off, dt, st)) => (
+                checked_elem_device_ptr(buf, *off, if *dt == 0 { 4 } else { 2 }, OP)?,
+                *dt,
+                *st,
+            ),
+            None => (0u64, 0i32, [0u64; 4]),
+        };
+        let mut op = out.device_ptr();
+        let mut lp = lse.device_ptr();
+        let mut heads = num_heads as u32;
+        let mut kv_heads = num_kv_heads as u32;
+        let mut length = seq_q as i32;
+        let mut scale_arg = scale;
+        let mut mask = score_mod_code as i32;
+        let mut window = checked_u32(window_size, OP, "window")?;
+        let mut args = [
+            arg_ptr(&mut qp),
+            arg_ptr(&mut kp),
+            arg_ptr(&mut vp),
+            arg_ptr(&mut bp),
+            arg_ptr(&mut op),
+            arg_ptr(&mut lp),
+            arg_ptr(&mut heads),
+            arg_ptr(&mut kv_heads),
+            arg_ptr(&mut length),
+            arg_ptr(&mut scale_arg),
+            arg_ptr(&mut mask),
+            arg_ptr(&mut window),
+            arg_ptr(&mut bias_type),
+            arg_ptr(&mut sb),
+            arg_ptr(&mut sh),
+            arg_ptr(&mut sq),
+            arg_ptr(&mut sk),
+        ];
+        // SAFETY: Validated contiguous 16-bit Q/K/V and optional strided bias buffers; each
+        // CTA writes disjoint 64-row slices of `out` and `lse` matching the 17-arg CUDA ABI.
+        unsafe {
+            self.launch_cached_kernel(
+                "fire_attention_sm75_fwd",
+                CUDA_SM75_ATTN_BWD_SRC,
+                &options,
+                [seq_q.div_ceil(64) as u32, bh_total as u32, 1],
+                [128, 1, 1],
+                0,
+                &mut args,
+            )?;
+        }
+        Ok(Some((out, lse)))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_cublas_flash_attn_fwd_p3_chunked(
         &self,
@@ -723,6 +838,12 @@ impl CudaContext {
             )));
         }
 
+        if let Some(tc_res) =
+            self.try_run_tc_attn_fwd_sm75(q, k, v, bias, score_mod_code, scale, window_size)?
+        {
+            return Ok(tc_res);
+        }
+
         let (q_ref, q_off_sz) = self.ensure_contig_p2(q, OP, "q")?;
         let (k_ref, k_off_sz) = self.ensure_contig_p2(k, OP, "k")?;
         let (v_ref, v_off_sz) = self.ensure_contig_p2(v, OP, "v")?;
@@ -748,82 +869,6 @@ impl CudaContext {
             } else {
                 self.pool.alloc_zeroed(0)?
             };
-            return Ok((out, lse));
-        }
-
-        let is_bf16 = q.dtype == DType::BF16;
-        let tc_dtype_ok =
-            resolve_tc_attn_bwd_dtype_ok(q.dtype, self.compute_capability(), self.device_name());
-        let bh_total = batch.checked_mul(num_heads);
-        if tc_dtype_ok
-            && head_dim == 128
-            && seq_q == seq_k
-            && seq_q >= 32
-            && seq_q.is_multiple_of(32)
-            && seq_q <= 32768
-            && bh_total.is_some_and(|bh| bh <= 65535)
-            && matches!(score_mod_code, 0 | 1 | 2 | 7)
-            && self.handle.driver.is_live_library()
-            && resolve_tc_attn_fwd_enabled(std::env::var_os("FIRE_CUDA_TC_ATTN_FWD").as_deref())
-        {
-            let out = self.pool.alloc_uninit(out_bytes)?;
-            let lse = self.pool.alloc_uninit(lse_bytes)?;
-            let arch_opt = self.nvrtc_compute_arch_flag(if is_bf16 { (8, 0) } else { (7, 5) });
-            let options_owned = build_tc_attn_fwd_options(arch_opt.as_str(), is_bf16, false);
-            let options: Vec<&str> = options_owned.iter().map(String::as_str).collect();
-            let mut qp = checked_elem_device_ptr(&q_ref, q_off_sz, 2, OP)?;
-            let mut kp = checked_elem_device_ptr(&k_ref, k_off_sz, 2, OP)?;
-            let mut vp = checked_elem_device_ptr(&v_ref, v_off_sz, 2, OP)?;
-            let (mut bp, mut bias_type, [mut sb, mut sh, mut sq, mut sk]) = match &bias_info {
-                Some((buf, off, dt, st)) => (
-                    checked_elem_device_ptr(buf, *off, if *dt == 0 { 4 } else { 2 }, OP)?,
-                    *dt,
-                    *st,
-                ),
-                None => (0u64, 0i32, [0u64; 4]),
-            };
-            let mut op = out.device_ptr();
-            let mut lp = lse.device_ptr();
-            let mut heads = num_heads as u32;
-            let mut kv_heads = num_kv_heads as u32;
-            let mut length = seq_q as i32;
-            let mut scale_arg = scale;
-            let mut mask = score_mod_code as i32;
-            let mut window = checked_u32(window_size, OP, "window")?;
-            let mut args = [
-                arg_ptr(&mut qp),
-                arg_ptr(&mut kp),
-                arg_ptr(&mut vp),
-                arg_ptr(&mut bp),
-                arg_ptr(&mut op),
-                arg_ptr(&mut lp),
-                arg_ptr(&mut heads),
-                arg_ptr(&mut kv_heads),
-                arg_ptr(&mut length),
-                arg_ptr(&mut scale_arg),
-                arg_ptr(&mut mask),
-                arg_ptr(&mut window),
-                arg_ptr(&mut bias_type),
-                arg_ptr(&mut sb),
-                arg_ptr(&mut sh),
-                arg_ptr(&mut sq),
-                arg_ptr(&mut sk),
-            ];
-            let grid_x = seq_q.div_ceil(64) as u32;
-            let grid_y = bh_total.unwrap_or(0) as u32;
-            // SAFETY: Validated contiguous 16-bit Q/K/V and optional strided bias buffers; each
-            // CTA writes disjoint 64-row slices of `out` and `lse` matching the 17-arg CUDA ABI.
-            unsafe {
-                self.launch_cached_kernel(
-                    "fire_attention_sm75_fwd",
-                    CUDA_SM75_ATTN_BWD_SRC,
-                    &options,
-                    [grid_x, grid_y, 1],
-                    [128, 1, 1],
-                    0,
-                    &mut args,
-                )?;
-            }
             return Ok((out, lse));
         }
 
@@ -1121,6 +1166,223 @@ impl CudaContext {
         )
     }
 
+    /// Launches the SRAM Tensor-Core flash attention backward kernels (`fire_attention_sm75_bwd`)
+    /// without cuBLAS or an `O(T^2)` score matrix when eligible, returning `Ok(None)` otherwise.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_run_tc_attn_bwd_sm75(
+        &self,
+        grad_out: TensorView<'_>,
+        q: TensorView<'_>,
+        k: TensorView<'_>,
+        v: TensorView<'_>,
+        out: TensorView<'_>,
+        lse: TensorView<'_>,
+        bias: Option<TensorView<'_>>,
+        score_mod_code: u32,
+        scale: f32,
+        window_size: usize,
+    ) -> FireResult<Option<(CudaBuffer, CudaBuffer, CudaBuffer)>> {
+        const OP: &str = "CudaContext::try_run_tc_attn_bwd_sm75";
+        if !matches!(q.dtype, DType::F16 | DType::BF16)
+            || k.dtype != q.dtype
+            || v.dtype != q.dtype
+            || grad_out.dtype != q.dtype
+            || out.dtype != q.dtype
+            || !matches!(score_mod_code, 0 | 1 | 2 | 7)
+            || !self.handle.driver.is_live_library()
+            || !resolve_tc_attn_bwd_dtype_ok(q.dtype, self.compute_capability(), self.device_name())
+            || !resolve_tc_attn_bwd_enabled(
+                std::env::var_os("FIRE_CUDA_TC_ATTN_BWD").as_deref(),
+                std::env::var_os("FIRE_CUDA_FUSED_ATTN_BWD").as_deref(),
+            )
+        {
+            return Ok(None);
+        }
+        let (qd, kd, vd) = (q.shape.dims(), k.shape.dims(), v.shape.dims());
+        if qd.len() != 4 || kd.len() != 4 || vd.len() != 4 {
+            return Ok(None);
+        }
+        let (batch, num_heads, seq_q, head_dim) = (qd[0], qd[1], qd[2], qd[3]);
+        let (num_kv_heads, seq_k) = (kd[1], kd[2]);
+        let Some(batch_count) = batch.checked_mul(num_kv_heads) else {
+            return Ok(None);
+        };
+        if batch == 0
+            || kd[0] != batch
+            || vd != kd
+            || grad_out.shape != q.shape
+            || out.shape != q.shape
+            || lse.shape.dims() != [batch, num_heads, seq_q]
+            || num_heads != num_kv_heads
+            || num_kv_heads == 0
+            || head_dim != 128
+            || seq_q != seq_k
+            || seq_q < 32
+            || !seq_q.is_multiple_of(32)
+            || seq_q > 32768
+            || batch_count > 65535
+        {
+            return Ok(None);
+        }
+        if let Some(bv) = bias {
+            if !matches!(bv.dtype, DType::F32 | DType::F16 | DType::BF16) || bv.shape.rank() > 4 {
+                return Ok(None);
+            }
+        }
+        let (go_ref, go_off_sz) = self.ensure_contig_p2(grad_out, OP, "grad_out")?;
+        let (q_ref, q_off_sz) = self.ensure_contig_p2(q, OP, "q")?;
+        let (k_ref, k_off_sz) = self.ensure_contig_p2(k, OP, "k")?;
+        let (v_ref, v_off_sz) = self.ensure_contig_p2(v, OP, "v")?;
+        let (o_ref, o_off_sz) = self.ensure_contig_p2(out, OP, "out")?;
+        let (lse_ref, lse_off_sz) = if lse.dtype == DType::F32 {
+            self.ensure_contig_p2(lse, OP, "lse")?
+        } else {
+            (
+                CudaBufRefP2::Owned(self.run_cast_dtype(lse, DType::F32)?),
+                0,
+            )
+        };
+        let target_4d = Shape::try_new(&[batch, num_heads, seq_q, seq_k])?;
+        let (bias_info, _) = self.resolve_flash_bias(bias, &target_4d, OP)?;
+        let n = q.shape.checked_numel()?;
+        let q_bytes = checked_elem_bytes(n, 2, OP, "dq")?;
+        let k_bytes = checked_elem_bytes(k.shape.checked_numel()?, 2, OP, "dk")?;
+        let v_bytes = checked_elem_bytes(v.shape.checked_numel()?, 2, OP, "dv")?;
+        let total_rows = batch_count
+            .checked_mul(seq_q)
+            .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: total_rows overflow")))?;
+        let is_bf16 = q.dtype == DType::BF16;
+        let mut dq = self.pool.alloc_uninit(q_bytes)?;
+        let max_tile_bytes = resolve_tc_attn_bwd_max_tile_bytes(self.total_mem_bytes());
+        let tile_bytes = total_rows
+            .checked_mul(seq_k)
+            .and_then(|x| x.checked_mul(4))
+            .filter(|&bytes| seq_q <= 512 && bytes <= max_tile_bytes);
+        let workspace = match tile_bytes {
+            Some(bytes) => self.pool.alloc_uninit(bytes)?,
+            None => self
+                .pool
+                .alloc_zeroed(checked_elem_bytes(n, 4, OP, "dq_sum")?)?,
+        };
+        let reuse = tile_bytes.is_some()
+            && std::env::var_os("FIRE_CUDA_ATTN_REUSE").as_deref()
+                != Some(std::ffi::OsStr::new("0"));
+        let arch_opt = self.nvrtc_compute_arch_flag(if is_bf16 { (8, 0) } else { (7, 5) });
+        let options =
+            build_tc_attn_bwd_options(arch_opt.as_str(), is_bf16, tile_bytes.is_some(), reuse);
+        let dk = self.pool.alloc_uninit(k_bytes)?;
+        let dv = self.pool.alloc_uninit(v_bytes)?;
+        let mut qp = checked_elem_device_ptr(&q_ref, q_off_sz, 2, OP)?;
+        let mut kp = checked_elem_device_ptr(&k_ref, k_off_sz, 2, OP)?;
+        let mut vp = checked_elem_device_ptr(&v_ref, v_off_sz, 2, OP)?;
+        let mut gp = checked_elem_device_ptr(&go_ref, go_off_sz, 2, OP)?;
+        let mut op = checked_elem_device_ptr(&o_ref, o_off_sz, 2, OP)?;
+        if reuse {
+            let mut delta = dq.device_ptr();
+            let mut delta_args = [arg_ptr(&mut gp), arg_ptr(&mut op), arg_ptr(&mut delta)];
+            // SAFETY: T is divisible by 32. Each CTA covers 32 complete rows of the two contiguous BHTD views.
+            unsafe {
+                self.launch_cached_kernel(
+                    "fire_attention_sm75_delta",
+                    CUDA_SM75_ATTN_BWD_SRC,
+                    &options,
+                    [checked_u32(total_rows / 32, OP, "delta tiles")?, 1, 1],
+                    [256, 1, 1],
+                    0,
+                    &mut delta_args,
+                )?;
+            }
+            op = delta;
+        }
+        let mut lp = checked_elem_device_ptr(&lse_ref, lse_off_sz, 4, OP)?;
+        let (mut bp, mut dt, [mut sb, mut sh, mut sq, mut sk]) = match &bias_info {
+            Some((buf, off, dt, st)) => (
+                checked_elem_device_ptr(buf, *off, if *dt == 0 { 4 } else { 2 }, OP)?,
+                *dt,
+                *st,
+            ),
+            None => (0u64, 0i32, [0u64; 4]),
+        };
+        let mut dqp = workspace.device_ptr();
+        let mut dkp = dk.device_ptr();
+        let mut dvp = dv.device_ptr();
+        let mut heads = num_heads as u32;
+        let mut length = seq_q as i32;
+        let mut scale_arg = scale;
+        let mut mask = score_mod_code;
+        let mut window = checked_u32(window_size, OP, "window")?;
+        let mut args = [
+            arg_ptr(&mut qp),
+            arg_ptr(&mut kp),
+            arg_ptr(&mut vp),
+            arg_ptr(&mut gp),
+            arg_ptr(&mut op),
+            arg_ptr(&mut lp),
+            arg_ptr(&mut bp),
+            arg_ptr(&mut dqp),
+            arg_ptr(&mut dkp),
+            arg_ptr(&mut dvp),
+            arg_ptr(&mut heads),
+            arg_ptr(&mut length),
+            arg_ptr(&mut scale_arg),
+            arg_ptr(&mut mask),
+            arg_ptr(&mut window),
+            arg_ptr(&mut dt),
+            arg_ptr(&mut sb),
+            arg_ptr(&mut sh),
+            arg_ptr(&mut sq),
+            arg_ptr(&mut sk),
+        ];
+        // SAFETY: one CTA per complete tile and head with disjoint dK/dV writes and either unique dS tiles or atomic dQ updates.
+        unsafe {
+            self.launch_cached_kernel(
+                "fire_attention_sm75_bwd",
+                CUDA_SM75_ATTN_BWD_SRC,
+                &options,
+                [(seq_q / 32) as u32, batch_count as u32, 1],
+                [256, 1, 1],
+                0,
+                &mut args,
+            )?;
+        }
+        if tile_bytes.is_some() {
+            let mut output = dq.device_ptr();
+            let mut dq_args = [
+                arg_ptr(&mut dqp),
+                arg_ptr(&mut kp),
+                arg_ptr(&mut output),
+                arg_ptr(&mut length),
+                arg_ptr(&mut scale_arg),
+                arg_ptr(&mut mask),
+                arg_ptr(&mut window),
+            ];
+            // SAFETY: the same stream produced each unmasked tile in workspace; each CTA writes 32 distinct dQ rows.
+            unsafe {
+                self.launch_cached_kernel(
+                    "fire_attention_sm75_dq",
+                    CUDA_SM75_ATTN_BWD_SRC,
+                    &options,
+                    [(seq_q / 32) as u32, batch_count as u32, 1],
+                    [256, 1, 1],
+                    0,
+                    &mut dq_args,
+                )?;
+            }
+        } else {
+            self.launch_cast_strided_p2(
+                &workspace,
+                &mut dq,
+                0,
+                &[n],
+                &[1],
+                true,
+                DType::F32,
+                q.dtype,
+            )?;
+        }
+        Ok(Some((dq, dk, dv)))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_cublas_flash_attn_bwd_p3_chunked(
         &self,
@@ -1180,6 +1442,21 @@ impl CudaContext {
             )));
         }
 
+        if let Some(tc_res) = self.try_run_tc_attn_bwd_sm75(
+            grad_out,
+            q,
+            k,
+            v,
+            out,
+            lse,
+            bias,
+            score_mod_code,
+            scale,
+            window_size,
+        )? {
+            return Ok(tc_res);
+        }
+
         let (go_ref, go_off_sz) = self.ensure_contig_p2(grad_out, OP, "grad_out")?;
         let (q_ref, q_off_sz) = self.ensure_contig_p2(q, OP, "q")?;
         let (k_ref, k_off_sz) = self.ensure_contig_p2(k, OP, "k")?;
@@ -1213,165 +1490,6 @@ impl CudaContext {
         }
 
         let gqa_ratio = num_heads / num_kv_heads;
-        let batch_count = batch
-            .checked_mul(num_kv_heads)
-            .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: batch_count overflow")))?;
-        let is_bf16 = q.dtype == DType::BF16;
-        let tc_dtype_ok =
-            resolve_tc_attn_bwd_dtype_ok(q.dtype, self.compute_capability(), self.device_name());
-        // Keep the packed dS workspace bounded. Longer sequences and large
-        // batches retain the linear-memory atomic dQ reduction.
-        if tc_dtype_ok
-            && gqa_ratio == 1
-            && head_dim == 128
-            && seq_q == seq_k
-            && seq_q.is_multiple_of(32)
-            && seq_q <= 32768
-            && batch_count <= 65535
-            && matches!(score_mod_code, 0 | 1 | 2 | 7)
-            && self.handle.driver.is_live_library()
-            && resolve_tc_attn_bwd_enabled(
-                std::env::var_os("FIRE_CUDA_TC_ATTN_BWD").as_deref(),
-                std::env::var_os("FIRE_CUDA_FUSED_ATTN_BWD").as_deref(),
-            )
-        {
-            let mut dq = self.pool.alloc_uninit(q_bytes)?;
-            let n = q.shape.checked_numel()?;
-            let max_tile_bytes = resolve_tc_attn_bwd_max_tile_bytes(self.total_mem_bytes());
-            let tile_bytes = total_rows
-                .checked_mul(seq_k)
-                .and_then(|n| n.checked_mul(4))
-                .filter(|&bytes| seq_q <= 512 && bytes <= max_tile_bytes);
-            let workspace = match tile_bytes {
-                Some(bytes) => self.pool.alloc_uninit(bytes)?,
-                None => self
-                    .pool
-                    .alloc_zeroed(checked_elem_bytes(n, 4, OP, "dq_sum")?)?,
-            };
-            let reuse = tile_bytes.is_some()
-                && std::env::var_os("FIRE_CUDA_ATTN_REUSE").as_deref()
-                    != Some(std::ffi::OsStr::new("0"));
-            let arch_opt = self.nvrtc_compute_arch_flag(if is_bf16 { (8, 0) } else { (7, 5) });
-            let options =
-                build_tc_attn_bwd_options(arch_opt.as_str(), is_bf16, tile_bytes.is_some(), reuse);
-            let dk = self.pool.alloc_uninit(k_bytes)?;
-            let dv = self.pool.alloc_uninit(v_bytes)?;
-            let mut qp = checked_elem_device_ptr(&q_ref, q_off_sz, 2, OP)?;
-            let mut kp = checked_elem_device_ptr(&k_ref, k_off_sz, 2, OP)?;
-            let mut vp = checked_elem_device_ptr(&v_ref, v_off_sz, 2, OP)?;
-            let mut gp = checked_elem_device_ptr(&go_ref, go_off_sz, 2, OP)?;
-            let mut op = checked_elem_device_ptr(&o_ref, o_off_sz, 2, OP)?;
-            if reuse {
-                // dQ is written by a separate kernel after all dK/dV blocks
-                // finish. Its aligned 128 halfs per row temporarily hold one
-                // f32 delta per row without increasing the workspace.
-                let mut delta = dq.device_ptr();
-                let mut delta_args = [arg_ptr(&mut gp), arg_ptr(&mut op), arg_ptr(&mut delta)];
-                // SAFETY: T is divisible by 32. Each CTA covers 32 complete
-                // rows of the two contiguous BHTD views on the same stream.
-                unsafe {
-                    self.launch_cached_kernel(
-                        "fire_attention_sm75_delta",
-                        CUDA_SM75_ATTN_BWD_SRC,
-                        &options,
-                        [checked_u32(total_rows / 32, OP, "delta tiles")?, 1, 1],
-                        [256, 1, 1],
-                        0,
-                        &mut delta_args,
-                    )?;
-                }
-                op = delta;
-            }
-            let mut lp = checked_elem_device_ptr(&lse_ref, lse_off_sz, 4, OP)?;
-            let (mut bp, mut dt, [mut sb, mut sh, mut sq, mut sk]) = match &bias_info {
-                Some((buf, off, dt, st)) => (
-                    checked_elem_device_ptr(buf, *off, if *dt == 0 { 4 } else { 2 }, OP)?,
-                    *dt,
-                    *st,
-                ),
-                None => (0u64, 0i32, [0u64; 4]),
-            };
-            let mut dqp = workspace.device_ptr();
-            let mut dkp = dk.device_ptr();
-            let mut dvp = dv.device_ptr();
-            let mut heads = num_heads as u32;
-            let mut length = seq_q as i32;
-            let mut scale_arg = scale;
-            let mut mask = score_mod_code;
-            let mut window = checked_u32(window_size, OP, "window")?;
-            let mut args = [
-                arg_ptr(&mut qp),
-                arg_ptr(&mut kp),
-                arg_ptr(&mut vp),
-                arg_ptr(&mut gp),
-                arg_ptr(&mut op),
-                arg_ptr(&mut lp),
-                arg_ptr(&mut bp),
-                arg_ptr(&mut dqp),
-                arg_ptr(&mut dkp),
-                arg_ptr(&mut dvp),
-                arg_ptr(&mut heads),
-                arg_ptr(&mut length),
-                arg_ptr(&mut scale_arg),
-                arg_ptr(&mut mask),
-                arg_ptr(&mut window),
-                arg_ptr(&mut dt),
-                arg_ptr(&mut sb),
-                arg_ptr(&mut sh),
-                arg_ptr(&mut sq),
-                arg_ptr(&mut sk),
-            ];
-            // SAFETY: one CTA per complete tile and head with disjoint
-            // dK/dV writes and either unique dS tiles or atomic dQ updates. The 20 arguments match the SM75 CUDA ABI.
-            unsafe {
-                self.launch_cached_kernel(
-                    "fire_attention_sm75_bwd",
-                    CUDA_SM75_ATTN_BWD_SRC,
-                    &options,
-                    [(seq_q / 32) as u32, batch_count as u32, 1],
-                    [256, 1, 1],
-                    0,
-                    &mut args,
-                )?;
-            }
-            if tile_bytes.is_some() {
-                let mut output = dq.device_ptr();
-                let mut dq_args = [
-                    arg_ptr(&mut dqp),
-                    arg_ptr(&mut kp),
-                    arg_ptr(&mut output),
-                    arg_ptr(&mut length),
-                    arg_ptr(&mut scale_arg),
-                    arg_ptr(&mut mask),
-                    arg_ptr(&mut window),
-                ];
-                // SAFETY: the same stream produced each unmasked tile in workspace.
-                // Each CTA writes 32 distinct dQ rows. The seven arguments match the CUDA ABI.
-                unsafe {
-                    self.launch_cached_kernel(
-                        "fire_attention_sm75_dq",
-                        CUDA_SM75_ATTN_BWD_SRC,
-                        &options,
-                        [(seq_q / 32) as u32, batch_count as u32, 1],
-                        [256, 1, 1],
-                        0,
-                        &mut dq_args,
-                    )?;
-                }
-            } else {
-                self.launch_cast_strided_p2(
-                    &workspace,
-                    &mut dq,
-                    0,
-                    &[n],
-                    &[1],
-                    true,
-                    DType::F32,
-                    q.dtype,
-                )?;
-            }
-            return Ok((dq, dk, dv));
-        }
 
         let full_m_grp = gqa_ratio
             .checked_mul(seq_q)

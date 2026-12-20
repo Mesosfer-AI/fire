@@ -236,8 +236,8 @@ def sigmoid_gated_add(input: Tensor, value_embed: Tensor, gate_logits: Tensor, s
     if _is_cuda(v) and _is_cuda(ve) and _is_cuda(gl) and str(v.device) == str(ve.device) == str(gl.device) and v_dt == ve_dt and v_dt in ("f16", "bf16", "f32") and g_dt in ("f16", "bf16", "f32"):
         return v.sigmoid_gated_add(ve, gl, s)
     g = ops.sigmoid(gl)
-    g = g if str(g.dtype) == v_dt else g.to(dtype=v_dt)
     g = g if s == 1.0 else g * s
+    g = g if str(g.dtype) == v_dt else g.to(dtype=v_dt)
     ve_c = ve if ve_dt == v_dt else ve.to(dtype=v_dt)
     return v + g.unsqueeze(-1) * ve_c
 

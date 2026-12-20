@@ -1823,30 +1823,19 @@ mod tests {
         assert!(resolve_tc_attn_fwd_enabled(Some(OsStr::new("1"))));
         assert!(!resolve_tc_attn_fwd_enabled(Some(OsStr::new("0"))));
 
-        let f16_sm75 = build_tc_attn_fwd_options("--gpu-architecture=compute_75", false, false);
+        let f16_sm75 = build_tc_attn_fwd_options("--gpu-architecture=compute_75", false);
         assert_eq!(f16_sm75, vec!["--gpu-architecture=compute_75"]);
-        let bf16_sm80 = build_tc_attn_fwd_options("--gpu-architecture=compute_80", true, false);
+        let bf16_sm80 = build_tc_attn_fwd_options("--gpu-architecture=compute_80", true);
         assert_eq!(
             bf16_sm80,
             vec!["--gpu-architecture=compute_80", "-DFIRE_BF16=1"]
         );
-        let f16_l4 = build_tc_attn_fwd_options("--gpu-architecture=compute_89", false, false);
-        let bf16_l4 = build_tc_attn_fwd_options("--gpu-architecture=compute_89", true, false);
+        let f16_l4 = build_tc_attn_fwd_options("--gpu-architecture=compute_89", false);
+        let bf16_l4 = build_tc_attn_fwd_options("--gpu-architecture=compute_89", true);
         assert_ne!(f16_l4, bf16_l4);
-        assert_eq!(
-            build_tc_attn_fwd_options("--gpu-architecture=compute_75", false, true),
-            vec!["--gpu-architecture=compute_75", "-DFIRE_SOFT_FP16=1"]
-        );
-        assert_eq!(
-            build_tc_attn_fwd_options("--gpu-architecture=compute_80", true, true),
-            vec![
-                "--gpu-architecture=compute_80",
-                "-DFIRE_BF16=1",
-                "-DFIRE_SOFT_FP16=1",
-            ]
-        );
 
         assert!(!CUDA_SM75_ATTN_BWD_SRC.contains("#include"));
+        assert!(CUDA_SM75_ATTN_BWD_SRC.contains("float max_nan(float a, float b)"));
         assert!(CUDA_SM75_ATTN_BWD_SRC.contains("void stage128("));
         let sig =
             r#"extern "C" __global__ __launch_bounds__(128, 2) void fire_attention_sm75_fwd("#;

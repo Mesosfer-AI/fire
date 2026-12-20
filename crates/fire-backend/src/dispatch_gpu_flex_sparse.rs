@@ -379,6 +379,19 @@ pub(crate) fn cuda_rocm_flex_attention_fwd(
 
     match q.device() {
         Device::Cuda(ord) => run_cuda_wave14(ord, |ctx| {
+            if block_mask.is_none() && doc_ids.is_none() {
+                if let Some((out_buf, lse_buf)) = ctx.try_run_tc_attn_fwd_sm75(
+                    q,
+                    k,
+                    v,
+                    bias,
+                    u32::from(score_mod_code),
+                    scale,
+                    window_size,
+                )? {
+                    return Ok((StorageBuffer::Cuda(out_buf), StorageBuffer::Cuda(lse_buf)));
+                }
+            }
             if ctx.has_cublas()
                 && is_p3_cublas_attn_eligible(
                     &q,
@@ -536,6 +549,27 @@ pub(crate) fn cuda_rocm_flex_attention_bwd(
 
     match q.device() {
         Device::Cuda(ord) => run_cuda_wave14(ord, |ctx| {
+            if !need_dbias && block_mask.is_none() && doc_ids.is_none() {
+                if let Some((dq, dk, dv)) = ctx.try_run_tc_attn_bwd_sm75(
+                    grad_out,
+                    q,
+                    k,
+                    v,
+                    out,
+                    lse,
+                    bias,
+                    u32::from(score_mod_code),
+                    scale,
+                    window_size,
+                )? {
+                    return Ok((
+                        StorageBuffer::Cuda(dq),
+                        StorageBuffer::Cuda(dk),
+                        StorageBuffer::Cuda(dv),
+                        None,
+                    ));
+                }
+            }
             if !need_dbias
                 && grad_out.dtype == orig_dtype
                 && out.dtype == orig_dtype

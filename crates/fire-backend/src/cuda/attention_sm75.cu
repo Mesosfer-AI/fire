@@ -364,6 +364,10 @@ __device__ __forceinline__ void stage128(HalfBits* dst, const HalfBits* src) {
     }
 }
 
+__device__ __forceinline__ float max_nan(float a, float b) {
+    return isnan(a) ? a : (isnan(b) ? b : fmaxf(a, b));
+}
+
 // On-chip SRAM FlashAttention-2 forward for D=128, whole 32-row tiles (64 queries/CTA, 4 warps).
 extern "C" __global__ __launch_bounds__(128, 2) void fire_attention_sm75_fwd(
     const HalfBits* q, const HalfBits* k, const HalfBits* v, const unsigned char* bias,
@@ -463,9 +467,9 @@ extern "C" __global__ __launch_bounds__(128, 2) void fire_attention_sm75_fwd(
             for (int ri = 0; ri < 2; ++ri) {
                 float m_tile = fire_p2_neg_inf();
                 #pragma unroll
-                for (int idx = 0; idx < 8; ++idx) m_tile = fmaxf(m_tile, s[ri][idx]);
-                m_tile = fmaxf(m_tile, __shfl_xor_sync(0xffffffffu, m_tile, 1));
-                m_tile = fmaxf(m_tile, __shfl_xor_sync(0xffffffffu, m_tile, 2));
+                for (int idx = 0; idx < 8; ++idx) m_tile = max_nan(m_tile, s[ri][idx]);
+                m_tile = max_nan(m_tile, __shfl_xor_sync(0xffffffffu, m_tile, 1));
+                m_tile = max_nan(m_tile, __shfl_xor_sync(0xffffffffu, m_tile, 2));
                 HalfBits pv[8];
                 float l_tile = 0.f;
                 bool tile_empty = (m_tile == fire_p2_neg_inf());
@@ -475,7 +479,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void fire_attention_sm75_fwd(
                     #pragma unroll
                     for (int idx = 0; idx < 8; ++idx) pv[idx] = store16(0.f);
                 } else {
-                    m_new = fmaxf(m_prev[ri], m_tile);
+                    m_new = max_nan(m_prev[ri], m_tile);
                     alpha = (m_prev[ri] == fire_p2_neg_inf()) ? 0.f : expf(m_prev[ri] - m_new);
                     #pragma unroll
                     for (int d = 0; d < 16; ++d) {
