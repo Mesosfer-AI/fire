@@ -12,8 +12,12 @@ import numpy as np
 import torch
 
 
+PYTHON_ROOT = Path(__file__).resolve().parents[1]
+if str(PYTHON_ROOT) not in sys.path:
+    sys.path.insert(0, str(PYTHON_ROOT))
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+from fire import _optim_cuda as fire_optim_cuda
 import benchmark_nanochat_colab_t4 as benchmark
 import run_colab_t4_suite as colab_suite
 from run_colab_t4_suite import (
@@ -715,6 +719,162 @@ class MultiAdamWHookTests(unittest.TestCase):
         self.assertEqual(multi_counts, [2, 2])
         self.assertEqual(stats["batches"], 2)
         self.assertEqual(stats["applied"], 4)
+
+
+class FireOptimCudaMultiDtypeTests(unittest.TestCase):
+    def _make_quad(
+        self,
+        base_handle: int,
+        *,
+        dtypes=(torch.bfloat16, torch.bfloat16, torch.bfloat16, torch.bfloat16),
+        device="cuda:0",
+        shape=(64, 32),
+    ):
+        return tuple(
+            Parameter(base_handle + i, dtype=dt, device=device, shape=shape)
+            for i, dt in enumerate(dtypes)
+        )
+
+    def test_multi_adamw_batches_bfloat16_and_mixed_bf16_f32_f16_groups(self):
+        q_bf16 = self._make_quad(100, dtypes=(torch.bfloat16,) * 4)
+        q_bf16_str = self._make_quad(110, dtypes=("bf16", "bf16", "f32", "f32"))
+        q_f32 = self._make_quad(120, dtypes=(torch.float32,) * 4)
+        q_f16 = self._make_quad(130, dtypes=(torch.float16, "f16", "f32", "f32"))
+        q_f64 = self._make_quad(140, dtypes=(torch.float64,) * 4)
+        q_cpu_bf16 = self._make_quad(150, dtypes=(torch.bfloat16,) * 4, device="cpu")
+        muon_p = Parameter(160, dtype=torch.bfloat16, device="cuda:0")
+
+        scalars = tuple(torch.tensor(v, dtype=torch.float32) for v in (9, 0.01, 0.8, 0.99, 1e-8, 0.02))
+        quads = {id(q[0]): q for q in (q_bf16, q_bf16_str, q_f32, q_f16, q_f64, q_cpu_bf16)}
+        original = Mock()
+        target_mod = SimpleNamespace(adamw_step_fused=original)
+
+        g_embed = {"kind": "adamw", "params": [q_bf16[0], q_bf16_str[0]]}
+        g_mixed = {"kind": "adamw", "params": [q_f32[0], q_f16[0], q_f64[0], q_cpu_bf16[0]]}
+        g_muon = {"kind": "muon", "params": [muon_p]}
+
+        def compute_adamw(group):
+            for p in group["params"]:
+                target_mod.adamw_step_fused(*quads[id(p)], *scalars)
+
+        opt = SimpleNamespace(
+            param_groups=[g_muon, g_embed, g_mixed],
+            _compute_adamw=compute_adamw,
+            step=lambda: (opt._compute_adamw(g_embed), opt._compute_adamw(g_mixed)),
+        )
+        recorded = []
+
+        def fake_multi(handles_arr, coeffs_arr, count):
+            recorded.append((list(handles_arr), list(coeffs_arr), count))
+            return 1
+
+        fake_ffi = SimpleNamespace(
+            get_lib=lambda: SimpleNamespace(fire_adamw_f32_cuda_multi_step=fake_multi),
+            check_nonneg=lambda status: status if status >= 0 else self.fail("unexpected error"),
+        )
+        fake_fire = SimpleNamespace(_ffi=fake_ffi, float32=torch.float32)
+        grad_scale = 0.5
+        stats = fire_optim_cuda.install_multi_adamw(
+            fake_fire, opt, grad_scale_getter=lambda: grad_scale, target_module=target_mod
+        )
+
+        self.assertTrue(stats["enabled"])
+        self.assertEqual(
+            stats["param_ids"],
+            {id(q_bf16[0]), id(q_bf16_str[0]), id(q_f32[0]), id(q_f16[0])},
+        )
+        self.assertEqual(opt._fire_deferred_param_ids, stats["param_ids"])
+
+        opt.step()
+        self.assertEqual(len(recorded), 1)
+        handles, coeffs, count = recorded[0]
+        self.assertEqual(count, 4)
+        self.assertEqual(
+            handles,
+            [100, 101, 102, 103, 110, 111, 112, 113, 120, 121, 122, 123, 130, 131, 132, 133],
+        )
+        for item_idx in range(4):
+            self.assertAlmostEqual(coeffs[item_idx * 7 + 6], grad_scale, places=7)
+        self.assertEqual(stats["batches"], 1)
+        self.assertEqual(stats["applied"], 4)
+        self.assertEqual(stats["fallbacks"], 0)
+        # Ineligible float64 and CPU bf16 params still run through the original eager step.
+        self.assertEqual(original.call_count, 2)
+        self.assertIs(original.call_args_list[0].args[0], q_f64[0])
+        self.assertIs(original.call_args_list[1].args[0], q_cpu_bf16[0])
+
+    def test_multi_adamw_bfloat16_only_group_and_fallback_grad_scaling(self):
+        class ScalableParam(Parameter):
+            def __mul__(self, scale):
+                return ("scaled", self._handle, scale)
+
+        q_bf16 = tuple(ScalableParam(200 + i, dtype=torch.bfloat16) for i in range(4))
+        q_f16 = tuple(ScalableParam(210 + i, dtype="f16") for i in range(4))
+        g_f64 = ScalableParam(221, dtype=torch.float64)
+        scalars = tuple(torch.tensor(v, dtype=torch.float32) for v in (4, 0.01, 0.9, 0.99, 1e-8, 0.01))
+        original = Mock()
+        target_mod = SimpleNamespace(adamw_step_fused=original)
+        g0 = {"kind": "adamw", "params": [q_bf16[0], q_f16[0]]}
+
+        def compute_adamw(_group):
+            target_mod.adamw_step_fused(*q_bf16, *scalars)
+            target_mod.adamw_step_fused(*q_f16, *scalars)
+            # Unsupported float64 grad on tracked bf16 param falls back without scaling.
+            target_mod.adamw_step_fused(q_bf16[0], g_f64, q_bf16[2], q_bf16[3], *scalars)
+
+        opt = SimpleNamespace(param_groups=[g0], _compute_adamw=compute_adamw)
+        multi = Mock(return_value=0)
+        fake_ffi = SimpleNamespace(
+            get_lib=lambda: SimpleNamespace(fire_adamw_f32_cuda_multi_step=multi),
+            check_nonneg=lambda status: status,
+        )
+        fake_fire = SimpleNamespace(_ffi=fake_ffi, float32=torch.float32)
+        stats = fire_optim_cuda.install_multi_adamw(
+            fake_fire, opt, grad_scale_getter=lambda: 0.25, target_module=target_mod
+        )
+
+        self.assertTrue(stats["enabled"])
+        self.assertEqual(stats["param_ids"], {id(q_bf16[0]), id(q_f16[0])})
+
+        opt._compute_adamw(g0)
+        multi.assert_called_once()
+        self.assertEqual(original.call_count, 3)
+        # Immediate fallback for float64 grad happens first, unscaled.
+        self.assertIs(original.call_args_list[0].args[1], g_f64)
+        # Flush status==0 fallbacks scale both bf16 and f16 gradients.
+        self.assertEqual(original.call_args_list[1].args[1], ("scaled", 201, 0.25))
+        self.assertEqual(original.call_args_list[2].args[1], ("scaled", 211, 0.25))
+        self.assertEqual(stats["fallbacks"], 3)
+
+    def test_fused_adamw_accepts_bf16_f16_and_rejects_f64_i32(self):
+        original = Mock()
+        native = Mock(return_value=1)
+        target_mod = SimpleNamespace(adamw_step_fused=original)
+        fake_ffi = SimpleNamespace(
+            get_lib=lambda: SimpleNamespace(fire_adamw_f32_cuda_step=native),
+            check_nonneg=lambda status: status,
+        )
+        fake_fire = SimpleNamespace(_ffi=fake_ffi, float32=torch.float32)
+        counts = fire_optim_cuda.install_fused_adamw(target_mod, fire_mod=fake_fire)
+        scalars = tuple(torch.tensor(v, dtype=torch.float32) for v in (5, 0.01, 0.9, 0.99, 1e-8, 0.01))
+
+        for dtypes in (
+            (torch.bfloat16, torch.bfloat16, torch.bfloat16, torch.bfloat16),
+            ("bf16", "bf16", "f32", "f32"),
+            (torch.float16, "f16", "f32", "f16"),
+        ):
+            quad = self._make_quad(300, dtypes=dtypes)
+            target_mod.adamw_step_fused(*quad, *scalars)
+        self.assertEqual(counts["applied"], 3)
+        self.assertEqual(counts["skipped"], 0)
+        original.assert_not_called()
+
+        for bad_dt in (torch.float64, torch.int32):
+            quad = self._make_quad(400, dtypes=(bad_dt, torch.bfloat16, torch.bfloat16, torch.bfloat16))
+            target_mod.adamw_step_fused(*quad, *scalars)
+        self.assertEqual(counts["applied"], 3)
+        self.assertEqual(counts["skipped"], 2)
+        self.assertEqual(original.call_count, 2)
 
 
 if __name__ == "__main__":
