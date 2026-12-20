@@ -1571,3 +1571,261 @@ fn cuda_bf16_f16_f32_fused_residual_rms_weighted_bwd_mlp4_and_relu2_parity() -> 
 
     Ok(())
 }
+
+#[test]
+fn cuda_sigmoid_gated_add_fwd_bwd_dtypes_partial_empty_and_guards() -> FireResult<()> {
+    let ordinal = 947;
+    let ctx = new_mock_cuda_context(ordinal)?;
+    let _guard = MockCudaContextGuard::install(ordinal, ctx.clone());
+
+    let upload_typed = |vals: &[f32], dt: DType| -> FireResult<StorageBuffer> {
+        let raw = match dt {
+            DType::F32 => f32_bytes(vals),
+            DType::F16 => f16_bytes(vals),
+            DType::BF16 => bf16_bytes(vals),
+            other => unreachable!("unexpected dtype {other}"),
+        };
+        ctx.alloc_from_bytes(&raw).map(StorageBuffer::Cuda)
+    };
+    let read_typed = |buf: &StorageBuffer, dt: DType| -> Vec<f32> {
+        match dt {
+            DType::F32 => buf.copy_to_host_f32().expect("d2h f32"),
+            DType::F16 => read_f16s(buf),
+            DType::BF16 => read_bf16s(buf),
+            other => unreachable!("unexpected dtype {other}"),
+        }
+    };
+    let quant = |v: f32, dt: DType| -> f32 {
+        match dt {
+            DType::F32 => v,
+            DType::F16 => DType::f16_bits_to_f32(DType::f32_to_f16_bits(v)),
+            DType::BF16 => DType::bf16_bits_to_f32(DType::f32_to_bf16_bits(v)),
+            other => unreachable!("unexpected dtype {other}"),
+        }
+    };
+
+    let shape = Shape::new(&[2, 3, 5]);
+    let strides = Strides::contiguous(&shape);
+    let gate_shape = Shape::new(&[2, 3]);
+    let gate_strides = Strides::contiguous(&gate_shape);
+    let rows = 6usize;
+    let dim = 5usize;
+    let n = rows * dim;
+    let scale = 3.0f32;
+    let v_vals: Vec<f32> = (0..n).map(|i| ((i % 11) as f32 - 5.0) * 0.25).collect();
+    let ve_vals: Vec<f32> = (0..n).map(|i| ((i % 7) as f32 - 3.0) * 0.2).collect();
+    let go_vals: Vec<f32> = (0..n).map(|i| ((i % 9) as f32 - 4.0) * 0.15).collect();
+    let gate_vals: Vec<f32> = [-2.5, -0.75, 0.0, 0.5, 1.25, 3.0].to_vec();
+
+    for &(dt, g_dt, tol) in &[
+        (DType::F32, DType::F32, 1e-5f32),
+        (DType::F16, DType::F16, 1e-2f32),
+        (DType::BF16, DType::BF16, 4e-2f32),
+        (DType::BF16, DType::F32, 4e-2f32),
+        (DType::F16, DType::F32, 1e-2f32),
+    ] {
+        let v_sb = upload_typed(&v_vals, dt)?;
+        let ve_sb = upload_typed(&ve_vals, dt)?;
+        let go_sb = upload_typed(&go_vals, dt)?;
+        let g_sb = upload_typed(&gate_vals, g_dt)?;
+        let vv = TensorView {
+            buf: &v_sb,
+            shape: &shape,
+            strides: &strides,
+            offset: 0,
+            dtype: dt,
+        };
+        let vve = TensorView {
+            buf: &ve_sb,
+            shape: &shape,
+            strides: &strides,
+            offset: 0,
+            dtype: dt,
+        };
+        let vgo = TensorView {
+            buf: &go_sb,
+            shape: &shape,
+            strides: &strides,
+            offset: 0,
+            dtype: dt,
+        };
+        let vg = TensorView {
+            buf: &g_sb,
+            shape: &gate_shape,
+            strides: &gate_strides,
+            offset: 0,
+            dtype: g_dt,
+        };
+
+        let out_sb = crate::run_sigmoid_gated_add_fwd_cuda(vv, vve, vg, scale)?;
+        let out_v = read_typed(&out_sb, dt);
+        let (dve_sb, dg_sb) =
+            crate::run_sigmoid_gated_add_bwd_cuda(vgo, Some(vve), vg, true, true, scale)?;
+        let dve_v = read_typed(dve_sb.as_ref().expect("dve"), dt);
+        let dg_v = read_typed(dg_sb.as_ref().expect("dgate"), g_dt);
+
+        for r in 0..rows {
+            let gl = quant(gate_vals[r], g_dt);
+            let sig = 1.0f32 / (1.0f32 + (-gl).exp());
+            let g = scale * sig;
+            let mut dot = 0.0f32;
+            for d in 0..dim {
+                let i = r * dim + d;
+                let vq = quant(v_vals[i], dt);
+                let veq = quant(ve_vals[i], dt);
+                let goq = quant(go_vals[i], dt);
+                let exp_y = quant(vq + g * veq, dt);
+                let exp_dve = quant(goq * g, dt);
+                assert!(
+                    (out_v[i] - exp_y).abs() <= tol,
+                    "fwd mismatch ({dt},{g_dt})[{i}]: {} vs {exp_y}",
+                    out_v[i]
+                );
+                assert!(
+                    (dve_v[i] - exp_dve).abs() <= tol,
+                    "dve mismatch ({dt},{g_dt})[{i}]: {} vs {exp_dve}",
+                    dve_v[i]
+                );
+                dot += goq * veq;
+            }
+            let exp_dg = quant(dot * g * (1.0f32 - sig), g_dt);
+            assert!(
+                (dg_v[r] - exp_dg).abs() <= tol,
+                "dgate mismatch ({dt},{g_dt})[{r}]: {} vs {exp_dg}",
+                dg_v[r]
+            );
+        }
+
+        // Partial backward masks: dve-only (without ve), dgate-only, and neither.
+        let (dve_only, dg_none) =
+            crate::run_sigmoid_gated_add_bwd_cuda(vgo, None, vg, true, false, scale)?;
+        assert!(dg_none.is_none());
+        assert_eq!(read_typed(dve_only.as_ref().expect("dve_only"), dt), dve_v);
+
+        let (dve_none, dg_only) =
+            crate::run_sigmoid_gated_add_bwd_cuda(vgo, Some(vve), vg, false, true, scale)?;
+        assert!(dve_none.is_none());
+        assert_eq!(read_typed(dg_only.as_ref().expect("dg_only"), g_dt), dg_v);
+
+        let (n1, n2) = crate::run_sigmoid_gated_add_bwd_cuda(vgo, None, vg, false, false, scale)?;
+        assert!(n1.is_none() && n2.is_none());
+    }
+
+    // Zero-row early return (`n == 0` with `dim >= 1`).
+    let empty_sh = Shape::new(&[0, 4]);
+    let empty_st = Strides::contiguous(&empty_sh);
+    let empty_g_sh = Shape::new(&[0]);
+    let empty_g_st = Strides::contiguous(&empty_g_sh);
+    let empty_sb = StorageBuffer::Cuda(ctx.alloc_zeroed(0)?);
+    let ve_empty = TensorView {
+        buf: &empty_sb,
+        shape: &empty_sh,
+        strides: &empty_st,
+        offset: 0,
+        dtype: DType::F32,
+    };
+    let vg_empty = TensorView {
+        buf: &empty_sb,
+        shape: &empty_g_sh,
+        strides: &empty_g_st,
+        offset: 0,
+        dtype: DType::F32,
+    };
+    let out_empty = crate::run_sigmoid_gated_add_fwd_cuda(ve_empty, ve_empty, vg_empty, 3.0)?;
+    assert_eq!(out_empty.byte_len(), 0);
+    let (dve_e, dg_e) =
+        crate::run_sigmoid_gated_add_bwd_cuda(ve_empty, Some(ve_empty), vg_empty, true, true, 3.0)?;
+    assert_eq!(dve_e.expect("dve_e").byte_len(), 0);
+    assert_eq!(dg_e.expect("dg_e").byte_len(), 0);
+
+    // Shape, dtype, scale, and missing-ve guards.
+    let v_ok_sb = upload_typed(&v_vals, DType::F32)?;
+    let g_ok_sb = upload_typed(&gate_vals, DType::F32)?;
+    let v_ok = TensorView {
+        buf: &v_ok_sb,
+        shape: &shape,
+        strides: &strides,
+        offset: 0,
+        dtype: DType::F32,
+    };
+    let g_ok = TensorView {
+        buf: &g_ok_sb,
+        shape: &gate_shape,
+        strides: &gate_strides,
+        offset: 0,
+        dtype: DType::F32,
+    };
+    let v_bf16_sb = upload_typed(&v_vals, DType::BF16)?;
+    let v_bf16 = TensorView {
+        buf: &v_bf16_sb,
+        shape: &shape,
+        strides: &strides,
+        offset: 0,
+        dtype: DType::BF16,
+    };
+    assert!(matches!(
+        crate::run_sigmoid_gated_add_fwd_cuda(v_ok, v_bf16, g_ok, 3.0),
+        Err(FireError::DTypeMismatch(_))
+    ));
+    assert!(matches!(
+        crate::run_sigmoid_gated_add_fwd_cuda(v_ok, v_ok, g_ok, f32::NAN),
+        Err(FireError::InvalidArgument(_))
+    ));
+    let bad_rank_sh = Shape::new(&[6]);
+    let bad_rank_st = Strides::contiguous(&bad_rank_sh);
+    let v_1d = TensorView {
+        buf: &g_ok_sb,
+        shape: &bad_rank_sh,
+        strides: &bad_rank_st,
+        offset: 0,
+        dtype: DType::F32,
+    };
+    assert!(matches!(
+        crate::run_sigmoid_gated_add_fwd_cuda(v_1d, v_1d, g_ok, 3.0),
+        Err(FireError::ShapeMismatch(_))
+    ));
+    let zero_dim_sh = Shape::new(&[2, 0]);
+    let zero_dim_st = Strides::contiguous(&zero_dim_sh);
+    let g_2_sh = Shape::new(&[2]);
+    let g_2_st = Strides::contiguous(&g_2_sh);
+    let v_zdim = TensorView {
+        buf: &empty_sb,
+        shape: &zero_dim_sh,
+        strides: &zero_dim_st,
+        offset: 0,
+        dtype: DType::F32,
+    };
+    let g_2 = TensorView {
+        buf: &g_ok_sb,
+        shape: &g_2_sh,
+        strides: &g_2_st,
+        offset: 0,
+        dtype: DType::F32,
+    };
+    assert!(matches!(
+        crate::run_sigmoid_gated_add_fwd_cuda(v_zdim, v_zdim, g_2, 3.0),
+        Err(FireError::ShapeMismatch(_))
+    ));
+    assert!(matches!(
+        crate::run_sigmoid_gated_add_fwd_cuda(v_ok, v_ok, g_2, 3.0),
+        Err(FireError::ShapeMismatch(_))
+    ));
+    assert!(matches!(
+        crate::run_sigmoid_gated_add_bwd_cuda(v_ok, None, g_ok, false, true, 3.0),
+        Err(FireError::InvalidArgument(_))
+    ));
+    let f64_sb = StorageBuffer::Cuda(ctx.alloc_zeroed(n * 8)?);
+    let v_f64 = TensorView {
+        buf: &f64_sb,
+        shape: &shape,
+        strides: &strides,
+        offset: 0,
+        dtype: DType::F64,
+    };
+    assert!(matches!(
+        crate::run_sigmoid_gated_add_fwd_cuda(v_f64, v_f64, g_ok, 3.0),
+        Err(FireError::DTypeMismatch(_))
+    ));
+
+    Ok(())
+}

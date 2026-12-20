@@ -2032,6 +2032,108 @@ pub(super) unsafe fn try_eval_mock_nanochat_kernel(
             }
             true
         }
+        "fire_sigmoid_gated_add_fwd" => {
+            // SAFETY: Matches `run_sigmoid_gated_add_fwd` 12-arg ABI.
+            let [Some(v_ptr), Some(ve_ptr), Some(g_ptr), Some(out_ptr), Some(vo), Some(veo), Some(go), Some(rows), Some(dim)] =
+                [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|i| unsafe { read_arg::<u64>(params, i) })
+            else {
+                return true;
+            };
+            let (Some(dt), Some(g_dt), Some(scale)) = (unsafe {
+                (
+                    read_arg::<i32>(params, 9),
+                    read_arg::<i32>(params, 10),
+                    read_arg::<f32>(params, 11),
+                )
+            }) else {
+                return true;
+            };
+            if let (Some(v), Some(ve), Some(gate)) =
+                (clone_vram(v_ptr), clone_vram(ve_ptr), clone_vram(g_ptr))
+            {
+                let (rows_u, dim_u) = (rows as usize, dim as usize);
+                let mut out = vec![
+                    0u8;
+                    rows_u
+                        .saturating_mul(dim_u)
+                        .saturating_mul(elem_bytes_for_float_code(dt))
+                ];
+                for r in 0..rows_u {
+                    let gl = load_float_elem(&gate, (go as usize).saturating_add(r), g_dt);
+                    let g = scale / (1.0f32 + (-gl).exp());
+                    let base = r.saturating_mul(dim_u);
+                    for d in 0..dim_u {
+                        let i = base + d;
+                        let val = load_float_elem(&v, (vo as usize).saturating_add(i), dt)
+                            + g * load_float_elem(&ve, (veo as usize).saturating_add(i), dt);
+                        store_float_elem(&mut out, i, dt, val);
+                    }
+                }
+                write_vram(out_ptr, &out);
+            }
+            true
+        }
+        "fire_sigmoid_gated_add_bwd" => {
+            // SAFETY: Matches `run_sigmoid_gated_add_bwd` 13-arg ABI.
+            let [Some(go_ptr), Some(ve_ptr), Some(g_ptr), Some(dve_ptr), Some(dg_ptr), Some(goo), Some(veo), Some(go), Some(rows), Some(dim)] =
+                [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(|i| unsafe { read_arg::<u64>(params, i) })
+            else {
+                return true;
+            };
+            let (Some(dt), Some(g_dt), Some(scale)) = (unsafe {
+                (
+                    read_arg::<i32>(params, 10),
+                    read_arg::<i32>(params, 11),
+                    read_arg::<f32>(params, 12),
+                )
+            }) else {
+                return true;
+            };
+            if let (Some(grad), Some(gate)) = (clone_vram(go_ptr), clone_vram(g_ptr)) {
+                let ve = (ve_ptr != 0).then(|| clone_vram(ve_ptr)).flatten();
+                let (rows_u, dim_u) = (rows as usize, dim as usize);
+                let mut dve = (dve_ptr != 0).then(|| {
+                    vec![
+                        0u8;
+                        rows_u
+                            .saturating_mul(dim_u)
+                            .saturating_mul(elem_bytes_for_float_code(dt))
+                    ]
+                });
+                let mut dg = (dg_ptr != 0)
+                    .then(|| vec![0u8; rows_u.saturating_mul(elem_bytes_for_float_code(g_dt))]);
+                for r in 0..rows_u {
+                    let gl = load_float_elem(&gate, (go as usize).saturating_add(r), g_dt);
+                    let sig = 1.0f32 / (1.0f32 + (-gl).exp());
+                    let g = scale * sig;
+                    let base = r.saturating_mul(dim_u);
+                    let mut acc = 0.0f32;
+                    for d in 0..dim_u {
+                        let i = base + d;
+                        let dy = load_float_elem(&grad, (goo as usize).saturating_add(i), dt);
+                        if let Some(ref mut buf) = dve {
+                            store_float_elem(buf, i, dt, dy * g);
+                        }
+                        if dg.is_some() {
+                            if let Some(ref veb) = ve {
+                                acc +=
+                                    dy * load_float_elem(veb, (veo as usize).saturating_add(i), dt);
+                            }
+                        }
+                    }
+                    if let Some(ref mut buf) = dg {
+                        store_float_elem(buf, r, g_dt, acc * g * (1.0f32 - sig));
+                    }
+                }
+                if let Some(buf) = dve {
+                    write_vram(dve_ptr, &buf);
+                }
+                if let Some(buf) = dg {
+                    write_vram(dg_ptr, &buf);
+                }
+            }
+            true
+        }
         _ => false,
     }
 }

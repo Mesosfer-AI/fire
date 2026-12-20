@@ -1231,6 +1231,50 @@ pub fn run_relu2_cuda(
     run_scaled_relu2_cuda_with_scale(x, grad, 1.0, "relu2")
 }
 
+/// Fused CUDA `v + (scale * sigmoid(gate)) * ve` across `F32`/`F16`/`BF16`.
+pub fn run_sigmoid_gated_add_fwd_cuda(
+    v: TensorView<'_>,
+    ve: TensorView<'_>,
+    gate: TensorView<'_>,
+    scale: f32,
+) -> FireResult<StorageBuffer> {
+    let Device::Cuda(ordinal) = v.device() else {
+        return Err(FireError::DeviceMismatch(
+            "sigmoid_gated_add expects CUDA".into(),
+        ));
+    };
+    ensure_same_device(v.device(), ve.device(), "sigmoid_gated_add")?;
+    ensure_same_device(v.device(), gate.device(), "sigmoid_gated_add")?;
+    let out =
+        cuda::cuda_context_for_ordinal(ordinal)?.run_sigmoid_gated_add_fwd(v, ve, gate, scale)?;
+    record_cuda_op(ordinal);
+    Ok(StorageBuffer::Cuda(out))
+}
+
+/// Fused CUDA backward for `sigmoid_gated_add`, returning `(Option<dve>, Option<dgate>)`.
+pub fn run_sigmoid_gated_add_bwd_cuda(
+    grad_out: TensorView<'_>,
+    ve: Option<TensorView<'_>>,
+    gate: TensorView<'_>,
+    need_dve: bool,
+    need_dgate: bool,
+    scale: f32,
+) -> FireResult<(Option<StorageBuffer>, Option<StorageBuffer>)> {
+    let Device::Cuda(ordinal) = grad_out.device() else {
+        return Err(FireError::DeviceMismatch(
+            "sigmoid_gated_add_bwd expects CUDA".into(),
+        ));
+    };
+    if let Some(vev) = ve {
+        ensure_same_device(grad_out.device(), vev.device(), "sigmoid_gated_add_bwd")?;
+    }
+    ensure_same_device(grad_out.device(), gate.device(), "sigmoid_gated_add_bwd")?;
+    let (dve, dgate) = cuda::cuda_context_for_ordinal(ordinal)?
+        .run_sigmoid_gated_add_bwd(grad_out, ve, gate, need_dve, need_dgate, scale)?;
+    record_cuda_op(ordinal);
+    Ok((dve.map(StorageBuffer::Cuda), dgate.map(StorageBuffer::Cuda)))
+}
+
 /// Fills a strided view in-place on `Device::Igpu` with zero host fallback.
 pub fn run_fill_strided_igpu(
     dst: &mut StorageBuffer,

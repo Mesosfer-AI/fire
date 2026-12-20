@@ -41,6 +41,10 @@ def _relu2(self: Tensor) -> Tensor:
     """Fused CUDA F16/BF16/F32 ReLU(x)^2 with FP32 intermediates."""
     return Tensor._from_handle(_ffi.get_lib().fire_relu2(self._handle))
 
+def _sigmoid_gated_add(self: Tensor, ve: Tensor, gate: Tensor, scale: float = 3.0) -> Tensor:
+    """Fused CUDA `self + (scale * sigmoid(gate)).unsqueeze(-1) * ve` across F16/BF16/F32."""
+    return Tensor._from_handle(_ffi.get_lib().fire_sigmoid_gated_add(self._handle, ve._handle, gate._handle, float(scale)))
+
 def _matmul_fp32_out(self: Tensor, other: Tensor) -> Tensor:
     """Multiply two CUDA FP16/BF16 matrices with FP32 accumulation and output."""
     return Tensor._from_handle(_ffi.get_lib().fire_op_matmul_fp32_out(self._handle, other._handle))
@@ -139,6 +143,7 @@ def install_wave11_tensor_methods() -> None:
         "softcap15": _softcap15,
         "scaled_relu2": _scaled_relu2,
         "relu2": _relu2,
+        "sigmoid_gated_add": _sigmoid_gated_add,
         "matmul_fp32_out": _matmul_fp32_out,
         "linear_fp32_grad": _linear_fp32_grad,
         "rope_rms_norm": _rope_rms_norm,
