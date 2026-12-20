@@ -20,7 +20,7 @@ use fire_types::{DType, Device, FireError, FireResult, Shape, Strides};
 
 use crate::autograd::GradNode;
 use crate::hooks::{HookHandle, PostAccumulateGradHookFn};
-use crate::storage::Storage;
+use crate::storage::{Storage, WeakStorage};
 
 static NEXT_TENSOR_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -41,9 +41,18 @@ impl Drop for LeafGradOwner {
     }
 }
 
+pub(crate) struct TensorStorageOwner {
+    storage: Storage,
+}
+
+#[inline]
+pub(crate) fn make_storage_owner(storage: Storage) -> Arc<TensorStorageOwner> {
+    Arc::new(TensorStorageOwner { storage })
+}
+
 pub(crate) struct TensorInner {
     id: u64,
-    storage: Storage,
+    storage: WeakStorage,
     shape: Shape,
     strides: Strides,
     storage_offset: usize,
@@ -81,6 +90,11 @@ impl Drop for TensorInner {
 #[derive(Clone)]
 pub struct Tensor {
     inner: Arc<TensorInner>,
+    /// Strong handle keeping physical storage alive for live tensors and `SavedTensor`s.
+    /// Stripped to `None` on autograd graph edges so edges never pin intermediate VRAM/RAM,
+    /// while wrapping in `Arc<TensorStorageOwner>` ensures `Tensor::clone()` never increments
+    /// `Storage`'s strong count (`is_shared()` stays accurate for `resize_`).
+    storage_owner: Option<Arc<TensorStorageOwner>>,
     /// Held solely for its RAII `Drop` impl so dropping the last user handle to a leaf clears
     /// `inner.grad` and breaks any `create_graph = true` reference cycle.
     #[allow(dead_code)]
@@ -160,7 +174,16 @@ impl Tensor {
     /// Current mutation version of the underlying shared `Storage`.
     #[inline]
     pub fn storage_version(&self) -> usize {
-        self.inner.storage.version()
+        self.try_storage_version().unwrap_or(0)
+    }
+
+    /// Returns the live storage mutation version, or `None` if this edge handle's storage was freed.
+    #[inline]
+    pub(crate) fn try_storage_version(&self) -> Option<usize> {
+        self.storage_owner
+            .as_ref()
+            .map(|o| o.storage.version())
+            .or_else(|| self.inner.storage.try_version())
     }
 
     /// Returns `true` if this tensor was constructed as a zero-copy view of another tensor.
@@ -190,7 +213,9 @@ impl Tensor {
     /// Device on which the backing storage resides.
     #[inline]
     pub fn device(&self) -> Device {
-        self.inner.storage.device()
+        self.storage_owner
+            .as_ref()
+            .map_or_else(|| self.inner.storage.device(), |o| o.storage.device())
     }
 
     /// Returns `true` if gradients are tracked for this tensor.
@@ -226,7 +251,11 @@ impl Tensor {
     /// Returns `true` if this tensor resides in page-locked (pinned) CPU host memory.
     #[inline]
     pub fn is_pinned(&self) -> bool {
-        self.device() == Device::Cpu && self.inner.storage.is_pinned()
+        self.device() == Device::Cpu
+            && self
+                .storage_owner
+                .as_ref()
+                .map_or_else(|| self.inner.storage.is_pinned(), |o| o.storage.is_pinned())
     }
 
     /// Returns `true` if `self` and `other` have identical dimension sizes (matching
@@ -294,9 +323,11 @@ impl Tensor {
             grad: Mutex::new(None),
             grad_fn: None,
         });
+        let storage_owner = self.try_storage().map(make_storage_owner);
         let leaf_grad_owner = make_grad_owner(&inner, effective_req);
         Self {
             inner,
+            storage_owner,
             leaf_grad_owner,
         }
     }
@@ -390,7 +421,7 @@ impl Tensor {
     /// Rejects read-only external storage and bumps `storage_version` so any live autograd
     /// `SavedTensor` referencing this storage detects the mutation.
     pub fn release_to_meta_(&self) -> FireResult<()> {
-        self.inner.storage.release_to_meta()
+        self.with_storage(Storage::release_to_meta)
     }
 
     /// Materializes this tensor's backing storage in place from `src` (moving `self` from
@@ -435,7 +466,10 @@ impl Tensor {
             ));
         }
         if self.storage_id() == src.storage_id() && src.is_dense_packed() {
-            self.inner.storage.bump_version();
+            self.with_storage(|s| {
+                s.bump_version();
+                Ok(())
+            })?;
             return Ok(());
         }
         let new_buf = src.with_view(fire_backend::materialize_contiguous)?;
@@ -444,7 +478,35 @@ impl Tensor {
                 "materialize_from_: cannot materialize from a Meta tensor".into(),
             ));
         }
-        self.inner.storage.replace_buffer(new_buf)
+        self.with_storage(|s| s.replace_buffer(new_buf))
+    }
+
+    /// Resolves a strong `Storage` handle if this tensor or another owner still keeps it alive.
+    #[inline]
+    pub(crate) fn try_storage(&self) -> Option<Storage> {
+        self.storage_owner
+            .as_ref()
+            .map(|o| o.storage.clone())
+            .or_else(|| self.inner.storage.upgrade())
+    }
+
+    /// Borrows this tensor's live `Storage`, upgrading weak graph-edge storage when still alive.
+    #[inline]
+    pub(crate) fn with_storage<R>(
+        &self,
+        f: impl FnOnce(&Storage) -> FireResult<R>,
+    ) -> FireResult<R> {
+        if let Some(ref owner) = self.storage_owner {
+            return f(&owner.storage);
+        }
+        let upgraded = self.inner.storage.upgrade().ok_or_else(|| {
+            FireError::InvalidArgument(
+                "Autograd edge tensor backing storage has already been released; \
+                 operations that read forward values in backward must save tensors via SavedTensor::save"
+                    .into(),
+            )
+        })?;
+        f(&upgraded)
     }
 
     /// Exposes a read-only `TensorView` for backend or compiler kernel execution.
@@ -452,7 +514,7 @@ impl Tensor {
     where
         F: FnOnce(TensorView<'_>) -> FireResult<R>,
     {
-        self.inner.storage.with_buffer(|buf| f(self.make_view(buf)))
+        self.with_storage(|s| s.with_buffer(|buf| f(self.make_view(buf))))
     }
 
     /// Borrows two tensors as `TensorView`s in ascending `storage_id` order while acquiring only
@@ -463,9 +525,7 @@ impl Tensor {
     {
         let (sa, sb) = (a.storage_id(), b.storage_id());
         if sa == sb {
-            a.inner
-                .storage
-                .with_buffer(|buf| f(a.make_view(buf), b.make_view(buf)))
+            a.with_storage(|s| s.with_buffer(|buf| f(a.make_view(buf), b.make_view(buf))))
         } else if sa < sb {
             a.with_view(|va| b.with_view(|vb| f(va, vb)))
         } else {
@@ -481,44 +541,38 @@ impl Tensor {
     {
         let (sa, sb, sc) = (a.storage_id(), b.storage_id(), c.storage_id());
         if sa == sb && sb == sc {
-            a.inner
-                .storage
-                .with_buffer(|buf| f(a.make_view(buf), b.make_view(buf), c.make_view(buf)))
+            a.with_storage(|s| {
+                s.with_buffer(|buf| f(a.make_view(buf), b.make_view(buf), c.make_view(buf)))
+            })
         } else if sa == sb {
             if sa < sc {
-                a.inner
-                    .storage
-                    .with_buffer(|ba| c.with_view(|vc| f(a.make_view(ba), b.make_view(ba), vc)))
+                a.with_storage(|s| {
+                    s.with_buffer(|ba| c.with_view(|vc| f(a.make_view(ba), b.make_view(ba), vc)))
+                })
             } else {
                 c.with_view(|vc| {
-                    a.inner
-                        .storage
-                        .with_buffer(|ba| f(a.make_view(ba), b.make_view(ba), vc))
+                    a.with_storage(|s| s.with_buffer(|ba| f(a.make_view(ba), b.make_view(ba), vc)))
                 })
             }
         } else if sa == sc {
             if sa < sb {
-                a.inner
-                    .storage
-                    .with_buffer(|ba| b.with_view(|vb| f(a.make_view(ba), vb, c.make_view(ba))))
+                a.with_storage(|s| {
+                    s.with_buffer(|ba| b.with_view(|vb| f(a.make_view(ba), vb, c.make_view(ba))))
+                })
             } else {
                 b.with_view(|vb| {
-                    a.inner
-                        .storage
-                        .with_buffer(|ba| f(a.make_view(ba), vb, c.make_view(ba)))
+                    a.with_storage(|s| s.with_buffer(|ba| f(a.make_view(ba), vb, c.make_view(ba))))
                 })
             }
         } else if sb == sc {
             if sa < sb {
                 a.with_view(|va| {
-                    b.inner
-                        .storage
-                        .with_buffer(|bb| f(va, b.make_view(bb), c.make_view(bb)))
+                    b.with_storage(|s| s.with_buffer(|bb| f(va, b.make_view(bb), c.make_view(bb))))
                 })
             } else {
-                b.inner
-                    .storage
-                    .with_buffer(|bb| a.with_view(|va| f(va, b.make_view(bb), c.make_view(bb))))
+                b.with_storage(|s| {
+                    s.with_buffer(|bb| a.with_view(|va| f(va, b.make_view(bb), c.make_view(bb))))
+                })
             }
         } else if sa < sb && sb < sc {
             a.with_view(|va| b.with_view(|vb| c.with_view(|vc| f(va, vb, vc))))
@@ -574,11 +628,13 @@ impl Tensor {
                 return f(&views);
             };
             let sid = first.storage_id();
-            first.inner.storage.with_buffer(|buf| {
-                let mut next = Vec::with_capacity(locked.len() + 1);
-                next.extend_from_slice(locked);
-                next.push((sid, buf));
-                recurse(tensors, rest, &next, f)
+            first.with_storage(|s| {
+                s.with_buffer(|buf| {
+                    let mut next = Vec::with_capacity(locked.len() + 1);
+                    next.extend_from_slice(locked);
+                    next.push((sid, buf));
+                    recurse(tensors, rest, &next, f)
+                })
             })
         }
 
@@ -596,19 +652,23 @@ impl Tensor {
     }
 
     pub(crate) fn storage(&self) -> &Storage {
-        &self.inner.storage
+        &self
+            .storage_owner
+            .as_ref()
+            .expect("live tensor must hold storage_owner")
+            .storage
     }
 
     #[allow(dead_code)]
     #[inline]
     pub(crate) fn storage_ref(&self) -> &Storage {
-        &self.inner.storage
+        self.storage()
     }
 
     #[allow(dead_code)]
     #[inline]
     pub(crate) fn bump_storage_version(&self) -> usize {
-        self.inner.storage.bump_version()
+        self.storage().bump_version()
     }
 
     pub(crate) fn grad_fn(&self) -> Option<Arc<dyn GradNode>> {
@@ -621,19 +681,57 @@ impl Tensor {
     }
 
     #[inline]
+    pub(crate) fn has_hooks(&self) -> bool {
+        self.inner.has_hooks.load(Ordering::Acquire)
+    }
+
+    #[inline]
     pub(crate) fn ensure_writable(&self) -> FireResult<()> {
         self.inner.storage.ensure_writable()
     }
 
     /// Returns a handle to the same underlying tensor without participating in leaf `.grad`
     /// lifetime ownership, preventing `Arc` cycles when `create_graph = true` stores a
-    /// differentiable `.grad` referencing this leaf.
+    /// differentiable `.grad` referencing this leaf while keeping storage alive.
     #[inline]
     pub(crate) fn strip_grad_owner(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
+            storage_owner: self.storage_owner.clone(),
             leaf_grad_owner: None,
         }
+    }
+
+    /// Returns a metadata/autograd-graph-only edge handle that retains neither `leaf_grad_owner`
+    /// nor strong backing storage ownership, allowing intermediate buffers to drop during forward.
+    #[inline]
+    pub(crate) fn strip_edge_storage(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            storage_owner: None,
+            leaf_grad_owner: None,
+        }
+    }
+
+    /// Returns a handle guaranteed to carry a strong `storage_owner`, upgrading weak edge storage
+    /// if still alive or returning `InvalidArgument` if already released.
+    #[inline]
+    pub(crate) fn ensure_storage_owner(&self) -> FireResult<Self> {
+        if self.storage_owner.is_some() {
+            return Ok(self.clone());
+        }
+        let upgraded = self.inner.storage.upgrade().ok_or_else(|| {
+            FireError::InvalidArgument(
+                "Autograd edge tensor backing storage has already been released; \
+                 operations that read forward values in backward must save tensors via SavedTensor::save"
+                    .into(),
+            )
+        })?;
+        Ok(Self {
+            inner: Arc::clone(&self.inner),
+            storage_owner: Some(make_storage_owner(upgraded)),
+            leaf_grad_owner: self.leaf_grad_owner.clone(),
+        })
     }
 
     #[inline]
@@ -777,9 +875,13 @@ impl Tensor {
             let owner = make_grad_owner(&inner, create_owner);
             (inner, owner)
         };
-        self.inner.storage.bump_version();
+        let storage_owner = self.try_storage().map(|storage| {
+            storage.bump_version();
+            make_storage_owner(storage)
+        });
         *self = Self {
             inner,
+            storage_owner,
             leaf_grad_owner,
         };
         Ok(())
@@ -822,9 +924,11 @@ impl Tensor {
         } else {
             None
         };
+        let weak_storage = storage.downgrade();
+        let storage_owner = Some(make_storage_owner(storage));
         let inner = Arc::new(TensorInner {
             id,
-            storage,
+            storage: weak_storage,
             shape,
             strides,
             storage_offset,
@@ -842,6 +946,7 @@ impl Tensor {
         let leaf_grad_owner = make_grad_owner(&inner, create_owner);
         *self = Self {
             inner,
+            storage_owner,
             leaf_grad_owner,
         };
     }
@@ -865,9 +970,12 @@ impl Tensor {
         grad_fn: Option<Arc<dyn GradNode>>,
     ) -> Self {
         let requires_grad = grad_fn.is_some();
+        let storage = Storage::from_buffer(buf);
+        let weak_storage = storage.downgrade();
+        let storage_owner = Some(make_storage_owner(storage));
         let inner = Arc::new(TensorInner {
             id: next_tensor_id(),
-            storage: Storage::from_buffer(buf),
+            storage: weak_storage,
             shape,
             strides,
             storage_offset,
@@ -885,6 +993,7 @@ impl Tensor {
         let leaf_grad_owner = make_grad_owner(&inner, requires_grad);
         Self {
             inner,
+            storage_owner,
             leaf_grad_owner,
         }
     }
@@ -930,14 +1039,17 @@ impl Tensor {
             grad: Mutex::new(None),
             grad_fn,
         });
+        let storage_owner = self.try_storage().map(make_storage_owner);
         let leaf_grad_owner = make_grad_owner(&inner, requires_grad);
         Self {
             inner,
+            storage_owner,
             leaf_grad_owner,
         }
     }
 
     pub(crate) fn attach_grad_fn(&self, grad_fn: Arc<dyn GradNode>) -> Self {
+        let storage_owner = self.try_storage().map(make_storage_owner);
         let inner = Arc::new(TensorInner {
             id: next_tensor_id(),
             storage: self.inner.storage.clone(),
@@ -958,6 +1070,7 @@ impl Tensor {
         let leaf_grad_owner = make_grad_owner(&inner, true);
         Self {
             inner,
+            storage_owner,
             leaf_grad_owner,
         }
     }

@@ -61,6 +61,57 @@ impl GradNode for CrossEntropyExtBackward {
     }
 }
 
+struct Softcap15CrossEntropyBackward {
+    state: SavedSlot<(Tensor, SavedTensor, SavedTensor)>,
+    rows: usize,
+    vocab: usize,
+    opts: CrossEntropyOpts,
+}
+
+impl GradNode for Softcap15CrossEntropyBackward {
+    fn inputs(&self) -> Vec<Tensor> {
+        self.state
+            .with_ref(|(raw_x, _, _)| vec![raw_x.clone()])
+            .unwrap_or_default()
+    }
+
+    fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
+        let (raw_x_orig, saved_raw_x, saved_targets) = self.state.get()?;
+        if !raw_x_orig.requires_grad() {
+            return Ok(vec![None]);
+        }
+        let raw_x = saved_raw_x.check_and_get()?;
+        let targets = saved_targets.check_and_get()?;
+        if is_grad_enabled() {
+            let sc = raw_x.softcap15()?;
+            let sc_2d = sc.reshape(&[self.rows, self.vocab])?;
+            let grad_buf = Tensor::with_views(&[grad_output, &sc_2d, targets], |views| {
+                fire_backend::run_cross_entropy_ext_backward(
+                    views[0], views[1], views[2], self.opts,
+                )
+            })?;
+            let grad_sc = Tensor::from_storage_buffer(grad_buf, raw_x.shape().clone(), DType::F32);
+            let logits = raw_x.to_dtype(DType::F32)?;
+            let cap = crate::ops::scalar_const_like(15.0, &logits)?;
+            let y = logits.div(&cap)?.tanh()?;
+            let one = crate::ops::scalar_const_like(1.0, &y)?;
+            let dx = grad_sc.mul(&cap)?.mul(&one.sub(&y.square()?)?)?.div(&cap)?;
+            return Ok(vec![Some(dx.to_dtype(DType::F16)?)]);
+        }
+        let grad_buf = Tensor::with_views(&[grad_output, raw_x, targets], |views| {
+            fire_backend::run_softcap15_ce_ext_backward_cuda(
+                views[0], views[1], views[2], self.opts, self.rows, self.vocab, 1.0,
+            )
+        })?;
+        let grad_raw = Tensor::from_storage_buffer(grad_buf, raw_x.shape().clone(), DType::F16);
+        Ok(vec![Some(grad_raw)])
+    }
+
+    fn release_variables(&self) {
+        self.state.release();
+    }
+}
+
 struct EmbeddingBackward {
     state: SavedSlot<(Tensor, SavedTensor, SavedTensor)>,
     vocab_size: usize,
@@ -331,12 +382,40 @@ impl Tensor {
         })?;
         let out_dtype = logits.dtype();
         let grad_fn: Option<Arc<dyn GradNode>> = if is_grad_enabled() && logits.requires_grad() {
-            let saved_logits = SavedTensor::save(&logits)?;
-            let saved_targets = SavedTensor::save(targets)?;
-            Some(Arc::new(CrossEntropyExtBackward {
-                state: SavedSlot::new((logits, saved_logits, saved_targets)),
-                opts,
-            }))
+            let fused_softcap = if matches!(logits.device(), Device::Cuda(_))
+                && logits.dtype() == DType::F32
+                && !logits.retains_grad()
+                && !logits.has_hooks()
+                && logits.is_contiguous()
+                && logits.storage_offset() == 0
+            {
+                logits
+                    .grad_fn()
+                    .and_then(|gf| gf.softcap15_source())
+                    .filter(|(raw_x, _)| {
+                        raw_x.dtype() == DType::F16
+                            && raw_x.device() == logits.device()
+                            && raw_x.numel() == logits.numel()
+                    })
+            } else {
+                None
+            };
+            if let Some((raw_x, saved_raw_x)) = fused_softcap {
+                let saved_targets = SavedTensor::save(targets)?;
+                Some(Arc::new(Softcap15CrossEntropyBackward {
+                    state: SavedSlot::new((raw_x, saved_raw_x, saved_targets)),
+                    rows: logits.dims()[0],
+                    vocab: logits.dims()[1],
+                    opts,
+                }))
+            } else {
+                let saved_logits = SavedTensor::save(&logits)?;
+                let saved_targets = SavedTensor::save(targets)?;
+                Some(Arc::new(CrossEntropyExtBackward {
+                    state: SavedSlot::new((logits, saved_logits, saved_targets)),
+                    opts,
+                }))
+            }
         } else {
             None
         };

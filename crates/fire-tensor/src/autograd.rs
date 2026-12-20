@@ -292,7 +292,7 @@ impl SavedTensor {
                 "Inference tensors cannot be saved for backward; call clone_tensor() outside inference_mode first".into(),
             ));
         }
-        let stripped = tensor.strip_grad_owner();
+        let stripped = tensor.ensure_storage_owner()?.strip_grad_owner();
         let detached = if stripped.requires_grad() {
             stripped.detach()
         } else {
@@ -331,62 +331,63 @@ impl SavedTensor {
     }
 }
 
-/// Strips `leaf_grad_owner` from any [`Tensor`] stored inside a [`SavedSlot`] so autograd graph
-/// edges and saved activations cannot keep a leaf tensor's `.grad` slot alive in an `Arc` cycle.
-pub(crate) trait StripGradOwner {
-    fn strip_grad_owner(self) -> Self;
+/// Strips `leaf_grad_owner` and backing `storage_owner` from bare graph-edge [`Tensor`]s stored
+/// inside a [`SavedSlot`] so autograd graph edges cannot keep a leaf `.grad` cycle or intermediate
+/// forward storage buffers alive, while [`SavedTensor`] preserves storage for backward.
+pub(crate) trait StripSavedSlot {
+    fn strip_saved_slot(self) -> Self;
 }
 
-impl StripGradOwner for Tensor {
+impl StripSavedSlot for Tensor {
     #[inline]
-    fn strip_grad_owner(self) -> Self {
-        Tensor::strip_grad_owner(&self)
+    fn strip_saved_slot(self) -> Self {
+        Tensor::strip_edge_storage(&self)
     }
 }
 
-impl StripGradOwner for SavedTensor {
+impl StripSavedSlot for SavedTensor {
     #[inline]
-    fn strip_grad_owner(self) -> Self {
+    fn strip_saved_slot(self) -> Self {
         self
     }
 }
 
-impl<T: StripGradOwner> StripGradOwner for Option<T> {
+impl<T: StripSavedSlot> StripSavedSlot for Option<T> {
     #[inline]
-    fn strip_grad_owner(self) -> Self {
-        self.map(StripGradOwner::strip_grad_owner)
+    fn strip_saved_slot(self) -> Self {
+        self.map(StripSavedSlot::strip_saved_slot)
     }
 }
 
-impl<T: StripGradOwner> StripGradOwner for Vec<T> {
+impl<T: StripSavedSlot> StripSavedSlot for Vec<T> {
     #[inline]
-    fn strip_grad_owner(self) -> Self {
+    fn strip_saved_slot(self) -> Self {
         self.into_iter()
-            .map(StripGradOwner::strip_grad_owner)
+            .map(StripSavedSlot::strip_saved_slot)
             .collect()
     }
 }
 
-macro_rules! impl_strip_grad_owner_tuple {
+macro_rules! impl_strip_saved_slot_tuple {
     ($($name:ident : $idx:tt),+) => {
-        impl<$($name: StripGradOwner),+> StripGradOwner for ($($name,)+) {
+        impl<$($name: StripSavedSlot),+> StripSavedSlot for ($($name,)+) {
             #[inline]
-            fn strip_grad_owner(self) -> Self {
-                ($(self.$idx.strip_grad_owner(),)+)
+            fn strip_saved_slot(self) -> Self {
+                ($(self.$idx.strip_saved_slot(),)+)
             }
         }
     };
 }
 
-impl_strip_grad_owner_tuple!(A: 0, B: 1);
-impl_strip_grad_owner_tuple!(A: 0, B: 1, C: 2);
-impl_strip_grad_owner_tuple!(A: 0, B: 1, C: 2, D: 3);
-impl_strip_grad_owner_tuple!(A: 0, B: 1, C: 2, D: 3, E: 4);
-impl_strip_grad_owner_tuple!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5);
-impl_strip_grad_owner_tuple!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6);
-impl_strip_grad_owner_tuple!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7);
-impl_strip_grad_owner_tuple!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7, I: 8);
-impl_strip_grad_owner_tuple!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7, I: 8, J: 9);
+impl_strip_saved_slot_tuple!(A: 0, B: 1);
+impl_strip_saved_slot_tuple!(A: 0, B: 1, C: 2);
+impl_strip_saved_slot_tuple!(A: 0, B: 1, C: 2, D: 3);
+impl_strip_saved_slot_tuple!(A: 0, B: 1, C: 2, D: 3, E: 4);
+impl_strip_saved_slot_tuple!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5);
+impl_strip_saved_slot_tuple!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6);
+impl_strip_saved_slot_tuple!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7);
+impl_strip_saved_slot_tuple!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7, I: 8);
+impl_strip_saved_slot_tuple!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7, I: 8, J: 9);
 
 /// Thread-safe releasable container for saved forward activations (and optional graph edge
 /// handles) owned by a [`GradNode`], freed immediately after backward when `retain_graph == false`.
@@ -396,9 +397,9 @@ impl<T> SavedSlot<T> {
     #[inline]
     pub(crate) fn new(val: T) -> Self
     where
-        T: StripGradOwner,
+        T: StripSavedSlot,
     {
-        Self(Mutex::new(Some(val.strip_grad_owner())))
+        Self(Mutex::new(Some(val.strip_saved_slot())))
     }
 
     /// Clones the saved payload out while immediately dropping the lock so kernel execution
@@ -470,6 +471,13 @@ pub trait GradNode: Send + Sync {
         Err(FireError::BackendError(
             "backward_multi not implemented".into(),
         ))
+    }
+
+    /// If this node is `Softcap15Backward` (or a zero-offset contiguous shape-only view of one
+    /// without retained grads or hooks on the intermediate tensor), returns `(raw_fp16_edge, saved_raw_fp16)`
+    /// so `cross_entropy_ext` can fuse backward directly to FP16 logits without saving FP32 logits.
+    fn softcap15_source(&self) -> Option<(Tensor, SavedTensor)> {
+        None
     }
 }
 
@@ -872,7 +880,7 @@ fn build_topo_order_multi(roots: &[&Tensor]) -> Vec<Tensor> {
 
     for &root in roots.iter().rev() {
         if !visited.contains(&root.id()) {
-            stack.push((root.clone(), false));
+            stack.push((root.strip_edge_storage(), false));
         }
     }
 
@@ -888,7 +896,7 @@ fn build_topo_order_multi(roots: &[&Tensor]) -> Vec<Tensor> {
         if let Some(grad_fn) = node.grad_fn() {
             for inp in grad_fn.inputs() {
                 if inp.requires_grad() && !visited.contains(&inp.id()) {
-                    stack.push((inp, false));
+                    stack.push((inp.strip_edge_storage(), false));
                 }
             }
         }
@@ -1239,6 +1247,9 @@ fn grad_impl(
                         continue;
                     };
                     if !acc.any_grad {
+                        if !effective_retain {
+                            grad_fn.release_variables();
+                        }
                         continue;
                     }
                     let node_inputs = grad_fn.inputs();
@@ -1247,6 +1258,9 @@ fn grad_impl(
                     (node_inputs, input_grads, acc.participating_nodes)
                 } else {
                     let Some(grad_output) = maybe_grad else {
+                        if !effective_retain {
+                            grad_fn.release_variables();
+                        }
                         continue;
                     };
                     let node_inputs = grad_fn.inputs();
@@ -1505,6 +1519,9 @@ impl Tensor {
                                 continue;
                             };
                             if !acc.any_grad {
+                                if !effective_retain {
+                                    grad_fn.release_variables();
+                                }
                                 continue;
                             }
                             let inputs = grad_fn.inputs();
@@ -1513,6 +1530,9 @@ impl Tensor {
                             (inputs, input_grads, acc.participating_nodes)
                         } else {
                             let Some(grad_output) = maybe_grad else {
+                                if !effective_retain {
+                                    grad_fn.release_variables();
+                                }
                                 continue;
                             };
                             let inputs = grad_fn.inputs();
@@ -2420,6 +2440,141 @@ mod higher_order_tests {
             "original clone must keep retains_grad when sibling mutates view"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn autograd_graph_edges_release_intermediate_storage_during_forward() -> FireResult<()> {
+        let x = Tensor::from_f32(&[0.25, -0.5, 0.75, 1.0], &[4], Device::Cpu)?
+            .with_requires_grad(true);
+        let two = Tensor::from_f32(&[2.0], &[1], Device::Cpu)?;
+        let one = Tensor::from_f32(&[1.0], &[1], Device::Cpu)?;
+
+        let (loss, weak_a, weak_b, weak_d) = {
+            let a = x.mul(&two)?;
+            let weak_a = a.storage().downgrade();
+            let b = a.add(&one)?;
+            let weak_b = b.storage().downgrade();
+            let c = b.reshape(&[2, 2])?;
+            let d = c.tanh()?;
+            let weak_d = d.storage().downgrade();
+            let loss = d.sum_dims(&[], false)?;
+            (loss, weak_a, weak_b, weak_d)
+        };
+
+        assert!(
+            weak_a.upgrade().is_none(),
+            "AddSubBackward edge must not pin upstream intermediate storage"
+        );
+        assert!(
+            weak_b.upgrade().is_none(),
+            "ReshapeBackward/UnaryBackward(Tanh) edge must not pin pre-tanh storage"
+        );
+        assert!(
+            weak_d.upgrade().is_some(),
+            "UnaryBackward(Tanh) SavedTensor must keep tanh output storage alive"
+        );
+
+        // Second-order grad through dropped intermediate `b`/`c` must still succeed via `y = tanh(c)`.
+        let g1 = grad_ext(
+            std::slice::from_ref(&loss),
+            std::slice::from_ref(&x),
+            None,
+            true,
+            true,
+            false,
+        )?[0]
+            .clone()
+            .expect("g1");
+        let g2 = grad_ext(
+            &[g1.sum_dims(&[], false)?],
+            std::slice::from_ref(&x),
+            None,
+            true,
+            false,
+            false,
+        )?[0]
+            .clone()
+            .expect("g2");
+
+        let xs = [0.25f32, -0.5, 0.75, 1.0];
+        let exp_g1: Vec<f32> = xs
+            .iter()
+            .map(|&v| {
+                let t = (2.0 * v + 1.0).tanh();
+                2.0 * (1.0 - t * t)
+            })
+            .collect();
+        let exp_g2: Vec<f32> = xs
+            .iter()
+            .map(|&v| {
+                let t = (2.0 * v + 1.0).tanh();
+                -8.0 * t * (1.0 - t * t)
+            })
+            .collect();
+        assert_close("edge_release.g1", &g1.to_f32_vec()?, &exp_g1, 1e-5);
+        assert_close("edge_release.g2", &g2.to_f32_vec()?, &exp_g2, 1e-5);
+        drop(g1);
+        drop(g2);
+
+        // Consuming backward must release tanh's SavedTensor storage immediately.
+        loss.backward()?;
+        assert!(
+            weak_d.upgrade().is_none(),
+            "backward(retain_graph=false) must release saved tanh output storage"
+        );
+        assert_close(
+            "edge_release.leaf_grad",
+            &x.grad().expect("leaf grad").to_f32_vec()?,
+            &exp_g1,
+            1e-5,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn conditional_binary_and_matmul_do_not_pin_unused_operand_storage() -> FireResult<()> {
+        let x = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[2, 2], Device::Cpu)?
+            .with_requires_grad(true);
+        let scale = Tensor::from_f32(&[3.0], &[1], Device::Cpu)?;
+        let denom = Tensor::from_f32(&[2.0], &[1], Device::Cpu)?;
+        let w_frozen = Tensor::from_f32(&[1.0, 0.5, -0.5, 2.0], &[2, 2], Device::Cpu)?;
+
+        let (loss, weak_m, weak_d, weak_mm) = {
+            let m = x.mul(&scale)?;
+            let weak_m = m.storage().downgrade();
+            let d = m.div(&denom)?;
+            let weak_d = d.storage().downgrade();
+            let mm = d.matmul(&w_frozen)?;
+            let weak_mm = mm.storage().downgrade();
+            let c = Tensor::cat(&[&mm, &mm], 0)?;
+            let loss = c.sum_dims(&[], false)?;
+            (loss, weak_m, weak_d, weak_mm)
+        };
+
+        assert!(
+            weak_m.upgrade().is_none(),
+            "DivBackward must not save lhs when rhs does not require_grad"
+        );
+        assert!(
+            weak_d.upgrade().is_none(),
+            "MatmulBackward must not save lhs when rhs does not require_grad"
+        );
+        assert!(
+            weak_mm.upgrade().is_none(),
+            "CatBackward must not pin input storage"
+        );
+
+        loss.backward()?;
+        // Each element of mm appears twice in cat, so d(loss)/d(mm) = 2,
+        // d(loss)/d(d) = 2 * ones @ w_frozen^T = [3.0, 3.0; 3.0, 3.0],
+        // d(loss)/d(x) = (3/2) * d(loss)/d(d) = [4.5, 4.5; 4.5, 4.5].
+        assert_close(
+            "cond_save.grad",
+            &x.grad().expect("grad").to_f32_vec()?,
+            &[4.5, 4.5, 4.5, 4.5],
+            1e-5,
+        );
         Ok(())
     }
 }

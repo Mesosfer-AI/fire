@@ -310,7 +310,7 @@ fn checkpoint_multi_impl(
         fwd_autocast_enabled,
         fwd_autocast_dtype,
         state: Mutex::new(CheckpointState {
-            orig_inputs: Some(inputs.iter().map(|t| t.strip_grad_owner()).collect()),
+            orig_inputs: Some(inputs.iter().map(|t| t.strip_edge_storage()).collect()),
             saved_inputs: Some(saved_inputs),
             recomputed: None,
             live_output_indices,

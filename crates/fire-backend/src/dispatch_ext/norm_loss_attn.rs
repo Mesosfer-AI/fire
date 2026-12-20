@@ -1116,6 +1116,39 @@ pub fn run_softcap15_cuda(
     Ok(StorageBuffer::Cuda(out))
 }
 
+/// Fused CUDA backward for `cross_entropy(softcap15(raw_fp16), targets)` returning FP16 gradients.
+pub fn run_softcap15_ce_ext_backward_cuda(
+    grad_out: TensorView<'_>,
+    raw_logits: TensorView<'_>,
+    targets: TensorView<'_>,
+    opts: CrossEntropyOpts,
+    rows: usize,
+    vocab: usize,
+    scale: f32,
+) -> FireResult<StorageBuffer> {
+    let Device::Cuda(ordinal) = raw_logits.device() else {
+        return Err(FireError::DeviceMismatch(
+            "softcap15_ce_ext_backward expects CUDA".into(),
+        ));
+    };
+    ensure_same_device(
+        raw_logits.device(),
+        grad_out.device(),
+        "softcap15_ce_ext_backward",
+    )?;
+    ensure_same_device(
+        raw_logits.device(),
+        targets.device(),
+        "softcap15_ce_ext_backward",
+    )?;
+    let ctx = cuda::cuda_context_for_ordinal(ordinal)?;
+    let out = ctx.run_softcap15_ce_ext_backward_scaled(
+        grad_out, raw_logits, targets, opts, rows, vocab, scale,
+    )?;
+    record_cuda_op(ordinal);
+    Ok(StorageBuffer::Cuda(out))
+}
+
 /// Fused scaled squared ReLU, or its vector-Jacobian product when grad is supplied.
 pub fn run_scaled_relu2_cuda(
     x: TensorView<'_>,

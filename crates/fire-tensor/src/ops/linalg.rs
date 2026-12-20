@@ -13,7 +13,24 @@ use crate::ops::{
 use crate::tensor::Tensor;
 
 struct MatmulBackward {
-    state: SavedSlot<(Tensor, Tensor, SavedTensor, SavedTensor)>,
+    state: SavedSlot<(Tensor, Tensor, Option<SavedTensor>, Option<SavedTensor>)>,
+}
+
+impl MatmulBackward {
+    fn saved(a: &Tensor, b: &Tensor) -> FireResult<Self> {
+        let saved_a = b.requires_grad().then(|| SavedTensor::save(a)).transpose()?;
+        let saved_b = a.requires_grad().then(|| SavedTensor::save(b)).transpose()?;
+        Ok(Self {
+            state: SavedSlot::new((a.clone(), b.clone(), saved_a, saved_b)),
+        })
+    }
+}
+
+fn require_saved<'a>(saved: &'a Option<SavedTensor>, label: &str) -> FireResult<&'a Tensor> {
+    saved
+        .as_ref()
+        .ok_or_else(|| FireError::BackendError(format!("Missing saved {label} in MatmulBackward")))?
+        .check_and_get()
 }
 
 impl GradNode for MatmulBackward {
@@ -42,12 +59,12 @@ impl GradNode for MatmulBackward {
             return match (ra, rb) {
                 (1, 1) => {
                     let ga = if need_a {
-                        Some(saved_b.check_and_get()?.conj()?.mul(grad_output)?)
+                        Some(require_saved(&saved_b, "rhs")?.conj()?.mul(grad_output)?)
                     } else {
                         None
                     };
                     let gb = if need_b {
-                        Some(saved_a.check_and_get()?.conj()?.mul(grad_output)?)
+                        Some(require_saved(&saved_a, "lhs")?.conj()?.mul(grad_output)?)
                     } else {
                         None
                     };
@@ -55,7 +72,7 @@ impl GradNode for MatmulBackward {
                 }
                 (1, 2) => {
                     let ga = if need_a {
-                        let b_val = saved_b.check_and_get()?;
+                        let b_val = require_saved(&saved_b, "rhs")?;
                         Some(
                             b_val
                                 .conj()?
@@ -66,7 +83,7 @@ impl GradNode for MatmulBackward {
                         None
                     };
                     let gb = if need_b {
-                        let a_val = saved_a.check_and_get()?;
+                        let a_val = require_saved(&saved_a, "lhs")?;
                         Some(
                             a_val
                                 .conj()?
@@ -80,7 +97,7 @@ impl GradNode for MatmulBackward {
                 }
                 (2, 1) => {
                     let ga = if need_a {
-                        let b_val = saved_b.check_and_get()?;
+                        let b_val = require_saved(&saved_b, "rhs")?;
                         Some(
                             grad_output
                                 .unsqueeze(-1)?
@@ -90,7 +107,7 @@ impl GradNode for MatmulBackward {
                         None
                     };
                     let gb = if need_b {
-                        let a_val = saved_a.check_and_get()?;
+                        let a_val = require_saved(&saved_a, "lhs")?;
                         Some(
                             a_val
                                 .conj()?
@@ -113,7 +130,7 @@ impl GradNode for MatmulBackward {
                     };
 
                     let ga = if need_a {
-                        let b_val = saved_b.check_and_get()?;
+                        let b_val = require_saved(&saved_b, "rhs")?;
                         let b_p = if rb == 1 {
                             b_val.unsqueeze(-1)?
                         } else {
@@ -136,7 +153,7 @@ impl GradNode for MatmulBackward {
                     };
 
                     let gb = if need_b {
-                        let a_val = saved_a.check_and_get()?;
+                        let a_val = require_saved(&saved_a, "lhs")?;
                         let a_p = if ra == 1 {
                             a_val.unsqueeze(0)?
                         } else {
@@ -166,12 +183,12 @@ impl GradNode for MatmulBackward {
         match (ra, rb) {
             (1, 1) => {
                 let ga = if need_a {
-                    Some(saved_b.check_and_get()?.mul(grad_output)?)
+                    Some(require_saved(&saved_b, "rhs")?.mul(grad_output)?)
                 } else {
                     None
                 };
                 let gb = if need_b {
-                    Some(saved_a.check_and_get()?.mul(grad_output)?)
+                    Some(require_saved(&saved_a, "lhs")?.mul(grad_output)?)
                 } else {
                     None
                 };
@@ -179,13 +196,13 @@ impl GradNode for MatmulBackward {
             }
             (1, 2) => {
                 let ga = if need_a {
-                    let b_val = saved_b.check_and_get()?;
+                    let b_val = require_saved(&saved_b, "rhs")?;
                     Some(b_val.matmul(&grad_output.unsqueeze(-1)?)?.squeeze_dim(-1)?)
                 } else {
                     None
                 };
                 let gb = if need_b {
-                    let a_val = saved_a.check_and_get()?;
+                    let a_val = require_saved(&saved_a, "lhs")?;
                     Some(a_val.outer(grad_output)?)
                 } else {
                     None
@@ -194,13 +211,13 @@ impl GradNode for MatmulBackward {
             }
             (2, 1) => {
                 let ga = if need_a {
-                    let b_val = saved_b.check_and_get()?;
+                    let b_val = require_saved(&saved_b, "rhs")?;
                     Some(grad_output.outer(b_val)?)
                 } else {
                     None
                 };
                 let gb = if need_b {
-                    let a_val = saved_a.check_and_get()?;
+                    let a_val = require_saved(&saved_a, "lhs")?;
                     Some(
                         a_val
                             .transpose(0, 1)?
@@ -224,7 +241,7 @@ impl GradNode for MatmulBackward {
                 };
 
                 let ga = if need_a {
-                    let b_val = saved_b.check_and_get()?;
+                    let b_val = require_saved(&saved_b, "rhs")?;
                     let b_p = if rb == 1 {
                         b_val.unsqueeze(-1)?
                     } else {
@@ -262,7 +279,7 @@ impl GradNode for MatmulBackward {
                     // [..., K, N] gradients and summing the leading batch dimensions.
                     // Views preserve nonzero storage offsets. Leave higher-order AD on
                     // the general path to retain the original differentiable graph.
-                    let x = saved_a.check_and_get()?;
+                    let x = require_saved(&saved_a, "lhs")?;
                     let (k, n) = (b.dims()[0], b.dims()[1]);
                     let tokens = x.numel() / k;
                     let x2 = x.view(&[tokens, k])?;
@@ -276,7 +293,7 @@ impl GradNode for MatmulBackward {
                     };
                     Some(dw)
                 } else {
-                    let a_val = saved_a.check_and_get()?;
+                    let a_val = require_saved(&saved_a, "lhs")?;
                     let a_p = if ra == 1 {
                         a_val.unsqueeze(0)?
                     } else {
@@ -403,7 +420,7 @@ impl GradNode for OuterBackward {
 }
 
 struct LinearFp32GradBackward {
-    state: SavedSlot<(Tensor, Tensor, SavedTensor, SavedTensor)>,
+    state: SavedSlot<(Tensor, Tensor, Option<SavedTensor>, Option<SavedTensor>)>,
 }
 
 impl GradNode for LinearFp32GradBackward {
@@ -414,19 +431,32 @@ impl GradNode for LinearFp32GradBackward {
     }
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
-        let (x, w, saved_x, saved_half_w) = self.state.get()?;
+        let (x, w, saved_x, saved_w) = self.state.get()?;
         let dy = grad_output.to_dtype(DType::F16)?;
         let dx = if x.requires_grad() {
-            Some(dy.matmul(saved_half_w.check_and_get()?)?)
+            // Re-cast FP32 master weight on the fly so forward never retains duplicate FP16 weights.
+            let half_w = saved_w
+                .as_ref()
+                .ok_or_else(|| {
+                    FireError::BackendError("Missing saved weight in LinearFp32GradBackward".into())
+                })?
+                .check_and_get()?
+                .to_dtype(DType::F16)?;
+            let out = dy.matmul(&half_w)?;
+            drop(half_w);
+            Some(out)
         } else {
             None
         };
         let dw = if w.requires_grad() {
             // Write [M,K] directly into FP32, bypassing the half-weight cast node.
-            Some(
-                dy.transpose(0, 1)?
-                    .matmul_fp32_out(saved_x.check_and_get()?)?,
-            )
+            let x_val = saved_x
+                .as_ref()
+                .ok_or_else(|| {
+                    FireError::BackendError("Missing saved input in LinearFp32GradBackward".into())
+                })?
+                .check_and_get()?;
+            Some(dy.transpose(0, 1)?.matmul_fp32_out(x_val)?)
         } else {
             None
         };
@@ -516,13 +546,19 @@ impl Tensor {
                     state: SavedSlot::new((
                         self.clone(),
                         weight.clone(),
-                        SavedTensor::save(self)?,
-                        SavedTensor::save(&half_w)?,
+                        weight
+                            .requires_grad()
+                            .then(|| SavedTensor::save(self))
+                            .transpose()?,
+                        self.requires_grad()
+                            .then(|| SavedTensor::save(weight))
+                            .transpose()?,
                     )),
                 }))
             } else {
                 None
             };
+        drop((wt, half_w));
         let dtype = if fp32_out { DType::F32 } else { DType::F16 };
         Ok(Self::from_buffer_with_grad(buf, shape, dtype, grad_fn))
     }
@@ -536,14 +572,7 @@ impl Tensor {
         )?;
         let grad_fn: Option<Arc<dyn GradNode>> =
             if is_grad_enabled() && (self.requires_grad() || other.requires_grad()) {
-                Some(Arc::new(MatmulBackward {
-                    state: SavedSlot::new((
-                        self.clone(),
-                        other.clone(),
-                        SavedTensor::save(self)?,
-                        SavedTensor::save(other)?,
-                    )),
-                }))
+                Some(Arc::new(MatmulBackward::saved(self, other)?))
             } else {
                 None
             };
@@ -569,11 +598,7 @@ impl Tensor {
             )?;
             let grad_fn: Option<Arc<dyn GradNode>> =
                 if is_grad_enabled() && (self.requires_grad() || other.requires_grad()) {
-                    let saved_a = SavedTensor::save(self)?;
-                    let saved_b = SavedTensor::save(other)?;
-                    Some(Arc::new(MatmulBackward {
-                        state: SavedSlot::new((self.clone(), other.clone(), saved_a, saved_b)),
-                    }))
+                    Some(Arc::new(MatmulBackward::saved(self, other)?))
                 } else {
                     None
                 };
@@ -600,11 +625,7 @@ impl Tensor {
 
         let grad_fn: Option<Arc<dyn GradNode>> =
             if is_grad_enabled() && (a.requires_grad() || b.requires_grad()) {
-                let saved_a = SavedTensor::save(&a)?;
-                let saved_b = SavedTensor::save(&b)?;
-                Some(Arc::new(MatmulBackward {
-                    state: SavedSlot::new((a.clone(), b, saved_a, saved_b)),
-                }))
+                Some(Arc::new(MatmulBackward::saved(&a, &b)?))
             } else {
                 None
             };

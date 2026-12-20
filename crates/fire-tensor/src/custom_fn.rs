@@ -7,7 +7,7 @@ use std::sync::{Arc, Weak};
 use fire_types::{FireError, FireResult};
 
 use crate::autograd::{
-    is_grad_enabled, next_multi_output_group_id, GradNode, SavedSlot, SavedTensor, StripGradOwner,
+    is_grad_enabled, next_multi_output_group_id, GradNode, SavedSlot, SavedTensor, StripSavedSlot,
 };
 use crate::tensor::Tensor;
 
@@ -27,23 +27,23 @@ pub type CustomBackwardCallback =
 pub type CustomMultiOutputBackwardCallback =
     Arc<dyn Fn(&[Tensor], &[Option<Tensor>]) -> FireResult<Vec<Option<Tensor>>> + Send + Sync>;
 
-impl StripGradOwner for CustomFunctionCtx {
+impl StripSavedSlot for CustomFunctionCtx {
     #[inline]
-    fn strip_grad_owner(self) -> Self {
+    fn strip_saved_slot(self) -> Self {
         self
     }
 }
 
-impl StripGradOwner for CustomBackwardCallback {
+impl StripSavedSlot for CustomBackwardCallback {
     #[inline]
-    fn strip_grad_owner(self) -> Self {
+    fn strip_saved_slot(self) -> Self {
         self
     }
 }
 
-impl StripGradOwner for CustomMultiOutputBackwardCallback {
+impl StripSavedSlot for CustomMultiOutputBackwardCallback {
     #[inline]
-    fn strip_grad_owner(self) -> Self {
+    fn strip_saved_slot(self) -> Self {
         self
     }
 }

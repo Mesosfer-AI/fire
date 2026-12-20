@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
 use fire_backend::StorageBuffer;
 use fire_types::{DType, Device, FireError, FireResult};
@@ -92,6 +92,17 @@ impl Storage {
                 read_only,
                 buf: RwLock::new(buf),
             }),
+        }
+    }
+
+    /// Creates a weak handle retaining immutable storage metadata without pinning the buffer.
+    pub(crate) fn downgrade(&self) -> WeakStorage {
+        WeakStorage {
+            inner: Arc::downgrade(&self.inner),
+            id: self.inner.id,
+            byte_len: self.inner.byte_len,
+            read_only: self.inner.read_only,
+            last_device: self.device(),
         }
     }
 
@@ -247,6 +258,70 @@ impl Storage {
         };
         drop(old_buf);
         Ok(())
+    }
+}
+
+/// Non-owning handle to a [`Storage`] used by autograd graph edges so edge metadata stays valid
+/// after the underlying buffer has been freed.
+#[derive(Clone)]
+pub(crate) struct WeakStorage {
+    inner: Weak<StorageInner>,
+    id: u64,
+    byte_len: usize,
+    read_only: bool,
+    last_device: Device,
+}
+
+impl WeakStorage {
+    #[inline]
+    pub(crate) fn upgrade(&self) -> Option<Storage> {
+        self.inner.upgrade().map(|inner| Storage { inner })
+    }
+
+    #[inline]
+    pub(crate) fn storage_id(&self) -> u64 {
+        self.id
+    }
+
+    #[inline]
+    pub(crate) fn byte_len(&self) -> usize {
+        self.byte_len
+    }
+
+    #[inline]
+    pub(crate) fn numel_for_dtype(&self, dtype: DType) -> usize {
+        self.byte_len / dtype.byte_size()
+    }
+
+    #[inline]
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    #[inline]
+    pub(crate) fn ensure_writable(&self) -> FireResult<()> {
+        if self.read_only {
+            return Err(FireError::InvalidArgument(
+                "Cannot modify a read-only external tensor in place".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn device(&self) -> Device {
+        self.upgrade()
+            .map_or(self.last_device, |storage| storage.device())
+    }
+
+    #[inline]
+    pub(crate) fn is_pinned(&self) -> bool {
+        self.upgrade().is_some_and(|storage| storage.is_pinned())
+    }
+
+    #[inline]
+    pub(crate) fn try_version(&self) -> Option<usize> {
+        self.upgrade().map(|storage| storage.version())
     }
 }
 

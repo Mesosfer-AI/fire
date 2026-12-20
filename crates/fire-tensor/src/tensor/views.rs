@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use fire_types::{FireError, FireResult, Shape, Strides};
 
-use crate::autograd::{is_grad_enabled, reduce_grad_to_shape, GradNode, SavedSlot};
+use crate::autograd::{is_grad_enabled, reduce_grad_to_shape, GradNode, SavedSlot, SavedTensor};
 use crate::tensor::Tensor;
 
 fn maybe_grad<N: GradNode + 'static>(
@@ -34,6 +34,21 @@ impl GradNode for ReshapeBackward {
 
     fn release_variables(&self) {
         self.input.release();
+    }
+
+    fn softcap15_source(&self) -> Option<(Tensor, SavedTensor)> {
+        self.input
+            .with_ref(|inp| {
+                if inp.retains_grad()
+                    || inp.has_hooks()
+                    || !inp.is_contiguous()
+                    || inp.storage_offset() != 0
+                {
+                    return None;
+                }
+                inp.grad_fn()?.softcap15_source()
+            })
+            .flatten()
     }
 }
 
@@ -175,6 +190,21 @@ impl GradNode for IdentityViewBackward {
 
     fn release_variables(&self) {
         self.input.release();
+    }
+
+    fn softcap15_source(&self) -> Option<(Tensor, SavedTensor)> {
+        self.input
+            .with_ref(|inp| {
+                if inp.retains_grad()
+                    || inp.has_hooks()
+                    || !inp.is_contiguous()
+                    || inp.storage_offset() != 0
+                {
+                    return None;
+                }
+                inp.grad_fn()?.softcap15_source()
+            })
+            .flatten()
     }
 }
 

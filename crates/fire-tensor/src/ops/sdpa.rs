@@ -18,7 +18,7 @@ type SdpaSavedState = (
     SavedTensor,
     SavedTensor,
     SavedTensor,
-    Tensor,
+    SavedTensor,
 );
 
 struct SdpaExtBackward {
@@ -34,15 +34,16 @@ impl GradNode for SdpaExtBackward {
     }
 
     fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
-        let (q_orig, k_orig, v_orig, saved_q, saved_k, saved_v, saved_out, lse) =
+        let (q_orig, k_orig, v_orig, saved_q, saved_k, saved_v, saved_out, saved_lse) =
             self.state.get()?;
         let q = saved_q.check_and_get()?;
         let k = saved_k.check_and_get()?;
         let v = saved_v.check_and_get()?;
         let out = saved_out.check_and_get()?;
+        let lse = saved_lse.check_and_get()?;
 
         let (dq_buf, dk_buf, dv_buf) =
-            Tensor::with_views(&[grad_output, q, k, v, out, &lse], |views| {
+            Tensor::with_views(&[grad_output, q, k, v, out, lse], |views| {
                 fire_backend::run_sdpa_ext_backward(
                     views[0], views[1], views[2], views[3], views[4], views[5], self.opts,
                 )
@@ -148,8 +149,9 @@ impl Tensor {
         let saved_k = SavedTensor::save(&k)?;
         let saved_v = SavedTensor::save(&v)?;
         let saved_out = SavedTensor::save(&raw_out)?;
+        let saved_lse = SavedTensor::save(&lse)?;
         let node = SdpaExtBackward {
-            state: SavedSlot::new((q, k, v, saved_q, saved_k, saved_v, saved_out, lse)),
+            state: SavedSlot::new((q, k, v, saved_q, saved_k, saved_v, saved_out, saved_lse)),
             opts,
         };
         Ok(raw_out.attach_grad_fn(Arc::new(node)))
