@@ -54,12 +54,16 @@ def muon_workspace_plan(
     ext_mult = 1 if compact else (4 if chunk > 1 else 2)
     stride = 2 * rows * cols + ext_mult * d * d + l + 1
     budget = (82 if compact else 56) * 1024 * 1024
-    tile = min(batch, max(1, budget // (4 * stride)))
     if tc_level > 0:
-        norms_padded = ((tile + 7) // 8) * 8
-        size, small = tile * rows * cols, tile * d * d
-        fp16_slots = (size + (2 if tc_level == 2 and chunk > 1 else 1) * small) // 2
-        return (tile, tile * (stride - 1) + norms_padded + fp16_slots)
+        fp16_f32_per_mat = (rows * cols + (2 if tc_level == 2 and chunk > 1 else 1) * d * d) // 2
+        tile = min(batch, max(1, budget // (4 * (stride + fp16_f32_per_mat))))
+        tc_cap = lambda t: t * (stride - 1 + fp16_f32_per_mat) + ((t + 7) // 8) * 8
+        cap = tc_cap(tile)
+        if tile > 1 and 4 * cap > budget:
+            tile -= 1
+            cap = tc_cap(tile)
+        return (tile, cap)
+    tile = min(batch, max(1, budget // (4 * stride)))
     return (tile, tile * stride)
 
 def _is_eligible_group(group: Any, f32_dt: Any) -> bool:
@@ -94,7 +98,7 @@ class _MuonCudaEngine:
             raise ValueError("Muon polynomial coeffs must be a non-empty sequence of 3-float tuples")
         self._coeff_buf = (c_float * (3 * len(self._coeff_rows)))(*(v for row in self._coeff_rows for v in row))
         self._groups: dict[int, dict[str, Any]] = {}
-        self._workspaces: dict[str, Any] = {}
+        self._work_caps: dict[str, int] = {}
 
         from . import nn_utils_ext
 
@@ -134,8 +138,7 @@ class _MuonCudaEngine:
                 param_ids.update(id(p) for p in params)
                 layouts.append([b, r, c, chunk, tile])
 
-            for dev, cap in dev_caps.items():
-                self._workspaces[dev] = self._empty((cap,), device=dev, dtype=f32_dt)
+        self._work_caps = dict(dev_caps)
 
         self.stats: dict[str, Any] = {
             "enabled": True, "param_ids": param_ids, "mode": mode, "tc": tc_level > 0, "tc_level": tc_level,
@@ -239,7 +242,9 @@ class _MuonCudaEngine:
         eff_lr = float(group["lr"]) * (max(1.0, r / c) ** 0.5)
         mode_flags = (int(entry["compact"]) << 2) | int(self.tc_level)
         eff_chunk, tile = min(entry["chunk"], steps), entry["tile"]
-        weights, mom, var, work = entry["weights"], entry["mom"], entry["var"], self._workspaces[entry["dev"]]
+        weights, mom, var = entry["weights"], entry["mom"], entry["var"]
+        with self._no_grad():
+            work = self._empty((self._work_caps[entry["dev"]],), device=entry["dev"], dtype=self._f32_dt)
         momentum, beta2, weight_decay = float(group["momentum"]), float(group["beta2"]), float(group["weight_decay"])
 
         for start in range(0, b, tile):
