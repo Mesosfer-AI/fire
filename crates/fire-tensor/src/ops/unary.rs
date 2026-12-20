@@ -136,11 +136,7 @@ impl GradNode for UnaryBackward {
                             let cdf = half.mul(&one.add(&x.mul(&inv_sqrt2)?.erf()?)?)?;
                             let is_inf = x.isinf()?;
                             let safe_x = x.masked_fill(&is_inf, 0.0)?;
-                            let pdf = safe_x
-                                .square()?
-                                .mul(&neg_half)?
-                                .exp()?
-                                .mul(&inv_sqrt_2pi)?;
+                            let pdf = safe_x.square()?.mul(&neg_half)?.exp()?.mul(&inv_sqrt_2pi)?;
                             let x_pdf = safe_x.mul(&pdf)?.masked_fill(&is_inf, 0.0)?;
                             grad_output.mul(&cdf.add(&x_pdf)?)?
                         }
@@ -180,9 +176,8 @@ impl GradNode for UnaryBackward {
                         UnaryOp::Acosh => {
                             let one = scalar_const_like(1.0, x)?;
                             let zero = scalar_const_f64_like(0.0, x)?;
-                            grad_output.mul(
-                                &x.sub(&one)?.mul(&x.add(&one)?)?.add(&zero)?.rsqrt()?,
-                            )?
+                            grad_output
+                                .mul(&x.sub(&one)?.mul(&x.add(&one)?)?.add(&zero)?.rsqrt()?)?
                         }
                         UnaryOp::Asinh => {
                             let one = scalar_const_like(1.0, x)?;

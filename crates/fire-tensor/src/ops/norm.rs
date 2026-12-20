@@ -7,7 +7,9 @@ use fire_types::{DType, FireError, FireResult, Shape};
 
 use crate::autograd::{is_grad_enabled, GradNode, SavedSlot, SavedTensor};
 use crate::ops::amp::autocast_fp32;
-use crate::ops::{scalar_const_f64_like, validate_float_dtype, validate_same_device, validate_same_dtype};
+use crate::ops::{
+    scalar_const_f64_like, validate_float_dtype, validate_same_device, validate_same_dtype,
+};
 use crate::tensor::Tensor;
 
 type RmsNormSavedState = (Tensor, Option<Tensor>, SavedTensor, Option<SavedTensor>);

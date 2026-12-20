@@ -2445,8 +2445,8 @@ mod higher_order_tests {
 
     #[test]
     fn autograd_graph_edges_release_intermediate_storage_during_forward() -> FireResult<()> {
-        let x = Tensor::from_f32(&[0.25, -0.5, 0.75, 1.0], &[4], Device::Cpu)?
-            .with_requires_grad(true);
+        let x =
+            Tensor::from_f32(&[0.25, -0.5, 0.75, 1.0], &[4], Device::Cpu)?.with_requires_grad(true);
         let two = Tensor::from_f32(&[2.0], &[1], Device::Cpu)?;
         let one = Tensor::from_f32(&[1.0], &[1], Device::Cpu)?;
 
@@ -2534,8 +2534,8 @@ mod higher_order_tests {
 
     #[test]
     fn conditional_binary_and_matmul_do_not_pin_unused_operand_storage() -> FireResult<()> {
-        let x = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[2, 2], Device::Cpu)?
-            .with_requires_grad(true);
+        let x =
+            Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[2, 2], Device::Cpu)?.with_requires_grad(true);
         let scale = Tensor::from_f32(&[3.0], &[1], Device::Cpu)?;
         let denom = Tensor::from_f32(&[2.0], &[1], Device::Cpu)?;
         let w_frozen = Tensor::from_f32(&[1.0, 0.5, -0.5, 2.0], &[2, 2], Device::Cpu)?;

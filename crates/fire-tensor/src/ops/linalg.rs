@@ -18,8 +18,14 @@ struct MatmulBackward {
 
 impl MatmulBackward {
     fn saved(a: &Tensor, b: &Tensor) -> FireResult<Self> {
-        let saved_a = b.requires_grad().then(|| SavedTensor::save(a)).transpose()?;
-        let saved_b = a.requires_grad().then(|| SavedTensor::save(b)).transpose()?;
+        let saved_a = b
+            .requires_grad()
+            .then(|| SavedTensor::save(a))
+            .transpose()?;
+        let saved_b = a
+            .requires_grad()
+            .then(|| SavedTensor::save(b))
+            .transpose()?;
         Ok(Self {
             state: SavedSlot::new((a.clone(), b.clone(), saved_a, saved_b)),
         })

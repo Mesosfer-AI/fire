@@ -217,7 +217,9 @@ impl crate::cuda::CudaContext {
         let mut go_ptr = go_ref.device_ptr();
         let mut l_ptr = l_ref.device_ptr();
         let mut t_ptr = t_ref.device_ptr();
-        let mut vc_ptr = valid_count_buf.as_ref().map_or(0u64, CudaBuffer::device_ptr);
+        let mut vc_ptr = valid_count_buf
+            .as_ref()
+            .map_or(0u64, CudaBuffer::device_ptr);
         let mut gl_ptr = grad_raw.device_ptr();
         let mut go_off = checked_u64(go_off_sz, OP, "go_off")?;
         let mut l_off = checked_u64(l_off_sz, OP, "l_off")?;

@@ -3,9 +3,7 @@
 use fire_types::{DType, FireError, FireResult};
 
 use super::training_pointwise::grid_rows_strided;
-use super::{
-    arg_ptr, checked_elem_bytes, checked_u64, validate_strided_cuda_bounds, BLOCK_1D,
-};
+use super::{arg_ptr, checked_elem_bytes, checked_u64, validate_strided_cuda_bounds, BLOCK_1D};
 use crate::cuda::kernels::cuda_dtype_header_str;
 use crate::cuda::kernels_nanochat::cuda_nanochat_float_dtype_code;
 use crate::cuda::pool::CudaBuffer;
@@ -515,9 +513,9 @@ impl CudaContext {
         let numel = rows
             .checked_mul(dims[3])
             .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: numel overflow")))?;
-        let out = self
-            .pool
-            .alloc_uninit(checked_elem_bytes(numel, x.dtype.byte_size(), OP, "out")?)?;
+        let out =
+            self.pool
+                .alloc_uninit(checked_elem_bytes(numel, x.dtype.byte_size(), OP, "out")?)?;
         let rstd = self
             .pool
             .alloc_uninit(checked_elem_bytes(rows, 4, OP, "rstd")?)?;
@@ -680,9 +678,12 @@ impl CudaContext {
         let numel = rows
             .checked_mul(dims[3])
             .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: numel overflow")))?;
-        let grad_x = self
-            .pool
-            .alloc_uninit(checked_elem_bytes(numel, y.dtype.byte_size(), OP, "grad_x")?)?;
+        let grad_x = self.pool.alloc_uninit(checked_elem_bytes(
+            numel,
+            y.dtype.byte_size(),
+            OP,
+            "grad_x",
+        )?)?;
         if numel == 0 {
             return Ok(grad_x);
         }

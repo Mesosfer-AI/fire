@@ -1656,11 +1656,9 @@ fn read_scalar_f64(bytes: &[u8], dtype: DType, idx: usize) -> FireResult<f64> {
         if end > bytes.len() {
             return Err(FireError::OutOfBounds("F64 read out of bounds".into()));
         }
-        Ok(f64::from_le_bytes(
-            bytes[start..end]
-                .try_into()
-                .map_err(|_| FireError::BackendError("F64 slice len".into()))?,
-        ))
+        Ok(f64::from_le_bytes(bytes[start..end].try_into().map_err(
+            |_| FireError::BackendError("F64 slice len".into()),
+        )?))
     } else {
         Ok(cpu::read_float_at(bytes, dtype, idx)? as f64)
     }
@@ -1821,9 +1819,11 @@ fn cpu_rope_rms_norm_bwd(
                 let gx_base = row * dim;
                 for k in 0..half {
                     let u1 = read_scalar_f64(yb, y.dtype, y_base + k * y_st[3])? * inv_scale;
-                    let u2 = read_scalar_f64(yb, y.dtype, y_base + (k + half) * y_st[3])? * inv_scale;
+                    let u2 =
+                        read_scalar_f64(yb, y.dtype, y_base + (k + half) * y_st[3])? * inv_scale;
                     let gy1 = read_scalar_f64(gob, grad_out.dtype, go_base + k * go_st[3])?;
-                    let gy2 = read_scalar_f64(gob, grad_out.dtype, go_base + (k + half) * go_st[3])?;
+                    let gy2 =
+                        read_scalar_f64(gob, grad_out.dtype, go_base + (k + half) * go_st[3])?;
                     let gr1 = sr * (gy1 - u1 * delta);
                     let gr2 = sr * (gy2 - u2 * delta);
                     let c = read_scalar_f64(cb, cos.dtype, c_base + k * c_st[3])?;
@@ -1863,7 +1863,8 @@ pub fn run_rope_rms_norm(
             Ok((StorageBuffer::Cuda(out), StorageBuffer::Cuda(rstd)))
         }
         Device::Meta => {
-            let (dims, _, _) = validate_rope_rms_norm_common(&x, &cos, &sin, eps, scale, "rope_rms_norm")?;
+            let (dims, _, _) =
+                validate_rope_rms_norm_common(&x, &cos, &sin, eps, scale, "rope_rms_norm")?;
             let rstd_dtype = if x.dtype == DType::F64 {
                 DType::F64
             } else {
@@ -1893,19 +1894,21 @@ pub fn run_rope_rms_norm(
                 StorageBuffer::from_bytes(Device::Igpu, rstd.as_slice())?,
             ))
         }
-        dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback_pair(dev, || {
-            let hx = host_copy_buffer(x)?;
-            let hc = host_copy_buffer(cos)?;
-            let hs = host_copy_buffer(sin)?;
-            cpu_rope_rms_norm_fwd(
-                rebind_view(x, &hx),
-                rebind_view(cos, &hc),
-                rebind_view(sin, &hs),
-                eps,
-                scale,
-                conj,
-            )
-        }),
+        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
+            run_discrete_gpu_host_fallback_pair(dev, || {
+                let hx = host_copy_buffer(x)?;
+                let hc = host_copy_buffer(cos)?;
+                let hs = host_copy_buffer(sin)?;
+                cpu_rope_rms_norm_fwd(
+                    rebind_view(x, &hx),
+                    rebind_view(cos, &hc),
+                    rebind_view(sin, &hs),
+                    eps,
+                    scale,
+                    conj,
+                )
+            })
+        }
     }
 }
 
@@ -1942,7 +1945,14 @@ pub fn run_rope_rms_norm_backward(
             Ok(StorageBuffer::Cuda(gx))
         }
         Device::Meta => {
-            let _ = validate_rope_rms_norm_common(&y, &cos, &sin, 0.0, scale, "rope_rms_norm_backward")?;
+            let _ = validate_rope_rms_norm_common(
+                &y,
+                &cos,
+                &sin,
+                0.0,
+                scale,
+                "rope_rms_norm_backward",
+            )?;
             record_meta_op();
             Ok(meta::empty_output(y.shape, y.dtype))
         }
