@@ -1,19 +1,38 @@
-// NVRTC SM75, BHTD FP16 inputs, D=128. Only whole 32-row tiles.
+// NVRTC SM75+ (FP16) / SM80+ (BF16), BHTD 16-bit inputs, D=128. Only whole 32-row tiles.
 // Each warp produces a 16x8 score block, then a 16x32 gradient block.
 // MMA fragment layout: lane 4*r+c owns columns 2*c:{2*c+1}, rows r,r+8.
 typedef unsigned short HalfBits;
 typedef unsigned long long Index;
 struct Frag { float x[4]; };
 
+#ifdef FIRE_BF16
+__device__ __forceinline__ float load16(HalfBits x) { return fire_bf16_to_f32(x); }
+__device__ __forceinline__ HalfBits store16(float x) { return fire_f32_to_bf16(x); }
+#define FIRE_DS_LO_SCALE 1.f
+#define FIRE_DS_INV_LO_SCALE 1.f
+#else
+__device__ __forceinline__ float load16(HalfBits x) { return fire_f16_to_f32(x); }
+__device__ __forceinline__ HalfBits store16(float x) { return fire_f32_to_f16(x); }
+#define FIRE_DS_LO_SCALE 32768.f
+#define FIRE_DS_INV_LO_SCALE (1.f / 32768.f)
+#endif
+
 __device__ __forceinline__ unsigned pair16(HalfBits a, HalfBits b) {
     return (unsigned)a | ((unsigned)b << 16);
 }
 
 __device__ __forceinline__ void mma8(Frag &d, unsigned a0, unsigned a1, unsigned b) {
+#ifdef FIRE_BF16
+    asm("mma.sync.aligned.m16n8k8.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+        : "+f"(d.x[0]), "+f"(d.x[1]), "+f"(d.x[2]), "+f"(d.x[3])
+        : "r"(a0), "r"(a1), "r"(b));
+#else
     asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
         "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
         : "+f"(d.x[0]), "+f"(d.x[1]), "+f"(d.x[2]), "+f"(d.x[3])
         : "r"(a0), "r"(a1), "r"(b));
+#endif
 }
 
 __device__ __forceinline__ unsigned load2(const HalfBits* p) {
@@ -82,7 +101,7 @@ __device__ __forceinline__ void row_delta(float* delta, const HalfBits* go, cons
         #pragma unroll
         for (int j=0; j<4; ++j) {
             int i=r*128+j*32+lane;
-            parts[j]=fire_p2_warp_sum(fire_f16_to_f32(go[i])*fire_f16_to_f32(out[i]));
+            parts[j]=fire_p2_warp_sum(load16(go[i])*load16(out[i]));
         }
         if (lane==0) delta[r]=(parts[0]+parts[2])+(parts[1]+parts[3]);
     }
@@ -196,11 +215,11 @@ extern "C" __global__ __launch_bounds__(256,2) void fire_attention_sm75_bwd(
                 if (b!=fire_p2_neg_inf()) p=expf((__fmul_rn(score.x[j],scale)+b)-lse[u]);
             }
             int pos=t*40+i;
-            sm.p[pos]=fire_f32_to_f16(p);
+            sm.p[pos]=store16(p);
             float ds=p*(dp.x[j]-sm.delta[i]);
-            HalfBits h=fire_f32_to_f16(ds);
+            HalfBits h=store16(ds);
             sm.high[pos]=h;
-            HalfBits l=fire_f32_to_f16((ds-fire_f16_to_f32(h))*32768.f);
+            HalfBits l=store16((ds-load16(h))*FIRE_DS_LO_SCALE);
             sm.low[pos]=l;
 #ifdef FIRE_DQ_TILES
             hi[j]=h;
@@ -265,7 +284,7 @@ extern "C" __global__ __launch_bounds__(256,2) void fire_attention_sm75_bwd(
             #pragma unroll
             for (int j=0; j<4; ++j) {
                 int ix=(qi+row+8*(j/2))*128+d+c+(j%2);
-                atomicAdd(dq+ix,scale*(qh.x[j]+ql.x[j]*(1.f/32768.f)));
+                atomicAdd(dq+ix,scale*(qh.x[j]+ql.x[j]*FIRE_DS_INV_LO_SCALE));
             }
 #endif
         }
@@ -277,8 +296,8 @@ extern "C" __global__ __launch_bounds__(256,2) void fire_attention_sm75_bwd(
         #pragma unroll
         for (int j=0; j<4; ++j) {
             int ix=(ki+row+8*(j/2))*128+col*4+8*b+c+(j%2);
-            dk[ix]=fire_f32_to_f16(scale*(high[b].x[j]+low[b].x[j]*(1.f/32768.f)));
-            dv[ix]=fire_f32_to_f16(val[b].x[j]);
+            dk[ix]=store16(scale*(high[b].x[j]+low[b].x[j]*FIRE_DS_INV_LO_SCALE));
+            dv[ix]=store16(val[b].x[j]);
         }
     }
 }
@@ -320,7 +339,7 @@ extern "C" __global__ void fire_attention_sm75_dq(
         #pragma unroll
         for (int j=0; j<4; ++j) {
             int ix=(row+8*(j/2))*128+col+8*b+2*(lane%4)+(j%2);
-            dq[ix]=fire_f32_to_f16(scale*(high[b].x[j]+low[b].x[j]*(1.f/32768.f)));
+            dq[ix]=store16(scale*(high[b].x[j]+low[b].x[j]*FIRE_DS_INV_LO_SCALE));
         }
     }
 }

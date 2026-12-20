@@ -242,7 +242,7 @@ fn channels_last_3d_strides(dims: &[usize]) -> [usize; 5] {
 const P3_CUBLAS_ATTN_MAX_SCORES: usize = 16_777_216;
 
 #[inline]
-fn is_p3_cublas_attn_eligible(
+pub(crate) fn is_p3_cublas_attn_eligible(
     q: &TensorView<'_>,
     k: &TensorView<'_>,
     v: &TensorView<'_>,
@@ -266,7 +266,9 @@ fn is_p3_cublas_attn_eligible(
     }
     let (batch, hq, seq_q, hd) = (qd[0], qd[1], qd[2], qd[3]);
     let (hkv, seq_k, hdv) = (kd[1], kd[2], vd[3]);
-    if kd[0] != batch
+    if batch == 0
+        || batch > 65_535
+        || kd[0] != batch
         || vd != kd
         || hd == 0
         || hdv != hd
@@ -276,9 +278,8 @@ fn is_p3_cublas_attn_eligible(
     {
         return false;
     }
-    let scores_ok = batch
-        .checked_mul(hq)
-        .and_then(|x| x.checked_mul(seq_q))
+    let scores_ok = hq
+        .checked_mul(seq_q)
         .and_then(|x| x.checked_mul(seq_k))
         .is_some_and(|n| n > 0 && n <= P3_CUBLAS_ATTN_MAX_SCORES);
     if !scores_ok {
