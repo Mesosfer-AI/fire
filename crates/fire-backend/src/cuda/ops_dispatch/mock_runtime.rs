@@ -359,7 +359,13 @@ unsafe extern "system" fn mock_cu_launch_kernel(
         .cloned();
     if let Some(name) = kname {
         // SAFETY: `kernel_params` adheres to `name`'s ABI as marshaled by `CudaContext::launch_*`.
-        unsafe { super::mock_dispatch_ext::simulate_cuda_kernel(&name, kernel_params) };
+        unsafe {
+            super::mock_dispatch_ext::simulate_cuda_kernel(
+                &name,
+                [grid_dim_x, grid_dim_y, grid_dim_z],
+                kernel_params,
+            )
+        };
     }
     CUDA_SUCCESS
 }
@@ -493,7 +499,30 @@ unsafe extern "system" fn mock_cublas_set_stream(
     }
 }
 
-fn read_vram_at(ptr: CuDevicePtr) -> Option<Vec<u8>> {
+pub(super) fn read_vram_slice(ptr: CuDevicePtr, byte_len: usize) -> Option<Vec<u8>> {
+    if ptr == 0 {
+        return None;
+    }
+    if byte_len == 0 {
+        return Some(Vec::new());
+    }
+    let table = vram_table().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(buf) = table.get(&ptr) {
+        return Some(buf[..byte_len.min(buf.len())].to_vec());
+    }
+    for (&base, buf) in table.iter() {
+        if ptr >= base {
+            let off = usize::try_from(ptr - base).ok()?;
+            if off < buf.len() {
+                let end = off.saturating_add(byte_len).min(buf.len());
+                return Some(buf[off..end].to_vec());
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn read_vram_at(ptr: CuDevicePtr) -> Option<Vec<u8>> {
     if ptr == 0 {
         return None;
     }
@@ -512,7 +541,7 @@ fn read_vram_at(ptr: CuDevicePtr) -> Option<Vec<u8>> {
     None
 }
 
-fn write_vram_at(ptr: CuDevicePtr, data: &[u8]) -> bool {
+pub(super) fn write_vram_at(ptr: CuDevicePtr, data: &[u8]) -> bool {
     if ptr == 0 {
         return false;
     }
@@ -977,6 +1006,7 @@ pub(super) fn new_mock_cuda_context(ordinal: usize) -> FireResult<Arc<CudaContex
         cublas_create: mock_cublas_create,
         cublas_destroy: mock_cublas_destroy,
         cublas_set_stream: Some(mock_cublas_set_stream),
+        cublas_set_workspace: None,
         cublas_sgemm: mock_cublas_sgemm,
         cublas_sgemm_strided_batched: Some(mock_cublas_sgemm_strided_batched),
         cublas_gemm_ex: Some(mock_cublas_gemm_ex),

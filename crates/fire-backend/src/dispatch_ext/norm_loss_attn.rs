@@ -2099,3 +2099,322 @@ pub fn run_rope_rms_norm_backward(
         }),
     }
 }
+
+/// Single-pass CUDA forward for `cross_entropy(softcap15(raw_logits), targets)`, returning
+/// `(loss_shape, loss_f32, lse_f32, valid_count_u64)`.
+pub fn run_softcap15_ce_forward_cuda(
+    raw_logits: TensorView<'_>,
+    targets: TensorView<'_>,
+    opts: CrossEntropyOpts,
+) -> FireResult<(Shape, StorageBuffer, StorageBuffer, StorageBuffer)> {
+    let Device::Cuda(ordinal) = raw_logits.device() else {
+        return Err(FireError::DeviceMismatch(
+            "softcap15_ce_forward expects CUDA".into(),
+        ));
+    };
+    ensure_same_device(
+        raw_logits.device(),
+        targets.device(),
+        "softcap15_ce_forward",
+    )?;
+    let (shape, loss, lse, vc) = cuda::cuda_context_for_ordinal(ordinal)?
+        .run_softcap15_ce_forward(raw_logits, targets, opts)?;
+    record_cuda_op(ordinal);
+    Ok((
+        shape,
+        StorageBuffer::Cuda(loss),
+        StorageBuffer::Cuda(lse),
+        StorageBuffer::Cuda(vc),
+    ))
+}
+
+/// Single-pass CUDA backward for `cross_entropy(softcap15(raw_logits), targets)` consuming
+/// saved FP32 `lse` and `u64` `valid_count`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_softcap15_ce_backward_lse_cuda(
+    grad_out: TensorView<'_>,
+    raw_logits: TensorView<'_>,
+    targets: TensorView<'_>,
+    lse: TensorView<'_>,
+    valid_count: TensorView<'_>,
+    opts: CrossEntropyOpts,
+    rows: usize,
+    vocab: usize,
+    scale: f32,
+) -> FireResult<StorageBuffer> {
+    let Device::Cuda(ordinal) = raw_logits.device() else {
+        return Err(FireError::DeviceMismatch(
+            "softcap15_ce_backward_lse expects CUDA".into(),
+        ));
+    };
+    for v in [grad_out, targets, lse, valid_count] {
+        ensure_same_device(raw_logits.device(), v.device(), "softcap15_ce_backward_lse")?;
+    }
+    let out = cuda::cuda_context_for_ordinal(ordinal)?.run_softcap15_ce_backward_lse(
+        grad_out,
+        raw_logits,
+        targets,
+        lse,
+        valid_count,
+        opts,
+        rows,
+        vocab,
+        scale,
+    )?;
+    record_cuda_op(ordinal);
+    Ok(StorageBuffer::Cuda(out))
+}
+
+/// Dispatches embedding lookup with inline dtype cast (`weight.dtype -> out_dtype`),
+/// running natively in a single CUDA launch when eligible.
+pub fn run_embedding_cast(
+    weight: TensorView<'_>,
+    indices: TensorView<'_>,
+    out_dtype: DType,
+) -> FireResult<(Shape, StorageBuffer)> {
+    ensure_same_device(weight.device(), indices.device(), "embedding_cast")?;
+    if out_dtype == weight.dtype {
+        return crate::run_embedding(weight, indices);
+    }
+    match weight.device() {
+        Device::Cuda(ord)
+            if is_discrete_gpu_native_float(weight.dtype)
+                && is_discrete_gpu_native_float(out_dtype)
+                && matches!(indices.dtype, DType::I32 | DType::I64) =>
+        {
+            let (_, _, out_shape) = cpu::fused::validate_embedding(&weight, &indices)?;
+            let out = cuda::cuda_context_for_ordinal(ord)?
+                .run_embedding_cast(weight, indices, out_dtype)?;
+            record_cuda_op(ord);
+            Ok((out_shape, StorageBuffer::Cuda(out)))
+        }
+        Device::Meta => {
+            let (_, _, out_shape) = cpu::fused::validate_embedding(&weight, &indices)?;
+            record_meta_op();
+            Ok((out_shape.clone(), meta::empty_output(&out_shape, out_dtype)))
+        }
+        _ => {
+            let (out_shape, buf) = crate::run_embedding(weight, indices)?;
+            let out_strides = Strides::contiguous(&out_shape);
+            let view = TensorView {
+                buf: &buf,
+                shape: &out_shape,
+                strides: &out_strides,
+                offset: 0,
+                dtype: weight.dtype,
+            };
+            let cast_buf = run_cast(view, out_dtype)?;
+            Ok((out_shape, cast_buf))
+        }
+    }
+}
+
+/// Dispatches embedding backward returning `grad_weight [vocab_size, embed_dim]` directly in
+/// `out_dtype` (avoiding intermediate casts on CUDA when `out_dtype == DType::F32`).
+pub fn run_embedding_backward_typed(
+    grad_out: TensorView<'_>,
+    indices: TensorView<'_>,
+    vocab_size: usize,
+    embed_dim: usize,
+    out_dtype: DType,
+) -> FireResult<StorageBuffer> {
+    ensure_same_device(
+        grad_out.device(),
+        indices.device(),
+        "embedding_backward_typed",
+    )?;
+    if out_dtype == grad_out.dtype {
+        return run_embedding_backward(grad_out, indices, vocab_size, embed_dim);
+    }
+    cpu::ensure_float_dtype(grad_out.dtype, "embedding_backward_typed")?;
+    cpu::ensure_float_dtype(out_dtype, "embedding_backward_typed")?;
+    match grad_out.device() {
+        Device::Cuda(ord)
+            if is_discrete_gpu_native_float(grad_out.dtype)
+                && is_discrete_gpu_native_float(out_dtype)
+                && matches!(indices.dtype, DType::I32 | DType::I64) =>
+        {
+            let out = cuda::cuda_context_for_ordinal(ord)?.run_embedding_backward_typed(
+                grad_out, indices, vocab_size, embed_dim, out_dtype,
+            )?;
+            record_cuda_op(ord);
+            Ok(StorageBuffer::Cuda(out))
+        }
+        Device::Meta => {
+            let _ = cpu::fused::validate_embedding_backward(
+                &grad_out, &indices, vocab_size, embed_dim,
+            )?;
+            record_meta_op();
+            Ok(meta::empty_output(
+                &Shape::new(&[vocab_size, embed_dim]),
+                out_dtype,
+            ))
+        }
+        _ => {
+            if grad_out.dtype.byte_size() < out_dtype.byte_size() {
+                let wide = run_cast(grad_out, out_dtype)?;
+                let wide_strides = Strides::contiguous(grad_out.shape);
+                let wide_view = TensorView {
+                    buf: &wide,
+                    shape: grad_out.shape,
+                    strides: &wide_strides,
+                    offset: 0,
+                    dtype: out_dtype,
+                };
+                run_embedding_backward(wide_view, indices, vocab_size, embed_dim)
+            } else {
+                let buf = run_embedding_backward(grad_out, indices, vocab_size, embed_dim)?;
+                let out_shape = Shape::new(&[vocab_size, embed_dim]);
+                let out_strides = Strides::contiguous(&out_shape);
+                let view = TensorView {
+                    buf: &buf,
+                    shape: &out_shape,
+                    strides: &out_strides,
+                    offset: 0,
+                    dtype: grad_out.dtype,
+                };
+                run_cast(view, out_dtype)
+            }
+        }
+    }
+}
+
+/// Fused dual `(Q, K)` half-split RoPE + unweighted RMSNorm + scale forward on CUDA.
+#[allow(clippy::too_many_arguments)]
+pub fn run_qk_rope_rms_norm_cuda(
+    q: TensorView<'_>,
+    k: TensorView<'_>,
+    cos: TensorView<'_>,
+    sin: TensorView<'_>,
+    eps: f32,
+    scale_q: f32,
+    scale_k: f32,
+    conj: bool,
+) -> FireResult<(StorageBuffer, StorageBuffer, StorageBuffer, StorageBuffer)> {
+    let Device::Cuda(ordinal) = q.device() else {
+        return Err(FireError::DeviceMismatch(
+            "qk_rope_rms_norm expects CUDA".into(),
+        ));
+    };
+    for v in [k, cos, sin] {
+        ensure_same_device(q.device(), v.device(), "qk_rope_rms_norm")?;
+    }
+    let (yq, yk, rq, rk) = cuda::cuda_context_for_ordinal(ordinal)?
+        .run_qk_rope_rms_norm(q, k, cos, sin, eps, scale_q, scale_k, conj)?;
+    record_cuda_op(ordinal);
+    Ok((
+        StorageBuffer::Cuda(yq),
+        StorageBuffer::Cuda(yk),
+        StorageBuffer::Cuda(rq),
+        StorageBuffer::Cuda(rk),
+    ))
+}
+
+/// Fused dual `(Q, K)` half-split RoPE + unweighted RMSNorm + scale backward on CUDA.
+#[allow(clippy::too_many_arguments)]
+pub fn run_qk_rope_rms_norm_backward_cuda(
+    gq: TensorView<'_>,
+    gk: TensorView<'_>,
+    yq: TensorView<'_>,
+    yk: TensorView<'_>,
+    rstd_q: TensorView<'_>,
+    rstd_k: TensorView<'_>,
+    cos: TensorView<'_>,
+    sin: TensorView<'_>,
+    scale_q: f32,
+    scale_k: f32,
+    conj: bool,
+) -> FireResult<(StorageBuffer, StorageBuffer)> {
+    let Device::Cuda(ordinal) = yq.device() else {
+        return Err(FireError::DeviceMismatch(
+            "qk_rope_rms_norm_backward expects CUDA".into(),
+        ));
+    };
+    for v in [gq, gk, yk, rstd_q, rstd_k, cos, sin] {
+        ensure_same_device(yq.device(), v.device(), "qk_rope_rms_norm_backward")?;
+    }
+    let (dq, dk) = cuda::cuda_context_for_ordinal(ordinal)?.run_qk_rope_rms_norm_backward(
+        gq, gk, yq, yk, rstd_q, rstd_k, cos, sin, scale_q, scale_k, conj,
+    )?;
+    record_cuda_op(ordinal);
+    Ok((StorageBuffer::Cuda(dq), StorageBuffer::Cuda(dk)))
+}
+
+/// Splits `[..., dq + dk + dv]` into contiguous `(q, k, v)` in one CUDA launch.
+pub fn run_qkv_split_last_dim_cuda(
+    qkv: TensorView<'_>,
+    dq: usize,
+    dk: usize,
+    dv: usize,
+) -> FireResult<(StorageBuffer, StorageBuffer, StorageBuffer)> {
+    let Device::Cuda(ordinal) = qkv.device() else {
+        return Err(FireError::DeviceMismatch(
+            "qkv_split_last_dim expects CUDA".into(),
+        ));
+    };
+    let (q, k, v) =
+        cuda::cuda_context_for_ordinal(ordinal)?.run_qkv_split_last_dim(qkv, dq, dk, dv)?;
+    record_cuda_op(ordinal);
+    Ok((
+        StorageBuffer::Cuda(q),
+        StorageBuffer::Cuda(k),
+        StorageBuffer::Cuda(v),
+    ))
+}
+
+/// Packs optional `(gq, gk, gv)` gradients into `[rows, dq + dk + dv]` in one CUDA launch,
+/// inferring `dtype` from the first present gradient view.
+#[allow(clippy::too_many_arguments)]
+pub fn run_qkv_pack_last_dim_cuda(
+    gq: Option<TensorView<'_>>,
+    gk: Option<TensorView<'_>>,
+    gv: Option<TensorView<'_>>,
+    rows: usize,
+    dq: usize,
+    dk: usize,
+    dv: usize,
+) -> FireResult<StorageBuffer> {
+    let first = gq.or(gk).or(gv).ok_or_else(|| {
+        FireError::InvalidArgument(
+            "qkv_pack_last_dim expects at least one present gradient slice".into(),
+        )
+    })?;
+    let Device::Cuda(ordinal) = first.device() else {
+        return Err(FireError::DeviceMismatch(
+            "qkv_pack_last_dim expects CUDA".into(),
+        ));
+    };
+    for v in [gq, gk, gv].into_iter().flatten() {
+        ensure_same_device(first.device(), v.device(), "qkv_pack_last_dim")?;
+    }
+    let out = cuda::cuda_context_for_ordinal(ordinal)?.run_qkv_pack_last_dim(
+        gq,
+        gk,
+        gv,
+        rows,
+        dq,
+        dk,
+        dv,
+        first.dtype,
+    )?;
+    record_cuda_op(ordinal);
+    Ok(StorageBuffer::Cuda(out))
+}
+
+/// Dynamically quantizes an `F32`/`F16`/`BF16` CUDA tensor into `F8E4M3Fn`/`F8E5M2` on-device,
+/// returning `(fp8_out, inv_scale_f32)`.
+pub fn run_fp8_quantize_cuda(
+    x: TensorView<'_>,
+    fp8_dtype: DType,
+    transpose: bool,
+) -> FireResult<(StorageBuffer, StorageBuffer)> {
+    let Device::Cuda(ordinal) = x.device() else {
+        return Err(FireError::DeviceMismatch(
+            "fp8_quantize expects CUDA".into(),
+        ));
+    };
+    let (q, inv_scale) =
+        cuda::cuda_context_for_ordinal(ordinal)?.run_fp8_quantize(x, fp8_dtype, transpose)?;
+    record_cuda_op(ordinal);
+    Ok((StorageBuffer::Cuda(q), StorageBuffer::Cuda(inv_scale)))
+}

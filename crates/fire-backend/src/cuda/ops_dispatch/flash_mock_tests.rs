@@ -1837,31 +1837,83 @@ mod tests {
         assert!(!CUDA_SM75_ATTN_BWD_SRC.contains("#include"));
         assert!(CUDA_SM75_ATTN_BWD_SRC.contains("float max_nan(float a, float b)"));
         assert!(CUDA_SM75_ATTN_BWD_SRC.contains("void stage128("));
-        let sig =
+        assert!(CUDA_SM75_ATTN_BWD_SRC.contains("head_setup("));
+
+        let count_kernel_params = |sig: &str| -> Vec<String> {
+            let sig_pos = CUDA_SM75_ATTN_BWD_SRC
+                .find(sig)
+                .unwrap_or_else(|| panic!("missing signature: {sig}"));
+            let after_sig = &CUDA_SM75_ATTN_BWD_SRC[sig_pos + sig.len()..];
+            let close_paren = after_sig
+                .find(')')
+                .unwrap_or_else(|| panic!("missing closing paren for {sig}"));
+            let mut active = String::new();
+            let mut skipping_else = false;
+            for line in after_sig[..close_paren].lines() {
+                let t = line.trim();
+                if t.starts_with("#ifdef") {
+                    continue;
+                } else if t.starts_with("#else") {
+                    skipping_else = true;
+                    continue;
+                } else if t.starts_with("#endif") {
+                    skipping_else = false;
+                    continue;
+                }
+                if !skipping_else {
+                    active.push_str(t);
+                    active.push(' ');
+                }
+            }
+            active
+                .split(',')
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .collect()
+        };
+
+        for (sig, expected) in [
+            (
+                r#"extern "C" __global__ __launch_bounds__(128, 2) void fire_attention_sm75_fwd("#,
+                18usize,
+            ),
+            (
+                r#"extern "C" __global__ void fire_attention_sm75_delta("#,
+                6usize,
+            ),
+            (
+                r#"extern "C" __global__ __launch_bounds__(256,2) void fire_attention_sm75_bwd("#,
+                21usize,
+            ),
+            (
+                r#"extern "C" __global__ void fire_attention_sm75_dq("#,
+                9usize,
+            ),
+        ] {
+            let params = count_kernel_params(sig);
+            assert_eq!(
+                params.len(),
+                expected,
+                "{sig} must accept exactly {expected} parameters, got {params:?}"
+            );
+            assert!(
+                params.last().is_some_and(|p| p.contains("bthd_mask")),
+                "{sig} must end with bthd_mask, got {params:?}"
+            );
+        }
+
+        let fwd_sig =
             r#"extern "C" __global__ __launch_bounds__(128, 2) void fire_attention_sm75_fwd("#;
-        let sig_pos = CUDA_SM75_ATTN_BWD_SRC
-            .find(sig)
-            .expect("missing fire_attention_sm75_fwd signature");
-        let after_sig = &CUDA_SM75_ATTN_BWD_SRC[sig_pos + sig.len()..];
-        let close_paren = after_sig
-            .find(')')
-            .expect("missing closing paren for fire_attention_sm75_fwd params");
-        let params: Vec<&str> = after_sig[..close_paren]
-            .split(',')
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .collect();
-        assert_eq!(
-            params.len(),
-            17,
-            "fire_attention_sm75_fwd must accept exactly 17 parameters, got {params:?}"
-        );
+        let fwd_pos = CUDA_SM75_ATTN_BWD_SRC.find(fwd_sig).unwrap();
+        let after_sig = &CUDA_SM75_ATTN_BWD_SRC[fwd_pos + fwd_sig.len()..];
+        let close_paren = after_sig.find(')').unwrap();
         let body = &after_sig[close_paren..];
         for needle in [
             "__shared__ __align__(16) HalfBits skv[32 * 128];",
             "stage128(",
             "mma8(",
             "logf(",
+            "bthd_mask",
         ] {
             assert!(body.contains(needle), "missing {needle}");
         }
@@ -1971,5 +2023,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn tc_attn_sm75_bthd_layout_and_bf16_tile_bytes_halving() {
+        use crate::cuda::ops_dispatch::flash_attention::{
+            is_sm75_bthd_layout, resolve_tc_attn_bwd_tile_bytes,
+        };
+        let vram_24g = 24usize * 1024 * 1024 * 1024;
+        // B=32, H=6, T=512: BF16 tile workspace is 96 MiB (fits <= 128 MiB), F16 is 192 MiB (too big).
+        assert_eq!(
+            resolve_tc_attn_bwd_tile_bytes(32 * 6 * 512, 512, 512, true, vram_24g),
+            Some(96 * 1024 * 1024)
+        );
+        assert_eq!(
+            resolve_tc_attn_bwd_tile_bytes(32 * 6 * 512, 512, 512, false, vram_24g),
+            None
+        );
+        assert!(is_sm75_bthd_layout(
+            &[32, 6, 512, 128],
+            &[6 * 512 * 128, 128, 6 * 128, 1]
+        ));
+        assert!(!is_sm75_bthd_layout(
+            &[32, 6, 512, 128],
+            &[6 * 512 * 128, 512 * 128, 128, 1]
+        ));
     }
 }

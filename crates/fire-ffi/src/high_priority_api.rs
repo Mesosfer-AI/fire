@@ -25,7 +25,7 @@ use fire_tensor::ops::foreach::{
     foreach_zero_,
 };
 use fire_tensor::Tensor;
-use fire_types::{finfo, iinfo, Device, FireError, FireResult};
+use fire_types::{finfo, iinfo, DType, Device, FireError, FireResult};
 
 use crate::handles::{
     catch_handle, catch_i32, catch_i64, catch_status, decode_device, decode_dtype, get_tensor,
@@ -283,15 +283,30 @@ pub extern "C" fn fire_scaled_mm(
         let tb = get_tensor(b)?;
         let tsa = get_tensor(scale_a)?;
         let tsb = get_tensor(scale_b)?;
-        let sa = extract_scalar_f32(&tsa, "scale_a")?;
-        let sb = extract_scalar_f32(&tsb, "scale_b")?;
         let bias_opt = if bias == 0 {
             None
         } else {
             Some(get_tensor(bias)?)
         };
         let dt = decode_dtype(out_dtype)?;
-        let out = Tensor::scaled_mm(&ta, &tb, sa, sb, bias_opt.as_ref(), dt, use_fast_accum != 0)?;
+        let out = if matches!(ta.device(), Device::Cuda(_))
+            && tb.device() == ta.device()
+            && tsa.device() == ta.device()
+            && tsb.device() == ta.device()
+            && tsa.dtype() == DType::F32
+            && tsb.dtype() == DType::F32
+            && tsa.numel() == 1
+            && tsb.numel() == 1
+            && bias_opt
+                .as_ref()
+                .is_none_or(|bi| bi.device() == ta.device())
+        {
+            ta.scaled_mm_device_scales(&tb, &tsa, &tsb, bias_opt.as_ref(), dt, use_fast_accum != 0)?
+        } else {
+            let sa = extract_scalar_f32(&tsa, "scale_a")?;
+            let sb = extract_scalar_f32(&tsb, "scale_b")?;
+            Tensor::scaled_mm(&ta, &tb, sa, sb, bias_opt.as_ref(), dt, use_fast_accum != 0)?
+        };
         insert_tensor(out)
     })
 }

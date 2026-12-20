@@ -3,10 +3,10 @@
 
 use std::sync::Arc;
 
-use fire_types::{DType, FireError, FireResult, Shape};
+use fire_types::{DType, Device, FireError, FireResult, Shape};
 
 use crate::autograd::{is_grad_enabled, GradNode, SavedSlot, SavedTensor};
-use crate::ops::amp::autocast_fp32;
+use crate::ops::amp::{autocast_fp32, AutocastGuard};
 use crate::ops::{
     scalar_const_f64_like, validate_float_dtype, validate_same_device, validate_same_dtype,
 };
@@ -368,6 +368,11 @@ impl GradNode for RopeRmsNormBackward {
         if !x_orig.requires_grad() {
             return Ok(vec![None]);
         }
+        if is_grad_enabled() {
+            return Err(FireError::InvalidArgument(
+                "rope_rms_norm does not support higher-order backward (create_graph=true)".into(),
+            ));
+        }
         let y = saved_y.check_and_get()?;
         let rstd = saved_rstd.check_and_get()?;
         let cos = saved_cos.check_and_get()?;
@@ -378,34 +383,6 @@ impl GradNode for RopeRmsNormBackward {
                 x_orig.dtype(),
                 grad_output.device(),
             )?)]);
-        }
-        if is_grad_enabled() {
-            let inv_scale = scalar_const_f64_like(1.0 / (self.scale as f64), y)?;
-            let scale_t = scalar_const_f64_like(self.scale as f64, y)?;
-            let u = y.mul(&inv_scale)?;
-            let delta = grad_output.mul(&u)?.mean_dim(-1, true)?;
-            let rstd_cast = if rstd.dtype() == y.dtype() {
-                rstd.clone()
-            } else {
-                rstd.to_dtype(y.dtype())?
-            };
-            let sr = rstd_cast.unsqueeze(-1)?.mul(&scale_t)?;
-            let gr = grad_output.sub(&u.mul(&delta)?)?.mul(&sr)?;
-            let half = gr.dims()[3] / 2;
-            let gr1 = gr.narrow(3, 0, half)?;
-            let gr2 = gr.narrow(3, half, half)?;
-            let (gx1, gx2) = if self.conj {
-                (
-                    gr1.mul(cos)?.sub(&gr2.mul(sin)?)?,
-                    gr1.mul(sin)?.add(&gr2.mul(cos)?)?,
-                )
-            } else {
-                (
-                    gr1.mul(cos)?.add(&gr2.mul(sin)?)?,
-                    gr2.mul(cos)?.sub(&gr1.mul(sin)?)?,
-                )
-            };
-            return Ok(vec![Some(Tensor::cat(&[&gx1, &gx2], 3)?)]);
         }
         let gx_buf = Tensor::with_views(&[grad_output, y, rstd, cos, sin], |v| {
             fire_backend::run_rope_rms_norm_backward(
@@ -422,6 +399,45 @@ impl GradNode for RopeRmsNormBackward {
     fn release_variables(&self) {
         self.state.release();
     }
+}
+
+fn validate_rope_cos_sin(op: &str, x_dims: &[usize], cos: &Tensor, sin: &Tensor) -> FireResult<()> {
+    if cos.shape() != sin.shape() {
+        return Err(FireError::ShapeMismatch(format!(
+            "{op}: cos shape {} != sin shape {}",
+            cos.shape(),
+            sin.shape()
+        )));
+    }
+    let rank = cos.rank();
+    if rank == 0 || rank > 4 {
+        return Err(FireError::ShapeMismatch(format!(
+            "{op}: cos/sin must have rank 1..=4, got {}",
+            cos.shape()
+        )));
+    }
+    let half = x_dims[3] / 2;
+    let cs_dims = cos.dims();
+    if cs_dims[rank - 1] != half {
+        return Err(FireError::ShapeMismatch(format!(
+            "{op}: cos/sin last dim ({}) must equal head_dim/2 ({half})",
+            cs_dims[rank - 1]
+        )));
+    }
+    let pad = 4 - rank;
+    for ax in pad..3 {
+        let cd = cs_dims[ax - pad];
+        if cd != 1 && cd != x_dims[ax] {
+            return Err(FireError::ShapeMismatch(format!(
+                "{op}: cos/sin shape {} cannot broadcast to [{}, {}, {}, {half}]",
+                cos.shape(),
+                x_dims[0],
+                x_dims[1],
+                x_dims[2]
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl GradNode for LayerNormBackward {
@@ -691,8 +707,14 @@ impl Tensor {
                 self.shape()
             )));
         }
+        validate_rope_cos_sin("rope_rms_norm", self.dims(), cos, sin)?;
 
-        if cos.requires_grad() || sin.requires_grad() || scale == 0.0 {
+        if cos.requires_grad()
+            || sin.requires_grad()
+            || scale == 0.0
+            || !(1.0f32 / scale).is_finite()
+        {
+            let _amp_guard = AutocastGuard::disabled();
             let half = self.dims()[3] / 2;
             let x1 = self.narrow(3, 0, half)?;
             let x2 = self.narrow(3, half, half)?;
@@ -741,6 +763,124 @@ impl Tensor {
             conj,
         };
         Ok(raw_out.attach_grad_fn(Arc::new(node)))
+    }
+
+    /// Fused half-split RoPE + unweighted RMSNorm + scalar scale for a `(Q, K)` pair sharing
+    /// `(cos, sin)`, launching a single CUDA kernel in forward with independent per-output
+    /// backward nodes so `(q -> yq)` and `(k -> yk)` autograd lifecycles remain decoupled.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_rope_rms_norm(
+        &self,
+        k: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        eps: f32,
+        scale_q: f32,
+        scale_k: f32,
+        conj: bool,
+    ) -> FireResult<(Self, Self)> {
+        validate_same_device("qk_rope_rms_norm", self, k)?;
+        validate_same_device("qk_rope_rms_norm", self, cos)?;
+        validate_same_device("qk_rope_rms_norm", self, sin)?;
+        validate_float_dtype("qk_rope_rms_norm", self)?;
+        validate_same_dtype("qk_rope_rms_norm", self, k)?;
+        validate_same_dtype("qk_rope_rms_norm", self, cos)?;
+        validate_same_dtype("qk_rope_rms_norm", self, sin)?;
+        if !eps.is_finite() || eps < 0.0 {
+            return Err(FireError::InvalidArgument(format!(
+                "qk_rope_rms_norm: eps must be finite and >= 0, got {eps}"
+            )));
+        }
+        if !scale_q.is_finite() || !scale_k.is_finite() {
+            return Err(FireError::InvalidArgument(format!(
+                "qk_rope_rms_norm: scale_q and scale_k must be finite, got {scale_q} and {scale_k}"
+            )));
+        }
+        if self.rank() != 4 || k.rank() != 4 {
+            return Err(FireError::ShapeMismatch(format!(
+                "qk_rope_rms_norm: expected 4D q and k tensors, got {} and {}",
+                self.shape(),
+                k.shape()
+            )));
+        }
+        let qd = self.dims();
+        let kd = k.dims();
+        if qd[0] != kd[0]
+            || qd[1] != kd[1]
+            || qd[3] != kd[3]
+            || qd[3] < 2
+            || !qd[3].is_multiple_of(2)
+        {
+            return Err(FireError::ShapeMismatch(format!(
+                "qk_rope_rms_norm: expected matching [B, T, H_q/H_k, D] with positive even D, got {} and {}",
+                self.shape(),
+                k.shape()
+            )));
+        }
+        validate_rope_cos_sin("qk_rope_rms_norm", qd, cos, sin)?;
+        validate_rope_cos_sin("qk_rope_rms_norm", kd, cos, sin)?;
+
+        if cos.requires_grad()
+            || sin.requires_grad()
+            || scale_q == 0.0
+            || scale_k == 0.0
+            || !(1.0f32 / scale_q).is_finite()
+            || !(1.0f32 / scale_k).is_finite()
+            || !matches!(self.device(), Device::Cuda(_))
+            || !matches!(self.dtype(), DType::F32 | DType::F16 | DType::BF16)
+        {
+            return Ok((
+                self.rope_rms_norm(cos, sin, eps, scale_q, conj)?,
+                k.rope_rms_norm(cos, sin, eps, scale_k, conj)?,
+            ));
+        }
+
+        let (q_buf, k_buf, rq_buf, rk_buf) = Tensor::with_views(&[self, k, cos, sin], |v| {
+            fire_backend::run_qk_rope_rms_norm_cuda(
+                v[0], v[1], v[2], v[3], eps, scale_q, scale_k, conj,
+            )
+        })?;
+        let out_dtype = self.dtype();
+        let q_raw = Self::from_storage_buffer(q_buf, self.shape().clone(), out_dtype);
+        let k_raw = Self::from_storage_buffer(k_buf, k.shape().clone(), out_dtype);
+        let grad_on = is_grad_enabled();
+        let q_out = if grad_on && self.requires_grad() {
+            let rq = Self::from_storage_buffer(rq_buf, Shape::new(&qd[..3]), DType::F32);
+            let node = RopeRmsNormBackward {
+                state: SavedSlot::new((
+                    self.clone(),
+                    SavedTensor::save(&q_raw)?,
+                    SavedTensor::save(&rq)?,
+                    SavedTensor::save(cos)?,
+                    SavedTensor::save(sin)?,
+                )),
+                scale: scale_q,
+                conj,
+            };
+            q_raw.attach_grad_fn(Arc::new(node))
+        } else {
+            drop(rq_buf);
+            q_raw
+        };
+        let k_out = if grad_on && k.requires_grad() {
+            let rk = Self::from_storage_buffer(rk_buf, Shape::new(&kd[..3]), DType::F32);
+            let node = RopeRmsNormBackward {
+                state: SavedSlot::new((
+                    k.clone(),
+                    SavedTensor::save(&k_raw)?,
+                    SavedTensor::save(&rk)?,
+                    SavedTensor::save(cos)?,
+                    SavedTensor::save(sin)?,
+                )),
+                scale: scale_k,
+                conj,
+            };
+            k_raw.attach_grad_fn(Arc::new(node))
+        } else {
+            drop(rk_buf);
+            k_raw
+        };
+        Ok((q_out, k_out))
     }
 }
 
@@ -1176,6 +1316,138 @@ mod rope_rms_norm_tests {
                 tol,
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn qk_rope_rms_norm_decoupled_autograd_autocast_subnormal_and_validation() -> FireResult<()> {
+        use fire_types::FireError;
+
+        use crate::autograd::{grad_ext, no_grad};
+        use crate::ops::amp::autocast;
+
+        let _guard = MockCudaGuard::install(882)?;
+        let dev = Device::Cuda(882);
+
+        // 1. Decoupled (q->yq) and (k->yk) autograd: backward on yq must not release k's
+        //    upstream graph, block later backward on yk, or check saved_yk/saved_rk.
+        let q_leaf = Tensor::deterministic_sin(&[1, 2, 2, 8], 11.0, 0.6, Device::Cpu)?
+            .to_device(dev)?
+            .detach()
+            .with_requires_grad(true);
+        let k_leaf = Tensor::deterministic_sin(&[1, 2, 2, 8], 17.0, 0.6, Device::Cpu)?
+            .to_device(dev)?
+            .detach()
+            .with_requires_grad(true);
+        let cos = Tensor::deterministic_sin(&[1, 2, 1, 4], 23.0, 0.7, Device::Cpu)?
+            .to_device(dev)?
+            .detach();
+        let sin = Tensor::deterministic_sin(&[1, 2, 1, 4], 29.0, 0.7, Device::Cpu)?
+            .to_device(dev)?
+            .detach();
+        let two = Tensor::full(&[1], 2.0, dev)?;
+        let three = Tensor::full(&[1], 3.0, dev)?;
+
+        let q_in = q_leaf.mul(&two)?;
+        let k_in = k_leaf.mul(&three)?;
+        let (yq, yk) = q_in.qk_rope_rms_norm(&k_in, &cos, &sin, 1e-6, 1.1, 0.9, false)?;
+
+        yq.sum_dims(&[], false)?.backward()?;
+        assert!(q_leaf.grad().is_some());
+        assert!(k_leaf.grad().is_none());
+
+        // Subsequent backward on yk must still succeed with intact k_in upstream graph.
+        yk.sum_dims(&[], false)?.backward()?;
+        let dk_actual = k_leaf.grad().expect("k_leaf grad after decoupled backward");
+
+        let k_ref = k_leaf.detach().clone_tensor()?.with_requires_grad(true);
+        let yk_ref = k_ref
+            .mul(&three)?
+            .rope_rms_norm(&cos, &sin, 1e-6, 0.9, false)?;
+        yk_ref.sum_dims(&[], false)?.backward()?;
+        assert_close_slice(
+            "decoupled_dk",
+            &dk_actual.to_f32_vec()?,
+            &k_ref.grad().unwrap().to_f32_vec()?,
+            1e-4,
+        );
+
+        // Mutating yk in-place must not trigger VersionMismatch when only yq backward runs.
+        let q_m = q_leaf.detach().clone_tensor()?.with_requires_grad(true);
+        let k_m = k_leaf.detach().clone_tensor()?.with_requires_grad(true);
+        let (yq_m, yk_m) = q_m.qk_rope_rms_norm(&k_m, &cos, &sin, 1e-6, 1.1, 0.9, false)?;
+        no_grad(|| yk_m.fill_(0.0))?;
+        yq_m.sum_dims(&[], false)?.backward()?;
+        assert!(q_m.grad().is_some());
+
+        // 2. Autocast guard preserves F16 dtype on unfused fallbacks (scale==0, cos req_grad,
+        //    and subnormal scale where 1.0f32 / scale is non-finite).
+        let x_f16 = Tensor::deterministic_sin(&[1, 2, 2, 8], 31.0, 0.5, Device::Cpu)?
+            .to_dtype(DType::F16)?
+            .detach()
+            .with_requires_grad(true);
+        let c_f16 = Tensor::deterministic_sin(&[1, 2, 1, 4], 37.0, 0.5, Device::Cpu)?
+            .to_dtype(DType::F16)?
+            .detach();
+        let s_f16 = Tensor::deterministic_sin(&[1, 2, 1, 4], 41.0, 0.5, Device::Cpu)?
+            .to_dtype(DType::F16)?
+            .detach();
+        let c_req = c_f16.clone().with_requires_grad(true);
+        let (y_zero, y_creq, y_sub) = autocast(DType::F16, || -> FireResult<_> {
+            let a = x_f16.rope_rms_norm(&c_f16, &s_f16, 1e-6, 0.0, false)?;
+            let b = x_f16.rope_rms_norm(&c_req, &s_f16, 1e-6, 1.0, false)?;
+            let c = x_f16.rope_rms_norm(&c_f16, &s_f16, 1e-6, 1e-40f32, false)?;
+            Ok((a, b, c))
+        })??;
+        assert_eq!(y_zero.dtype(), DType::F16);
+        assert_eq!(y_creq.dtype(), DType::F16);
+        assert_eq!(y_sub.dtype(), DType::F16);
+
+        // Subnormal scale backward stays finite via unfused fallback.
+        let x_sub = Tensor::deterministic_sin(&[1, 2, 2, 8], 43.0, 0.5, Device::Cpu)?
+            .with_requires_grad(true);
+        let c_sub = Tensor::deterministic_sin(&[1, 2, 1, 4], 47.0, 0.5, Device::Cpu)?;
+        let s_sub = Tensor::deterministic_sin(&[1, 2, 1, 4], 53.0, 0.5, Device::Cpu)?;
+        let out_sub = x_sub.rope_rms_norm(&c_sub, &s_sub, 1e-6, 1e-40f32, false)?;
+        out_sub.sum_dims(&[], false)?.backward()?;
+        assert!(x_sub
+            .grad()
+            .expect("subnormal grad")
+            .to_f32_vec()?
+            .iter()
+            .all(|v| v.is_finite()));
+
+        // 3. Fused rope_rms_norm rejects create_graph=true instead of returning wrong 2nd grads.
+        let x_cg = Tensor::deterministic_sin(&[1, 2, 2, 8], 59.0, 0.5, Device::Cpu)?
+            .with_requires_grad(true);
+        let y_cg = x_cg.rope_rms_norm(&c_sub, &s_sub, 1e-6, 1.0, false)?;
+        let cg_err = grad_ext(
+            &[y_cg.sum_dims(&[], false)?],
+            std::slice::from_ref(&x_cg),
+            None,
+            false,
+            true,
+            false,
+        )
+        .expect_err("fused rope_rms_norm must reject create_graph=true");
+        assert!(matches!(cg_err, FireError::InvalidArgument(_)));
+
+        // 4. Uniform cos/sin shape validation even on fallback paths (scale == 0.0).
+        let c_bad_rank0 = Tensor::full(&[], 1.0, Device::Cpu)?;
+        let c_bad_last = Tensor::ones(&[1, 2, 1, 1], DType::F32, Device::Cpu)?;
+        let s_mismatch = Tensor::ones(&[2, 1, 4], DType::F32, Device::Cpu)?;
+        assert!(matches!(
+            x_sub.rope_rms_norm(&c_bad_rank0, &c_bad_rank0, 1e-6, 0.0, false),
+            Err(FireError::ShapeMismatch(_))
+        ));
+        assert!(matches!(
+            x_sub.rope_rms_norm(&c_bad_last, &c_bad_last, 1e-6, 0.0, false),
+            Err(FireError::ShapeMismatch(_))
+        ));
+        assert!(matches!(
+            x_sub.rope_rms_norm(&c_sub, &s_mismatch, 1e-6, 0.0, false),
+            Err(FireError::ShapeMismatch(_))
+        ));
         Ok(())
     }
 }

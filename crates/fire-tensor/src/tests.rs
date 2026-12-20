@@ -1089,3 +1089,501 @@ fn consumed_graph_tracker_cascading_gc_drains_dead_chains_and_keeps_live_sibling
     );
     Ok(())
 }
+
+#[test]
+fn softcap15_cross_entropy_autograd_parity_cpu_and_mock_cuda() -> FireResult<()> {
+    use fire_backend::{CrossEntropyOpts, ReductionMode};
+
+    let _guard = MockCudaGuard::install(761)?;
+    let raw_vals = [
+        12.0f32, -8.5, 3.25, 19.0, -1.5, 0.75, // row 0
+        -4.0, 22.0, 1.0, -11.0, 6.5, 2.0, // row 1 (ignored)
+        0.5, -0.25, 7.0, -3.5, 14.0, -6.0, // row 2
+        -2.0, 5.0, -9.0, 4.5, 1.25, 8.5, // row 3
+    ];
+    let tgt_vals = [3i64, -100, 4, 0];
+
+    for (dev, dtypes) in [
+        (Device::Cpu, vec![DType::F32, DType::F16, DType::BF16]),
+        (Device::Cuda(761), vec![DType::F16, DType::BF16]),
+    ] {
+        let targets = Tensor::from_i64(&tgt_vals, &[4], dev)?;
+        for dt in dtypes {
+            let tol = match dt {
+                DType::F32 => 1e-4,
+                DType::F16 => 2e-2,
+                DType::BF16 => 6e-2,
+                _ => unreachable!(),
+            };
+            for &smooth in &[0.0f32, 0.1f32] {
+                for &red in &[ReductionMode::Mean, ReductionMode::Sum, ReductionMode::None] {
+                    let opts = CrossEntropyOpts {
+                        ignore_index: -100,
+                        label_smoothing: smooth,
+                        reduction: red,
+                    };
+                    let x_fused = Tensor::from_f32(&raw_vals, &[4, 6], dev)?
+                        .to_dtype(dt)?
+                        .detach()
+                        .with_requires_grad(true);
+                    let x_ref = x_fused.detach().clone_tensor()?.with_requires_grad(true);
+
+                    let loss_fused = x_fused.softcap15_cross_entropy(&targets, opts)?;
+                    let cap = Tensor::full(&[1], 15.0, dev)?;
+                    let capped_ref = x_ref.to_dtype(DType::F32)?.div(&cap)?.tanh()?.mul(&cap)?;
+                    let loss_ref = capped_ref.cross_entropy_ext(&targets, opts)?;
+
+                    assert_eq!(loss_fused.dtype(), DType::F32);
+                    assert_close_slice(
+                        &loss_fused.to_f32_vec()?,
+                        &loss_ref.to_f32_vec()?,
+                        1e-3,
+                        "softcap15_ce fwd",
+                    );
+
+                    if red == ReductionMode::None {
+                        let w = Tensor::from_f32(&[0.5, 1.25, -0.75, 2.0], &[4], dev)?;
+                        loss_fused.mul(&w)?.sum_dims(&[], false)?.backward()?;
+                        loss_ref.mul(&w)?.sum_dims(&[], false)?.backward()?;
+                    } else {
+                        loss_fused.backward()?;
+                        loss_ref.backward()?;
+                    }
+
+                    let gf = x_fused.grad().expect("fused grad");
+                    let gr = x_ref.grad().expect("ref grad");
+                    assert_eq!(gf.dtype(), dt);
+                    let gf_vec = gf.to_f32_vec()?;
+                    assert!(gf_vec[6..12].iter().all(|&v| v == 0.0));
+                    assert_close_slice(&gf_vec, &gr.to_f32_vec()?, tol, "softcap15_ce bwd");
+                }
+            }
+        }
+    }
+
+    // Validation errors.
+    let bad_opts = CrossEntropyOpts {
+        ignore_index: -100,
+        label_smoothing: 1.5,
+        reduction: ReductionMode::Mean,
+    };
+    let x_ok = Tensor::zeros(&[2, 4], DType::F32, Device::Cpu)?;
+    let t_ok = Tensor::from_i64(&[0, 1], &[2], Device::Cpu)?;
+    assert!(matches!(
+        x_ok.softcap15_cross_entropy(&t_ok, bad_opts),
+        Err(FireError::InvalidArgument(_))
+    ));
+    let t_bad = Tensor::from_f32(&[0.0, 1.0], &[2], Device::Cpu)?;
+    assert!(matches!(
+        x_ok.softcap15_cross_entropy(&t_bad, CrossEntropyOpts::default()),
+        Err(FireError::DTypeMismatch(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn embedding_cast_preserves_fp32_master_grad_cpu_and_mock_cuda() -> FireResult<()> {
+    let _guard = MockCudaGuard::install(762)?;
+    let (vocab, dim) = (8usize, 16usize);
+    let idx_vals = [2i64, 5, 2, 0, 7, 5];
+
+    for dev in [Device::Cpu, Device::Cuda(762)] {
+        let idx = Tensor::from_i64(&idx_vals, &[2, 3], dev)?;
+        let go_cpu = Tensor::deterministic_sin(&[2, 3, dim], 9.0, 0.5, Device::Cpu)?;
+        let go = if dev == Device::Cpu {
+            go_cpu
+        } else {
+            go_cpu.to_device(dev)?
+        };
+        let w_cpu = Tensor::deterministic_sin(&[vocab, dim], 3.0, 0.4, Device::Cpu)?;
+
+        for (out_dt, tol) in [(DType::F16, 5e-3f32), (DType::BF16, 4e-2f32)] {
+            let w_fused = (if dev == Device::Cpu {
+                w_cpu.clone_tensor()?
+            } else {
+                w_cpu.to_device(dev)?
+            })
+            .detach()
+            .with_requires_grad(true);
+            let w_ref = w_fused.detach().clone_tensor()?.with_requires_grad(true);
+
+            let y_fused = w_fused.embedding_cast(&idx, out_dt)?;
+            let y_ref = w_ref.embedding(&idx)?.to_dtype(out_dt)?;
+            assert_eq!(y_fused.dtype(), out_dt);
+            assert_close_slice(
+                &y_fused.to_f32_vec()?,
+                &y_ref.to_f32_vec()?,
+                tol,
+                "embed_cast fwd",
+            );
+
+            let go_dt = go.to_dtype(out_dt)?;
+            y_fused.backward_with_grad(go_dt.clone_tensor()?)?;
+            y_ref.backward_with_grad(go_dt)?;
+
+            let gw_fused = w_fused.grad().expect("fused weight grad");
+            let gw_ref = w_ref.grad().expect("ref weight grad");
+            assert_eq!(gw_fused.dtype(), DType::F32);
+            assert_close_slice(
+                &gw_fused.to_f32_vec()?,
+                &gw_ref.to_f32_vec()?,
+                tol,
+                "embed_cast bwd",
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn qkv_linear_fp32_grad_matches_three_separate_linears_and_partial_grads() -> FireResult<()> {
+    let _guard = MockCudaGuard::install(763)?;
+    let dev = Device::Cuda(763);
+    let (b, t, d, dq, dk, dv) = (2usize, 3usize, 16usize, 12usize, 8usize, 8usize);
+
+    let x_cpu = Tensor::deterministic_sin(&[b, t, d], 1.0, 0.5, Device::Cpu)?;
+    let wq_cpu = Tensor::deterministic_sin(&[dq, d], 2.0, 0.4, Device::Cpu)?;
+    let wk_cpu = Tensor::deterministic_sin(&[dk, d], 3.0, 0.4, Device::Cpu)?;
+    let wv_cpu = Tensor::deterministic_sin(&[dv, d], 4.0, 0.4, Device::Cpu)?;
+    let gq_cpu = Tensor::deterministic_sin(&[b, t, dq], 5.0, 0.3, Device::Cpu)?;
+    let gk_cpu = Tensor::deterministic_sin(&[b, t, dk], 6.0, 0.3, Device::Cpu)?;
+    let gv_cpu = Tensor::deterministic_sin(&[b, t, dv], 7.0, 0.3, Device::Cpu)?;
+
+    // CPU rejects qkv_linear_fp32_grad cleanly.
+    assert!(matches!(
+        x_cpu
+            .to_dtype(DType::F16)?
+            .qkv_linear_fp32_grad(&wq_cpu, &wk_cpu, &wv_cpu),
+        Err(FireError::DeviceMismatch(_))
+    ));
+
+    for (act_dt, tol) in [(DType::F16, 2e-2f32), (DType::BF16, 6e-2f32)] {
+        let x1 = x_cpu
+            .to_device(dev)?
+            .to_dtype(act_dt)?
+            .detach()
+            .with_requires_grad(true);
+        let wq1 = wq_cpu.to_device(dev)?.detach().with_requires_grad(true);
+        let wk1 = wk_cpu.to_device(dev)?.detach().with_requires_grad(true);
+        let wv1 = wv_cpu.to_device(dev)?.detach().with_requires_grad(true);
+
+        let x2 = x1.detach().clone_tensor()?.with_requires_grad(true);
+        let wq2 = wq1.detach().clone_tensor()?.with_requires_grad(true);
+        let wk2 = wk1.detach().clone_tensor()?.with_requires_grad(true);
+        let wv2 = wv1.detach().clone_tensor()?.with_requires_grad(true);
+
+        let (q1, k1, v1) = x1.qkv_linear_fp32_grad(&wq1, &wk1, &wv1)?;
+        let q2 = x2.linear_fp32_grad(&wq2, false)?;
+        let k2 = x2.linear_fp32_grad(&wk2, false)?;
+        let v2 = x2.linear_fp32_grad(&wv2, false)?;
+
+        assert_eq!(
+            (q1.dtype(), k1.dtype(), v1.dtype()),
+            (act_dt, act_dt, act_dt)
+        );
+        assert_close_slice(&q1.to_f32_vec()?, &q2.to_f32_vec()?, tol, "qkv fwd q");
+        assert_close_slice(&k1.to_f32_vec()?, &k2.to_f32_vec()?, tol, "qkv fwd k");
+        assert_close_slice(&v1.to_f32_vec()?, &v2.to_f32_vec()?, tol, "qkv fwd v");
+
+        let gq = gq_cpu.to_device(dev)?.to_dtype(act_dt)?;
+        let gk = gk_cpu.to_device(dev)?.to_dtype(act_dt)?;
+        let gv = gv_cpu.to_device(dev)?.to_dtype(act_dt)?;
+        let loss1 = q1
+            .mul(&gq)?
+            .to_dtype(DType::F32)?
+            .sum_dims(&[], false)?
+            .add(&k1.mul(&gk)?.to_dtype(DType::F32)?.sum_dims(&[], false)?)?
+            .add(&v1.mul(&gv)?.to_dtype(DType::F32)?.sum_dims(&[], false)?)?;
+        let loss2 = q2
+            .mul(&gq)?
+            .to_dtype(DType::F32)?
+            .sum_dims(&[], false)?
+            .add(&k2.mul(&gk)?.to_dtype(DType::F32)?.sum_dims(&[], false)?)?
+            .add(&v2.mul(&gv)?.to_dtype(DType::F32)?.sum_dims(&[], false)?)?;
+        loss1.backward()?;
+        loss2.backward()?;
+
+        assert_eq!(x1.grad().as_ref().unwrap().dtype(), act_dt);
+        assert_eq!(wq1.grad().as_ref().unwrap().dtype(), DType::F32);
+        assert_eq!(wk1.grad().as_ref().unwrap().dtype(), DType::F32);
+        assert_eq!(wv1.grad().as_ref().unwrap().dtype(), DType::F32);
+        assert_close_slice(
+            &x1.grad().unwrap().to_f32_vec()?,
+            &x2.grad().unwrap().to_f32_vec()?,
+            tol,
+            "qkv dx",
+        );
+        assert_close_slice(
+            &wq1.grad().unwrap().to_f32_vec()?,
+            &wq2.grad().unwrap().to_f32_vec()?,
+            tol,
+            "qkv dwq",
+        );
+        assert_close_slice(
+            &wk1.grad().unwrap().to_f32_vec()?,
+            &wk2.grad().unwrap().to_f32_vec()?,
+            tol,
+            "qkv dwk",
+        );
+        assert_close_slice(
+            &wv1.grad().unwrap().to_f32_vec()?,
+            &wv2.grad().unwrap().to_f32_vec()?,
+            tol,
+            "qkv dwv",
+        );
+    }
+
+    // Partial requires_grad + zero-grad branch (loss uses only Q and V; K branch is unused).
+    let xp1 = x_cpu
+        .to_device(dev)?
+        .to_dtype(DType::F16)?
+        .detach()
+        .with_requires_grad(true);
+    let wqp1 = wq_cpu.to_device(dev)?.detach().with_requires_grad(true);
+    let wkp1 = wk_cpu.to_device(dev)?.detach(); // requires_grad = false
+    let wvp1 = wv_cpu.to_device(dev)?.detach().with_requires_grad(true);
+    let xp2 = xp1.detach().clone_tensor()?.with_requires_grad(true);
+    let wqp2 = wqp1.detach().clone_tensor()?.with_requires_grad(true);
+    let wvp2 = wvp1.detach().clone_tensor()?.with_requires_grad(true);
+
+    let (qp1, _kp1, vp1) = xp1.qkv_linear_fp32_grad(&wqp1, &wkp1, &wvp1)?;
+    let qp2 = xp2.linear_fp32_grad(&wqp2, false)?;
+    let vp2 = xp2.linear_fp32_grad(&wvp2, false)?;
+
+    let gq16 = gq_cpu.to_device(dev)?.to_dtype(DType::F16)?;
+    let gv16 = gv_cpu.to_device(dev)?.to_dtype(DType::F16)?;
+    qp1.mul(&gq16)?
+        .to_dtype(DType::F32)?
+        .sum_dims(&[], false)?
+        .add(&vp1.mul(&gv16)?.to_dtype(DType::F32)?.sum_dims(&[], false)?)?
+        .backward()?;
+    qp2.mul(&gq16)?
+        .to_dtype(DType::F32)?
+        .sum_dims(&[], false)?
+        .add(&vp2.mul(&gv16)?.to_dtype(DType::F32)?.sum_dims(&[], false)?)?
+        .backward()?;
+
+    assert!(wkp1.grad().is_none());
+    assert_close_slice(
+        &xp1.grad().unwrap().to_f32_vec()?,
+        &xp2.grad().unwrap().to_f32_vec()?,
+        2e-2,
+        "partial dx",
+    );
+    assert_close_slice(
+        &wqp1.grad().unwrap().to_f32_vec()?,
+        &wqp2.grad().unwrap().to_f32_vec()?,
+        2e-2,
+        "partial dwq",
+    );
+    assert_close_slice(
+        &wvp1.grad().unwrap().to_f32_vec()?,
+        &wvp2.grad().unwrap().to_f32_vec()?,
+        2e-2,
+        "partial dwv",
+    );
+    Ok(())
+}
+
+#[test]
+fn qk_rope_rms_norm_autograd_parity_gqa_and_conj_cpu_and_mock_cuda() -> FireResult<()> {
+    let _guard = MockCudaGuard::install(764)?;
+    let (b, t, hq, hk, d) = (2usize, 3usize, 6usize, 2usize, 128usize);
+
+    let q_cpu = Tensor::deterministic_sin(&[b, t, hq, d], 11.0, 0.5, Device::Cpu)?;
+    let k_cpu = Tensor::deterministic_sin(&[b, t, hk, d], 17.0, 0.5, Device::Cpu)?;
+    let cos_cpu = Tensor::deterministic_sin(&[1, t + 2, 1, d / 2], 23.0, 0.7, Device::Cpu)?;
+    let sin_cpu = Tensor::deterministic_sin(&[1, t + 2, 1, d / 2], 29.0, 0.7, Device::Cpu)?;
+    let gq_cpu = Tensor::deterministic_sin(&[b, t, hq, d], 31.0, 0.4, Device::Cpu)?;
+    let gk_cpu = Tensor::deterministic_sin(&[b, t, hk, d], 37.0, 0.4, Device::Cpu)?;
+
+    for (dev, dtypes) in [
+        (Device::Cpu, vec![DType::F32, DType::F16]),
+        (Device::Cuda(764), vec![DType::F32, DType::F16, DType::BF16]),
+    ] {
+        for dt in dtypes {
+            let tol = match dt {
+                DType::F32 => 1e-5,
+                DType::F16 => 5e-3,
+                DType::BF16 => 3e-2,
+                _ => unreachable!(),
+            };
+            let cos = (if dev == Device::Cpu {
+                cos_cpu.clone_tensor()?
+            } else {
+                cos_cpu.to_device(dev)?
+            })
+            .to_dtype(dt)?
+            .narrow(1, 2, t)?;
+            let sin = (if dev == Device::Cpu {
+                sin_cpu.clone_tensor()?
+            } else {
+                sin_cpu.to_device(dev)?
+            })
+            .to_dtype(dt)?
+            .narrow(1, 2, t)?;
+            let gq = (if dev == Device::Cpu {
+                gq_cpu.clone_tensor()?
+            } else {
+                gq_cpu.to_device(dev)?
+            })
+            .to_dtype(dt)?;
+            let gk = (if dev == Device::Cpu {
+                gk_cpu.clone_tensor()?
+            } else {
+                gk_cpu.to_device(dev)?
+            })
+            .to_dtype(dt)?;
+
+            for conj in [false, true] {
+                let q1 = (if dev == Device::Cpu {
+                    q_cpu.clone_tensor()?
+                } else {
+                    q_cpu.to_device(dev)?
+                })
+                .to_dtype(dt)?
+                .detach()
+                .with_requires_grad(true);
+                let k1 = (if dev == Device::Cpu {
+                    k_cpu.clone_tensor()?
+                } else {
+                    k_cpu.to_device(dev)?
+                })
+                .to_dtype(dt)?
+                .detach()
+                .with_requires_grad(true);
+                let q2 = q1.detach().clone_tensor()?.with_requires_grad(true);
+                let k2 = k1.detach().clone_tensor()?.with_requires_grad(true);
+
+                let (yq1, yk1) = q1.qk_rope_rms_norm(&k1, &cos, &sin, 1e-6, 1.15, 0.85, conj)?;
+                let yq2 = q2.rope_rms_norm(&cos, &sin, 1e-6, 1.15, conj)?;
+                let yk2 = k2.rope_rms_norm(&cos, &sin, 1e-6, 0.85, conj)?;
+
+                assert_close_slice(&yq1.to_f32_vec()?, &yq2.to_f32_vec()?, tol, "qk_rope fwd q");
+                assert_close_slice(&yk1.to_f32_vec()?, &yk2.to_f32_vec()?, tol, "qk_rope fwd k");
+
+                yq1.mul(&gq)?
+                    .to_dtype(DType::F32)?
+                    .sum_dims(&[], false)?
+                    .add(&yk1.mul(&gk)?.to_dtype(DType::F32)?.sum_dims(&[], false)?)?
+                    .backward()?;
+                yq2.mul(&gq)?
+                    .to_dtype(DType::F32)?
+                    .sum_dims(&[], false)?
+                    .add(&yk2.mul(&gk)?.to_dtype(DType::F32)?.sum_dims(&[], false)?)?
+                    .backward()?;
+
+                assert_close_slice(
+                    &q1.grad().unwrap().to_f32_vec()?,
+                    &q2.grad().unwrap().to_f32_vec()?,
+                    tol,
+                    "qk_rope dq",
+                );
+                assert_close_slice(
+                    &k1.grad().unwrap().to_f32_vec()?,
+                    &k2.grad().unwrap().to_f32_vec()?,
+                    tol,
+                    "qk_rope dk",
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fp8_quantize_and_scaled_mm_device_scales_cpu_mock_cuda_and_validation() -> FireResult<()> {
+    let _guard = MockCudaGuard::install(765)?;
+    let a_cpu = Tensor::deterministic_sin(&[4, 6], 5.0, 2.5, Device::Cpu)?;
+    let w_cpu = Tensor::deterministic_sin(&[5, 6], 9.0, 2.0, Device::Cpu)?;
+    let bias_cpu = Tensor::from_f32(&[0.25, -0.5, 0.75, 1.0, -0.25], &[5], Device::Cpu)?;
+
+    for dev in [Device::Cpu, Device::Cuda(765)] {
+        let a = if dev == Device::Cpu {
+            a_cpu.clone_tensor()?
+        } else {
+            a_cpu.to_device(dev)?
+        };
+        let w = if dev == Device::Cpu {
+            w_cpu.clone_tensor()?
+        } else {
+            w_cpu.to_device(dev)?
+        };
+        let bias = if dev == Device::Cpu {
+            bias_cpu.clone_tensor()?
+        } else {
+            bias_cpu.to_device(dev)?
+        };
+
+        for fp8_dt in [DType::F8E4M3Fn, DType::F8E5M2] {
+            let (aq, sa) = a.fp8_quantize(fp8_dt, false)?;
+            let (bt_q, sb) = w.fp8_quantize(fp8_dt, true)?;
+            assert_eq!(aq.dims(), &[4, 6]);
+            assert_eq!(aq.dtype(), fp8_dt);
+            assert_eq!(bt_q.dims(), &[6, 5]);
+            assert_eq!(bt_q.dtype(), fp8_dt);
+            assert_eq!(sa.dims(), &[1]);
+            assert_eq!(sa.dtype(), DType::F32);
+
+            let (wt_q, sb2) = w.t()?.fp8_quantize(fp8_dt, false)?;
+            assert_eq!(bt_q.to_f32_vec()?, wt_q.to_f32_vec()?);
+            assert_eq!(sb.to_f32_vec()?, sb2.to_f32_vec()?);
+
+            let out_dev =
+                aq.scaled_mm_device_scales(&bt_q, &sa, &sb, Some(&bias), DType::F32, false)?;
+            let out_host = Tensor::scaled_mm(
+                &aq,
+                &bt_q,
+                sa.item_f32()?,
+                sb.item_f32()?,
+                Some(&bias),
+                DType::F32,
+                false,
+            )?;
+            assert_close_slice(
+                &out_dev.to_f32_vec()?,
+                &out_host.to_f32_vec()?,
+                1e-4,
+                "scaled_mm_dev",
+            );
+        }
+    }
+
+    // Shape and dtype validation errors.
+    let v1d = Tensor::ones(&[6], DType::F32, Device::Cpu)?;
+    assert!(matches!(
+        v1d.fp8_quantize(DType::F8E4M3Fn, true),
+        Err(FireError::ShapeMismatch(_))
+    ));
+    assert!(matches!(
+        a_cpu.fp8_quantize(DType::F16, false),
+        Err(FireError::DTypeMismatch(_))
+    ));
+
+    let (aq, sa) = a_cpu.fp8_quantize(DType::F8E4M3Fn, false)?;
+    let (bq, sb) = w_cpu.fp8_quantize(DType::F8E4M3Fn, true)?;
+    let bad_scale_shape = Tensor::ones(&[2], DType::F32, Device::Cpu)?;
+    let bad_scale_dt = Tensor::ones(&[1], DType::F16, Device::Cpu)?;
+    let bad_bias = Tensor::ones(&[9], DType::F32, Device::Cpu)?;
+    assert!(matches!(
+        aq.scaled_mm_device_scales(&bq, &bad_scale_shape, &sb, None, DType::F32, false),
+        Err(FireError::ShapeMismatch(_))
+    ));
+    assert!(matches!(
+        aq.scaled_mm_device_scales(&bq, &bad_scale_dt, &sb, None, DType::F32, false),
+        Err(FireError::DTypeMismatch(_))
+    ));
+    assert!(matches!(
+        aq.scaled_mm_device_scales(&bq, &sa, &sb, Some(&bad_bias), DType::F32, false),
+        Err(FireError::ShapeMismatch(_))
+    ));
+    assert!(matches!(
+        aq.scaled_mm_device_scales(&bq, &sa, &sb, None, DType::I32, false),
+        Err(FireError::DTypeMismatch(_))
+    ));
+    assert!(matches!(
+        a_cpu.scaled_mm_device_scales(&bq, &sa, &sb, None, DType::F32, false),
+        Err(FireError::DTypeMismatch(_))
+    ));
+    Ok(())
+}

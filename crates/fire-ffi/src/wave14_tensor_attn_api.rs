@@ -13,6 +13,7 @@ use std::os::raw::c_char;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
+use fire_backend::{CrossEntropyOpts, ReductionMode};
 use fire_sparse::{
     bsc_mm, bsr_addmm, bsr_mm, sampled_addmm, semi_structured_linear, semi_structured_mm,
     SparseBscTensor, SparseBsrTensor, SparseSemiStructuredTensor,
@@ -1494,9 +1495,144 @@ pub extern "C" fn fire_w14_sparse_semi_free(semi_id: u64) -> i32 {
     catch_status(|| SPARSE_SEMI.remove(semi_id))
 }
 
-// ---------------------------------------------------------------------------
-// Unit Tests
-// ---------------------------------------------------------------------------
+/// Computes fused `cross_entropy(15 * tanh(logits / 15), targets)` (`reduction`: `0=none, 1=mean, 2=sum`).
+#[no_mangle]
+pub extern "C" fn fire_softcap15_cross_entropy(
+    logits: u64,
+    targets: u64,
+    ignore_index: i64,
+    reduction: i32,
+    label_smoothing: f32,
+) -> u64 {
+    catch_handle(|| {
+        let tl = get_tensor(logits)?;
+        let tt = get_tensor(targets)?;
+        let red = match reduction {
+            0 => ReductionMode::None,
+            1 => ReductionMode::Mean,
+            2 => ReductionMode::Sum,
+            _ => {
+                return Err(FireError::InvalidArgument(format!(
+                    "Unknown reduction mode code {reduction} (expected 0=none, 1=mean, 2=sum)"
+                )));
+            }
+        };
+        let opts = CrossEntropyOpts {
+            ignore_index,
+            reduction: red,
+            label_smoothing,
+        };
+        insert_tensor(tl.softcap15_cross_entropy(&tt, opts)?)
+    })
+}
+
+/// Runs embedding table lookup with fused output dtype cast (`out_dtype` code).
+#[no_mangle]
+pub extern "C" fn fire_embedding_cast(weight: u64, indices: u64, out_dtype: i32) -> u64 {
+    catch_handle(|| {
+        let w = get_tensor(weight)?;
+        let idx = get_tensor(indices)?;
+        let dt = decode_dtype(out_dtype)?;
+        insert_tensor(w.embedding_cast(&idx, dt)?)
+    })
+}
+
+/// Runs fused Q/K/V linear projections preserving FP32 master weights and weight gradients.
+///
+/// Writes the `K` and `V` output tensor handles into `*out_k` and `*out_v` and returns the `Q`
+/// handle (`0` on error, rolling back all handles cleanly on partial failure).
+///
+/// # Safety
+/// `out_k` and `out_v` must be non-null, disjoint, aligned, and writable for one `u64`.
+#[no_mangle]
+pub unsafe extern "C" fn fire_qkv_linear_fp32_grad(
+    x: u64,
+    wq: u64,
+    wk: u64,
+    wv: u64,
+    out_k: *mut u64,
+    out_v: *mut u64,
+) -> u64 {
+    catch_handle(|| {
+        let sz = validate_out_ptr(out_k, 1, "out_k")?;
+        validate_out_ptr(out_v, 1, "out_v")?;
+        check_disjoint_ranges(&[("out_k", out_k as usize, sz), ("out_v", out_v as usize, sz)])?;
+        let tx = get_tensor(x)?;
+        let twq = get_tensor(wq)?;
+        let twk = get_tensor(wk)?;
+        let twv = get_tensor(wv)?;
+        let (q, k, v) = tx.qkv_linear_fp32_grad(&twq, &twk, &twv)?;
+        let (hq, hk, hv) = insert_tensor_triple(q, k, v)?;
+        // SAFETY: `out_k` and `out_v` were validated non-null, aligned, non-wrapping, and disjoint
+        // above; caller guarantees each is writable for one `u64`.
+        unsafe {
+            write_out_scalar(out_k, hk);
+            write_out_scalar(out_v, hv);
+        }
+        Ok(hq)
+    })
+}
+
+/// Applies fused dual `(Q, K)` half-split RoPE + unweighted RMSNorm + scale.
+///
+/// Writes the `K` output handle to `*out_k` and returns the `Q` handle (`0` on error).
+///
+/// # Safety
+/// `out_k` must be non-null, aligned, and writable for one `u64`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn fire_qk_rope_rms_norm(
+    q: u64,
+    k: u64,
+    cos: u64,
+    sin: u64,
+    eps: f32,
+    scale_q: f32,
+    scale_k: f32,
+    conj: i32,
+    out_k: *mut u64,
+) -> u64 {
+    catch_handle(|| {
+        validate_out_ptr(out_k, 1, "out_k")?;
+        let tq = get_tensor(q)?;
+        let tk = get_tensor(k)?;
+        let tc = get_tensor(cos)?;
+        let ts = get_tensor(sin)?;
+        let (yq, yk) = tq.qk_rope_rms_norm(&tk, &tc, &ts, eps, scale_q, scale_k, conj != 0)?;
+        let (hq, hk) = insert_tensor_pair(yq, yk)?;
+        // SAFETY: `out_k` was validated non-null, aligned, and non-wrapping above; caller
+        // guarantees it is writable for one `u64`.
+        unsafe { write_out_scalar(out_k, hk) };
+        Ok(hq)
+    })
+}
+
+/// Dynamically quantizes `x` into `fp8_dtype` (`F8E4M3Fn`/`F8E5M2`) with optional 2D transpose.
+///
+/// Writes the `[1] F32` inverse scale tensor handle to `*out_inv_scale` and returns the quantized
+/// FP8 tensor handle (`0` on error).
+///
+/// # Safety
+/// `out_inv_scale` must be non-null, aligned, and writable for one `u64`.
+#[no_mangle]
+pub unsafe extern "C" fn fire_fp8_quantize(
+    x: u64,
+    fp8_dtype: i32,
+    transpose: i32,
+    out_inv_scale: *mut u64,
+) -> u64 {
+    catch_handle(|| {
+        validate_out_ptr(out_inv_scale, 1, "out_inv_scale")?;
+        let tx = get_tensor(x)?;
+        let dt = decode_dtype(fp8_dtype)?;
+        let (q, inv_scale) = tx.fp8_quantize(dt, transpose != 0)?;
+        let (hq, hs) = insert_tensor_pair(q, inv_scale)?;
+        // SAFETY: `out_inv_scale` was validated non-null, aligned, and non-wrapping above; caller
+        // guarantees it is writable for one `u64`.
+        unsafe { write_out_scalar(out_inv_scale, hs) };
+        Ok(hq)
+    })
+}
 
 #[cfg(test)]
 mod tests {
@@ -2072,5 +2208,143 @@ mod tests {
         assert_eq!(SPARSE_BSR.len(), bsr_before);
         assert_eq!(SPARSE_BSC.len(), bsc_before);
         assert_eq!(SPARSE_SEMI.len(), semi_before);
+    }
+
+    #[test]
+    fn test_fused_v2_and_fp8_quantize_ffi() {
+        let logits = [1.0f32, -2.0, 0.5, 3.0, -1.0, 2.0, 0.0, -0.5];
+        let h_logits =
+            insert_tensor(Tensor::from_f32(&logits, &[2, 4], Device::Cpu).unwrap()).unwrap();
+        let h_targets =
+            insert_tensor(Tensor::from_i64(&[3, 1], &[2], Device::Cpu).unwrap()).unwrap();
+        let h_ce_mean = fire_softcap15_cross_entropy(h_logits, h_targets, -100, 1, 0.0);
+        assert_ne!(h_ce_mean, 0);
+        assert!(get_tensor(h_ce_mean).unwrap().dims().is_empty());
+        assert!(get_tensor(h_ce_mean).unwrap().to_f32_vec().unwrap()[0].is_finite());
+
+        let h_ce_none = fire_softcap15_cross_entropy(h_logits, h_targets, -100, 0, 0.1);
+        assert_ne!(h_ce_none, 0);
+        assert_eq!(get_tensor(h_ce_none).unwrap().dims(), &[2]);
+
+        let h_ce_sum = fire_softcap15_cross_entropy(h_logits, h_targets, -100, 2, 0.0);
+        assert_ne!(h_ce_sum, 0);
+        assert!(get_tensor(h_ce_sum).unwrap().dims().is_empty());
+        assert_eq!(
+            fire_softcap15_cross_entropy(h_logits, h_targets, -100, 3, 0.0),
+            0
+        );
+        assert_eq!(
+            fire_softcap15_cross_entropy(h_logits, h_targets, -100, -1, 0.0),
+            0
+        );
+
+        let emb_vals: Vec<f32> = (0..12).map(|i| i as f32 * 0.5).collect();
+        let h_ew =
+            insert_tensor(Tensor::from_f32(&emb_vals, &[4, 3], Device::Cpu).unwrap()).unwrap();
+        let h_idx = insert_tensor(Tensor::from_i64(&[0, 2], &[2], Device::Cpu).unwrap()).unwrap();
+        let h_emb_f16 = fire_embedding_cast(h_ew, h_idx, 1);
+        assert_ne!(h_emb_f16, 0);
+        assert_eq!(get_tensor(h_emb_f16).unwrap().dims(), &[2, 3]);
+        assert_eq!(get_tensor(h_emb_f16).unwrap().dtype(), DType::F16);
+        let h_emb_bf16 = fire_embedding_cast(h_ew, h_idx, 2);
+        assert_ne!(h_emb_bf16, 0);
+        assert_eq!(get_tensor(h_emb_bf16).unwrap().dtype(), DType::BF16);
+        assert_eq!(fire_embedding_cast(h_ew, h_idx, 99), 0);
+        assert_eq!(fire_embedding_cast(h_ew, h_idx, 3), 0);
+
+        let h_x = insert_tensor(
+            Tensor::ones(&[2, 4], DType::F32, Device::Cpu)
+                .unwrap()
+                .to_dtype(DType::F16)
+                .unwrap(),
+        )
+        .unwrap();
+        let h_wq = insert_tensor(Tensor::ones(&[4, 4], DType::F32, Device::Cpu).unwrap()).unwrap();
+        let h_wk = insert_tensor(Tensor::ones(&[2, 4], DType::F32, Device::Cpu).unwrap()).unwrap();
+        let h_wv = insert_tensor(Tensor::ones(&[2, 4], DType::F32, Device::Cpu).unwrap()).unwrap();
+        let mut out_k = MaybeUninit::<u64>::uninit();
+        let mut out_v = MaybeUninit::<u64>::uninit();
+        let (pk, pv) = (out_k.as_mut_ptr(), out_v.as_mut_ptr());
+        // SAFETY: Null/aliased pointers are rejected before dereferencing; CPU tensors fail cleanly.
+        unsafe {
+            assert_eq!(
+                fire_qkv_linear_fp32_grad(h_x, h_wq, h_wk, h_wv, ptr::null_mut(), pv),
+                0
+            );
+            assert_eq!(
+                fire_qkv_linear_fp32_grad(h_x, h_wq, h_wk, h_wv, pk, ptr::null_mut()),
+                0
+            );
+            assert_eq!(fire_qkv_linear_fp32_grad(h_x, h_wq, h_wk, h_wv, pk, pk), 0);
+            assert_eq!(fire_qkv_linear_fp32_grad(h_x, h_wq, h_wk, h_wv, pk, pv), 0);
+        }
+
+        let q_vals: Vec<f32> = (0..16).map(|i| (i as f32 + 1.0) * 0.25).collect();
+        let k_vals: Vec<f32> = (0..8).map(|i| (i as f32 + 1.0) * 0.5).collect();
+        let h_q =
+            insert_tensor(Tensor::from_f32(&q_vals, &[1, 2, 2, 4], Device::Cpu).unwrap()).unwrap();
+        let h_k =
+            insert_tensor(Tensor::from_f32(&k_vals, &[1, 2, 1, 4], Device::Cpu).unwrap()).unwrap();
+        let h_cos =
+            insert_tensor(Tensor::ones(&[1, 2, 1, 2], DType::F32, Device::Cpu).unwrap()).unwrap();
+        let h_sin =
+            insert_tensor(Tensor::zeros(&[1, 2, 1, 2], DType::F32, Device::Cpu).unwrap()).unwrap();
+        // SAFETY: Null `out_k` is validated and rejected cleanly.
+        assert_eq!(
+            unsafe {
+                fire_qk_rope_rms_norm(h_q, h_k, h_cos, h_sin, 1e-6, 1.2, 0.8, 1, ptr::null_mut())
+            },
+            0
+        );
+        let mut qk_k = MaybeUninit::<u64>::uninit();
+        // SAFETY: `qk_k` is aligned and writable for one `u64`.
+        let h_yq = unsafe {
+            fire_qk_rope_rms_norm(h_q, h_k, h_cos, h_sin, 1e-6, 1.2, 0.8, 1, qk_k.as_mut_ptr())
+        };
+        assert_ne!(h_yq, 0);
+        // SAFETY: `fire_qk_rope_rms_norm` initialized `qk_k` on success.
+        let h_yk = unsafe { qk_k.assume_init() };
+        assert_ne!(h_yk, 0);
+        assert_eq!(get_tensor(h_yq).unwrap().dims(), &[1, 2, 2, 4]);
+        assert_eq!(get_tensor(h_yk).unwrap().dims(), &[1, 2, 1, 4]);
+
+        let fp8_in = [1.0f32, -2.0, 0.5, 3.0, -1.5, 2.5, 0.25, -0.75];
+        let h_fp8_in =
+            insert_tensor(Tensor::from_f32(&fp8_in, &[2, 4], Device::Cpu).unwrap()).unwrap();
+        let mut inv_slot = MaybeUninit::<u64>::uninit();
+        let ps = inv_slot.as_mut_ptr();
+        // SAFETY: Null pointer and invalid dtype codes are rejected cleanly.
+        unsafe {
+            assert_eq!(fire_fp8_quantize(h_fp8_in, 9, 0, ptr::null_mut()), 0);
+            assert_eq!(fire_fp8_quantize(h_fp8_in, 99, 0, ps), 0);
+            assert_eq!(fire_fp8_quantize(h_fp8_in, 0, 0, ps), 0);
+        }
+        // SAFETY: `ps` is aligned and writable for one `u64`.
+        let h_q8 = unsafe { fire_fp8_quantize(h_fp8_in, 9, 0, ps) };
+        assert_ne!(h_q8, 0);
+        // SAFETY: `fire_fp8_quantize` initialized `inv_slot` on success.
+        let h_s8 = unsafe { inv_slot.assume_init() };
+        assert_ne!(h_s8, 0);
+        assert_eq!(get_tensor(h_q8).unwrap().dims(), &[2, 4]);
+        assert_eq!(get_tensor(h_q8).unwrap().dtype(), DType::F8E4M3Fn);
+        assert_eq!(get_tensor(h_s8).unwrap().dims(), &[1]);
+        assert_eq!(get_tensor(h_s8).unwrap().dtype(), DType::F32);
+
+        // SAFETY: `ps` is aligned and writable for one `u64`.
+        let h_q8_t = unsafe { fire_fp8_quantize(h_fp8_in, 10, 1, ps) };
+        assert_ne!(h_q8_t, 0);
+        // SAFETY: `fire_fp8_quantize` initialized `inv_slot` on success.
+        let h_s8_t = unsafe { inv_slot.assume_init() };
+        assert_ne!(h_s8_t, 0);
+        assert_eq!(get_tensor(h_q8_t).unwrap().dims(), &[4, 2]);
+        assert_eq!(get_tensor(h_q8_t).unwrap().dtype(), DType::F8E5M2);
+
+        for h in [
+            h_logits, h_targets, h_ce_mean, h_ce_none, h_ce_sum, h_ew, h_idx, h_emb_f16,
+            h_emb_bf16, h_x, h_wq, h_wk, h_wv, h_q, h_k, h_cos, h_sin, h_yq, h_yk, h_fp8_in, h_q8,
+            h_s8, h_q8_t, h_s8_t,
+        ] {
+            assert_eq!(fire_tensor_free(h), 0);
+        }
     }
 }

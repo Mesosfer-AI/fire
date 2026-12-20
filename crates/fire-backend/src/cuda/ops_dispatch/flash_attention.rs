@@ -99,7 +99,7 @@ pub(crate) fn build_tc_attn_bwd_options(
     if has_tiles {
         options.push("-DFIRE_DQ_TILES=1");
     }
-    if reuse {
+    if reuse && has_tiles {
         options.push("-DFIRE_ATTN_REUSE=1");
     }
     options
@@ -171,7 +171,52 @@ fn checked_bias_chunk_off(
         .ok_or_else(|| FireError::InvalidArgument(format!("{op}: bias_b_off overflow")))
 }
 
+#[inline]
+pub(super) fn resolve_tc_attn_bwd_tile_bytes(
+    total_rows: usize,
+    seq_q: usize,
+    seq_k: usize,
+    is_bf16: bool,
+    total_mem_bytes: usize,
+) -> Option<usize> {
+    let max_tile_bytes = resolve_tc_attn_bwd_max_tile_bytes(total_mem_bytes);
+    total_rows
+        .checked_mul(seq_k)
+        .and_then(|x| x.checked_mul(if is_bf16 { 2 } else { 4 }))
+        .filter(|&bytes| seq_q <= 512 && bytes <= max_tile_bytes)
+}
+
+#[inline]
+pub(super) fn is_sm75_bthd_layout(dims: &[usize], st: &[usize]) -> bool {
+    let (&[b, h, t, 128], &[s0, s1, s2, 1]) = (dims, st) else {
+        return false;
+    };
+    let Some(row_stride) = h.checked_mul(128) else {
+        return false;
+    };
+    s2 == row_stride && (h == 1 || s1 == 128) && (b == 1 || t.checked_mul(row_stride) == Some(s0))
+}
+
 impl CudaContext {
+    fn resolve_sm75_input<'a>(
+        &self,
+        view: TensorView<'a>,
+        op: &str,
+        label: &str,
+    ) -> FireResult<(CudaBufRefP2<'a>, usize, bool)> {
+        let dims = view.shape.dims();
+        let st = view.strides.as_slice();
+        let contig = view.is_contiguous();
+        let is_bthd = !contig && is_sm75_bthd_layout(dims, st);
+        if contig || is_bthd {
+            let buf = self.require_cuda_buf_p2(&view, op, label)?;
+            validate_strided_bounds_u(buf, view.offset, dims, st, 2, op, label)?;
+            return Ok((CudaBufRefP2::Borrowed(buf), view.offset, is_bthd));
+        }
+        let (r, off) = self.ensure_contig_p2(view, op, label)?;
+        Ok((r, off, false))
+    }
+
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn resolve_flash_bias<'a>(
         &self,
@@ -683,12 +728,42 @@ impl CudaContext {
         scale: f32,
         window_size: usize,
     ) -> FireResult<Option<(CudaBuffer, CudaBuffer)>> {
+        self.try_run_tc_attn_fwd_sm75_impl(q, k, v, bias, score_mod_code, scale, window_size, true)
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_run_tc_attn_fwd_sm75_for_test(
+        &self,
+        q: TensorView<'_>,
+        k: TensorView<'_>,
+        v: TensorView<'_>,
+        bias: Option<TensorView<'_>>,
+        score_mod_code: u32,
+        scale: f32,
+        window_size: usize,
+    ) -> FireResult<Option<(CudaBuffer, CudaBuffer)>> {
+        self.try_run_tc_attn_fwd_sm75_impl(q, k, v, bias, score_mod_code, scale, window_size, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_run_tc_attn_fwd_sm75_impl(
+        &self,
+        q: TensorView<'_>,
+        k: TensorView<'_>,
+        v: TensorView<'_>,
+        bias: Option<TensorView<'_>>,
+        score_mod_code: u32,
+        scale: f32,
+        window_size: usize,
+        require_live: bool,
+    ) -> FireResult<Option<(CudaBuffer, CudaBuffer)>> {
         const OP: &str = "CudaContext::try_run_tc_attn_fwd_sm75";
         if !matches!(q.dtype, DType::F16 | DType::BF16)
             || k.dtype != q.dtype
             || v.dtype != q.dtype
             || !matches!(score_mod_code, 0 | 1 | 2 | 7)
-            || !self.handle.driver.is_live_library()
+            || (require_live && !self.handle.driver.is_live_library())
             || !resolve_tc_attn_bwd_dtype_ok(q.dtype, self.compute_capability(), self.device_name())
             || !resolve_tc_attn_fwd_enabled(std::env::var_os("FIRE_CUDA_TC_ATTN_FWD").as_deref())
         {
@@ -705,12 +780,14 @@ impl CudaContext {
         };
         if batch == 0
             || kd[0] != batch
+            || kd[3] != head_dim
             || vd != kd
             || head_dim != 128
             || seq_q != seq_k
             || seq_q < 32
             || !seq_q.is_multiple_of(32)
             || seq_q > 32768
+            || num_heads == 0
             || num_kv_heads == 0
             || !num_heads.is_multiple_of(num_kv_heads)
             || bh_total > 65535
@@ -722,9 +799,9 @@ impl CudaContext {
                 return Ok(None);
             }
         }
-        let (q_ref, q_off_sz) = self.ensure_contig_p2(q, OP, "q")?;
-        let (k_ref, k_off_sz) = self.ensure_contig_p2(k, OP, "k")?;
-        let (v_ref, v_off_sz) = self.ensure_contig_p2(v, OP, "v")?;
+        let (q_ref, q_off_sz, q_bthd) = self.resolve_sm75_input(q, OP, "q")?;
+        let (k_ref, k_off_sz, k_bthd) = self.resolve_sm75_input(k, OP, "k")?;
+        let (v_ref, v_off_sz, v_bthd) = self.resolve_sm75_input(v, OP, "v")?;
         let target_4d = Shape::try_new(&[batch, num_heads, seq_q, seq_k])?;
         let (bias_info, _) = self.resolve_flash_bias(bias, &target_4d, OP)?;
         let out_bytes = checked_elem_bytes(q.shape.checked_numel()?, 2, OP, "out")?;
@@ -757,6 +834,8 @@ impl CudaContext {
         let mut scale_arg = scale;
         let mut mask = score_mod_code as i32;
         let mut window = checked_u32(window_size, OP, "window")?;
+        let mut bthd_mask: u32 =
+            u32::from(q_bthd) | (u32::from(k_bthd) << 1) | (u32::from(v_bthd) << 2);
         let mut args = [
             arg_ptr(&mut qp),
             arg_ptr(&mut kp),
@@ -775,9 +854,10 @@ impl CudaContext {
             arg_ptr(&mut sh),
             arg_ptr(&mut sq),
             arg_ptr(&mut sk),
+            arg_ptr(&mut bthd_mask),
         ];
-        // SAFETY: Validated contiguous 16-bit Q/K/V and optional strided bias buffers; each
-        // CTA writes disjoint 64-row slices of `out` and `lse` matching the 17-arg CUDA ABI.
+        // SAFETY: Validated contiguous/BTHD 16-bit Q/K/V and optional strided bias buffers; each
+        // CTA writes disjoint 64-row slices of `out` and `lse` matching the 18-arg CUDA ABI.
         unsafe {
             self.launch_cached_kernel(
                 "fire_attention_sm75_fwd",
@@ -1182,6 +1262,66 @@ impl CudaContext {
         scale: f32,
         window_size: usize,
     ) -> FireResult<Option<(CudaBuffer, CudaBuffer, CudaBuffer)>> {
+        self.try_run_tc_attn_bwd_sm75_impl(
+            grad_out,
+            q,
+            k,
+            v,
+            out,
+            lse,
+            bias,
+            score_mod_code,
+            scale,
+            window_size,
+            true,
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_run_tc_attn_bwd_sm75_for_test(
+        &self,
+        grad_out: TensorView<'_>,
+        q: TensorView<'_>,
+        k: TensorView<'_>,
+        v: TensorView<'_>,
+        out: TensorView<'_>,
+        lse: TensorView<'_>,
+        bias: Option<TensorView<'_>>,
+        score_mod_code: u32,
+        scale: f32,
+        window_size: usize,
+    ) -> FireResult<Option<(CudaBuffer, CudaBuffer, CudaBuffer)>> {
+        self.try_run_tc_attn_bwd_sm75_impl(
+            grad_out,
+            q,
+            k,
+            v,
+            out,
+            lse,
+            bias,
+            score_mod_code,
+            scale,
+            window_size,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_run_tc_attn_bwd_sm75_impl(
+        &self,
+        grad_out: TensorView<'_>,
+        q: TensorView<'_>,
+        k: TensorView<'_>,
+        v: TensorView<'_>,
+        out: TensorView<'_>,
+        lse: TensorView<'_>,
+        bias: Option<TensorView<'_>>,
+        score_mod_code: u32,
+        scale: f32,
+        window_size: usize,
+        require_live: bool,
+    ) -> FireResult<Option<(CudaBuffer, CudaBuffer, CudaBuffer)>> {
         const OP: &str = "CudaContext::try_run_tc_attn_bwd_sm75";
         if !matches!(q.dtype, DType::F16 | DType::BF16)
             || k.dtype != q.dtype
@@ -1189,7 +1329,7 @@ impl CudaContext {
             || grad_out.dtype != q.dtype
             || out.dtype != q.dtype
             || !matches!(score_mod_code, 0 | 1 | 2 | 7)
-            || !self.handle.driver.is_live_library()
+            || (require_live && !self.handle.driver.is_live_library())
             || !resolve_tc_attn_bwd_dtype_ok(q.dtype, self.compute_capability(), self.device_name())
             || !resolve_tc_attn_bwd_enabled(
                 std::env::var_os("FIRE_CUDA_TC_ATTN_BWD").as_deref(),
@@ -1209,6 +1349,7 @@ impl CudaContext {
         };
         if batch == 0
             || kd[0] != batch
+            || kd[3] != head_dim
             || vd != kd
             || grad_out.shape != q.shape
             || out.shape != q.shape
@@ -1229,11 +1370,11 @@ impl CudaContext {
                 return Ok(None);
             }
         }
-        let (go_ref, go_off_sz) = self.ensure_contig_p2(grad_out, OP, "grad_out")?;
-        let (q_ref, q_off_sz) = self.ensure_contig_p2(q, OP, "q")?;
-        let (k_ref, k_off_sz) = self.ensure_contig_p2(k, OP, "k")?;
-        let (v_ref, v_off_sz) = self.ensure_contig_p2(v, OP, "v")?;
-        let (o_ref, o_off_sz) = self.ensure_contig_p2(out, OP, "out")?;
+        let (go_ref, go_off_sz, go_bthd) = self.resolve_sm75_input(grad_out, OP, "grad_out")?;
+        let (q_ref, q_off_sz, q_bthd) = self.resolve_sm75_input(q, OP, "q")?;
+        let (k_ref, k_off_sz, k_bthd) = self.resolve_sm75_input(k, OP, "k")?;
+        let (v_ref, v_off_sz, v_bthd) = self.resolve_sm75_input(v, OP, "v")?;
+        let (o_ref, o_off_sz, o_bthd) = self.resolve_sm75_input(out, OP, "out")?;
         let (lse_ref, lse_off_sz) = if lse.dtype == DType::F32 {
             self.ensure_contig_p2(lse, OP, "lse")?
         } else {
@@ -1253,11 +1394,13 @@ impl CudaContext {
             .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: total_rows overflow")))?;
         let is_bf16 = q.dtype == DType::BF16;
         let mut dq = self.pool.alloc_uninit(q_bytes)?;
-        let max_tile_bytes = resolve_tc_attn_bwd_max_tile_bytes(self.total_mem_bytes());
-        let tile_bytes = total_rows
-            .checked_mul(seq_k)
-            .and_then(|x| x.checked_mul(4))
-            .filter(|&bytes| seq_q <= 512 && bytes <= max_tile_bytes);
+        let tile_bytes = resolve_tc_attn_bwd_tile_bytes(
+            total_rows,
+            seq_q,
+            seq_k,
+            is_bf16,
+            self.total_mem_bytes(),
+        );
         let workspace = match tile_bytes {
             Some(bytes) => self.pool.alloc_uninit(bytes)?,
             None => self
@@ -1277,16 +1420,30 @@ impl CudaContext {
         let mut vp = checked_elem_device_ptr(&v_ref, v_off_sz, 2, OP)?;
         let mut gp = checked_elem_device_ptr(&go_ref, go_off_sz, 2, OP)?;
         let mut op = checked_elem_device_ptr(&o_ref, o_off_sz, 2, OP)?;
+        let mut heads = num_heads as u32;
+        let mut length = seq_q as i32;
+        let mut bthd_mask: u32 = u32::from(q_bthd)
+            | (u32::from(k_bthd) << 1)
+            | (u32::from(v_bthd) << 2)
+            | (u32::from(go_bthd) << 3)
+            | (u32::from(o_bthd) << 4);
         if reuse {
             let mut delta = dq.device_ptr();
-            let mut delta_args = [arg_ptr(&mut gp), arg_ptr(&mut op), arg_ptr(&mut delta)];
-            // SAFETY: T is divisible by 32. Each CTA covers 32 complete rows of the two contiguous BHTD views.
+            let mut delta_args = [
+                arg_ptr(&mut gp),
+                arg_ptr(&mut op),
+                arg_ptr(&mut delta),
+                arg_ptr(&mut heads),
+                arg_ptr(&mut length),
+                arg_ptr(&mut bthd_mask),
+            ];
+            // SAFETY: T is divisible by 32. Each CTA covers 32 complete rows of the BHTD/BTHD views.
             unsafe {
                 self.launch_cached_kernel(
                     "fire_attention_sm75_delta",
                     CUDA_SM75_ATTN_BWD_SRC,
                     &options,
-                    [checked_u32(total_rows / 32, OP, "delta tiles")?, 1, 1],
+                    [(seq_q / 32) as u32, batch_count as u32, 1],
                     [256, 1, 1],
                     0,
                     &mut delta_args,
@@ -1306,8 +1463,6 @@ impl CudaContext {
         let mut dqp = workspace.device_ptr();
         let mut dkp = dk.device_ptr();
         let mut dvp = dv.device_ptr();
-        let mut heads = num_heads as u32;
-        let mut length = seq_q as i32;
         let mut scale_arg = scale;
         let mut mask = score_mod_code;
         let mut window = checked_u32(window_size, OP, "window")?;
@@ -1332,6 +1487,7 @@ impl CudaContext {
             arg_ptr(&mut sh),
             arg_ptr(&mut sq),
             arg_ptr(&mut sk),
+            arg_ptr(&mut bthd_mask),
         ];
         // SAFETY: one CTA per complete tile and head with disjoint dK/dV writes and either unique dS tiles or atomic dQ updates.
         unsafe {
@@ -1355,6 +1511,8 @@ impl CudaContext {
                 arg_ptr(&mut scale_arg),
                 arg_ptr(&mut mask),
                 arg_ptr(&mut window),
+                arg_ptr(&mut heads),
+                arg_ptr(&mut bthd_mask),
             ];
             // SAFETY: the same stream produced each unmasked tile in workspace; each CTA writes 32 distinct dQ rows.
             unsafe {
@@ -2011,7 +2169,15 @@ impl CudaContext {
 mod tests {
     use std::ffi::OsStr;
 
-    use super::resolve_tc_attn_bwd_enabled;
+    use super::{build_tc_attn_bwd_options, is_sm75_bthd_layout, resolve_tc_attn_bwd_enabled};
+
+    #[test]
+    fn build_tc_attn_bwd_options_gates_reuse_on_tiles() {
+        assert_eq!(
+            build_tc_attn_bwd_options("--gpu-architecture=compute_80", true, false, true),
+            vec!["--gpu-architecture=compute_80", "-DFIRE_BF16=1"]
+        );
+    }
 
     #[test]
     fn resolve_tc_attn_bwd_enabled_defaults_on_unless_overridden() {
@@ -2023,5 +2189,29 @@ mod tests {
         assert!(!resolve_tc_attn_bwd_enabled(Some(OsStr::new("0")), None));
         assert!(!resolve_tc_attn_bwd_enabled(None, Some(OsStr::new("0"))));
         assert!(!resolve_tc_attn_bwd_enabled(None, Some(OsStr::new("1"))));
+    }
+
+    #[test]
+    fn sm75_bthd_layout_matches_transposed_views_only() {
+        assert!(is_sm75_bthd_layout(
+            &[2, 6, 512, 128],
+            &[512 * 6 * 128, 128, 6 * 128, 1]
+        ));
+        assert!(is_sm75_bthd_layout(
+            &[1, 6, 512, 128],
+            &[0, 128, 6 * 128, 1]
+        ));
+        assert!(!is_sm75_bthd_layout(
+            &[2, 6, 512, 128],
+            &[512 * 6 * 128, 512 * 128, 128, 1]
+        ));
+        assert!(!is_sm75_bthd_layout(
+            &[2, 6, 512, 128],
+            &[3 * 512 * 6 * 128, 128, 3 * 6 * 128, 1]
+        ));
+        assert!(!is_sm75_bthd_layout(
+            &[2, 6, 512, 64],
+            &[512 * 6 * 64, 64, 6 * 64, 1]
+        ));
     }
 }

@@ -1,16 +1,18 @@
 //! Differentiable N-D broadcasting matrix multiplication (`matmul`), fused `addmm`, and 1D `outer`.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
-use fire_types::{DType, Device, FireError, FireResult, Shape};
+use fire_types::{DType, Device, FireError, FireResult, Shape, Strides};
 
 use crate::autograd::{
-    is_grad_enabled, no_grad, reduce_grad_to_shape, GradNode, SavedSlot, SavedTensor,
+    is_grad_enabled, next_multi_output_group_id, no_grad, reduce_grad_to_shape, GradNode,
+    SavedSlot, SavedTensor,
 };
 use crate::ops::amp::autocast_low_precision;
 use crate::ops::linalg_complex::reduce_complex_grad_to_shape;
 use crate::ops::{
-    scalar_const_f64_like, validate_float_dtype, validate_same_device, validate_same_dtype,
+    scalar_const_f64_like, scalar_const_like, validate_float_dtype, validate_same_device,
+    validate_same_dtype,
 };
 use crate::tensor::Tensor;
 
@@ -505,6 +507,344 @@ impl GradNode for LinearFp32GradBackward {
     }
 }
 
+fn try_concat_contiguous_qkv_weights(
+    w_q: &Tensor,
+    w_k: &Tensor,
+    w_v: &Tensor,
+    dq: usize,
+    dk: usize,
+    total: usize,
+    d: usize,
+) -> Option<Tensor> {
+    if d == 0 || !w_q.is_contiguous() || !w_k.is_contiguous() || !w_v.is_contiguous() {
+        return None;
+    }
+    let sid = w_q.storage_id();
+    if w_k.storage_id() != sid || w_v.storage_id() != sid {
+        return None;
+    }
+    let q_off = w_q.storage_offset();
+    let k_off = w_k.storage_offset();
+    let v_off = w_v.storage_offset();
+    let exp_k = dq.checked_mul(d).and_then(|n| q_off.checked_add(n))?;
+    let exp_v = dk.checked_mul(d).and_then(|n| k_off.checked_add(n))?;
+    let end = total.checked_mul(d).and_then(|n| q_off.checked_add(n))?;
+    if k_off == exp_k && v_off == exp_v && end <= w_q.storage_numel() {
+        Some(w_q.make_view_tensor(Shape::new(&[total, d]), Strides::new(&[d, 1]), q_off, None))
+    } else {
+        None
+    }
+}
+
+type QkvLinearFp32GradSavedState = (
+    Tensor,
+    Tensor,
+    Tensor,
+    Tensor,
+    Option<SavedTensor>,
+    Option<SavedTensor>,
+    Option<SavedTensor>,
+    Option<SavedTensor>,
+    Option<SavedTensor>,
+);
+
+fn require_qkv_saved<'a>(saved: &'a Option<SavedTensor>, label: &str) -> FireResult<&'a Tensor> {
+    saved
+        .as_ref()
+        .ok_or_else(|| {
+            FireError::BackendError(format!(
+                "Missing saved {label} in QkvLinearFp32GradBackward"
+            ))
+        })?
+        .check_and_get()
+}
+
+struct QkvLinearFp32GradShared {
+    state: SavedSlot<QkvLinearFp32GradSavedState>,
+    rows: usize,
+    d: usize,
+    dq: usize,
+    dk: usize,
+    dv: usize,
+    liveness: Arc<()>,
+}
+
+impl Drop for QkvLinearFp32GradShared {
+    fn drop(&mut self) {
+        self.state.release();
+    }
+}
+
+struct QkvLinearFp32GradBackward {
+    shared: Arc<QkvLinearFp32GradShared>,
+    group_id: u64,
+    out_idx: usize,
+}
+
+impl GradNode for QkvLinearFp32GradBackward {
+    fn inputs(&self) -> Vec<Tensor> {
+        self.shared
+            .state
+            .with_ref(|(src, w_q, w_k, w_v, _, _, _, _, _)| {
+                vec![src.clone(), w_q.clone(), w_k.clone(), w_v.clone()]
+            })
+            .unwrap_or_default()
+    }
+
+    fn multi_output_info(&self) -> Option<(u64, usize, usize)> {
+        Some((self.group_id, self.out_idx, 3))
+    }
+
+    fn multi_output_liveness(&self) -> Option<Weak<()>> {
+        Some(Arc::downgrade(&self.shared.liveness))
+    }
+
+    fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
+        let mut slots = vec![None; 3];
+        slots[self.out_idx] = Some(grad_output.clone());
+        self.backward_multi(&slots)
+    }
+
+    fn backward_multi(&self, grad_outputs: &[Option<Tensor>]) -> FireResult<Vec<Option<Tensor>>> {
+        let (src, w_q, w_k, w_v, saved_x, saved_low_w, saved_wq, saved_wk, saved_wv) =
+            self.shared.state.get()?;
+
+        let gq_in = grad_outputs.first().and_then(Option::as_ref);
+        let gk_in = grad_outputs.get(1).and_then(Option::as_ref);
+        let gv_in = grad_outputs.get(2).and_then(Option::as_ref);
+        if gq_in.is_none() && gk_in.is_none() && gv_in.is_none() {
+            return Ok(vec![None, None, None, None]);
+        }
+
+        let need_x = src.requires_grad();
+        let want_wq = w_q.requires_grad() && gq_in.is_some();
+        let want_wk = w_k.requires_grad() && gk_in.is_some();
+        let want_wv = w_v.requires_grad() && gv_in.is_some();
+        if !need_x && !want_wq && !want_wk && !want_wv {
+            return Ok(vec![None, None, None, None]);
+        }
+
+        let act_dt = src.dtype();
+        let rows = self.shared.rows;
+        let d = self.shared.d;
+        let dq = self.shared.dq;
+        let dk = self.shared.dk;
+        let dv = self.shared.dv;
+        let total = dq + dk + dv;
+
+        let cast_slot = |g: &Tensor| -> FireResult<Tensor> {
+            if g.dtype() == act_dt {
+                Ok(g.clone())
+            } else {
+                g.to_dtype(act_dt)
+            }
+        };
+        let gq_opt = gq_in.map(cast_slot).transpose()?;
+        let gk_opt = gk_in.map(cast_slot).transpose()?;
+        let gv_opt = gv_in.map(cast_slot).transpose()?;
+
+        let pack_active = |slices: &[(&Tensor, usize)]| -> FireResult<Tensor> {
+            match slices {
+                [(g, dim)] => g.reshape(&[rows, *dim]),
+                [(g0, d0), (g1, d1)] => {
+                    if is_grad_enabled() {
+                        let a = g0.reshape(&[rows, *d0])?;
+                        let b = g1.reshape(&[rows, *d1])?;
+                        Tensor::cat(&[&a, &b], 1)
+                    } else {
+                        let buf = Tensor::with_views(&[g0, g1], |v| {
+                            fire_backend::run_qkv_pack_last_dim_cuda(
+                                Some(v[0]),
+                                Some(v[1]),
+                                None,
+                                rows,
+                                *d0,
+                                *d1,
+                                0,
+                            )
+                        })?;
+                        Ok(Tensor::from_storage_buffer(
+                            buf,
+                            Shape::new(&[rows, d0 + d1]),
+                            act_dt,
+                        ))
+                    }
+                }
+                [(g0, d0), (g1, d1), (g2, d2)] => {
+                    if is_grad_enabled() {
+                        let a = g0.reshape(&[rows, *d0])?;
+                        let b = g1.reshape(&[rows, *d1])?;
+                        let c = g2.reshape(&[rows, *d2])?;
+                        Tensor::cat(&[&a, &b, &c], 1)
+                    } else {
+                        let buf = Tensor::with_views(&[g0, g1, g2], |v| {
+                            fire_backend::run_qkv_pack_last_dim_cuda(
+                                Some(v[0]),
+                                Some(v[1]),
+                                Some(v[2]),
+                                rows,
+                                *d0,
+                                *d1,
+                                *d2,
+                            )
+                        })?;
+                        Ok(Tensor::from_storage_buffer(
+                            buf,
+                            Shape::new(&[rows, d0 + d1 + d2]),
+                            act_dt,
+                        ))
+                    }
+                }
+                _ => Err(FireError::BackendError(
+                    "QkvLinearFp32GradBackward expected 1..=3 active gradient slices".into(),
+                )),
+            }
+        };
+
+        let mut active_g: Vec<(&Tensor, usize)> = Vec::with_capacity(3);
+        if let Some(ref g) = gq_opt {
+            active_g.push((g, dq));
+        }
+        if let Some(ref g) = gk_opt {
+            active_g.push((g, dk));
+        }
+        if let Some(ref g) = gv_opt {
+            active_g.push((g, dv));
+        }
+        let dy_for_x = if need_x {
+            Some(pack_active(&active_g)?)
+        } else {
+            None
+        };
+
+        let dx = if let Some(ref dy_active) = dy_for_x {
+            // Version-check only the weights whose output branch received a gradient.
+            let wq_val = if gq_opt.is_some() {
+                Some(require_qkv_saved(&saved_wq, "w_q")?)
+            } else {
+                None
+            };
+            let wk_val = if gk_opt.is_some() {
+                Some(require_qkv_saved(&saved_wk, "w_k")?)
+            } else {
+                None
+            };
+            let wv_val = if gv_opt.is_some() {
+                Some(require_qkv_saved(&saved_wv, "w_v")?)
+            } else {
+                None
+            };
+
+            let dx_2d = match (is_grad_enabled(), saved_low_w.as_ref()) {
+                (false, Some(saved_low_w)) => {
+                    let full_low_w = saved_low_w.check_and_get()?;
+                    match (gq_opt.is_some(), gk_opt.is_some(), gv_opt.is_some()) {
+                        (true, true, true) => dy_active.matmul(full_low_w)?,
+                        (true, false, false) => dy_active.matmul(&full_low_w.narrow(0, 0, dq)?)?,
+                        (false, true, false) => dy_active.matmul(&full_low_w.narrow(0, dq, dk)?)?,
+                        (false, false, true) => {
+                            dy_active.matmul(&full_low_w.narrow(0, dq + dk, dv)?)?
+                        }
+                        (true, true, false) => {
+                            dy_active.matmul(&full_low_w.narrow(0, 0, dq + dk)?)?
+                        }
+                        (false, true, true) => {
+                            dy_active.matmul(&full_low_w.narrow(0, dq, dk + dv)?)?
+                        }
+                        (true, false, true) => {
+                            let lq = full_low_w.narrow(0, 0, dq)?;
+                            let lv = full_low_w.narrow(0, dq + dk, dv)?;
+                            let low_w = Tensor::cat(&[&lq, &lv], 0)?;
+                            dy_active.matmul(&low_w)?
+                        }
+                        (false, false, false) => unreachable!(),
+                    }
+                }
+                (false, None) => {
+                    let low_w = if let (Some(wq), Some(wk), Some(wv)) = (wq_val, wk_val, wv_val) {
+                        let w_cat = try_concat_contiguous_qkv_weights(wq, wk, wv, dq, dk, total, d)
+                            .map(Ok)
+                            .unwrap_or_else(|| Tensor::cat(&[wq, wk, wv], 0))?;
+                        w_cat.to_dtype(act_dt)?
+                    } else {
+                        let active_w: Vec<&Tensor> =
+                            [wq_val, wk_val, wv_val].into_iter().flatten().collect();
+                        if active_w.len() == 1 {
+                            active_w[0].to_dtype(act_dt)?
+                        } else {
+                            Tensor::cat(&active_w, 0)?.to_dtype(act_dt)?
+                        }
+                    };
+                    dy_active.matmul(&low_w)?
+                }
+                (true, _) => {
+                    let active_w: Vec<&Tensor> =
+                        [wq_val, wk_val, wv_val].into_iter().flatten().collect();
+                    let low_w = if active_w.len() == 1 {
+                        active_w[0].to_dtype(act_dt)?
+                    } else {
+                        Tensor::cat(&active_w, 0)?.to_dtype(act_dt)?
+                    };
+                    dy_active.matmul(&low_w)?
+                }
+            };
+            Some(dx_2d.reshape(src.dims())?)
+        } else {
+            None
+        };
+
+        let (dw_q, dw_k, dw_v) = if want_wq || want_wk || want_wv {
+            let x_val = require_qkv_saved(&saved_x, "input")?;
+            let x_2d = x_val.reshape(&[rows, d])?;
+
+            let mut want_g: Vec<(usize, &Tensor, usize)> = Vec::with_capacity(3);
+            if let Some(g) = gq_opt.as_ref().filter(|_| want_wq) {
+                want_g.push((0, g, dq));
+            }
+            if let Some(g) = gk_opt.as_ref().filter(|_| want_wk) {
+                want_g.push((1, g, dk));
+            }
+            if let Some(g) = gv_opt.as_ref().filter(|_| want_wv) {
+                want_g.push((2, g, dv));
+            }
+
+            let dy_for_dw = if want_g.len() == active_g.len() {
+                match dy_for_x {
+                    Some(t) => t,
+                    None => pack_active(&active_g)?,
+                }
+            } else {
+                drop(dy_for_x);
+                let slices: Vec<(&Tensor, usize)> =
+                    want_g.iter().map(|&(_, g, dim)| (g, dim)).collect();
+                pack_active(&slices)?
+            };
+            let dw = dy_for_dw.transpose(0, 1)?.matmul_fp32_out(&x_2d)?;
+
+            let mut outs: [Option<Tensor>; 3] = [None, None, None];
+            if want_g.len() == 1 {
+                outs[want_g[0].0] = Some(dw);
+            } else {
+                let mut off = 0usize;
+                for &(slot, _, dim) in &want_g {
+                    outs[slot] = Some(dw.narrow(0, off, dim)?);
+                    off += dim;
+                }
+            }
+            let [dq_out, dk_out, dv_out] = outs;
+            (dq_out, dk_out, dv_out)
+        } else {
+            (None, None, None)
+        };
+
+        Ok(vec![dx, dw_q, dw_k, dw_v])
+    }
+
+    fn release_variables(&self) {
+        self.shared.state.release();
+    }
+}
+
 impl Tensor {
     /// CUDA linear layer with FP16 or BF16 GEMM operands and an FP32 master weight gradient.
     pub fn linear_fp32_grad(&self, weight: &Tensor, fp32_out: bool) -> FireResult<Self> {
@@ -618,6 +958,375 @@ impl Tensor {
         drop((wt, low_w));
         let dtype = if fp32_out { DType::F32 } else { act_dt };
         Ok(Self::from_buffer_with_grad(buf, shape, dtype, grad_fn))
+    }
+
+    /// Fused CUDA QKV linear projection with FP16/BF16 GEMM operands and FP32 master weight grads.
+    ///
+    /// Executes one concatenated GEMM and one split launch in forward, and packs gradients for
+    /// one `dx` GEMM and one FP32-output `dw` GEMM in multi-output backward.
+    pub fn qkv_linear_fp32_grad(
+        &self,
+        w_q: &Tensor,
+        w_k: &Tensor,
+        w_v: &Tensor,
+    ) -> FireResult<(Self, Self, Self)> {
+        self.qkv_linear_fp32_grad_with_recast(w_q, w_k, w_v, recast_linear_bwd_enabled())
+    }
+
+    pub(crate) fn qkv_linear_fp32_grad_with_recast(
+        &self,
+        w_q: &Tensor,
+        w_k: &Tensor,
+        w_v: &Tensor,
+        recast_bwd: bool,
+    ) -> FireResult<(Self, Self, Self)> {
+        validate_same_device("qkv_linear_fp32_grad", self, w_q)?;
+        validate_same_device("qkv_linear_fp32_grad", self, w_k)?;
+        validate_same_device("qkv_linear_fp32_grad", self, w_v)?;
+        if !matches!(self.device(), Device::Cuda(_)) {
+            return Err(FireError::DeviceMismatch(
+                "qkv_linear_fp32_grad requires CUDA".into(),
+            ));
+        }
+        if !matches!(self.dtype(), DType::F16 | DType::BF16)
+            || w_q.dtype() != DType::F32
+            || w_k.dtype() != DType::F32
+            || w_v.dtype() != DType::F32
+        {
+            return Err(FireError::DTypeMismatch(
+                "qkv_linear_fp32_grad requires FP16 or BF16 input and FP32 weights".into(),
+            ));
+        }
+        if self.rank() < 1 {
+            return Err(FireError::ShapeMismatch(format!(
+                "qkv_linear_fp32_grad requires at least 1D input, got {}",
+                self.shape()
+            )));
+        }
+        if w_q.rank() != 2 || w_k.rank() != 2 || w_v.rank() != 2 {
+            return Err(FireError::ShapeMismatch(format!(
+                "qkv_linear_fp32_grad requires 2D weight matrices, got {}, {}, {}",
+                w_q.shape(),
+                w_k.shape(),
+                w_v.shape()
+            )));
+        }
+        let leading = &self.dims()[..self.rank() - 1];
+        let d = self.dims()[self.rank() - 1];
+        if w_q.dims()[1] != d || w_k.dims()[1] != d || w_v.dims()[1] != d {
+            return Err(FireError::ShapeMismatch(format!(
+                "qkv_linear_fp32_grad input feature dim {d} does not match weights {}, {}, {}",
+                w_q.shape(),
+                w_k.shape(),
+                w_v.shape()
+            )));
+        }
+        let rows = leading.iter().try_fold(1usize, |acc, &dim| {
+            acc.checked_mul(dim).ok_or_else(|| {
+                FireError::InvalidArgument(
+                    "qkv_linear_fp32_grad leading dimension product overflow".into(),
+                )
+            })
+        })?;
+        let (dq, dk, dv) = (w_q.dims()[0], w_k.dims()[0], w_v.dims()[0]);
+        let total = dq
+            .checked_add(dk)
+            .and_then(|v| v.checked_add(dv))
+            .ok_or_else(|| {
+                FireError::InvalidArgument("qkv_linear_fp32_grad output dimension overflow".into())
+            })?;
+
+        let act_dt = self.dtype();
+        let src = if self.is_contiguous() {
+            self.clone()
+        } else {
+            self.contiguous()?
+        };
+
+        let (low_w, q_buf, k_buf, v_buf) = no_grad(|| -> FireResult<_> {
+            let w_cat = try_concat_contiguous_qkv_weights(w_q, w_k, w_v, dq, dk, total, d)
+                .map(Ok)
+                .unwrap_or_else(|| Tensor::cat(&[w_q, w_k, w_v], 0))?;
+            let low_w = w_cat.to_dtype(act_dt)?;
+            drop(w_cat);
+            let wt = low_w.transpose(0, 1)?;
+            let x_2d = src.reshape(&[rows, d])?;
+            let (qkv_shape, qkv_buf) =
+                Tensor::with_two_views(&x_2d, &wt, fire_backend::run_matmul_nd)?;
+            let qkv = Tensor::from_storage_buffer(qkv_buf, qkv_shape, act_dt);
+            let (q_buf, k_buf, v_buf) =
+                qkv.with_view(|v| fire_backend::run_qkv_split_last_dim_cuda(v, dq, dk, dv))?;
+            drop((qkv, wt, x_2d));
+            Ok((low_w, q_buf, k_buf, v_buf))
+        })?;
+
+        let make_shape = |out_d: usize| -> Shape {
+            let mut dims = Vec::with_capacity(leading.len() + 1);
+            dims.extend_from_slice(leading);
+            dims.push(out_d);
+            Shape::from(dims)
+        };
+        let q_shape = make_shape(dq);
+        let k_shape = make_shape(dk);
+        let v_shape = make_shape(dv);
+
+        let grad_on = is_grad_enabled();
+        let q_req = grad_on && (src.requires_grad() || w_q.requires_grad());
+        let k_req = grad_on && (src.requires_grad() || w_k.requires_grad());
+        let v_req = grad_on && (src.requires_grad() || w_v.requires_grad());
+        if !(q_req || k_req || v_req) {
+            drop(low_w);
+            return Ok((
+                Self::from_storage_buffer(q_buf, q_shape, act_dt),
+                Self::from_storage_buffer(k_buf, k_shape, act_dt),
+                Self::from_storage_buffer(v_buf, v_shape, act_dt),
+            ));
+        }
+
+        let any_w_req = w_q.requires_grad() || w_k.requires_grad() || w_v.requires_grad();
+        let saved_x = any_w_req.then(|| SavedTensor::save(&src)).transpose()?;
+        let saved_low_w = (src.requires_grad() && !recast_bwd)
+            .then(|| SavedTensor::save(&low_w))
+            .transpose()?;
+        let saved_wq = src
+            .requires_grad()
+            .then(|| SavedTensor::save(w_q))
+            .transpose()?;
+        let saved_wk = src
+            .requires_grad()
+            .then(|| SavedTensor::save(w_k))
+            .transpose()?;
+        let saved_wv = src
+            .requires_grad()
+            .then(|| SavedTensor::save(w_v))
+            .transpose()?;
+        drop(low_w);
+
+        let shared = Arc::new(QkvLinearFp32GradShared {
+            state: SavedSlot::new((
+                src,
+                w_q.clone(),
+                w_k.clone(),
+                w_v.clone(),
+                saved_x,
+                saved_low_w,
+                saved_wq,
+                saved_wk,
+                saved_wv,
+            )),
+            rows,
+            d,
+            dq,
+            dk,
+            dv,
+            liveness: Arc::new(()),
+        });
+        let group_id = next_multi_output_group_id();
+        let make_out = |buf, shape, out_idx, req: bool| {
+            let grad_fn: Option<Arc<dyn GradNode>> = req.then(|| {
+                Arc::new(QkvLinearFp32GradBackward {
+                    shared: Arc::clone(&shared),
+                    group_id,
+                    out_idx,
+                }) as Arc<dyn GradNode>
+            });
+            Self::from_buffer_with_grad(buf, shape, act_dt, grad_fn)
+        };
+        Ok((
+            make_out(q_buf, q_shape, 0, q_req),
+            make_out(k_buf, k_shape, 1, k_req),
+            make_out(v_buf, v_shape, 2, v_req),
+        ))
+    }
+
+    /// Dynamically quantizes floating-point `self` into `F8E4M3Fn` or `F8E5M2`, returning
+    /// `(quantized_fp8, inv_scale [1] F32)` with optional contiguous 2D transpose.
+    pub fn fp8_quantize(&self, fp8_dtype: DType, transpose: bool) -> FireResult<(Self, Self)> {
+        validate_float_dtype("fp8_quantize", self)?;
+        let fp8_max: f32 = match fp8_dtype {
+            DType::F8E4M3Fn => 448.0,
+            DType::F8E5M2 => 57_344.0,
+            other => {
+                return Err(FireError::DTypeMismatch(format!(
+                    "fp8_quantize requires F8E4M3Fn or F8E5M2, got {other}"
+                )));
+            }
+        };
+        if transpose && self.rank() != 2 {
+            return Err(FireError::ShapeMismatch(format!(
+                "fp8_quantize with transpose=true requires a 2D tensor, got {}",
+                self.shape()
+            )));
+        }
+        let out_shape = if transpose {
+            Shape::new(&[self.dims()[1], self.dims()[0]])
+        } else {
+            self.shape().clone()
+        };
+
+        if matches!(self.device(), Device::Cuda(_)) {
+            let cast_buf;
+            let src = if matches!(self.dtype(), DType::F32 | DType::F16 | DType::BF16) {
+                self
+            } else {
+                cast_buf = no_grad(|| self.to_dtype(DType::F32))?;
+                &cast_buf
+            };
+            let (fp8_buf, inv_scale_buf) = src.with_view(|view| {
+                fire_backend::run_fp8_quantize_cuda(view, fp8_dtype, transpose)
+            })?;
+            let fp8_t = Self::from_storage_buffer(fp8_buf, out_shape, fp8_dtype);
+            let inv_scale_t =
+                Self::from_storage_buffer(inv_scale_buf, Shape::new(&[1]), DType::F32);
+            return Ok((fp8_t, inv_scale_t));
+        }
+
+        if self.device() == Device::Meta {
+            let fp8_t = Tensor::zeros(out_shape.dims(), fp8_dtype, Device::Meta)?;
+            let inv_scale_t = Tensor::ones(&[1], DType::F32, Device::Meta)?;
+            return Ok((fp8_t, inv_scale_t));
+        }
+
+        no_grad(|| -> FireResult<(Self, Self)> {
+            let dev = self.device();
+            if self.numel() == 0 {
+                let inv_scale = (1e-12_f64 / f64::from(fp8_max)) as f32;
+                let fp8_t = Tensor::zeros(out_shape.dims(), fp8_dtype, dev)?;
+                let inv_scale_t = Tensor::full(&[1], inv_scale, dev)?;
+                return Ok((fp8_t, inv_scale_t));
+            }
+            let x32 = if self.dtype() == DType::F32 {
+                self.clone()
+            } else {
+                self.to_dtype(DType::F32)?
+            };
+            let amax = f64::from(if x32.rank() == 0 {
+                x32.abs()?.item_f32()?
+            } else {
+                x32.abs()?.amax(&[], false)?.item_f32()?
+            });
+            let denom = if amax.is_nan() {
+                amax
+            } else {
+                amax.max(1e-12_f64)
+            };
+            let scale_d = f64::from(fp8_max) / denom;
+            let scale = scale_d as f32;
+            let inv_scale = (1.0_f64 / scale_d) as f32;
+            let scale_t = scalar_const_like(scale, &x32)?;
+            let max_f64 = f64::from(fp8_max);
+            let saturated = x32.mul(&scale_t)?.clamp(Some(-max_f64), Some(max_f64))?;
+            let mut q = saturated.to_dtype(fp8_dtype)?;
+            if transpose {
+                q = q.transpose(0, 1)?.contiguous()?;
+            }
+            let inv_scale_t = Tensor::full(&[1], inv_scale, dev)?;
+            Ok((q, inv_scale_t))
+        })
+    }
+
+    /// FP8 scaled 2D GEMM `((self * scale_a) @ (other * scale_b)) + bias` consuming 1-element
+    /// device-resident `F32` scale tensors with zero host synchronization.
+    pub fn scaled_mm_device_scales(
+        &self,
+        other: &Tensor,
+        scale_a: &Tensor,
+        scale_b: &Tensor,
+        bias: Option<&Tensor>,
+        out_dtype: DType,
+        use_fast_accum: bool,
+    ) -> FireResult<Self> {
+        validate_same_device("scaled_mm_device_scales", self, other)?;
+        validate_same_device("scaled_mm_device_scales", self, scale_a)?;
+        validate_same_device("scaled_mm_device_scales", self, scale_b)?;
+        if let Some(bi) = bias {
+            validate_same_device("scaled_mm_device_scales", self, bi)?;
+        }
+        if self.rank() != 2 || other.rank() != 2 {
+            return Err(FireError::ShapeMismatch(format!(
+                "scaled_mm_device_scales requires 2D inputs, got {} and {}",
+                self.shape(),
+                other.shape()
+            )));
+        }
+        let (m, k_a) = (self.dims()[0], self.dims()[1]);
+        let (k_b, n) = (other.dims()[0], other.dims()[1]);
+        if k_a != k_b {
+            return Err(FireError::ShapeMismatch(format!(
+                "scaled_mm_device_scales inner dimension mismatch: {} vs {}",
+                self.shape(),
+                other.shape()
+            )));
+        }
+        if !matches!(self.dtype(), DType::F8E4M3Fn | DType::F8E5M2)
+            || !matches!(other.dtype(), DType::F8E4M3Fn | DType::F8E5M2)
+        {
+            return Err(FireError::DTypeMismatch(format!(
+                "scaled_mm_device_scales requires FP8 inputs (F8E4M3Fn or F8E5M2), got {} and {}",
+                self.dtype(),
+                other.dtype()
+            )));
+        }
+        if scale_a.dtype() != DType::F32 || scale_b.dtype() != DType::F32 {
+            return Err(FireError::DTypeMismatch(format!(
+                "scaled_mm_device_scales scales must be F32, got {} and {}",
+                scale_a.dtype(),
+                scale_b.dtype()
+            )));
+        }
+        if scale_a.numel() != 1 || scale_b.numel() != 1 {
+            return Err(FireError::ShapeMismatch(format!(
+                "scaled_mm_device_scales scales must have 1 element, got {} and {}",
+                scale_a.shape(),
+                scale_b.shape()
+            )));
+        }
+        if !matches!(out_dtype, DType::F32 | DType::BF16 | DType::F16) {
+            return Err(FireError::DTypeMismatch(format!(
+                "scaled_mm_device_scales out_dtype must be F32, BF16, or F16, got {out_dtype}"
+            )));
+        }
+        if let Some(bi) = bias {
+            if bi.rank() != 1 || bi.dims()[0] != n {
+                return Err(FireError::ShapeMismatch(format!(
+                    "scaled_mm_device_scales bias must have shape [{n}], got {}",
+                    bi.shape()
+                )));
+            }
+            if !bi.dtype().is_floating_point() {
+                return Err(FireError::DTypeMismatch(format!(
+                    "scaled_mm_device_scales bias must have a floating-point dtype, got {}",
+                    bi.dtype()
+                )));
+            }
+        }
+
+        let out_shape = Shape::try_new(&[m, n])?;
+        let out_buf = match bias {
+            Some(bi) => Tensor::with_views(&[self, other, scale_a, scale_b, bi], |v| {
+                fire_backend::run_scaled_mm_device_scales(
+                    v[0],
+                    v[1],
+                    v[2],
+                    v[3],
+                    Some(v[4]),
+                    out_dtype,
+                    use_fast_accum,
+                )
+            })?,
+            None => Tensor::with_views(&[self, other, scale_a, scale_b], |v| {
+                fire_backend::run_scaled_mm_device_scales(
+                    v[0],
+                    v[1],
+                    v[2],
+                    v[3],
+                    None,
+                    out_dtype,
+                    use_fast_accum,
+                )
+            })?,
+        };
+        Ok(Self::from_storage_buffer(out_buf, out_shape, out_dtype))
     }
 
     /// CUDA FP16 or BF16 matrices with FP32 accumulation and output.
@@ -910,6 +1619,211 @@ mod create_graph_tests {
             .clone()
             .expect("gd2");
         assert_close("dot.g2", &gd2.to_f32_vec()?, &[2.0, 2.0, 2.0], 1e-5);
+        Ok(())
+    }
+
+    struct MockCudaGuard {
+        ordinal: usize,
+    }
+
+    impl MockCudaGuard {
+        fn install(ordinal: usize) -> FireResult<Self> {
+            let ctx = fire_backend::cuda::ops_dispatch::new_mock_cuda_context(ordinal)?;
+            let _ = fire_backend::cuda::ops_dispatch::install_test_cuda_context(ordinal, ctx);
+            Ok(Self { ordinal })
+        }
+    }
+
+    impl Drop for MockCudaGuard {
+        fn drop(&mut self) {
+            let _ = fire_backend::cuda::ops_dispatch::remove_test_cuda_context(self.ordinal);
+        }
+    }
+
+    #[test]
+    fn qkv_linear_1d_per_output_req_conditional_save_active_slice_and_fp8_cast() -> FireResult<()> {
+        use fire_types::{DType, FireError};
+
+        let _guard = MockCudaGuard::install(881)?;
+        let dev = Device::Cuda(881);
+
+        let wq_cpu = Tensor::deterministic_sin(&[4, 6], 2.0, 0.4, Device::Cpu)?;
+        let wk_cpu = Tensor::deterministic_sin(&[4, 6], 3.0, 0.4, Device::Cpu)?;
+        let wv_cpu = Tensor::deterministic_sin(&[4, 6], 4.0, 0.4, Device::Cpu)?;
+
+        // 1. 1D [D] input parity vs linear_fp32_grad, and 0D rejection.
+        let x1d_cpu = Tensor::deterministic_sin(&[6], 1.0, 0.5, Device::Cpu)?;
+        let x1 = x1d_cpu
+            .to_device(dev)?
+            .to_dtype(DType::F16)?
+            .detach()
+            .with_requires_grad(true);
+        let wq1 = wq_cpu.to_device(dev)?.detach().with_requires_grad(true);
+        let wk1 = wk_cpu.to_device(dev)?.detach().with_requires_grad(true);
+        let wv1 = wv_cpu.to_device(dev)?.detach().with_requires_grad(true);
+        let (q1, k1, v1) = x1.qkv_linear_fp32_grad(&wq1, &wk1, &wv1)?;
+        assert_eq!(
+            (q1.dims(), k1.dims(), v1.dims()),
+            (&[4][..], &[4][..], &[4][..])
+        );
+
+        let x2 = x1.detach().clone_tensor()?.with_requires_grad(true);
+        let wq2 = wq1.detach().clone_tensor()?.with_requires_grad(true);
+        let wk2 = wk1.detach().clone_tensor()?.with_requires_grad(true);
+        let wv2 = wv1.detach().clone_tensor()?.with_requires_grad(true);
+        let q2 = x2.linear_fp32_grad(&wq2, false)?;
+        let k2 = x2.linear_fp32_grad(&wk2, false)?;
+        let v2 = x2.linear_fp32_grad(&wv2, false)?;
+        assert_close("1d_q", &q1.to_f32_vec()?, &q2.to_f32_vec()?, 2e-2);
+        assert_close("1d_k", &k1.to_f32_vec()?, &k2.to_f32_vec()?, 2e-2);
+        assert_close("1d_v", &v1.to_f32_vec()?, &v2.to_f32_vec()?, 2e-2);
+
+        q1.to_dtype(DType::F32)?
+            .sum_dims(&[], false)?
+            .add(&k1.to_dtype(DType::F32)?.sum_dims(&[], false)?)?
+            .add(&v1.to_dtype(DType::F32)?.sum_dims(&[], false)?)?
+            .backward()?;
+        q2.to_dtype(DType::F32)?
+            .sum_dims(&[], false)?
+            .add(&k2.to_dtype(DType::F32)?.sum_dims(&[], false)?)?
+            .add(&v2.to_dtype(DType::F32)?.sum_dims(&[], false)?)?
+            .backward()?;
+        let dx1 = x1.grad().expect("1d dx");
+        assert_eq!(dx1.dims(), &[6]);
+        assert_close(
+            "1d_dx",
+            &dx1.to_f32_vec()?,
+            &x2.grad().unwrap().to_f32_vec()?,
+            2e-2,
+        );
+        assert_close(
+            "1d_dwq",
+            &wq1.grad().unwrap().to_f32_vec()?,
+            &wq2.grad().unwrap().to_f32_vec()?,
+            2e-2,
+        );
+
+        let x0d = Tensor::full_with_dtype(&[], 1.0, DType::F16, dev)?;
+        assert!(matches!(
+            x0d.qkv_linear_fp32_grad(&wq1, &wk1, &wv1),
+            Err(FireError::ShapeMismatch(_))
+        ));
+
+        // 2. Per-output requires_grad + conditional weight saving when x is frozen.
+        let xf = Tensor::deterministic_sin(&[2, 6], 5.0, 0.5, Device::Cpu)?
+            .to_device(dev)?
+            .to_dtype(DType::F16)?
+            .detach();
+        let wqf = wq_cpu.to_device(dev)?.detach().with_requires_grad(true);
+        let wkf = wk_cpu.to_device(dev)?.detach();
+        let wvf = wv_cpu.to_device(dev)?.detach();
+        let (qf, kf, vf) = xf.qkv_linear_fp32_grad(&wqf, &wkf, &wvf)?;
+        assert!(qf.requires_grad());
+        assert!(!kf.requires_grad());
+        assert!(!vf.requires_grad());
+        // Mutating weights when x is frozen must not trigger VersionMismatch.
+        crate::autograd::no_grad(|| -> FireResult<()> {
+            wkf.fill_(1.0)?;
+            wvf.fill_(2.0)?;
+            Ok(())
+        })?;
+        qf.to_dtype(DType::F32)?.sum_dims(&[], false)?.backward()?;
+        assert!(wqf.grad().is_some());
+        assert!(wkf.grad().is_none());
+        assert!(wvf.grad().is_none());
+
+        // 3. Active-slice backward avoids NaN/Inf from unused weights across cached, recast,
+        //    and create_graph=true paths, and skips version checks on unused weights.
+        for recast_bwd in [false, true] {
+            let xa = Tensor::deterministic_sin(&[2, 6], 7.0, 0.5, Device::Cpu)?
+                .to_device(dev)?
+                .to_dtype(DType::F16)?
+                .detach()
+                .with_requires_grad(true);
+            let wqa = wq_cpu.to_device(dev)?.detach().with_requires_grad(true);
+            let wka = Tensor::full(&[4, 6], f32::NAN, dev)?.with_requires_grad(true);
+            let wva = wv_cpu.to_device(dev)?.detach().with_requires_grad(true);
+            let (qa, _ka, _va) =
+                xa.qkv_linear_fp32_grad_with_recast(&wqa, &wka, &wva, recast_bwd)?;
+
+            // Mutating unused w_k after forward must not fail version checks on Q-only backward.
+            crate::autograd::no_grad(|| wka.fill_(f64::INFINITY))?;
+
+            let x_ref = xa.detach().clone_tensor()?.with_requires_grad(true);
+            let wq_ref = wqa.detach().clone_tensor()?.with_requires_grad(true);
+            let q_ref = x_ref.linear_fp32_grad(&wq_ref, false)?;
+
+            let loss_q = qa.to_dtype(DType::F32)?.sum_dims(&[], false)?;
+            let g1 = grad_ext(
+                std::slice::from_ref(&loss_q),
+                &[xa.clone(), wqa.clone(), wka.clone()],
+                None,
+                false,
+                true,
+                true,
+            )?;
+            let g_x1 = g1[0].as_ref().expect("active dx");
+            let g_wq1 = g1[1].as_ref().expect("active dwq");
+            assert!(g1[2].is_none(), "unused w_k must receive None grad");
+            assert!(g_x1.to_f32_vec()?.iter().all(|v| v.is_finite()));
+            assert!(g_wq1.to_f32_vec()?.iter().all(|v| v.is_finite()));
+
+            // 2nd-order differentiation through active dx must not connect to unused w_k.
+            let g2 = grad_ext(
+                &[g_x1.to_dtype(DType::F32)?.sum_dims(&[], false)?],
+                &[wqa.clone(), wka.clone()],
+                None,
+                false,
+                false,
+                true,
+            )?;
+            assert!(g2[0].is_some());
+            assert!(g2[1].is_none(), "create_graph must not attach unused w_k");
+
+            // Standard (non-create_graph) backward parity with NaN in w_k.
+            let xa2 = xa.detach().clone_tensor()?.with_requires_grad(true);
+            let wqa2 = wqa.detach().clone_tensor()?.with_requires_grad(true);
+            let wka2 = Tensor::full(&[4, 6], f32::NAN, dev)?.with_requires_grad(true);
+            let wva2 = wva.detach().clone_tensor()?.with_requires_grad(true);
+            let (qa2, _ka2, _va2) =
+                xa2.qkv_linear_fp32_grad_with_recast(&wqa2, &wka2, &wva2, recast_bwd)?;
+            qa2.to_dtype(DType::F32)?.sum_dims(&[], false)?.backward()?;
+            q_ref
+                .to_dtype(DType::F32)?
+                .sum_dims(&[], false)?
+                .backward()?;
+            assert!(wka2.grad().is_none());
+            assert!(wva2.grad().is_none());
+            assert_close(
+                "active_dx",
+                &xa2.grad().unwrap().to_f32_vec()?,
+                &x_ref.grad().unwrap().to_f32_vec()?,
+                2e-2,
+            );
+            assert_close(
+                "active_dwq",
+                &wqa2.grad().unwrap().to_f32_vec()?,
+                &wq_ref.grad().unwrap().to_f32_vec()?,
+                2e-2,
+            );
+        }
+
+        // 4. CUDA fp8_quantize casts non-F32/F16/BF16 inputs (F64, F8E4M3Fn) to F32 first.
+        let vals_f64 = [0.5f64, -1.25, 2.0, -0.75, 1.5, 0.25];
+        let a_f64_cpu = Tensor::from_f64(&vals_f64, &[2, 3], Device::Cpu)?;
+        let a_f64_cuda = Tensor::from_f64(&vals_f64, &[2, 3], dev)?;
+        for transpose in [false, true] {
+            let (qc, sc) = a_f64_cpu.fp8_quantize(DType::F8E4M3Fn, transpose)?;
+            let (qg, sg) = a_f64_cuda.fp8_quantize(DType::F8E4M3Fn, transpose)?;
+            assert_eq!(qg.dims(), qc.dims());
+            assert_eq!(qg.dtype(), DType::F8E4M3Fn);
+            assert_close("fp8_f64_q", &qg.to_f32_vec()?, &qc.to_f32_vec()?, 1e-5);
+            assert_close("fp8_f64_s", &sg.to_f32_vec()?, &sc.to_f32_vec()?, 1e-6);
+
+            let (re_q, re_s) = qg.fp8_quantize(DType::F8E5M2, transpose)?;
+            assert_eq!(re_q.dtype(), DType::F8E5M2);
+            assert!(re_s.to_f32_vec()?[0].is_finite());
+        }
         Ok(())
     }
 }

@@ -1484,22 +1484,12 @@ pub fn run_index_fill(
     }
 }
 
-// ============================================================================
-// FP8 Scaled Matrix Multiplication (`scaled_mm`)
-// ============================================================================
-
-/// Dispatches 2D FP8 scaled GEMM `((a * scale_a) @ (b * scale_b)) + bias` natively across
-/// CPU, OpenCL iGPU (zero host fallback), and Meta.
-#[allow(clippy::too_many_arguments)]
-pub fn run_scaled_mm(
+fn validate_scaled_mm_inputs(
     a: TensorView<'_>,
     b: TensorView<'_>,
-    scale_a: f32,
-    scale_b: f32,
     bias: Option<TensorView<'_>>,
     out_dtype: DType,
-    use_fast_accum: bool,
-) -> FireResult<StorageBuffer> {
+) -> FireResult<usize> {
     ensure_same_device(a.device(), b.device(), "scaled_mm")?;
     if let Some(bv) = bias {
         ensure_same_device(a.device(), bv.device(), "scaled_mm")?;
@@ -1547,12 +1537,51 @@ pub fn run_scaled_mm(
             )));
         }
     }
-    let out_bytes = m
-        .checked_mul(n)
+    m.checked_mul(n)
         .and_then(|v| v.checked_mul(out_dtype.byte_size()))
-        .ok_or_else(|| {
-            FireError::OutOfBounds("scaled_mm: output byte size overflows usize".into())
-        })?;
+        .ok_or_else(|| FireError::OutOfBounds("scaled_mm: output byte size overflows usize".into()))
+}
+
+fn validate_scale_view(scale: TensorView<'_>, label: &str) -> FireResult<()> {
+    if scale.shape.checked_numel()? != 1 {
+        return Err(FireError::ShapeMismatch(format!(
+            "scaled_mm: {label} must have 1 element, got shape {}",
+            scale.shape
+        )));
+    }
+    if !scale.dtype.is_floating_point() {
+        return Err(FireError::DTypeMismatch(format!(
+            "scaled_mm: {label} must have a floating-point dtype, got {}",
+            scale.dtype
+        )));
+    }
+    Ok(())
+}
+
+fn read_scale_view_f32(scale: TensorView<'_>, label: &str) -> FireResult<f32> {
+    validate_scale_view(scale, label)?;
+    match scale.buf {
+        StorageBuffer::Cpu(b) => cpu::read_float_at(b.as_slice(), scale.dtype, scale.offset),
+        _ => {
+            let bytes = scale.buf.copy_to_host_bytes()?;
+            cpu::read_float_at(&bytes, scale.dtype, scale.offset)
+        }
+    }
+}
+
+/// Dispatches 2D FP8 scaled GEMM `((a * scale_a) @ (b * scale_b)) + bias` natively across
+/// CPU, CUDA, OpenCL iGPU (zero host fallback), and Meta.
+#[allow(clippy::too_many_arguments)]
+pub fn run_scaled_mm(
+    a: TensorView<'_>,
+    b: TensorView<'_>,
+    scale_a: f32,
+    scale_b: f32,
+    bias: Option<TensorView<'_>>,
+    out_dtype: DType,
+    use_fast_accum: bool,
+) -> FireResult<StorageBuffer> {
+    let out_bytes = validate_scaled_mm_inputs(a, b, bias, out_dtype)?;
 
     match a.device() {
         Device::Cpu => {
@@ -1602,7 +1631,13 @@ pub fn run_scaled_mm(
             record_meta_op();
             Ok(meta::alloc_zeroed(out_bytes))
         }
-        dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback(dev, || {
+        Device::Cuda(ord) => {
+            let ctx = cuda::cuda_context_for_ordinal(ord)?;
+            let out = ctx.run_scaled_mm(a, b, scale_a, scale_b, bias, out_dtype, use_fast_accum)?;
+            record_cuda_op(ord);
+            Ok(StorageBuffer::Cuda(out))
+        }
+        dev @ Device::Rocm(_) => run_discrete_gpu_host_fallback(dev, || {
             let ha = host_copy_buffer(a)?;
             let hb = host_copy_buffer(b)?;
             let hbias = bias.map(host_copy_buffer).transpose()?;
@@ -1622,6 +1657,56 @@ pub fn run_scaled_mm(
             )
         }),
     }
+}
+
+/// Dispatches 2D FP8 scaled GEMM with 1-element tensor scales `scale_a` and `scale_b`.
+///
+/// On `Device::Cuda(ord)` when both scales are 1-element `F32` views on the same
+/// `Device::Cuda(ord)`, executes natively via `CudaContext::run_scaled_mm_device_scales` with
+/// zero `DtoH` sync; otherwise reads the 1-element scales and delegates to [`run_scaled_mm`].
+#[allow(clippy::too_many_arguments)]
+pub fn run_scaled_mm_device_scales(
+    a: TensorView<'_>,
+    b: TensorView<'_>,
+    scale_a: TensorView<'_>,
+    scale_b: TensorView<'_>,
+    bias: Option<TensorView<'_>>,
+    out_dtype: DType,
+    use_fast_accum: bool,
+) -> FireResult<StorageBuffer> {
+    let out_bytes = validate_scaled_mm_inputs(a, b, bias, out_dtype)?;
+    validate_scale_view(scale_a, "scale_a")?;
+    validate_scale_view(scale_b, "scale_b")?;
+
+    if a.device() == Device::Meta {
+        record_meta_op();
+        return Ok(meta::alloc_zeroed(out_bytes));
+    }
+
+    if let Device::Cuda(ord) = a.device() {
+        if scale_a.device() == Device::Cuda(ord)
+            && scale_b.device() == Device::Cuda(ord)
+            && scale_a.dtype == DType::F32
+            && scale_b.dtype == DType::F32
+        {
+            let ctx = cuda::cuda_context_for_ordinal(ord)?;
+            let out = ctx.run_scaled_mm_device_scales(
+                a,
+                b,
+                scale_a,
+                scale_b,
+                bias,
+                out_dtype,
+                use_fast_accum,
+            )?;
+            record_cuda_op(ord);
+            return Ok(StorageBuffer::Cuda(out));
+        }
+    }
+
+    let sa = read_scale_view_f32(scale_a, "scale_a")?;
+    let sb = read_scale_view_f32(scale_b, "scale_b")?;
+    run_scaled_mm(a, b, sa, sb, bias, out_dtype, use_fast_accum)
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reproducible NanoChat PyTorch vs. Fire benchmark & 8-family operator micro-profiler for NVIDIA CUDA GPUs.
 
-Implements the benchmarking protocol in `fire/.AGENTS.md`:
+Implements the benchmarking protocol in `fire/AGENTS.md`:
 - End-to-end training timing with synchronization only around the complete step.
 - A separate, synchronized phase breakdown for forward, backward, AdamW, and Muon.
 - Isolated fresh child OS processes for unbiased peak CPU RAM (`VmHWM`) and peak discrete GPU VRAM

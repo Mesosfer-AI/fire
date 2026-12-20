@@ -1,5 +1,5 @@
 //! Fused extended cross-entropy, RMSNorm backward, analytical unary backward, fused residual
-//! MLP/ReLU^2 blocks, embedding forward/backward (including deterministic mode), and RoPE.
+//! MLP/ReLU^2 blocks, and RoPE (embedding kernels live in `embed_fast`).
 
 use fire_types::{DType, FireError, FireResult, Shape};
 
@@ -9,8 +9,7 @@ use super::{
     ensure_buf_capacity, grid_1d_strided, CudaBufRef, BLOCK_1D,
 };
 use crate::cpu::fused::{
-    validate_cross_entropy_ext, validate_cross_entropy_ext_backward, validate_embedding,
-    validate_embedding_backward, validate_rms_norm_backward,
+    validate_cross_entropy_ext, validate_cross_entropy_ext_backward, validate_rms_norm_backward,
 };
 use crate::cpu::write_float_at;
 use crate::cuda::kernels::{cuda_dtype_header_str, cuda_unary_op_code};
@@ -18,8 +17,6 @@ use crate::cuda::kernels_nanochat::{
     cuda_nanochat_float_dtype_code, CUDA_NANOCHAT_APPLY_ROPE_BWD_SRC,
     CUDA_NANOCHAT_APPLY_ROPE_FWD_SRC, CUDA_NANOCHAT_CE_EXT_FWD_SRC,
     CUDA_NANOCHAT_CE_REDUCE_FINALIZE_SRC, CUDA_NANOCHAT_COUNT_VALID_TARGETS_SRC,
-    CUDA_NANOCHAT_EMBEDDING_BWD_DET_SRC, CUDA_NANOCHAT_EMBEDDING_BWD_SORT_SRC,
-    CUDA_NANOCHAT_EMBEDDING_BWD_SRC, CUDA_NANOCHAT_EMBEDDING_FWD_SRC,
     CUDA_NANOCHAT_RMS_NORM_BWD_SRC, CUDA_NANOCHAT_TANH_BWD_SRC, CUDA_NANOCHAT_UNARY_BWD_SRC,
 };
 use crate::cuda::nvrtc::PtxCacheHit;
@@ -27,8 +24,7 @@ use crate::cuda::pool::CudaBuffer;
 use crate::cuda::CudaContext;
 use crate::{CrossEntropyOpts, ReductionMode, TensorView, UnaryOp};
 
-pub(super) const EMBED_DET_MAX_INDICES: usize = 4096;
-const EMBED_DET_SORT_THREADS: u32 = 512;
+pub(super) use super::embed_fast::EMBED_DET_MAX_INDICES;
 
 pub(crate) type WeightedResidualBwdCudaOut = (
     Option<CudaBuffer>,
@@ -1424,239 +1420,6 @@ impl CudaContext {
             )?;
         }
         Ok(grad_in)
-    }
-
-    // 7. Native Embedding Forward & Backward (`run_embedding`, `run_embedding_backward`)
-
-    /// Runs async embedding lookup natively on CUDA (`F32`/`F16`/`BF16`, `I32`/`I64` indices),
-    /// returning `(out_shape, out)`. Out-of-bounds indices write zero without host readback sync.
-    pub fn run_embedding(
-        &self,
-        weight: TensorView<'_>,
-        indices: TensorView<'_>,
-    ) -> FireResult<(Shape, CudaBuffer)> {
-        const OP: &str = "CudaContext::run_embedding";
-        let (vocab, dim, out_shape) = validate_embedding(&weight, &indices)?;
-        let _ = cuda_nanochat_float_dtype_code(weight.dtype)?;
-        let mut idx_is_i64 = index_is_i64(indices.dtype, OP, "indices")?;
-        let _ = self.require_cuda_buf_nc(&weight, OP, "weight")?;
-        let _ = self.require_cuda_buf_nc(&indices, OP, "indices")?;
-
-        let elem_bytes = weight.dtype.byte_size();
-        let out_numel = out_shape.checked_numel()?;
-        let out_bytes = checked_elem_bytes(out_numel, elem_bytes, OP, "out")?;
-        let n_indices = indices.shape.checked_numel()?;
-        if n_indices == 0 {
-            return Ok((out_shape, self.pool.alloc_zeroed(out_bytes)?));
-        }
-
-        let (w_ref, w_off_sz) = self.ensure_contiguous_cuda_nc(weight, OP, "weight")?;
-        let (i_ref, i_off_sz) = self.ensure_contiguous_cuda_nc(indices, OP, "indices")?;
-        let out = self.pool.alloc_uninit(out_bytes)?;
-
-        let work_items = if dim == 0 { n_indices } else { out_numel };
-        let grid = grid_1d_strided(work_items, OP)?;
-        let mut w_ptr = w_ref.device_ptr();
-        let mut i_ptr = i_ref.device_ptr();
-        let mut out_ptr = out.device_ptr();
-        let mut err_ptr = 0u64;
-        let mut w_off = checked_u64(w_off_sz, OP, "w_off")?;
-        let mut idx_off = checked_u64(i_off_sz, OP, "idx_off")?;
-        let mut n_idx_u64 = checked_u64(n_indices, OP, "num_indices")?;
-        let mut vocab_u64 = checked_u64(vocab, OP, "vocab_size")?;
-        let mut dim_u64 = checked_u64(dim, OP, "embed_dim")?;
-        let mut eb_u32 = checked_u32(elem_bytes, OP, "elem_bytes")?;
-
-        let mut args = [
-            arg_ptr(&mut w_ptr),
-            arg_ptr(&mut i_ptr),
-            arg_ptr(&mut out_ptr),
-            arg_ptr(&mut err_ptr),
-            arg_ptr(&mut w_off),
-            arg_ptr(&mut idx_off),
-            arg_ptr(&mut n_idx_u64),
-            arg_ptr(&mut vocab_u64),
-            arg_ptr(&mut dim_u64),
-            arg_ptr(&mut idx_is_i64),
-            arg_ptr(&mut eb_u32),
-        ];
-        // SAFETY: All buffers belong to `self.pool` with validated capacities; `args` matches
-        // `fire_cuda_embedding_fwd` in `CUDA_NANOCHAT_EMBEDDING_FWD_SRC` (`err_ptr == 0` disables
-        // synchronous host readback, matching PyTorch CUDA async embedding semantics).
-        unsafe {
-            self.launch_cached_kernel(
-                "fire_cuda_embedding_fwd",
-                CUDA_NANOCHAT_EMBEDDING_FWD_SRC,
-                &[],
-                grid,
-                [BLOCK_1D, 1, 1],
-                0,
-                &mut args,
-            )?;
-        }
-
-        Ok((out_shape, out))
-    }
-
-    /// Runs async atomic embedding backward natively on CUDA (`F32`/`F16`/`BF16`, `I32`/`I64`
-    /// indices), accumulating into `F32` via hardware `atomicAdd` (avoiding `BF16`/`F16` gradient
-    /// swamping on frequent tokens) and casting on-device when `dtype != F32`. Out-of-bounds
-    /// indices are skipped without host readback sync.
-    pub fn run_embedding_backward(
-        &self,
-        grad_out: TensorView<'_>,
-        indices: TensorView<'_>,
-        vocab_size: usize,
-        embed_dim: usize,
-    ) -> FireResult<CudaBuffer> {
-        let deterministic = std::env::var_os("FIRE_CUDA_DETERMINISTIC_EMBED_BWD").as_deref()
-            == Some(std::ffi::OsStr::new("1"));
-        self.run_embedding_backward_with_mode(
-            grad_out,
-            indices,
-            vocab_size,
-            embed_dim,
-            deterministic,
-        )
-    }
-
-    pub(crate) fn run_embedding_backward_with_mode(
-        &self,
-        grad_out: TensorView<'_>,
-        indices: TensorView<'_>,
-        vocab_size: usize,
-        embed_dim: usize,
-        deterministic: bool,
-    ) -> FireResult<CudaBuffer> {
-        const OP: &str = "CudaContext::run_embedding_backward";
-        let total_weight_elems =
-            validate_embedding_backward(&grad_out, &indices, vocab_size, embed_dim)?;
-        let mut dtype_code = cuda_nanochat_float_dtype_code(grad_out.dtype)?;
-        let mut idx_is_i64 = index_is_i64(indices.dtype, OP, "indices")?;
-        let _ = self.require_cuda_buf_nc(&grad_out, OP, "grad_out")?;
-        let _ = self.require_cuda_buf_nc(&indices, OP, "indices")?;
-
-        let n_indices = indices.shape.checked_numel()?;
-        if n_indices == 0 {
-            let out_bytes =
-                checked_elem_bytes(total_weight_elems, grad_out.dtype.byte_size(), OP, "grad_w")?;
-            return self.pool.alloc_zeroed(out_bytes);
-        }
-
-        let (go_ref, go_off_sz) = self.ensure_contiguous_cuda_nc(grad_out, OP, "grad_out")?;
-        let (i_ref, i_off_sz) = self.ensure_contiguous_cuda_nc(indices, OP, "indices")?;
-
-        let grad_w_f32 =
-            self.pool
-                .alloc_zeroed(checked_elem_bytes(total_weight_elems, 4, OP, "grad_w_f32")?)?;
-
-        let work_items = if embed_dim == 0 {
-            n_indices
-        } else {
-            n_indices.checked_mul(embed_dim).ok_or_else(|| {
-                FireError::InvalidArgument(format!("{OP}: num_indices * embed_dim overflow"))
-            })?
-        };
-        let grid = grid_1d_strided(work_items, OP)?;
-
-        let mut go_ptr = go_ref.device_ptr();
-        let mut i_ptr = i_ref.device_ptr();
-        let mut gw_ptr = grad_w_f32.device_ptr();
-        let mut err_ptr = 0u64;
-        let mut go_off = checked_u64(go_off_sz, OP, "go_off")?;
-        let mut idx_off = checked_u64(i_off_sz, OP, "idx_off")?;
-        let mut n_idx_u64 = checked_u64(n_indices, OP, "num_indices")?;
-        let mut vocab_u64 = checked_u64(vocab_size, OP, "vocab_size")?;
-        let mut dim_u64 = checked_u64(embed_dim, OP, "embed_dim")?;
-
-        let use_deterministic = deterministic
-            && embed_dim > 0
-            && n_indices <= EMBED_DET_MAX_INDICES
-            && vocab_size < (u32::MAX as usize);
-
-        if use_deterministic {
-            let p2 = n_indices.next_power_of_two();
-            let mut p2_u32 = checked_u32(p2, OP, "p2")?;
-            let sorted_kv =
-                self.pool
-                    .alloc_uninit(checked_elem_bytes(n_indices, 8, OP, "sorted_kv")?)?;
-            let mut kv_ptr = sorted_kv.device_ptr();
-            let mut sort_args = [
-                arg_ptr(&mut i_ptr),
-                arg_ptr(&mut idx_off),
-                arg_ptr(&mut n_idx_u64),
-                arg_ptr(&mut p2_u32),
-                arg_ptr(&mut vocab_u64),
-                arg_ptr(&mut idx_is_i64),
-                arg_ptr(&mut kv_ptr),
-            ];
-            // SAFETY: `indices` and `sorted_kv` belong to `self.pool` with validated capacities,
-            // `n_indices <= 4096` and `p2 <= 4096`, and `sort_args` matches `fire_cuda_embedding_bwd_sort`.
-            unsafe {
-                self.launch_cached_kernel(
-                    "fire_cuda_embedding_bwd_sort",
-                    CUDA_NANOCHAT_EMBEDDING_BWD_SORT_SRC,
-                    &[],
-                    [1, 1, 1],
-                    [EMBED_DET_SORT_THREADS, 1, 1],
-                    0,
-                    &mut sort_args,
-                )?;
-            }
-
-            let mut det_args = [
-                arg_ptr(&mut go_ptr),
-                arg_ptr(&mut kv_ptr),
-                arg_ptr(&mut gw_ptr),
-                arg_ptr(&mut go_off),
-                arg_ptr(&mut n_idx_u64),
-                arg_ptr(&mut dim_u64),
-                arg_ptr(&mut dtype_code),
-            ];
-            // SAFETY: `grad_out`, `sorted_kv`, and zeroed `grad_w_f32` belong to `self.pool` with
-            // validated capacities; `det_args` matches `fire_cuda_embedding_bwd_det`.
-            unsafe {
-                self.launch_cached_kernel(
-                    "fire_cuda_embedding_bwd_det",
-                    CUDA_NANOCHAT_EMBEDDING_BWD_DET_SRC,
-                    &[],
-                    grid,
-                    [BLOCK_1D, 1, 1],
-                    0,
-                    &mut det_args,
-                )?;
-            }
-        } else {
-            let mut args = [
-                arg_ptr(&mut go_ptr),
-                arg_ptr(&mut i_ptr),
-                arg_ptr(&mut gw_ptr),
-                arg_ptr(&mut err_ptr),
-                arg_ptr(&mut go_off),
-                arg_ptr(&mut idx_off),
-                arg_ptr(&mut n_idx_u64),
-                arg_ptr(&mut vocab_u64),
-                arg_ptr(&mut dim_u64),
-                arg_ptr(&mut idx_is_i64),
-                arg_ptr(&mut dtype_code),
-            ];
-            // SAFETY: All buffers belong to `self.pool` with validated capacities; `args` matches
-            // `fire_cuda_embedding_bwd` in `CUDA_NANOCHAT_EMBEDDING_BWD_SRC` (`err_ptr == 0` disables
-            // synchronous host readback).
-            unsafe {
-                self.launch_cached_kernel(
-                    "fire_cuda_embedding_bwd",
-                    CUDA_NANOCHAT_EMBEDDING_BWD_SRC,
-                    &[],
-                    grid,
-                    [BLOCK_1D, 1, 1],
-                    0,
-                    &mut args,
-                )?;
-            }
-        }
-
-        self.cast_f32_buf_on_device_nc(grad_w_f32, total_weight_elems, grad_out.dtype)
     }
 
     // 8. Half-Split RoPE Forward & Backward (`run_apply_rope`, `run_apply_rope_backward`)

@@ -75,6 +75,18 @@ pub type CublasHandle = *mut c_void;
 /// cuBLAS matrix transpose operation enum (`cublasOperation_t`).
 pub type CublasOperation = c_int;
 
+/// Opaque cuBLASLt library handle (`cublasLtHandle_t`).
+pub type CublasLtHandle = *mut c_void;
+
+/// Opaque cuBLASLt matrix multiplication descriptor (`cublasLtMatmulDesc_t`).
+pub type CublasLtMatmulDesc = *mut c_void;
+
+/// Opaque cuBLASLt matrix layout descriptor (`cublasLtMatrixLayout_t`).
+pub type CublasLtMatrixLayout = *mut c_void;
+
+/// Opaque cuBLASLt matrix multiplication preference descriptor (`cublasLtMatmulPreference_t`).
+pub type CublasLtMatmulPreference = *mut c_void;
+
 /// CUDA Driver API success status (`CUDA_SUCCESS`).
 pub const CUDA_SUCCESS: CuResult = 0;
 
@@ -143,6 +155,75 @@ pub const CUBLAS_GEMM_DEFAULT: c_int = -1;
 
 /// cuBLAS default Tensor Core GEMM algorithm selector (`CUBLAS_GEMM_DEFAULT_TENSOR_OP`).
 pub const CUBLAS_GEMM_DEFAULT_TENSOR_OP: c_int = 99;
+
+/// CUDA data type constant for FP8 E4M3 (`CUDA_R_8F_E4M3`).
+pub const CUDA_R_8F_E4M3: c_int = 28;
+
+/// CUDA data type constant for FP8 E5M2 (`CUDA_R_8F_E5M2`).
+pub const CUDA_R_8F_E5M2: c_int = 29;
+
+/// cuBLASLt matmul descriptor attribute: matrix A transpose op (`CUBLASLT_MATMUL_DESC_TRANSA`).
+pub const CUBLASLT_MATMUL_DESC_TRANSA: c_int = 3;
+
+/// cuBLASLt matmul descriptor attribute: matrix B transpose op (`CUBLASLT_MATMUL_DESC_TRANSB`).
+pub const CUBLASLT_MATMUL_DESC_TRANSB: c_int = 4;
+
+/// cuBLASLt matmul descriptor attribute: epilogue kind (`CUBLASLT_MATMUL_DESC_EPILOGUE`).
+pub const CUBLASLT_MATMUL_DESC_EPILOGUE: c_int = 7;
+
+/// cuBLASLt matmul descriptor attribute: device bias vector pointer (`CUBLASLT_MATMUL_DESC_BIAS_POINTER`).
+pub const CUBLASLT_MATMUL_DESC_BIAS_POINTER: c_int = 8;
+
+/// cuBLASLt matmul descriptor attribute: device A scale pointer (`CUBLASLT_MATMUL_DESC_A_SCALE_POINTER`).
+pub const CUBLASLT_MATMUL_DESC_A_SCALE_POINTER: c_int = 17;
+
+/// cuBLASLt matmul descriptor attribute: device B scale pointer (`CUBLASLT_MATMUL_DESC_B_SCALE_POINTER`).
+pub const CUBLASLT_MATMUL_DESC_B_SCALE_POINTER: c_int = 18;
+
+/// cuBLASLt matmul descriptor attribute: FP8 fast accumulation (`i8`, `CUBLASLT_MATMUL_DESC_FAST_ACCUM`).
+pub const CUBLASLT_MATMUL_DESC_FAST_ACCUM: c_int = 25;
+
+/// cuBLASLt matmul descriptor attribute: bias data type (`CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE`).
+pub const CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE: c_int = 26;
+
+/// cuBLASLt default epilogue (`CUBLASLT_EPILOGUE_DEFAULT`).
+pub const CUBLASLT_EPILOGUE_DEFAULT: c_int = 1;
+
+/// cuBLASLt bias-add epilogue (`CUBLASLT_EPILOGUE_BIAS`).
+pub const CUBLASLT_EPILOGUE_BIAS: c_int = 4;
+
+/// cuBLASLt matmul preference attribute: max workspace bytes (`u64`, `CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES`).
+pub const CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES: c_int = 1;
+
+/// Opaque 64-byte cuBLASLt matmul algorithm descriptor (`cublasLtMatmulAlgo_t`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CublasLtMatmulAlgo {
+    pub data: [u64; 8],
+}
+
+/// 96-byte cuBLASLt matmul heuristic search result (`cublasLtMatmulHeuristicResult_t`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CublasLtMatmulHeuristicResult {
+    pub algo: CublasLtMatmulAlgo,
+    pub workspace_size: usize,
+    pub state: CublasStatus,
+    pub waves_count: f32,
+    pub reserved: [c_int; 4],
+}
+
+impl Default for CublasLtMatmulHeuristicResult {
+    fn default() -> Self {
+        Self {
+            algo: CublasLtMatmulAlgo::default(),
+            workspace_size: 0,
+            state: CUBLAS_STATUS_SUCCESS,
+            waves_count: 0.0,
+            reserved: [0; 4],
+        }
+    }
+}
 
 // --- CUDA Driver API discovery function pointer signatures ---
 
@@ -286,6 +367,11 @@ pub type FnCublasCreate = unsafe extern "system" fn(handle: *mut CublasHandle) -
 pub type FnCublasDestroy = unsafe extern "system" fn(handle: CublasHandle) -> CublasStatus;
 pub type FnCublasSetStream =
     unsafe extern "system" fn(handle: CublasHandle, stream_id: CuStream) -> CublasStatus;
+pub type FnCublasSetWorkspace = unsafe extern "system" fn(
+    handle: CublasHandle,
+    workspace: *mut c_void,
+    workspace_size_in_bytes: usize,
+) -> CublasStatus;
 pub type FnCublasSgemm = unsafe extern "system" fn(
     handle: CublasHandle,
     transa: CublasOperation,
@@ -367,6 +453,73 @@ pub type CublasGemmStridedBatchedExFn = unsafe extern "system" fn(
     batch_count: c_int,
     compute_type: c_int,
     algo: c_int,
+) -> CublasStatus;
+
+pub type FnCublasLtCreate =
+    unsafe extern "system" fn(light_handle: *mut CublasLtHandle) -> CublasStatus;
+pub type FnCublasLtDestroy =
+    unsafe extern "system" fn(light_handle: CublasLtHandle) -> CublasStatus;
+pub type FnCublasLtMatmulDescCreate = unsafe extern "system" fn(
+    matmul_desc: *mut CublasLtMatmulDesc,
+    compute_type: c_int,
+    scale_type: c_int,
+) -> CublasStatus;
+pub type FnCublasLtMatmulDescDestroy =
+    unsafe extern "system" fn(matmul_desc: CublasLtMatmulDesc) -> CublasStatus;
+pub type FnCublasLtMatmulDescSetAttribute = unsafe extern "system" fn(
+    matmul_desc: CublasLtMatmulDesc,
+    attr: c_int,
+    buf: *const c_void,
+    size_in_bytes: usize,
+) -> CublasStatus;
+pub type FnCublasLtMatrixLayoutCreate = unsafe extern "system" fn(
+    mat_layout: *mut CublasLtMatrixLayout,
+    data_type: c_int,
+    rows: u64,
+    cols: u64,
+    ld: i64,
+) -> CublasStatus;
+pub type FnCublasLtMatrixLayoutDestroy =
+    unsafe extern "system" fn(mat_layout: CublasLtMatrixLayout) -> CublasStatus;
+pub type FnCublasLtMatmulPreferenceCreate =
+    unsafe extern "system" fn(pref: *mut CublasLtMatmulPreference) -> CublasStatus;
+pub type FnCublasLtMatmulPreferenceDestroy =
+    unsafe extern "system" fn(pref: CublasLtMatmulPreference) -> CublasStatus;
+pub type FnCublasLtMatmulPreferenceSetAttribute = unsafe extern "system" fn(
+    pref: CublasLtMatmulPreference,
+    attr: c_int,
+    buf: *const c_void,
+    size_in_bytes: usize,
+) -> CublasStatus;
+pub type FnCublasLtMatmulAlgoGetHeuristic = unsafe extern "system" fn(
+    light_handle: CublasLtHandle,
+    operation_desc: CublasLtMatmulDesc,
+    a_desc: CublasLtMatrixLayout,
+    b_desc: CublasLtMatrixLayout,
+    c_desc: CublasLtMatrixLayout,
+    d_desc: CublasLtMatrixLayout,
+    preference: CublasLtMatmulPreference,
+    requested_algo_count: c_int,
+    heuristic_results_array: *mut CublasLtMatmulHeuristicResult,
+    return_algo_count: *mut c_int,
+) -> CublasStatus;
+pub type FnCublasLtMatmul = unsafe extern "system" fn(
+    light_handle: CublasLtHandle,
+    compute_desc: CublasLtMatmulDesc,
+    alpha: *const c_void,
+    a: *const c_void,
+    a_desc: CublasLtMatrixLayout,
+    b: *const c_void,
+    b_desc: CublasLtMatrixLayout,
+    beta: *const c_void,
+    c: *const c_void,
+    c_desc: CublasLtMatrixLayout,
+    d: *mut c_void,
+    d_desc: CublasLtMatrixLayout,
+    algo: *const CublasLtMatmulAlgo,
+    workspace: *mut c_void,
+    workspace_size_in_bytes: usize,
+    stream: CuStream,
 ) -> CublasStatus;
 
 /// Version-dispatched `cuDeviceTotalMem_v2` / `cuDeviceTotalMem` entry point.
@@ -532,13 +685,14 @@ impl fmt::Debug for LoadedCudaDriver {
 }
 
 /// Optional cuBLAS function pointer table (`cublasCreate_v2`, `cublasDestroy_v2`,
-/// optional `cublasSetStream_v2`, `cublasSgemm_v2`, and optional strided-batched / Tensor Core
-/// `GemmEx` entry points).
+/// optional `cublasSetStream_v2`, optional `cublasSetWorkspace_v2`, `cublasSgemm_v2`,
+/// and optional strided-batched / Tensor Core `GemmEx` entry points).
 #[derive(Clone, Copy)]
 pub struct CublasSymbols {
     pub cublas_create: FnCublasCreate,
     pub cublas_destroy: FnCublasDestroy,
     pub cublas_set_stream: Option<FnCublasSetStream>,
+    pub cublas_set_workspace: Option<FnCublasSetWorkspace>,
     pub cublas_sgemm: FnCublasSgemm,
     pub cublas_sgemm_strided_batched: Option<CublasSgemmStridedBatchedFn>,
     pub cublas_gemm_ex: Option<CublasGemmExFn>,
@@ -549,6 +703,7 @@ impl fmt::Debug for CublasSymbols {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CublasSymbols")
             .field("has_set_stream", &self.cublas_set_stream.is_some())
+            .field("has_set_workspace", &self.cublas_set_workspace.is_some())
             .field(
                 "has_sgemm_strided_batched",
                 &self.cublas_sgemm_strided_batched.is_some(),
@@ -562,9 +717,35 @@ impl fmt::Debug for CublasSymbols {
     }
 }
 
-/// Owned cuBLAS shared library handle paired with its resolved function table.
+/// Optional cuBLASLt function pointer table for native FP8 Tensor Core GEMM on Ada/Hopper (`sm_89+`).
+#[derive(Clone, Copy)]
+pub struct CublasLtSymbols {
+    pub cublas_lt_create: FnCublasLtCreate,
+    pub cublas_lt_destroy: FnCublasLtDestroy,
+    pub cublas_lt_matmul_desc_create: FnCublasLtMatmulDescCreate,
+    pub cublas_lt_matmul_desc_destroy: FnCublasLtMatmulDescDestroy,
+    pub cublas_lt_matmul_desc_set_attribute: FnCublasLtMatmulDescSetAttribute,
+    pub cublas_lt_matrix_layout_create: FnCublasLtMatrixLayoutCreate,
+    pub cublas_lt_matrix_layout_destroy: FnCublasLtMatrixLayoutDestroy,
+    pub cublas_lt_matmul_preference_create: FnCublasLtMatmulPreferenceCreate,
+    pub cublas_lt_matmul_preference_destroy: FnCublasLtMatmulPreferenceDestroy,
+    pub cublas_lt_matmul_preference_set_attribute: FnCublasLtMatmulPreferenceSetAttribute,
+    pub cublas_lt_matmul_algo_get_heuristic: FnCublasLtMatmulAlgoGetHeuristic,
+    pub cublas_lt_matmul: FnCublasLtMatmul,
+}
+
+impl fmt::Debug for CublasLtSymbols {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CublasLtSymbols")
+            .field("loaded", &true)
+            .finish()
+    }
+}
+
+/// Owned cuBLAS (and optional cuBLASLt) shared library handles paired with their function tables.
 pub struct LoadedCublas {
     pub symbols: CublasSymbols,
+    pub lt_symbols: Option<CublasLtSymbols>,
     _lib: Option<Library>,
     _lt_lib: Option<Library>,
 }
@@ -573,6 +754,7 @@ impl fmt::Debug for LoadedCublas {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LoadedCublas")
             .field("dynamic_lib_loaded", &self._lib.is_some())
+            .field("has_cublas_lt", &self.lt_symbols.is_some())
             .finish()
     }
 }
@@ -619,6 +801,35 @@ pub fn cublas_library_candidates() -> &'static [&'static str] {
     #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
         &["libcublas.so.12", "libcublas.so"]
+    }
+}
+
+/// Returns platform-standard NVIDIA cuBLASLt shared library filenames.
+pub fn cublas_lt_library_candidates() -> &'static [&'static str] {
+    #[cfg(target_os = "windows")]
+    {
+        &[
+            "cublasLt64_12.dll",
+            "cublasLt64_13.dll",
+            "cublasLt64_11.dll",
+        ]
+    }
+    #[cfg(target_os = "linux")]
+    {
+        &[
+            "libcublasLt.so.12",
+            "libcublasLt.so.13",
+            "libcublasLt.so.11",
+            "libcublasLt.so",
+        ]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        &["libcublasLt.dylib"]
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    {
+        &["libcublasLt.so.12", "libcublasLt.so"]
     }
 }
 
@@ -1411,14 +1622,35 @@ impl LoadedCublas {
     }
 
     /// Attempts to dynamically load cuBLAS using tiered discovery, preferring `preferred_major`
-    /// when provided and preloading a co-located `libcublasLt` companion when present.
+    /// when provided and loading a matching `libcublasLt` companion when available.
     pub fn try_load_with_major(preferred_major: Option<u32>) -> Option<Self> {
         let loaded = crate::cuda::lib_discovery::load_cuda_library_tiered(
             cublas_library_candidates(),
             preferred_major,
             crate::cuda::lib_discovery::CudaCompanionKind::CublasLt,
         )?;
-        Self::from_libraries(loaded.lib, loaded.companion)
+        let lt_lib = loaded.companion.or_else(|| {
+            let maj = loaded.detected_major;
+            let filtered: Vec<&str> = cublas_lt_library_candidates()
+                .iter()
+                .copied()
+                .filter(|c| match maj {
+                    Some(m) => {
+                        let cm = crate::cuda::lib_discovery::detect_cuda_major(c);
+                        cm == Some(m) || cm.is_none()
+                    }
+                    None => true,
+                })
+                .collect();
+            crate::cuda::lib_discovery::load_cuda_library_tiered(
+                &filtered,
+                maj.or(preferred_major),
+                crate::cuda::lib_discovery::CudaCompanionKind::None,
+            )
+            .filter(|lt| !maj.is_some_and(|m| lt.detected_major.is_some_and(|lm| lm != m)))
+            .map(|lt| lt.lib)
+        });
+        Self::from_libraries(loaded.lib, lt_lib)
     }
 
     /// Attempts to dynamically load cuBLAS from `candidates` and resolve required symbols.
@@ -1435,10 +1667,65 @@ impl LoadedCublas {
         Self::from_libraries(lib, None)
     }
 
+    fn load_lt_symbols(lib: &Library) -> Option<CublasLtSymbols> {
+        Some(CublasLtSymbols {
+            cublas_lt_create: load_sym_opt!(lib, b"cublasLtCreate\0", FnCublasLtCreate)?,
+            cublas_lt_destroy: load_sym_opt!(lib, b"cublasLtDestroy\0", FnCublasLtDestroy)?,
+            cublas_lt_matmul_desc_create: load_sym_opt!(
+                lib,
+                b"cublasLtMatmulDescCreate\0",
+                FnCublasLtMatmulDescCreate
+            )?,
+            cublas_lt_matmul_desc_destroy: load_sym_opt!(
+                lib,
+                b"cublasLtMatmulDescDestroy\0",
+                FnCublasLtMatmulDescDestroy
+            )?,
+            cublas_lt_matmul_desc_set_attribute: load_sym_opt!(
+                lib,
+                b"cublasLtMatmulDescSetAttribute\0",
+                FnCublasLtMatmulDescSetAttribute
+            )?,
+            cublas_lt_matrix_layout_create: load_sym_opt!(
+                lib,
+                b"cublasLtMatrixLayoutCreate\0",
+                FnCublasLtMatrixLayoutCreate
+            )?,
+            cublas_lt_matrix_layout_destroy: load_sym_opt!(
+                lib,
+                b"cublasLtMatrixLayoutDestroy\0",
+                FnCublasLtMatrixLayoutDestroy
+            )?,
+            cublas_lt_matmul_preference_create: load_sym_opt!(
+                lib,
+                b"cublasLtMatmulPreferenceCreate\0",
+                FnCublasLtMatmulPreferenceCreate
+            )?,
+            cublas_lt_matmul_preference_destroy: load_sym_opt!(
+                lib,
+                b"cublasLtMatmulPreferenceDestroy\0",
+                FnCublasLtMatmulPreferenceDestroy
+            )?,
+            cublas_lt_matmul_preference_set_attribute: load_sym_opt!(
+                lib,
+                b"cublasLtMatmulPreferenceSetAttribute\0",
+                FnCublasLtMatmulPreferenceSetAttribute
+            )?,
+            cublas_lt_matmul_algo_get_heuristic: load_sym_opt!(
+                lib,
+                b"cublasLtMatmulAlgoGetHeuristic\0",
+                FnCublasLtMatmulAlgoGetHeuristic
+            )?,
+            cublas_lt_matmul: load_sym_opt!(lib, b"cublasLtMatmul\0", FnCublasLtMatmul)?,
+        })
+    }
+
     fn from_libraries(lib: Library, lt_lib: Option<Library>) -> Option<Self> {
         let cublas_create = load_sym_opt!(lib, b"cublasCreate_v2\0", FnCublasCreate)?;
         let cublas_destroy = load_sym_opt!(lib, b"cublasDestroy_v2\0", FnCublasDestroy)?;
         let cublas_set_stream = load_sym_opt!(lib, b"cublasSetStream_v2\0", FnCublasSetStream);
+        let cublas_set_workspace =
+            load_sym_opt!(lib, b"cublasSetWorkspace_v2\0", FnCublasSetWorkspace);
         let cublas_sgemm = load_sym_opt!(lib, b"cublasSgemm_v2\0", FnCublasSgemm)?;
         let cublas_sgemm_strided_batched = load_sym_opt!(
             lib,
@@ -1451,16 +1738,19 @@ impl LoadedCublas {
             b"cublasGemmStridedBatchedEx\0",
             CublasGemmStridedBatchedExFn
         );
+        let lt_symbols = lt_lib.as_ref().and_then(Self::load_lt_symbols);
         Some(Self {
             symbols: CublasSymbols {
                 cublas_create,
                 cublas_destroy,
                 cublas_set_stream,
+                cublas_set_workspace,
                 cublas_sgemm,
                 cublas_sgemm_strided_batched,
                 cublas_gemm_ex,
                 cublas_gemm_strided_batched_ex,
             },
+            lt_symbols,
             _lib: Some(lib),
             _lt_lib: lt_lib,
         })
@@ -1470,6 +1760,20 @@ impl LoadedCublas {
     pub fn from_symbols(symbols: CublasSymbols) -> Self {
         Self {
             symbols,
+            lt_symbols: None,
+            _lib: None,
+            _lt_lib: None,
+        }
+    }
+
+    /// Constructs a `LoadedCublas` from injected cuBLAS and cuBLASLt symbol tables (for unit tests).
+    pub fn from_symbols_with_lt(
+        symbols: CublasSymbols,
+        lt_symbols: impl Into<Option<CublasLtSymbols>>,
+    ) -> Self {
+        Self {
+            symbols,
+            lt_symbols: lt_symbols.into(),
             _lib: None,
             _lt_lib: None,
         }
@@ -1615,6 +1919,7 @@ mod tests {
             cublas_create: mock_cublas_create,
             cublas_destroy: mock_cublas_destroy,
             cublas_set_stream: Some(mock_cublas_set_stream),
+            cublas_set_workspace: None,
             cublas_sgemm: mock_cublas_sgemm,
             cublas_sgemm_strided_batched: None,
             cublas_gemm_ex: None,
@@ -1834,5 +2139,139 @@ mod tests {
         // SAFETY: `legacy_drv` uses mock `mock_not_ready_event` which does not dereference handle.
         assert!(!unsafe { legacy_drv.event_query(0x200usize as CUevent) }
             .expect("not-ready event query"));
+    }
+
+    #[test]
+    fn cublas_lt_abi_layout_constants_and_mock_symbols() {
+        assert_eq!(std::mem::size_of::<CublasLtMatmulAlgo>(), 64);
+        assert_eq!(std::mem::align_of::<CublasLtMatmulAlgo>(), 8);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<CublasLtMatmulHeuristicResult>(), 96);
+        assert_eq!(std::mem::align_of::<CublasLtMatmulHeuristicResult>(), 8);
+
+        assert_eq!(CUDA_R_8F_E4M3, 28);
+        assert_eq!(CUDA_R_8F_E5M2, 29);
+        assert_eq!(CUBLASLT_MATMUL_DESC_TRANSA, 3);
+        assert_eq!(CUBLASLT_MATMUL_DESC_TRANSB, 4);
+        assert_eq!(CUBLASLT_MATMUL_DESC_EPILOGUE, 7);
+        assert_eq!(CUBLASLT_MATMUL_DESC_BIAS_POINTER, 8);
+        assert_eq!(CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, 17);
+        assert_eq!(CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, 18);
+        assert_eq!(CUBLASLT_MATMUL_DESC_FAST_ACCUM, 25);
+        assert_eq!(CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, 26);
+        assert_eq!(CUBLASLT_EPILOGUE_DEFAULT, 1);
+        assert_eq!(CUBLASLT_EPILOGUE_BIAS, 4);
+        assert_eq!(CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, 1);
+        assert!(!cublas_lt_library_candidates().is_empty());
+
+        unsafe extern "system" fn lt_create(h: *mut CublasLtHandle) -> CublasStatus {
+            if h.is_null() {
+                return 1;
+            }
+            // SAFETY: Checked non-null local test slot.
+            unsafe { *h = 0x4321usize as CublasLtHandle };
+            CUBLAS_STATUS_SUCCESS
+        }
+        unsafe extern "system" fn lt_destroy(_: CublasLtHandle) -> CublasStatus {
+            CUBLAS_STATUS_SUCCESS
+        }
+        unsafe extern "system" fn lt_desc_new(
+            _: *mut CublasLtMatmulDesc,
+            _: c_int,
+            _: c_int,
+        ) -> CublasStatus {
+            CUBLAS_STATUS_SUCCESS
+        }
+        unsafe extern "system" fn lt_desc_attr(
+            _: CublasLtMatmulDesc,
+            _: c_int,
+            _: *const c_void,
+            _: usize,
+        ) -> CublasStatus {
+            CUBLAS_STATUS_SUCCESS
+        }
+        unsafe extern "system" fn lt_layout_new(
+            _: *mut CublasLtMatrixLayout,
+            _: c_int,
+            _: u64,
+            _: u64,
+            _: i64,
+        ) -> CublasStatus {
+            CUBLAS_STATUS_SUCCESS
+        }
+        unsafe extern "system" fn lt_pref_new(_: *mut CublasLtMatmulPreference) -> CublasStatus {
+            CUBLAS_STATUS_SUCCESS
+        }
+        unsafe extern "system" fn lt_heur(
+            _: CublasLtHandle,
+            _: CublasLtMatmulDesc,
+            _: CublasLtMatrixLayout,
+            _: CublasLtMatrixLayout,
+            _: CublasLtMatrixLayout,
+            _: CublasLtMatrixLayout,
+            _: CublasLtMatmulPreference,
+            _: c_int,
+            _: *mut CublasLtMatmulHeuristicResult,
+            _: *mut c_int,
+        ) -> CublasStatus {
+            CUBLAS_STATUS_SUCCESS
+        }
+        unsafe extern "system" fn lt_mm(
+            _: CublasLtHandle,
+            _: CublasLtMatmulDesc,
+            _: *const c_void,
+            _: *const c_void,
+            _: CublasLtMatrixLayout,
+            _: *const c_void,
+            _: CublasLtMatrixLayout,
+            _: *const c_void,
+            _: *const c_void,
+            _: CublasLtMatrixLayout,
+            _: *mut c_void,
+            _: CublasLtMatrixLayout,
+            _: *const CublasLtMatmulAlgo,
+            _: *mut c_void,
+            _: usize,
+            _: CuStream,
+        ) -> CublasStatus {
+            CUBLAS_STATUS_SUCCESS
+        }
+
+        let base = CublasSymbols {
+            cublas_create: mock_cublas_create,
+            cublas_destroy: mock_cublas_destroy,
+            cublas_set_stream: Some(mock_cublas_set_stream),
+            cublas_set_workspace: None,
+            cublas_sgemm: mock_cublas_sgemm,
+            cublas_sgemm_strided_batched: None,
+            cublas_gemm_ex: None,
+            cublas_gemm_strided_batched_ex: None,
+        };
+        let lt_syms = CublasLtSymbols {
+            cublas_lt_create: lt_create,
+            cublas_lt_destroy: lt_destroy,
+            cublas_lt_matmul_desc_create: lt_desc_new,
+            cublas_lt_matmul_desc_destroy: lt_destroy,
+            cublas_lt_matmul_desc_set_attribute: lt_desc_attr,
+            cublas_lt_matrix_layout_create: lt_layout_new,
+            cublas_lt_matrix_layout_destroy: lt_destroy,
+            cublas_lt_matmul_preference_create: lt_pref_new,
+            cublas_lt_matmul_preference_destroy: lt_destroy,
+            cublas_lt_matmul_preference_set_attribute: lt_desc_attr,
+            cublas_lt_matmul_algo_get_heuristic: lt_heur,
+            cublas_lt_matmul: lt_mm,
+        };
+        assert!(LoadedCublas::from_symbols(base).lt_symbols.is_none());
+        let with_lt = LoadedCublas::from_symbols_with_lt(base, lt_syms);
+        let lt = with_lt.lt_symbols.expect("lt_symbols");
+        let mut h: CublasLtHandle = ptr::null_mut();
+        // SAFETY: Valid local mock cuBLASLt function pointers.
+        assert_eq!(
+            unsafe { (lt.cublas_lt_create)(&mut h) },
+            CUBLAS_STATUS_SUCCESS
+        );
+        assert!(!h.is_null());
+        // SAFETY: Valid local mock handle created above.
+        assert_eq!(unsafe { (lt.cublas_lt_destroy)(h) }, CUBLAS_STATUS_SUCCESS);
     }
 }

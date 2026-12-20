@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rigorous PyTorch vs Fire benchmark suite following fire/.AGENTS.md methodology.
+"""Rigorous PyTorch vs Fire benchmark suite following fire/AGENTS.md methodology.
 
 Measures:
 1. Build time (clean and incremental Cargo workspace release builds).

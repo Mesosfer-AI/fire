@@ -40,7 +40,7 @@ pub(crate) fn resolve_cuda_pool_config(
     if is_live_driver && sm75_plus && total_mem_bytes >= MIN_AUTO_VRAM {
         const ALIGN: usize = 64 * 1024 * 1024;
         const MAX_AUTO: usize = 32 * 1024 * 1024 * 1024;
-        let target = ((total_mem_bytes / 10).saturating_mul(3) / ALIGN) * ALIGN;
+        let target = ((total_mem_bytes / 4).saturating_mul(3) / ALIGN) * ALIGN;
         return (target.clamp(DEFAULT_MAX_CUDA_POOLED_BYTES, MAX_AUTO), true);
     }
     (DEFAULT_MAX_CUDA_POOLED_BYTES, false)
@@ -282,23 +282,20 @@ impl CudaSlabPool {
 
     /// Releases every idle cached `CuDevicePtr` slab back to the CUDA Driver via `cuMemFree_v2`.
     pub fn empty_cache(&self) {
-        let drained: BTreeMap<usize, Vec<CuDevicePtr>> = {
+        let mut to_free: Vec<CuDevicePtr> = Vec::new();
+        {
             let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
             let drained = std::mem::take(&mut *guard);
             let mut released_bytes = 0usize;
-            for (cap, ptrs) in &drained {
+            for (cap, ptrs) in drained {
                 released_bytes = released_bytes.saturating_add(cap.saturating_mul(ptrs.len()));
+                to_free.extend(ptrs);
             }
             if released_bytes > 0 {
                 self.tracker.record_pool_release(released_bytes);
             }
-            drained
-        };
-        for (_, ptrs) in drained {
-            for ptr in ptrs {
-                self.free_ptr_raw(ptr);
-            }
         }
+        self.free_ptrs_raw(&to_free);
     }
 
     /// Returns a point-in-time snapshot of CUDA VRAM allocator telemetry.
@@ -400,15 +397,32 @@ impl CudaSlabPool {
         }
         let stream_guard = self.handle.stream.lock().unwrap_or_else(|e| e.into_inner());
         self.handle.bind_context()?;
-        if self.can_use_default_stream_async(*stream_guard) {
+        let cur = crate::cuda::async_rt::current_cuda_stream(self.handle.ordinal);
+        let cur_raw = cur.raw_handle();
+        let is_default = cur.is_default() || cur_raw.is_null();
+        let target_stream = if is_default { *stream_guard } else { cur_raw };
+        if !target_stream.is_null() {
             if let Some(memset_async) = self.handle.driver.async_symbols.cu_memset_d8_async {
                 // SAFETY: Context is bound, `ptr` has device capacity >= `bytes`, and
-                // `*stream_guard` is the live context FIFO stream serialized by `stream_guard`.
-                let res = unsafe { memset_async(ptr, 0, bytes, *stream_guard) };
-                return cu_check(res, "cuMemsetD8Async");
+                // `target_stream` is a live `CUstream` (active user stream kept live by `cur`
+                // or the context FIFO stream serialized by `stream_guard`).
+                let res = unsafe { memset_async(ptr, 0, bytes, target_stream) };
+                cu_check(res, "cuMemsetD8Async")?;
+                if !is_default && !cur.is_capturing() {
+                    self.sync_stream_locked(target_stream)?;
+                }
+                return Ok(());
             }
         }
+        if cur.is_capturing() {
+            return Err(FireError::BackendUnavailable(
+                "CUDA Graph capture requires cuMemsetD8Async on a non-null stream".into(),
+            ));
+        }
         self.sync_stream_locked(*stream_guard)?;
+        if !is_default && cur_raw != *stream_guard {
+            self.sync_stream_locked(cur_raw)?;
+        }
         // SAFETY: `ptr` is a live CUDA device allocation with capacity >= `bytes`.
         let res = unsafe { (self.handle.driver.symbols.cu_memset_d8)(ptr, 0, bytes) };
         cu_check(res, "cuMemsetD8_v2")?;
@@ -560,15 +574,31 @@ impl CudaSlabPool {
         }
         let stream_guard = self.handle.stream.lock().unwrap_or_else(|e| e.into_inner());
         self.handle.bind_context()?;
-        if self.can_use_default_stream_async(*stream_guard) {
+        let cur = crate::cuda::async_rt::current_cuda_stream(self.handle.ordinal);
+        let cur_raw = cur.raw_handle();
+        let is_default = cur.is_default() || cur_raw.is_null();
+        let target_stream = if is_default { *stream_guard } else { cur_raw };
+        if !target_stream.is_null() {
             if let Some(dtod_async) = self.handle.driver.async_symbols.cu_memcpy_dtod_async {
                 // SAFETY: Context is bound, both `dst` and `src` are valid CUDA device allocations
-                // with capacity >= `bytes`, and `*stream_guard` serializes FIFO execution.
-                let res = unsafe { dtod_async(dst, src, bytes, *stream_guard) };
-                return cu_check(res, "cuMemcpyDtoDAsync_v2");
+                // with capacity >= `bytes`, and `target_stream` is a live `CUstream`.
+                let res = unsafe { dtod_async(dst, src, bytes, target_stream) };
+                cu_check(res, "cuMemcpyDtoDAsync_v2")?;
+                if !is_default && !cur.is_capturing() {
+                    self.sync_stream_locked(target_stream)?;
+                }
+                return Ok(());
             }
         }
+        if cur.is_capturing() {
+            return Err(FireError::BackendUnavailable(
+                "CUDA Graph capture requires cuMemcpyDtoDAsync_v2 on a non-null stream".into(),
+            ));
+        }
         self.sync_stream_locked(*stream_guard)?;
+        if !is_default && cur_raw != *stream_guard {
+            self.sync_stream_locked(cur_raw)?;
+        }
         // SAFETY: Both `dst` and `src` are valid CUDA device allocations on the same context
         // with capacity >= `bytes`.
         let res = unsafe { (self.handle.driver.symbols.cu_memcpy_dtod)(dst, src, bytes) };
@@ -577,38 +607,99 @@ impl CudaSlabPool {
     }
 
     fn recycle_ptr(&self, ptr: CuDevicePtr, logical_len: usize, cap: usize) {
-        if ptr != 0 && cap > 0 {
-            let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
-            let current_pooled = self.tracker.snapshot().reserved_pooled_bytes;
-            if current_pooled.saturating_add(cap) <= self.max_pooled_bytes {
-                let bucket = guard.entry(cap).or_default();
-                let limit = if self.training_reuse {
-                    1024
-                } else {
-                    MAX_SLABS_PER_BUCKET
-                };
-                if bucket.len() < limit {
-                    bucket.push(ptr);
-                    self.tracker.record_free(logical_len, cap);
-                    return;
-                }
-            }
-            drop(guard);
-            self.free_ptr_raw(ptr);
+        if ptr == 0 || cap == 0 {
+            self.tracker.record_free(logical_len, 0);
+            return;
         }
-        self.tracker.record_free(logical_len, 0);
+        let limit = if self.training_reuse {
+            1024
+        } else {
+            MAX_SLABS_PER_BUCKET
+        };
+        let mut evicted: Vec<CuDevicePtr> = Vec::new();
+        let cached = {
+            let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+            let bucket_full = guard.get(&cap).is_some_and(|v| v.len() >= limit);
+            if !bucket_full && cap <= self.max_pooled_bytes {
+                let mut current_pooled = self.tracker.snapshot().reserved_pooled_bytes;
+                let needed = current_pooled
+                    .saturating_add(cap)
+                    .saturating_sub(self.max_pooled_bytes);
+                if needed > 0 {
+                    // Evict largest other-size buckets only when doing so makes room for `cap`,
+                    // avoiding pointless same-bucket churn.
+                    let evictable_bytes: usize = guard
+                        .iter()
+                        .filter(|(&k, _)| k != cap)
+                        .fold(0usize, |acc, (&k, v)| {
+                            acc.saturating_add(k.saturating_mul(v.len()))
+                        });
+                    if evictable_bytes >= needed {
+                        let mut evicted_bytes = 0usize;
+                        while current_pooled.saturating_add(cap) > self.max_pooled_bytes {
+                            let Some(evict_cap) = guard.keys().rev().find(|&&k| k != cap).copied()
+                            else {
+                                break;
+                            };
+                            let remove_empty = if let Some(bucket) = guard.get_mut(&evict_cap) {
+                                if let Some(evicted_ptr) = bucket.pop() {
+                                    current_pooled = current_pooled.saturating_sub(evict_cap);
+                                    evicted_bytes = evicted_bytes.saturating_add(evict_cap);
+                                    evicted.push(evicted_ptr);
+                                }
+                                bucket.is_empty()
+                            } else {
+                                false
+                            };
+                            if remove_empty {
+                                guard.remove(&evict_cap);
+                            }
+                        }
+                        if evicted_bytes > 0 {
+                            self.tracker.record_pool_release(evicted_bytes);
+                        }
+                    }
+                }
+                if current_pooled.saturating_add(cap) <= self.max_pooled_bytes {
+                    guard.entry(cap).or_default().push(ptr);
+                    self.tracker.record_free(logical_len, cap);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if !evicted.is_empty() {
+            self.free_ptrs_raw(&evicted);
+        }
+        if !cached {
+            self.free_ptr_raw(ptr);
+            self.tracker.record_free(logical_len, 0);
+        }
     }
 
-    fn free_ptr_raw(&self, ptr: CuDevicePtr) {
-        if ptr == 0 {
+    fn free_ptrs_raw(&self, ptrs: &[CuDevicePtr]) {
+        if ptrs.iter().all(|&p| p == 0) {
             return;
         }
         let stream_guard = self.handle.stream.lock().unwrap_or_else(|e| e.into_inner());
         let _ = self.handle.bind_context();
         let _ = self.sync_stream_locked(*stream_guard);
-        // SAFETY: `ptr` was allocated by `cuMemAlloc_v2` on this context and is no longer referenced.
-        unsafe {
-            let _ = (self.handle.driver.symbols.cu_mem_free)(ptr);
+        for &ptr in ptrs {
+            if ptr != 0 {
+                // SAFETY: `ptr` was allocated by `cuMemAlloc_v2` on this context and is no longer referenced.
+                unsafe {
+                    let _ = (self.handle.driver.symbols.cu_mem_free)(ptr);
+                }
+            }
+        }
+    }
+
+    fn free_ptr_raw(&self, ptr: CuDevicePtr) {
+        if ptr != 0 {
+            self.free_ptrs_raw(&[ptr]);
         }
     }
 }
@@ -1103,6 +1194,19 @@ pub(crate) mod mock_vram {
         unsafe { mock_cu_memcpy_dtod(dst_device, src_device, byte_count) }
     }
 
+    unsafe extern "system" fn mock_cu_memset_d8_async(
+        dst_device: CuDevicePtr,
+        uc: u8,
+        n: usize,
+        stream: CuStream,
+    ) -> CuResult {
+        if stream.is_null() {
+            return 1;
+        }
+        // SAFETY: The mock validates range ownership before filling bytes.
+        unsafe { mock_cu_memset_d8(dst_device, uc, n) }
+    }
+
     unsafe extern "system" fn mock_cu_memset_d8(
         dst_device: CuDevicePtr,
         uc: u8,
@@ -1503,7 +1607,7 @@ pub(crate) mod mock_vram {
             cu_memcpy_htod_async: Some(mock_cu_memcpy_htod_async),
             cu_memcpy_dtoh_async: Some(mock_cu_memcpy_dtoh_async),
             cu_memcpy_dtod_async: Some(mock_cu_memcpy_dtod_async),
-            cu_memset_d8_async: None,
+            cu_memset_d8_async: Some(mock_cu_memset_d8_async),
             cu_stream_begin_capture: Some(mock_cu_stream_begin_capture),
             cu_stream_end_capture: Some(mock_cu_stream_end_capture),
             cu_graph_instantiate_with_flags: Some(mock_cu_graph_instantiate_with_flags),
@@ -1852,19 +1956,19 @@ mod tests {
         const MIB: usize = 1024 * 1024;
         assert_eq!(
             resolve_cuda_pool_config(None, 15_360 * MIB, (7, 5), true),
-            (4608 * MIB, true)
+            (11_520 * MIB, true)
         );
         assert_eq!(
             resolve_cuda_pool_config(None, 15_109 * MIB, (7, 5), true),
-            (4480 * MIB, true)
+            (11_328 * MIB, true)
         );
         assert_eq!(
             resolve_cuda_pool_config(None, 24_576 * MIB, (8, 9), true),
-            (7360 * MIB, true)
+            (18_432 * MIB, true)
         );
         assert_eq!(
             resolve_cuda_pool_config(None, 81_920 * MIB, (8, 0), true),
-            (24_576 * MIB, true)
+            (32_768 * MIB, true)
         );
         assert_eq!(
             resolve_cuda_pool_config(None, 16_384 * MIB, (7, 0), true),
@@ -1882,5 +1986,243 @@ mod tests {
             resolve_cuda_pool_config(Some("0"), 15_360 * MIB, (7, 5), true),
             (0, false)
         );
+    }
+
+    #[test]
+    fn slab_pool_evicts_largest_bucket_single_sync_and_active_stream_async() {
+        use super::mock_vram::{mock_async_symbols, MOCK_ASYNC_TEST_LOCK};
+        use crate::cuda::async_rt::{
+            current_cuda_stream, set_current_cuda_stream, CudaGraph, CudaStream,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _test_guard = MOCK_ASYNC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        static LOCAL_SYNCS: AtomicUsize = AtomicUsize::new(0);
+        static LAST_MEMSET_STREAM: AtomicUsize = AtomicUsize::new(0);
+        static LAST_DTOD_STREAM: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "system" fn count_sync(st: CuStream) -> crate::cuda::driver::CuResult {
+            LOCAL_SYNCS.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: Forwarding to mock stream sync.
+            unsafe { (mock_vram::mock_runtime_symbols().cu_stream_synchronize)(st) }
+        }
+        unsafe extern "system" fn track_memset_async(
+            ptr: CuDevicePtr,
+            uc: u8,
+            n: usize,
+            st: CuStream,
+        ) -> crate::cuda::driver::CuResult {
+            LAST_MEMSET_STREAM.store(st as usize, Ordering::Relaxed);
+            // SAFETY: Forwarding to mock async memset.
+            unsafe { (mock_async_symbols().cu_memset_d8_async.unwrap())(ptr, uc, n, st) }
+        }
+        unsafe extern "system" fn track_dtod_async(
+            dst: CuDevicePtr,
+            src: CuDevicePtr,
+            n: usize,
+            st: CuStream,
+        ) -> crate::cuda::driver::CuResult {
+            LAST_DTOD_STREAM.store(st as usize, Ordering::Relaxed);
+            // SAFETY: Forwarding to mock async dtod.
+            unsafe { (mock_async_symbols().cu_memcpy_dtod_async.unwrap())(dst, src, n, st) }
+        }
+
+        let mut r_syms = mock_vram::mock_runtime_symbols();
+        r_syms.cu_stream_synchronize = count_sync;
+        let mut a_syms = mock_async_symbols();
+        a_syms.cu_memset_d8_async = Some(track_memset_async);
+        a_syms.cu_memcpy_dtod_async = Some(track_dtod_async);
+        let drv = Arc::new(LoadedCudaDriver::from_symbols_with_async(r_syms, a_syms));
+        let handle = CudaRuntimeHandle::new(
+            0,
+            Arc::clone(&drv),
+            0xCA33usize as CuContext,
+            0x5333usize as CuStream,
+        );
+        let quantum = 256 * 1024;
+        let pool = CudaSlabPool::configured(handle, 4 * quantum, true);
+
+        // Largest-bucket eviction: 3q + 1q cached, drop 2q -> evicts 3q (one sync), keeps 1q + 2q.
+        let b_big = pool.alloc_uninit(3 * quantum).unwrap();
+        let b_small = pool.alloc_uninit(quantum).unwrap();
+        let b_med = pool.alloc_uninit(2 * quantum).unwrap();
+        let big_ptr = b_big.device_ptr();
+        let small_ptr = b_small.device_ptr();
+        let med_ptr = b_med.device_ptr();
+        drop(b_big);
+        drop(b_small);
+        assert_eq!(pool.stats().reserved_pooled_bytes, 4 * quantum);
+
+        let syncs_before_evict = LOCAL_SYNCS.load(Ordering::Relaxed);
+        drop(b_med);
+        assert_eq!(LOCAL_SYNCS.load(Ordering::Relaxed), syncs_before_evict + 1);
+        assert!(!is_live_ptr(big_ptr));
+        assert!(is_live_ptr(small_ptr));
+        assert!(is_live_ptr(med_ptr));
+        assert_eq!(pool.stats().reserved_pooled_bytes, 3 * quantum);
+
+        // Single-sync empty_cache across multiple slabs.
+        let syncs_before_empty = LOCAL_SYNCS.load(Ordering::Relaxed);
+        pool.empty_cache();
+        assert_eq!(LOCAL_SYNCS.load(Ordering::Relaxed), syncs_before_empty + 1);
+        assert!(!is_live_ptr(small_ptr));
+        assert!(!is_live_ptr(med_ptr));
+        assert_eq!(pool.stats().reserved_pooled_bytes, 0);
+
+        // Active-stream async memset_zero & copy_dtod during graph capture skip syncs.
+        let prev = set_current_cuda_stream(CudaStream::default_for(0));
+        let graph = CudaGraph::new_with_driver(0, Arc::clone(&drv));
+        graph.capture_begin(None).unwrap();
+        let cap_raw = current_cuda_stream(0).raw_handle() as usize;
+        assert_ne!(cap_raw, 0);
+
+        let syncs_before_cap = LOCAL_SYNCS.load(Ordering::Relaxed);
+        let z = pool.alloc_zeroed(64).unwrap();
+        let mut dst = pool.alloc_uninit(64).unwrap();
+        dst.copy_from_device(&z).unwrap();
+        assert_eq!(LAST_MEMSET_STREAM.load(Ordering::Relaxed), cap_raw);
+        assert_eq!(LAST_DTOD_STREAM.load(Ordering::Relaxed), cap_raw);
+        assert_eq!(LOCAL_SYNCS.load(Ordering::Relaxed), syncs_before_cap);
+
+        // Capturing without async symbols returns BackendUnavailable instead of syncing.
+        let no_async_handle = CudaRuntimeHandle::new(
+            0,
+            mock_driver(),
+            0xCA44usize as CuContext,
+            0x5444usize as CuStream,
+        );
+        let no_async_pool = CudaSlabPool::new(no_async_handle);
+        assert!(matches!(
+            no_async_pool.alloc_zeroed(64),
+            Err(FireError::BackendUnavailable(_))
+        ));
+        let na_src = no_async_pool.alloc_uninit(64).unwrap();
+        let mut na_dst = no_async_pool.alloc_uninit(64).unwrap();
+        assert!(matches!(
+            na_dst.copy_from_device(&na_src),
+            Err(FireError::BackendUnavailable(_))
+        ));
+
+        graph.capture_end().unwrap();
+        let _ = set_current_cuda_stream(prev);
+    }
+
+    #[test]
+    fn memset_zero_and_copy_dtod_sync_policy_across_stream_modes() {
+        use super::mock_vram::{mock_async_symbols, MOCK_ASYNC_TEST_LOCK};
+        use crate::cuda::async_rt::{
+            current_cuda_stream, set_current_cuda_stream, CudaGraph, CudaStream,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _test_guard = MOCK_ASYNC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        static POLICY_SYNCS: AtomicUsize = AtomicUsize::new(0);
+        static LAST_SYNC_STREAM: AtomicUsize = AtomicUsize::new(0);
+        static LAST_MEMSET_STREAM: AtomicUsize = AtomicUsize::new(0);
+        static LAST_DTOD_STREAM: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "system" fn count_sync(st: CuStream) -> crate::cuda::driver::CuResult {
+            POLICY_SYNCS.fetch_add(1, Ordering::Relaxed);
+            LAST_SYNC_STREAM.store(st as usize, Ordering::Relaxed);
+            // SAFETY: Forwarding to mock stream sync.
+            unsafe { (mock_vram::mock_runtime_symbols().cu_stream_synchronize)(st) }
+        }
+        unsafe extern "system" fn track_memset_async(
+            ptr: CuDevicePtr,
+            uc: u8,
+            n: usize,
+            st: CuStream,
+        ) -> crate::cuda::driver::CuResult {
+            LAST_MEMSET_STREAM.store(st as usize, Ordering::Relaxed);
+            // SAFETY: Forwarding to mock async memset.
+            unsafe { (mock_async_symbols().cu_memset_d8_async.unwrap())(ptr, uc, n, st) }
+        }
+        unsafe extern "system" fn track_dtod_async(
+            dst: CuDevicePtr,
+            src: CuDevicePtr,
+            n: usize,
+            st: CuStream,
+        ) -> crate::cuda::driver::CuResult {
+            LAST_DTOD_STREAM.store(st as usize, Ordering::Relaxed);
+            // SAFETY: Forwarding to mock async dtod.
+            unsafe { (mock_async_symbols().cu_memcpy_dtod_async.unwrap())(dst, src, n, st) }
+        }
+
+        let mut r_syms = mock_vram::mock_runtime_symbols();
+        r_syms.cu_stream_synchronize = count_sync;
+        let mut a_syms = mock_async_symbols();
+        a_syms.cu_memset_d8_async = Some(track_memset_async);
+        a_syms.cu_memcpy_dtod_async = Some(track_dtod_async);
+        let drv = Arc::new(LoadedCudaDriver::from_symbols_with_async(r_syms, a_syms));
+        let default_stream_raw = 0x5555usize;
+        let handle = CudaRuntimeHandle::new(
+            0,
+            Arc::clone(&drv),
+            0xCA55usize as CuContext,
+            default_stream_raw as CuStream,
+        );
+        let pool = CudaSlabPool::new(handle);
+        let src = pool.alloc_from_bytes(&[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        let mut dst = pool.alloc_uninit(8).unwrap();
+
+        struct RestoreStream(CudaStream);
+        impl Drop for RestoreStream {
+            fn drop(&mut self) {
+                let _ = set_current_cuda_stream(self.0.clone());
+            }
+        }
+        let _restore = RestoreStream(set_current_cuda_stream(CudaStream::default_for(0)));
+
+        // 1) Default stream: 0-sync async pipelining on context stream.
+        let s0 = POLICY_SYNCS.load(Ordering::Relaxed);
+        pool.memset_zero(dst.device_ptr(), dst.len()).unwrap();
+        assert_eq!(
+            LAST_MEMSET_STREAM.load(Ordering::Relaxed),
+            default_stream_raw
+        );
+        assert_eq!(POLICY_SYNCS.load(Ordering::Relaxed), s0);
+        dst.copy_from_device(&src).unwrap();
+        assert_eq!(LAST_DTOD_STREAM.load(Ordering::Relaxed), default_stream_raw);
+        assert_eq!(POLICY_SYNCS.load(Ordering::Relaxed), s0);
+
+        // 2) Non-default non-capturing stream: syncs target stream after memset_zero and copy_dtod.
+        let user_stream = CudaStream::new_with_driver(0, 0, Arc::clone(&drv)).unwrap();
+        let user_raw = user_stream.raw_handle() as usize;
+        assert_ne!(user_raw, 0);
+        assert_ne!(user_raw, default_stream_raw);
+        let _ = set_current_cuda_stream(user_stream);
+
+        let s1 = POLICY_SYNCS.load(Ordering::Relaxed);
+        pool.memset_zero(dst.device_ptr(), dst.len()).unwrap();
+        assert_eq!(LAST_MEMSET_STREAM.load(Ordering::Relaxed), user_raw);
+        assert_eq!(LAST_SYNC_STREAM.load(Ordering::Relaxed), user_raw);
+        assert_eq!(POLICY_SYNCS.load(Ordering::Relaxed), s1 + 1);
+
+        dst.copy_from_device(&src).unwrap();
+        assert_eq!(LAST_DTOD_STREAM.load(Ordering::Relaxed), user_raw);
+        assert_eq!(LAST_SYNC_STREAM.load(Ordering::Relaxed), user_raw);
+        assert_eq!(POLICY_SYNCS.load(Ordering::Relaxed), s1 + 2);
+
+        // 3) Capturing stream: stays 0-sync for both memset_zero and copy_dtod.
+        let _ = set_current_cuda_stream(CudaStream::default_for(0));
+        let graph = CudaGraph::new_with_driver(0, Arc::clone(&drv));
+        graph.capture_begin(None).unwrap();
+        let cap_raw = current_cuda_stream(0).raw_handle() as usize;
+        assert_ne!(cap_raw, 0);
+
+        let s2 = POLICY_SYNCS.load(Ordering::Relaxed);
+        pool.memset_zero(dst.device_ptr(), dst.len()).unwrap();
+        assert_eq!(LAST_MEMSET_STREAM.load(Ordering::Relaxed), cap_raw);
+        assert_eq!(POLICY_SYNCS.load(Ordering::Relaxed), s2);
+        dst.copy_from_device(&src).unwrap();
+        assert_eq!(LAST_DTOD_STREAM.load(Ordering::Relaxed), cap_raw);
+        assert_eq!(POLICY_SYNCS.load(Ordering::Relaxed), s2);
+        graph.capture_end().unwrap();
     }
 }

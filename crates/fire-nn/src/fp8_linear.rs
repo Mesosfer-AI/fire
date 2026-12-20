@@ -2,7 +2,7 @@
 //! `Float8LinearConfig`, `convert_to_float8_training`) matching `nanochat/fp8.py`.
 
 use fire_tensor::custom_fn::apply_custom_function;
-use fire_tensor::{no_grad, Tensor};
+use fire_tensor::{is_grad_enabled, no_grad, Tensor};
 use fire_types::{finfo, DType, Device, FireError, FireResult};
 
 use crate::linear::Linear;
@@ -109,6 +109,97 @@ pub fn float8_matmul(input_2d: &Tensor, weight: &Tensor) -> FireResult<Tensor> {
         )));
     }
 
+    let need_in_grad = input_2d.requires_grad();
+    let need_w_grad = weight.requires_grad();
+    let in_dtype = input_2d.dtype();
+    let w_dtype = weight.dtype();
+
+    if matches!(input_2d.device(), Device::Cuda(_)) {
+        let (in_fp8, in_inv) = input_2d.fp8_quantize(DType::F8E4M3Fn, false)?;
+        let (w_fp8, w_inv) = weight.fp8_quantize(DType::F8E4M3Fn, false)?;
+        let w_fp8_t = w_fp8.transpose(0, 1)?;
+        let out_raw =
+            in_fp8.scaled_mm_device_scales(&w_fp8_t, &in_inv, &w_inv, None, in_dtype, true)?;
+
+        if !is_grad_enabled() || (!need_in_grad && !need_w_grad) {
+            return Ok(out_raw);
+        }
+
+        let mut saved: Vec<Tensor> = Vec::with_capacity(4);
+        let w_slot = if need_in_grad {
+            let (w_t_fp8, w_t_inv) = weight.fp8_quantize(DType::F8E4M3Fn, true)?;
+            let idx = saved.len();
+            saved.push(w_t_fp8);
+            saved.push(w_t_inv);
+            Some(idx)
+        } else {
+            None
+        };
+        let in_slot = if need_w_grad {
+            let (in_t_fp8, in_t_inv) = input_2d.fp8_quantize(DType::F8E4M3Fn, true)?;
+            let idx = saved.len();
+            saved.push(in_t_fp8);
+            saved.push(in_t_inv);
+            Some(idx)
+        } else {
+            None
+        };
+        drop((w_fp8_t, w_fp8, in_fp8, in_inv, w_inv));
+
+        return apply_custom_function(
+            &[input_2d.clone(), weight.clone()],
+            out_raw,
+            &saved,
+            move |saved, grad_output| {
+                let grad_input = if let Some(idx) = w_slot {
+                    let w_t_fp8 = &saved[idx];
+                    let w_t_inv = &saved[idx + 1];
+                    let (go_fp8, go_inv) = grad_output.fp8_quantize(DType::F8E5M2, false)?;
+                    let w_col = w_t_fp8.transpose(0, 1)?;
+                    let gi = go_fp8.scaled_mm_device_scales(
+                        &w_col,
+                        &go_inv,
+                        w_t_inv,
+                        None,
+                        grad_output.dtype(),
+                        false,
+                    )?;
+                    Some(if gi.dtype() == in_dtype {
+                        gi
+                    } else {
+                        gi.to_dtype(in_dtype)?
+                    })
+                } else {
+                    None
+                };
+
+                let grad_weight = if let Some(idx) = in_slot {
+                    let in_t_fp8 = &saved[idx];
+                    let in_t_inv = &saved[idx + 1];
+                    let (go_t_fp8, go_t_inv) = grad_output.fp8_quantize(DType::F8E5M2, true)?;
+                    let in_col = in_t_fp8.transpose(0, 1)?;
+                    let gw = go_t_fp8.scaled_mm_device_scales(
+                        &in_col,
+                        &go_t_inv,
+                        in_t_inv,
+                        None,
+                        grad_output.dtype(),
+                        false,
+                    )?;
+                    Some(if gw.dtype() == w_dtype {
+                        gw
+                    } else {
+                        gw.to_dtype(w_dtype)?
+                    })
+                } else {
+                    None
+                };
+
+                Ok(vec![grad_input, grad_weight])
+            },
+        );
+    }
+
     let (in_fp8, in_inv) = to_fp8_dynamic(input_2d, DType::F8E4M3Fn)?;
     let (w_fp8, w_inv) = to_fp8_dynamic(weight, DType::F8E4M3Fn)?;
     let w_fp8_t = w_fp8.transpose(0, 1)?;
@@ -121,11 +212,6 @@ pub fn float8_matmul(input_2d: &Tensor, weight: &Tensor) -> FireResult<Tensor> {
         input_2d.dtype(),
         true,
     )?;
-
-    let need_in_grad = input_2d.requires_grad();
-    let need_w_grad = weight.requires_grad();
-    let in_dtype = input_2d.dtype();
-    let w_dtype = weight.dtype();
 
     apply_custom_function(
         &[input_2d.clone(), weight.clone()],
@@ -637,6 +723,89 @@ mod tests {
             layer_1d.forward(&scalar),
             Err(FireError::ShapeMismatch(_))
         ));
+        Ok(())
+    }
+
+    struct MockCudaGuard {
+        ordinal: usize,
+    }
+
+    impl MockCudaGuard {
+        fn install(ordinal: usize) -> FireResult<Self> {
+            let ctx = fire_backend::cuda::ops_dispatch::new_mock_cuda_context(ordinal)?;
+            let _ = fire_backend::cuda::ops_dispatch::install_test_cuda_context(ordinal, ctx);
+            Ok(Self { ordinal })
+        }
+    }
+
+    impl Drop for MockCudaGuard {
+        fn drop(&mut self) {
+            let _ = fire_backend::cuda::ops_dispatch::remove_test_cuda_context(self.ordinal);
+        }
+    }
+
+    #[test]
+    fn float8_linear_cuda_zero_sync_forward_backward_and_partial_grad_parity() -> FireResult<()> {
+        let _guard = MockCudaGuard::install(885)?;
+        let dev = Device::Cuda(885);
+
+        let x_cpu =
+            Tensor::deterministic_sin(&[4, 6], 464.0, 0.9, Device::Cpu)?.with_requires_grad(true);
+        let w_cpu =
+            Tensor::deterministic_sin(&[5, 6], 465.0, 0.7, Device::Cpu)?.with_requires_grad(true);
+        let b_cpu =
+            Tensor::deterministic_sin(&[5], 466.0, 0.2, Device::Cpu)?.with_requires_grad(true);
+        let loss_w_cpu = deterministic_weight(&[4, 5], Device::Cpu)?;
+
+        let layer_cpu = Float8Linear::from_tensors(w_cpu.clone(), Some(b_cpu.clone()))?;
+        let out_cpu = layer_cpu.forward(&x_cpu)?;
+        out_cpu.mul(&loss_w_cpu)?.sum_dims(&[], false)?.backward()?;
+
+        // CUDA zero-sync forward + backward matches CPU parity.
+        let x_gpu = x_cpu.detach().to_device(dev)?.with_requires_grad(true);
+        let w_gpu = w_cpu.detach().to_device(dev)?.with_requires_grad(true);
+        let b_gpu = b_cpu.detach().to_device(dev)?.with_requires_grad(true);
+        let loss_w_gpu = loss_w_cpu.to_device(dev)?;
+        let layer_gpu = Float8Linear::from_tensors(w_gpu.clone(), Some(b_gpu.clone()))?;
+        let out_gpu = layer_gpu.forward(&x_gpu)?;
+        out_gpu.mul(&loss_w_gpu)?.sum_dims(&[], false)?.backward()?;
+
+        assert_close(&out_gpu.to_f32_vec()?, &out_cpu.to_f32_vec()?, 1e-3);
+        assert_close(
+            &x_gpu.grad().expect("cuda gx").to_f32_vec()?,
+            &x_cpu.grad().expect("cpu gx").to_f32_vec()?,
+            1e-3,
+        );
+        assert_close(
+            &w_gpu.grad().expect("cuda gw").to_f32_vec()?,
+            &w_cpu.grad().expect("cpu gw").to_f32_vec()?,
+            1e-3,
+        );
+        assert_close(
+            &b_gpu.grad().expect("cuda gb").to_f32_vec()?,
+            &b_cpu.grad().expect("cpu gb").to_f32_vec()?,
+            1e-3,
+        );
+
+        // Inference (no_grad) and partial requires_grad paths on CUDA.
+        let x_ng = x_cpu.detach().to_device(dev)?;
+        let w_ng = w_cpu.detach().to_device(dev)?;
+        let y_ng = no_grad(|| float8_matmul(&x_ng, &w_ng))?;
+        assert!(!y_ng.requires_grad());
+
+        let x_only = x_cpu.detach().to_device(dev)?.with_requires_grad(true);
+        let w_frozen = w_cpu.detach().to_device(dev)?;
+        let y_xo = float8_matmul(&x_only, &w_frozen)?;
+        y_xo.mul(&loss_w_gpu)?.sum_dims(&[], false)?.backward()?;
+        assert!(x_only.grad().is_some());
+        assert!(w_frozen.grad().is_none());
+
+        let x_frozen = x_cpu.detach().to_device(dev)?;
+        let w_only = w_cpu.detach().to_device(dev)?.with_requires_grad(true);
+        let y_wo = float8_matmul(&x_frozen, &w_only)?;
+        y_wo.mul(&loss_w_gpu)?.sum_dims(&[], false)?.backward()?;
+        assert!(x_frozen.grad().is_none());
+        assert!(w_only.grad().is_some());
         Ok(())
     }
 }

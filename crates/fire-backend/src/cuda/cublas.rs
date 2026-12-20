@@ -574,32 +574,37 @@ impl CudaContext {
         // Lock order: `stream` -> `cublas`, synchronizing stream/context so cuBLAS is strictly
         // ordered against driver transfers and custom kernels.
         let stream_guard = self.handle.stream.lock().unwrap_or_else(|e| e.into_inner());
-        let state = cublas_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = cublas_mutex.lock().unwrap_or_else(|e| e.into_inner());
         self.handle.bind_context()?;
 
         let cur = async_rt::current_cuda_stream(self.ordinal);
         let cur_raw = cur.raw_handle();
-        let launch_stream = if !cur.is_default() && !cur_raw.is_null() {
-            cur_raw
-        } else {
-            *stream_guard
-        };
+        let is_default = cur.is_default() || cur_raw.is_null();
+        let launch_stream = if is_default { *stream_guard } else { cur_raw };
+        let stream_id = if is_default { 0 } else { cur.stream_id() };
         let is_capturing = cur.is_capturing();
 
-        if let Some(set_stream) = state.lib.symbols.cublas_set_stream {
-            // SAFETY: Valid cuBLAS handle and live stream (`cur` retains any non-default `CUstream`
-            // across this call, otherwise `*stream_guard` is owned by `self.handle`).
-            let st_stream = unsafe { set_stream(state.handle, launch_stream) };
-            cublas_check(st_stream, "cublasSetStream_v2")?;
-        } else if !is_capturing {
-            // Without `cublasSetStream_v2`, cuBLAS runs on stream 0; drain target stream first.
-            // SAFETY: `launch_stream` is valid on the bound context.
-            let pre_sync =
-                unsafe { (self.handle.driver.symbols.cu_stream_synchronize)(launch_stream) };
-            cu_check(pre_sync, "cuStreamSynchronize")?;
-        }
+        state.ensure_stream(*stream_guard, stream_id, launch_stream, is_capturing)?;
 
         let syms = state.lib.symbols;
+        let drain_on_batch_err = || {
+            if !is_capturing {
+                if syms.cublas_set_stream.is_some() {
+                    if !is_default && !launch_stream.is_null() {
+                        // SAFETY: Context is bound and `launch_stream` is live; drain prior batches.
+                        unsafe {
+                            let _ =
+                                (self.handle.driver.symbols.cu_stream_synchronize)(launch_stream);
+                        }
+                    }
+                } else {
+                    // SAFETY: Context is bound; drain stream-0 prior batches before releasing locks.
+                    unsafe {
+                        let _ = (self.handle.driver.symbols.cu_ctx_synchronize)();
+                    }
+                }
+            }
+        };
         let mut need_f32_fallback: Option<Option<CublasStatus>> = None;
 
         if p.dtype == DType::F32 {
@@ -701,44 +706,50 @@ impl CudaContext {
                         FireError::InvalidArgument("cuBLAS stride_c overflows usize".into())
                     })?;
                     for bi in 0..p.batch_count {
-                        let a_bi = checked_device_ptr_at(
-                            a.device_ptr(),
-                            p.a_offset + bi * stride_a_u,
-                            elem_bytes,
-                            "A",
-                        )?;
-                        let b_bi = checked_device_ptr_at(
-                            b.device_ptr(),
-                            p.b_offset + bi * stride_b_u,
-                            elem_bytes,
-                            "B",
-                        )?;
-                        let c_bi = checked_device_ptr_at(
-                            c.device_ptr(),
-                            p.c_offset + bi * stride_c_u,
-                            elem_bytes,
-                            "C",
-                        )?;
-                        // SAFETY: Valid cuBLAS handle and validated per-batch device addresses.
-                        let status = unsafe {
-                            (syms.cublas_sgemm)(
-                                state.handle,
-                                op_first,
-                                op_second,
-                                m_col,
-                                n_col,
-                                k_col,
-                                &p.alpha,
-                                b_bi as *const f32,
-                                ld_first,
-                                a_bi as *const f32,
-                                ld_second,
-                                &p.beta,
-                                c_bi as *mut f32,
-                                ldc_col,
-                            )
-                        };
-                        cublas_check(status, "cublasSgemm_v2")?;
+                        let res = (|| -> FireResult<()> {
+                            let a_bi = checked_device_ptr_at(
+                                a.device_ptr(),
+                                p.a_offset + bi * stride_a_u,
+                                elem_bytes,
+                                "A",
+                            )?;
+                            let b_bi = checked_device_ptr_at(
+                                b.device_ptr(),
+                                p.b_offset + bi * stride_b_u,
+                                elem_bytes,
+                                "B",
+                            )?;
+                            let c_bi = checked_device_ptr_at(
+                                c.device_ptr(),
+                                p.c_offset + bi * stride_c_u,
+                                elem_bytes,
+                                "C",
+                            )?;
+                            // SAFETY: Valid cuBLAS handle and validated per-batch device addresses.
+                            let status = unsafe {
+                                (syms.cublas_sgemm)(
+                                    state.handle,
+                                    op_first,
+                                    op_second,
+                                    m_col,
+                                    n_col,
+                                    k_col,
+                                    &p.alpha,
+                                    b_bi as *const f32,
+                                    ld_first,
+                                    a_bi as *const f32,
+                                    ld_second,
+                                    &p.beta,
+                                    c_bi as *mut f32,
+                                    ldc_col,
+                                )
+                            };
+                            cublas_check(status, "cublasSgemm_v2")
+                        })();
+                        if let Err(err) = res {
+                            drain_on_batch_err();
+                            return Err(err);
+                        }
                     }
                 }
             }
@@ -888,59 +899,66 @@ impl CudaContext {
                     last_status = Some(status);
                 }
                 if let Some((compute_type, algo)) = winning_mode {
-                    let stride_a_u = usize::try_from(p.stride_a).map_err(|_| {
-                        FireError::InvalidArgument("cuBLAS stride_a overflows usize".into())
-                    })?;
-                    let stride_b_u = usize::try_from(p.stride_b).map_err(|_| {
-                        FireError::InvalidArgument("cuBLAS stride_b overflows usize".into())
-                    })?;
-                    let stride_c_u = usize::try_from(p.stride_c).map_err(|_| {
-                        FireError::InvalidArgument("cuBLAS stride_c overflows usize".into())
-                    })?;
-                    for bi in 1..p.batch_count {
-                        let a_bi = checked_device_ptr_at(
-                            a.device_ptr(),
-                            p.a_offset + bi * stride_a_u,
-                            elem_bytes,
-                            "A",
-                        )?;
-                        let b_bi = checked_device_ptr_at(
-                            b.device_ptr(),
-                            p.b_offset + bi * stride_b_u,
-                            elem_bytes,
-                            "B",
-                        )?;
-                        let c_bi = checked_device_ptr_at(
-                            c.device_ptr(),
-                            p.c_offset + bi * stride_c_u,
-                            c_elem_bytes,
-                            "C",
-                        )?;
-                        // SAFETY: Valid cuBLAS handle and validated per-batch device addresses.
-                        let status = unsafe {
-                            gemm_ex(
-                                state.handle,
-                                op_first,
-                                op_second,
-                                m_col,
-                                n_col,
-                                k_col,
-                                alpha_ptr,
-                                b_bi as *const c_void,
-                                cuda_dtype,
-                                ld_first,
-                                a_bi as *const c_void,
-                                cuda_dtype,
-                                ld_second,
-                                beta_ptr,
-                                c_bi as *mut c_void,
-                                c_cuda_dtype,
-                                ldc_col,
-                                compute_type,
-                                algo,
-                            )
-                        };
-                        cublas_check(status, "cublasGemmEx")?;
+                    let tail_res = (|| -> FireResult<()> {
+                        let stride_a_u = usize::try_from(p.stride_a).map_err(|_| {
+                            FireError::InvalidArgument("cuBLAS stride_a overflows usize".into())
+                        })?;
+                        let stride_b_u = usize::try_from(p.stride_b).map_err(|_| {
+                            FireError::InvalidArgument("cuBLAS stride_b overflows usize".into())
+                        })?;
+                        let stride_c_u = usize::try_from(p.stride_c).map_err(|_| {
+                            FireError::InvalidArgument("cuBLAS stride_c overflows usize".into())
+                        })?;
+                        for bi in 1..p.batch_count {
+                            let a_bi = checked_device_ptr_at(
+                                a.device_ptr(),
+                                p.a_offset + bi * stride_a_u,
+                                elem_bytes,
+                                "A",
+                            )?;
+                            let b_bi = checked_device_ptr_at(
+                                b.device_ptr(),
+                                p.b_offset + bi * stride_b_u,
+                                elem_bytes,
+                                "B",
+                            )?;
+                            let c_bi = checked_device_ptr_at(
+                                c.device_ptr(),
+                                p.c_offset + bi * stride_c_u,
+                                c_elem_bytes,
+                                "C",
+                            )?;
+                            // SAFETY: Valid cuBLAS handle and validated per-batch device addresses.
+                            let status = unsafe {
+                                gemm_ex(
+                                    state.handle,
+                                    op_first,
+                                    op_second,
+                                    m_col,
+                                    n_col,
+                                    k_col,
+                                    alpha_ptr,
+                                    b_bi as *const c_void,
+                                    cuda_dtype,
+                                    ld_first,
+                                    a_bi as *const c_void,
+                                    cuda_dtype,
+                                    ld_second,
+                                    beta_ptr,
+                                    c_bi as *mut c_void,
+                                    c_cuda_dtype,
+                                    ldc_col,
+                                    compute_type,
+                                    algo,
+                                )
+                            };
+                            cublas_check(status, "cublasGemmEx")?;
+                        }
+                        Ok(())
+                    })();
+                    if let Err(err) = tail_res {
+                        drain_on_batch_err();
+                        return Err(err);
                     }
                     succeeded = true;
                 }
@@ -981,7 +999,7 @@ impl CudaContext {
         if is_capturing {
             Ok(())
         } else if syms.cublas_set_stream.is_some() {
-            if cur.is_default() {
+            if is_default {
                 // Default-stream cuBLAS shares `*stream_guard` in strict FIFO order with kernels.
                 Ok(())
             } else {

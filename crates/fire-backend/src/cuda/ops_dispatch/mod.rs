@@ -5,18 +5,24 @@ mod core_dtype17;
 mod core_quant;
 #[cfg(test)]
 mod core_tests;
+mod embed_fast;
 mod flash_attention;
 mod flash_mock_tests;
 mod flex_attention;
 #[cfg(test)]
 mod flex_sparse_tests;
+mod fp8_quant;
 mod fractional_sparse;
 mod grad_scaler;
 mod mock_dispatch_ext;
+mod mock_dispatch_perf;
 pub(crate) mod mock_math;
 mod mock_runtime;
 mod moe_longtail;
 mod muon;
+mod muon_fast;
+#[cfg(test)]
+mod perf_v5_tests;
 mod reduce_scatter;
 mod rope_rms_norm;
 mod spatial_bwd;
