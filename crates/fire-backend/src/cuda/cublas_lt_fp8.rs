@@ -41,6 +41,7 @@ pub(crate) struct LtAlgoCacheKey {
     ldb: i64,
     a_dt: c_int,
     b_dt: c_int,
+    c_dt: c_int,
     out_dt: c_int,
     bias_dt: Option<c_int>,
     fast_accum: bool,
@@ -237,28 +238,21 @@ type LtLayoutQuad = (
 fn create_lt_layouts(
     lt: &CublasLtSymbols,
     key: &LtAlgoCacheKey,
-    c_cuda_dt: c_int,
     ldc_i64: i64,
 ) -> Option<LtLayoutQuad> {
     let a = LtMatrixLayoutGuard::new(lt, key.a_dt, key.k, key.n, key.lda).ok()?;
     let b = LtMatrixLayoutGuard::new(lt, key.b_dt, key.k, key.m, key.ldb).ok()?;
-    let c = LtMatrixLayoutGuard::new(lt, c_cuda_dt, key.n, key.m, ldc_i64).ok()?;
+    let c = LtMatrixLayoutGuard::new(lt, key.c_dt, key.n, key.m, ldc_i64).ok()?;
     let d = LtMatrixLayoutGuard::new(lt, key.out_dt, key.n, key.m, ldc_i64).ok()?;
     Some((a, b, c, d))
 }
 
-enum PlanResolve {
-    Ready,
-    Miss,
-}
-
 #[allow(clippy::too_many_arguments)]
-fn resolve_lt_plan(
+fn build_and_cache_lt_plan(
     cache: &mut HashMap<LtAlgoCacheKey, LtCachedPlan>,
     lt: &CublasLtSymbols,
     lt_handle: CublasLtHandle,
     key: LtAlgoCacheKey,
-    c_cuda_dt: c_int,
     ldc_i64: i64,
     a_scale_dev_ptr: CuDevicePtr,
     b_scale_dev_ptr: CuDevicePtr,
@@ -266,26 +260,7 @@ fn resolve_lt_plan(
     ws_bytes: usize,
     pref: &mut Option<LtMatmulPreferenceGuard>,
     pending_layouts: &mut Option<LtLayoutQuad>,
-) -> PlanResolve {
-    if let Some(updated) = cache
-        .get(&key)
-        .filter(|p| p.ws_needed <= ws_bytes)
-        .map(|plan| {
-            plan.update_dynamic_attrs(
-                lt,
-                a_scale_dev_ptr,
-                b_scale_dev_ptr,
-                bias_epilogue.map(|(ptr, _)| ptr),
-            )
-            .is_ok()
-        })
-    {
-        if updated {
-            return PlanResolve::Ready;
-        }
-        cache.remove(&key);
-        return PlanResolve::Miss;
-    }
+) -> bool {
     let Ok(desc) = build_lt_matmul_desc(
         lt,
         a_scale_dev_ptr,
@@ -293,13 +268,13 @@ fn resolve_lt_plan(
         key.fast_accum,
         bias_epilogue,
     ) else {
-        return PlanResolve::Miss;
+        return false;
     };
     let Some(layouts) = pending_layouts
         .take()
-        .or_else(|| create_lt_layouts(lt, &key, c_cuda_dt, ldc_i64))
+        .or_else(|| create_lt_layouts(lt, &key, ldc_i64))
     else {
-        return PlanResolve::Miss;
+        return false;
     };
     if let Some(h) = get_or_init_lt_pref(pref, lt, ws_bytes).and_then(|p| {
         query_lt_heuristic(
@@ -322,10 +297,10 @@ fn resolve_lt_plan(
                 ws_needed: h.workspace_size,
             },
         );
-        PlanResolve::Ready
+        true
     } else {
         *pending_layouts = Some(layouts);
-        PlanResolve::Miss
+        false
     }
 }
 
@@ -904,6 +879,39 @@ impl CudaContext {
             return Ok(out_buf);
         }
 
+        if out_dtype == DType::F32 {
+            if let Some((bf16_buf, _)) = self.try_cublas_lt_fp8_matmul(
+                a,
+                a_buf,
+                b,
+                b_buf,
+                &scales,
+                None,
+                DType::BF16,
+                use_fast_accum,
+                m,
+                k,
+                n,
+                op,
+            )? {
+                let sh = Shape::new(&[m, n]);
+                let st = Strides::contiguous(&sh);
+                let sb = StorageBuffer::Cuda(bf16_buf);
+                let view = TensorView {
+                    buf: &sb,
+                    shape: &sh,
+                    strides: &st,
+                    offset: 0,
+                    dtype: DType::BF16,
+                };
+                let f32_buf = self.run_cast_dtype(view, DType::F32)?;
+                return match bias {
+                    Some(bv) => self.add_bias_f32(f32_buf, bv, m, n),
+                    None => Ok(f32_buf),
+                };
+            }
+        }
+
         self.run_scaled_mm_f16_cublas_fallback(a, b, &scales, bias, out_dtype, m, k, n, op)
     }
 
@@ -1032,14 +1040,13 @@ impl CudaContext {
 
         // Map row-major D[M,N] = a[M,K] @ b[K,N] to col-major D_col[N,M] = b^T @ a^T:
         // MatA = b (K x N, ld = b_s1, OP_T), MatB = a (K x M, ld = a_s0, OP_N), MatC/D = out (N x M, ld = N).
-        // CUDA 12.x FP8 cublasLt with D=F32 requires C=BF16 (or F16) and C=NULL when beta == 0.
-        let c_cuda_dt = if out_dtype == DType::F32 {
-            CUDA_R_16BF
+        // CUDA 13.x supports C=F32, D=F32 natively; CUDA 12.x requires C=BF16, D=F32 with C=NULL.
+        let c_candidates: &[c_int] = if out_dtype == DType::F32 {
+            &[CUDA_R_32F, CUDA_R_16BF]
         } else {
-            out_cuda_dt
+            std::slice::from_ref(&out_cuda_dt)
         };
-
-        let make_key = |bias_dt: Option<c_int>| LtAlgoCacheKey {
+        let make_key = |c_dt: c_int, bias_dt: Option<c_int>| LtAlgoCacheKey {
             m: m_u64,
             n: n_u64,
             k: k_u64,
@@ -1047,62 +1054,99 @@ impl CudaContext {
             ldb: ldb_i64,
             a_dt: a_cuda_dt,
             b_dt: b_cuda_dt,
+            c_dt,
             out_dt: out_cuda_dt,
             bias_dt,
             fast_accum: use_fast_accum,
             max_ws_bytes: ws_bytes,
         };
-        let key_bias = bias_epilogue.map(|(_, bdt)| make_key(Some(bdt)));
-        let key_plain = make_key(None);
 
-        let mut pref: Option<LtMatmulPreferenceGuard> = None;
-        let mut pending_layouts: Option<LtLayoutQuad> = None;
         let mut chosen: Option<(LtAlgoCacheKey, bool)> = None;
-
-        if let Some(key) = key_bias {
-            if matches!(
-                resolve_lt_plan(
-                    &mut state.lt_algo_cache,
-                    &lt,
-                    lt_handle,
-                    key,
-                    c_cuda_dt,
-                    ldc_i64,
-                    a_scale_dev_ptr,
-                    b_scale_dev_ptr,
-                    bias_epilogue,
-                    ws_bytes,
-                    &mut pref,
-                    &mut pending_layouts,
-                ),
-                PlanResolve::Ready
-            ) {
-                chosen = Some((key, true));
+        let mut skip_bias = false;
+        let try_cached = |cache: &mut HashMap<LtAlgoCacheKey, LtCachedPlan>,
+                          key: LtAlgoCacheKey,
+                          bias_ptr: Option<CuDevicePtr>|
+         -> Option<bool> {
+            let ok = cache
+                .get(&key)
+                .filter(|p| p.ws_needed <= ws_bytes)
+                .map(|p| {
+                    p.update_dynamic_attrs(&lt, a_scale_dev_ptr, b_scale_dev_ptr, bias_ptr)
+                        .is_ok()
+                })?;
+            if !ok {
+                cache.remove(&key);
+            }
+            Some(ok)
+        };
+        if let Some((b_ptr_val, bdt)) = bias_epilogue {
+            for &c_dt in c_candidates {
+                let kb = make_key(c_dt, Some(bdt));
+                if let Some(ok) = try_cached(&mut state.lt_algo_cache, kb, Some(b_ptr_val)) {
+                    if ok {
+                        chosen = Some((kb, true));
+                        break;
+                    }
+                    skip_bias = true;
+                }
+            }
+        }
+        if chosen.is_none() && (bias_epilogue.is_none() || skip_bias) {
+            for &c_dt in c_candidates {
+                let kp = make_key(c_dt, None);
+                if try_cached(&mut state.lt_algo_cache, kp, None) == Some(true) {
+                    chosen = Some((kp, false));
+                    break;
+                }
             }
         }
 
         if chosen.is_none() {
-            match resolve_lt_plan(
-                &mut state.lt_algo_cache,
-                &lt,
-                lt_handle,
-                key_plain,
-                c_cuda_dt,
-                ldc_i64,
-                a_scale_dev_ptr,
-                b_scale_dev_ptr,
-                None,
-                ws_bytes,
-                &mut pref,
-                &mut pending_layouts,
-            ) {
-                PlanResolve::Ready => chosen = Some((key_plain, false)),
-                PlanResolve::Miss => return Ok(None),
+            let mut pref: Option<LtMatmulPreferenceGuard> = None;
+            for &c_dt in c_candidates {
+                let mut pending_layouts: Option<LtLayoutQuad> = None;
+                if !skip_bias {
+                    if let Some((_, bdt)) = bias_epilogue {
+                        let kb = make_key(c_dt, Some(bdt));
+                        if build_and_cache_lt_plan(
+                            &mut state.lt_algo_cache,
+                            &lt,
+                            lt_handle,
+                            kb,
+                            ldc_i64,
+                            a_scale_dev_ptr,
+                            b_scale_dev_ptr,
+                            bias_epilogue,
+                            ws_bytes,
+                            &mut pref,
+                            &mut pending_layouts,
+                        ) {
+                            chosen = Some((kb, true));
+                            break;
+                        }
+                    }
+                }
+                let kp = make_key(c_dt, None);
+                if try_cached(&mut state.lt_algo_cache, kp, None) == Some(true)
+                    || build_and_cache_lt_plan(
+                        &mut state.lt_algo_cache,
+                        &lt,
+                        lt_handle,
+                        kp,
+                        ldc_i64,
+                        a_scale_dev_ptr,
+                        b_scale_dev_ptr,
+                        None,
+                        ws_bytes,
+                        &mut pref,
+                        &mut pending_layouts,
+                    )
+                {
+                    chosen = Some((kp, false));
+                    break;
+                }
             }
         }
-
-        drop(pending_layouts);
-        drop(pref);
 
         let Some((plan_key, fused_bias)) = chosen else {
             return Ok(None);
@@ -1136,7 +1180,7 @@ impl CudaContext {
         } else {
             (ptr::null_mut(), 0)
         };
-        let c_void = if out_dtype == DType::F32 {
+        let c_void = if plan_key.c_dt != plan_key.out_dt {
             ptr::null()
         } else {
             out_ptr as usize as *const c_void
@@ -1568,130 +1612,21 @@ mod tests {
 
     #[test]
     fn lt_fp8_eligibility_checks_cc_dims_dtypes_and_tn_alignment() {
-        assert!(is_cublas_lt_fp8_eligible(
-            (8, 9),
-            16,
-            32,
-            48,
-            DType::F8E4M3Fn,
-            DType::F8E4M3Fn,
-            0x1000,
-            &[48, 1],
-            0x2000,
-            &[1, 48],
-        ));
-        assert!(is_cublas_lt_fp8_eligible(
-            (9, 0),
-            16,
-            16,
-            16,
-            DType::F8E4M3Fn,
-            DType::F8E5M2,
-            0x1000,
-            &[16, 1],
-            0x2000,
-            &[1, 16],
-        ));
-        assert!(is_cublas_lt_fp8_eligible(
-            (8, 9),
-            16,
-            16,
-            16,
-            DType::F8E5M2,
-            DType::F8E4M3Fn,
-            0x1000,
-            &[32, 1],
-            0x2000,
-            &[1, 32],
-        ));
-
-        // Pre-Ada GPUs (T4 sm_75, A100 sm_80, Ampere sm_86) use the F16 cuBLAS fallback.
-        assert!(!is_cublas_lt_fp8_eligible(
-            (7, 5),
-            16,
-            16,
-            16,
-            DType::F8E4M3Fn,
-            DType::F8E4M3Fn,
-            0x1000,
-            &[16, 1],
-            0x2000,
-            &[1, 16],
-        ));
-        assert!(!is_cublas_lt_fp8_eligible(
-            (8, 6),
-            16,
-            16,
-            16,
-            DType::F8E4M3Fn,
-            DType::F8E4M3Fn,
-            0x1000,
-            &[16, 1],
-            0x2000,
-            &[1, 16],
-        ));
-        // E5M2 x E5M2 is unsupported on Ada/Hopper FP8 Tensor Cores.
-        assert!(!is_cublas_lt_fp8_eligible(
-            (8, 9),
-            16,
-            16,
-            16,
-            DType::F8E5M2,
-            DType::F8E5M2,
-            0x1000,
-            &[16, 1],
-            0x2000,
-            &[1, 16],
-        ));
-        // Unaligned dims, NN layout, or unaligned device pointers fall back.
-        assert!(!is_cublas_lt_fp8_eligible(
-            (8, 9),
-            15,
-            16,
-            16,
-            DType::F8E4M3Fn,
-            DType::F8E4M3Fn,
-            0x1000,
-            &[16, 1],
-            0x2000,
-            &[1, 16],
-        ));
-        assert!(!is_cublas_lt_fp8_eligible(
-            (8, 9),
-            16,
-            16,
-            16,
-            DType::F8E4M3Fn,
-            DType::F8E4M3Fn,
-            0x1000,
-            &[16, 1],
-            0x2000,
-            &[16, 1],
-        ));
-        assert!(!is_cublas_lt_fp8_eligible(
-            (8, 9),
-            16,
-            16,
-            16,
-            DType::F8E4M3Fn,
-            DType::F8E4M3Fn,
-            0x1008,
-            &[16, 1],
-            0x2000,
-            &[1, 16],
-        ));
-        assert!(!is_cublas_lt_fp8_eligible(
-            (8, 9),
-            16,
-            16,
-            16,
-            DType::F8E4M3Fn,
-            DType::F8E4M3Fn,
-            0x1000,
-            &[20, 1],
-            0x2000,
-            &[1, 16],
-        ));
+        let (e4, e5) = (DType::F8E4M3Fn, DType::F8E5M2);
+        let ok = |cc, d: [usize; 3], dt: [DType; 2], p: [u64; 2], s: [[usize; 2]; 2]| {
+            is_cublas_lt_fp8_eligible(cc, d[0], d[1], d[2], dt[0], dt[1], p[0], &s[0], p[1], &s[1])
+        };
+        let (p, sq) = ([0x1000, 0x2000], [[16, 1], [1, 16]]);
+        assert!(ok((8, 9), [16, 32, 48], [e4, e4], p, [[48, 1], [1, 48]]));
+        assert!(ok((9, 0), [16, 16, 16], [e4, e5], p, sq));
+        assert!(ok((8, 9), [16, 16, 16], [e5, e4], p, [[32, 1], [1, 32]]));
+        assert!(!ok((7, 5), [16, 16, 16], [e4, e4], p, sq));
+        assert!(!ok((8, 6), [16, 16, 16], [e4, e4], p, sq));
+        assert!(!ok((8, 9), [16, 16, 16], [e5, e5], p, sq));
+        assert!(!ok((8, 9), [15, 16, 16], [e4, e4], p, sq));
+        assert!(!ok((8, 9), [16, 16, 16], [e4, e4], p, [[16, 1], [16, 1]]));
+        assert!(!ok((8, 9), [16, 16, 16], [e4, e4], [0x1008, 0x2000], sq));
+        assert!(!ok((8, 9), [16, 16, 16], [e4, e4], p, [[20, 1], [1, 16]]));
     }
 
     #[test]
@@ -1736,141 +1671,6 @@ mod tests {
         assert_eq!(bias_epilogue_dtype(&v_f16, 0x1008, DType::F16), None);
         assert_eq!(bias_epilogue_dtype(&v_f32, 0x1000, DType::F32), None);
         assert_eq!(bias_epilogue_dtype(&v_strided, 0x1000, DType::F16), None);
-    }
-
-    #[test]
-    fn raii_lt_guards_destroy_handles_exactly_once_on_drop() {
-        static DESC_DROPS: AtomicUsize = AtomicUsize::new(0);
-        static LAYOUT_DROPS: AtomicUsize = AtomicUsize::new(0);
-        static PREF_DROPS: AtomicUsize = AtomicUsize::new(0);
-
-        unsafe extern "system" fn mock_create(_h: *mut CublasLtHandle) -> CublasStatus {
-            CUBLAS_STATUS_SUCCESS
-        }
-        unsafe extern "system" fn mock_destroy(_h: CublasLtHandle) -> CublasStatus {
-            CUBLAS_STATUS_SUCCESS
-        }
-        unsafe extern "system" fn mock_desc_create(
-            d: *mut CublasLtMatmulDesc,
-            _ct: c_int,
-            _st: c_int,
-        ) -> CublasStatus {
-            // SAFETY: Local test slot.
-            unsafe { *d = 0x101usize as CublasLtMatmulDesc };
-            CUBLAS_STATUS_SUCCESS
-        }
-        unsafe extern "system" fn mock_desc_destroy(_d: CublasLtMatmulDesc) -> CublasStatus {
-            DESC_DROPS.fetch_add(1, Ordering::Relaxed);
-            CUBLAS_STATUS_SUCCESS
-        }
-        unsafe extern "system" fn mock_desc_set(
-            _d: CublasLtMatmulDesc,
-            _attr: c_int,
-            _buf: *const c_void,
-            _sz: usize,
-        ) -> CublasStatus {
-            CUBLAS_STATUS_SUCCESS
-        }
-        unsafe extern "system" fn mock_layout_create(
-            l: *mut CublasLtMatrixLayout,
-            _dt: c_int,
-            _r: u64,
-            _c: u64,
-            _ld: i64,
-        ) -> CublasStatus {
-            // SAFETY: Local test slot.
-            unsafe { *l = 0x202usize as CublasLtMatrixLayout };
-            CUBLAS_STATUS_SUCCESS
-        }
-        unsafe extern "system" fn mock_layout_destroy(_l: CublasLtMatrixLayout) -> CublasStatus {
-            LAYOUT_DROPS.fetch_add(1, Ordering::Relaxed);
-            CUBLAS_STATUS_SUCCESS
-        }
-        unsafe extern "system" fn mock_pref_create(
-            p: *mut CublasLtMatmulPreference,
-        ) -> CublasStatus {
-            // SAFETY: Local test slot.
-            unsafe { *p = 0x303usize as CublasLtMatmulPreference };
-            CUBLAS_STATUS_SUCCESS
-        }
-        unsafe extern "system" fn mock_pref_destroy(_p: CublasLtMatmulPreference) -> CublasStatus {
-            PREF_DROPS.fetch_add(1, Ordering::Relaxed);
-            CUBLAS_STATUS_SUCCESS
-        }
-        unsafe extern "system" fn mock_pref_set(
-            _p: CublasLtMatmulPreference,
-            _attr: c_int,
-            _buf: *const c_void,
-            _sz: usize,
-        ) -> CublasStatus {
-            CUBLAS_STATUS_SUCCESS
-        }
-        unsafe extern "system" fn mock_heuristic(
-            _h: CublasLtHandle,
-            _d: CublasLtMatmulDesc,
-            _a: CublasLtMatrixLayout,
-            _b: CublasLtMatrixLayout,
-            _c: CublasLtMatrixLayout,
-            _dd: CublasLtMatrixLayout,
-            _p: CublasLtMatmulPreference,
-            _req: c_int,
-            _res: *mut CublasLtMatmulHeuristicResult,
-            ret: *mut c_int,
-        ) -> CublasStatus {
-            // SAFETY: Local test slot.
-            unsafe { *ret = 0 };
-            CUBLAS_STATUS_SUCCESS
-        }
-        unsafe extern "system" fn mock_matmul(
-            _h: CublasLtHandle,
-            _d: CublasLtMatmulDesc,
-            _alpha: *const c_void,
-            _a: *const c_void,
-            _ad: CublasLtMatrixLayout,
-            _b: *const c_void,
-            _bd: CublasLtMatrixLayout,
-            _beta: *const c_void,
-            _c: *const c_void,
-            _cd: CublasLtMatrixLayout,
-            _out: *mut c_void,
-            _dd: CublasLtMatrixLayout,
-            _algo: *const super::super::driver::CublasLtMatmulAlgo,
-            _ws: *mut c_void,
-            _ws_sz: usize,
-            _stream: CuStream,
-        ) -> CublasStatus {
-            CUBLAS_STATUS_SUCCESS
-        }
-
-        let lt = CublasLtSymbols {
-            cublas_lt_create: mock_create,
-            cublas_lt_destroy: mock_destroy,
-            cublas_lt_matmul_desc_create: mock_desc_create,
-            cublas_lt_matmul_desc_destroy: mock_desc_destroy,
-            cublas_lt_matmul_desc_set_attribute: mock_desc_set,
-            cublas_lt_matrix_layout_create: mock_layout_create,
-            cublas_lt_matrix_layout_destroy: mock_layout_destroy,
-            cublas_lt_matmul_preference_create: mock_pref_create,
-            cublas_lt_matmul_preference_destroy: mock_pref_destroy,
-            cublas_lt_matmul_preference_set_attribute: mock_pref_set,
-            cublas_lt_matmul_algo_get_heuristic: mock_heuristic,
-            cublas_lt_matmul: mock_matmul,
-        };
-
-        let d0 = DESC_DROPS.load(Ordering::Relaxed);
-        let l0 = LAYOUT_DROPS.load(Ordering::Relaxed);
-        let p0 = PREF_DROPS.load(Ordering::Relaxed);
-        {
-            let _desc = build_lt_matmul_desc(&lt, 0x1000, 0x1010, true, Some((0x2000, CUDA_R_16F)))
-                .expect("desc");
-            let _la = LtMatrixLayoutGuard::new(&lt, CUDA_R_8F_E4M3, 16, 16, 16).expect("la");
-            let _lb = LtMatrixLayoutGuard::new(&lt, CUDA_R_8F_E4M3, 16, 16, 16).expect("lb");
-            let _lc = LtMatrixLayoutGuard::new(&lt, CUDA_R_16F, 16, 16, 16).expect("lc");
-            let _pref = LtMatmulPreferenceGuard::new(&lt).expect("pref");
-        }
-        assert_eq!(DESC_DROPS.load(Ordering::Relaxed), d0 + 1);
-        assert_eq!(LAYOUT_DROPS.load(Ordering::Relaxed), l0 + 3);
-        assert_eq!(PREF_DROPS.load(Ordering::Relaxed), p0 + 1);
     }
 
     #[test]
@@ -2104,9 +1904,12 @@ mod tests {
         static LAYOUT_DESTROYS: AtomicUsize = AtomicUsize::new(0);
         static DESC_CREATES: AtomicUsize = AtomicUsize::new(0);
         static DESC_DESTROYS: AtomicUsize = AtomicUsize::new(0);
+        static PREF_CREATES: AtomicUsize = AtomicUsize::new(0);
+        static PREF_DESTROYS: AtomicUsize = AtomicUsize::new(0);
         static LT_DESTROYS: AtomicUsize = AtomicUsize::new(0);
         static DESTROY_AFTER_LT_DESTROY: AtomicUsize = AtomicUsize::new(0);
         static FAIL_BIAS_SET: AtomicBool = AtomicBool::new(false);
+        static REJECT_C_F32: AtomicBool = AtomicBool::new(false);
         static LAYOUT_DTS: OnceLock<Mutex<Vec<c_int>>> = OnceLock::new();
         static DESC_PTR_ATTRS: OnceLock<Mutex<Vec<(c_int, u64)>>> = OnceLock::new();
         static NEXT_LAYOUT: AtomicUsize = AtomicUsize::new(0x3100);
@@ -2219,8 +2022,8 @@ mod tests {
             LAYOUT_CREATES.fetch_add(1, Ordering::Relaxed);
             layout_dts().lock().unwrap().push(dt);
             let id = NEXT_LAYOUT.fetch_add(16, Ordering::Relaxed);
-            // SAFETY: Valid output slot.
-            unsafe { *l = id as CublasLtMatrixLayout };
+            // SAFETY: Valid output slot; encode `dt` in low 8 bits for heuristic inspection.
+            unsafe { *l = ((id << 8) | (dt as usize & 0xFF)) as CublasLtMatrixLayout };
             CUBLAS_STATUS_SUCCESS
         }
         unsafe extern "system" fn lt_ld(_: CublasLtMatrixLayout) -> CublasStatus {
@@ -2231,11 +2034,13 @@ mod tests {
             CUBLAS_STATUS_SUCCESS
         }
         unsafe extern "system" fn lt_pc(p: *mut CublasLtMatmulPreference) -> CublasStatus {
+            PREF_CREATES.fetch_add(1, Ordering::Relaxed);
             // SAFETY: Valid output slot.
             unsafe { *p = 0x6400usize as CublasLtMatmulPreference };
             CUBLAS_STATUS_SUCCESS
         }
         unsafe extern "system" fn lt_pd(_: CublasLtMatmulPreference) -> CublasStatus {
+            PREF_DESTROYS.fetch_add(1, Ordering::Relaxed);
             CUBLAS_STATUS_SUCCESS
         }
         unsafe extern "system" fn lt_ps(
@@ -2251,7 +2056,7 @@ mod tests {
             _: CublasLtMatmulDesc,
             _: CublasLtMatrixLayout,
             _: CublasLtMatrixLayout,
-            _: CublasLtMatrixLayout,
+            lc: CublasLtMatrixLayout,
             _: CublasLtMatrixLayout,
             _: CublasLtMatmulPreference,
             _: c_int,
@@ -2259,6 +2064,12 @@ mod tests {
             ret: *mut c_int,
         ) -> CublasStatus {
             HEURISTIC_CALLS.fetch_add(1, Ordering::Relaxed);
+            if ((lc as usize) & 0xFF) as c_int == CUDA_R_32F && REJECT_C_F32.load(Ordering::Relaxed)
+            {
+                // SAFETY: Valid output count slot.
+                unsafe { *ret = 0 };
+                return 15;
+            }
             // SAFETY: Caller provides valid single-entry result and count slots.
             unsafe {
                 (*res).algo = CublasLtMatmulAlgo { data: [42; 8] };
@@ -2301,9 +2112,12 @@ mod tests {
         LAYOUT_DESTROYS.store(0, Ordering::Relaxed);
         DESC_CREATES.store(0, Ordering::Relaxed);
         DESC_DESTROYS.store(0, Ordering::Relaxed);
+        PREF_CREATES.store(0, Ordering::Relaxed);
+        PREF_DESTROYS.store(0, Ordering::Relaxed);
         LT_DESTROYS.store(0, Ordering::Relaxed);
         DESTROY_AFTER_LT_DESTROY.store(0, Ordering::Relaxed);
         FAIL_BIAS_SET.store(false, Ordering::Relaxed);
+        REJECT_C_F32.store(false, Ordering::Relaxed);
         layout_dts().lock().unwrap().clear();
         desc_ptr_attrs().lock().unwrap().clear();
 
@@ -2410,8 +2224,8 @@ mod tests {
             }
         }
 
-        // First device-scale call: out_dtype=F32 uses c_layout=BF16, d_layout=F32, C=NULL,
-        // and caches layouts + descriptor + heuristic algorithm.
+        // First device-scale call: out_dtype=F32 prefers CUDA 13 native c_layout=F32, d_layout=F32,
+        // C=out_ptr, and caches layouts + descriptor + heuristic algorithm.
         let _out1 = ctx.run_scaled_mm_device_scales(
             va,
             vb,
@@ -2425,10 +2239,10 @@ mod tests {
         assert_eq!(DESC_CREATES.load(Ordering::Relaxed), 1);
         assert_eq!(HEURISTIC_CALLS.load(Ordering::Relaxed), 1);
         assert_eq!(MATMUL_CALLS.load(Ordering::Relaxed), 1);
-        assert_eq!(LAST_C_NULL.load(Ordering::Relaxed), 1);
+        assert_eq!(LAST_C_NULL.load(Ordering::Relaxed), 0);
         assert_eq!(
             layout_dts().lock().unwrap().as_slice(),
-            &[CUDA_R_8F_E4M3, CUDA_R_8F_E4M3, CUDA_R_16BF, CUDA_R_32F]
+            &[CUDA_R_8F_E4M3, CUDA_R_8F_E4M3, CUDA_R_32F, CUDA_R_32F]
         );
         assert_eq!(
             desc_ptr_attrs().lock().unwrap().as_slice(),
@@ -2564,6 +2378,67 @@ mod tests {
         assert_eq!(HEURISTIC_CALLS.load(Ordering::Relaxed), 3);
         assert_eq!(MATMUL_CALLS.load(Ordering::Relaxed), 6);
 
+        // Repeat with `kb` uncached and failing while `kp` is cached: Pass 2 reuses cached `kp`
+        // with zero extra heuristics or cache evictions.
+        FAIL_BIAS_SET.store(true, Ordering::Relaxed);
+        let reuse_kp = ctx.try_cublas_lt_fp8_matmul(
+            va,
+            a_raw,
+            vb,
+            b_raw,
+            &dev_scales2,
+            Some(mk_view(&bias2_sb, &bias_sh, &bias_st, DType::F16)),
+            DType::F16,
+            true,
+            16,
+            16,
+            16,
+            "test_bias_reuse_kp",
+        );
+        FAIL_BIAS_SET.store(false, Ordering::Relaxed);
+        assert!(matches!(reuse_kp?, Some((_, false))));
+        assert_eq!(HEURISTIC_CALLS.load(Ordering::Relaxed), 3);
+        assert_eq!(LAYOUT_DESTROYS.load(Ordering::Relaxed), 4);
+        assert_eq!(MATMUL_CALLS.load(Ordering::Relaxed), 7);
+
+        // CUDA 12.x fallback: when c_layout=F32 is rejected, fall through to c_layout=BF16 + C=NULL
+        // and hit the cached C=BF16 plan on the next call without re-querying heuristics.
+        layout_dts().lock().unwrap().clear();
+        REJECT_C_F32.store(true, Ordering::Relaxed);
+        let h_before = HEURISTIC_CALLS.load(Ordering::Relaxed);
+        let _ = ctx.run_scaled_mm_device_scales(
+            va,
+            vb,
+            mk_view(&sa1_sb, &sc_sh, &sc_st, DType::F32),
+            mk_view(&sb1_sb, &sc_sh, &sc_st, DType::F32),
+            None,
+            DType::F32,
+            false,
+        )?;
+        assert_eq!(LAST_C_NULL.load(Ordering::Relaxed), 1);
+        assert_eq!(HEURISTIC_CALLS.load(Ordering::Relaxed), h_before + 2);
+        let dts = layout_dts().lock().unwrap().clone();
+        assert_eq!(
+            dts[..4],
+            [CUDA_R_8F_E4M3, CUDA_R_8F_E4M3, CUDA_R_32F, CUDA_R_32F]
+        );
+        assert_eq!(
+            dts[4..],
+            [CUDA_R_8F_E4M3, CUDA_R_8F_E4M3, CUDA_R_16BF, CUDA_R_32F]
+        );
+        let _out_c12_2 = ctx.run_scaled_mm_device_scales(
+            va,
+            vb,
+            mk_view(&sa2_sb, &sc_sh, &sc_st, DType::F32),
+            mk_view(&sb2_sb, &sc_sh, &sc_st, DType::F32),
+            None,
+            DType::F32,
+            false,
+        )?;
+        assert_eq!(HEURISTIC_CALLS.load(Ordering::Relaxed), h_before + 2);
+        assert_eq!(LAST_C_NULL.load(Ordering::Relaxed), 1);
+        REJECT_C_F32.store(false, Ordering::Relaxed);
+
         // Graph capture + host scales short-circuits BEFORE allocating `out`.
         let prev = set_current_cuda_stream(CudaStream::default_for(ord));
         let graph = CudaGraph::new_with_driver(ord, Arc::clone(&drv));
@@ -2599,6 +2474,11 @@ mod tests {
             DESC_DESTROYS.load(Ordering::Relaxed),
             DESC_CREATES.load(Ordering::Relaxed)
         );
+        assert_eq!(
+            PREF_DESTROYS.load(Ordering::Relaxed),
+            PREF_CREATES.load(Ordering::Relaxed)
+        );
+        assert!(PREF_CREATES.load(Ordering::Relaxed) > 0);
         assert_eq!(DESTROY_AFTER_LT_DESTROY.load(Ordering::Relaxed), 0);
         Ok(())
     }
