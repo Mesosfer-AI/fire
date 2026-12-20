@@ -994,6 +994,8 @@ pub(super) unsafe fn try_eval_mock_p2_kernel(
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
+
     use fire_types::{DType, Shape, Strides};
 
     use super::flash_unmasked;
@@ -1001,8 +1003,9 @@ mod tests {
         CUDA_P3_ATTN_SOFTMAX_BWD_SRC, CUDA_P3_ATTN_SOFTMAX_FWD_SRC, CUDA_SM75_ATTN_BWD_SRC,
     };
     use crate::cuda::ops_dispatch::flash_attention::{
-        build_tc_attn_bwd_options, resolve_p3_fwd_chunk_batch, resolve_tc_attn_bwd_dtype_ok,
-        resolve_tc_attn_bwd_max_tile_bytes,
+        build_tc_attn_bwd_options, build_tc_attn_fwd_options, resolve_p3_fwd_chunk_batch,
+        resolve_tc_attn_bwd_dtype_ok, resolve_tc_attn_bwd_max_tile_bytes,
+        resolve_tc_attn_fwd_enabled,
     };
     use crate::cuda::ops_dispatch::{new_mock_cuda_context, MAX_GRID_X};
     use crate::cuda::pool::CudaBuffer;
@@ -1811,6 +1814,173 @@ mod tests {
                 &ref_res.dv,
                 atol * 2.0,
             );
+        }
+    }
+
+    #[test]
+    fn tc_attn_fwd_options_toggle_and_sm75_kernel_contract() {
+        assert!(resolve_tc_attn_fwd_enabled(None));
+        assert!(resolve_tc_attn_fwd_enabled(Some(OsStr::new("1"))));
+        assert!(!resolve_tc_attn_fwd_enabled(Some(OsStr::new("0"))));
+
+        let f16_sm75 = build_tc_attn_fwd_options("--gpu-architecture=compute_75", false, false);
+        assert_eq!(f16_sm75, vec!["--gpu-architecture=compute_75"]);
+        let bf16_sm80 = build_tc_attn_fwd_options("--gpu-architecture=compute_80", true, false);
+        assert_eq!(
+            bf16_sm80,
+            vec!["--gpu-architecture=compute_80", "-DFIRE_BF16=1"]
+        );
+        let f16_l4 = build_tc_attn_fwd_options("--gpu-architecture=compute_89", false, false);
+        let bf16_l4 = build_tc_attn_fwd_options("--gpu-architecture=compute_89", true, false);
+        assert_ne!(f16_l4, bf16_l4);
+        assert_eq!(
+            build_tc_attn_fwd_options("--gpu-architecture=compute_75", false, true),
+            vec!["--gpu-architecture=compute_75", "-DFIRE_SOFT_FP16=1"]
+        );
+        assert_eq!(
+            build_tc_attn_fwd_options("--gpu-architecture=compute_80", true, true),
+            vec![
+                "--gpu-architecture=compute_80",
+                "-DFIRE_BF16=1",
+                "-DFIRE_SOFT_FP16=1",
+            ]
+        );
+
+        assert!(!CUDA_SM75_ATTN_BWD_SRC.contains("#include"));
+        assert!(CUDA_SM75_ATTN_BWD_SRC.contains("void stage128("));
+        let sig =
+            r#"extern "C" __global__ __launch_bounds__(128, 2) void fire_attention_sm75_fwd("#;
+        let sig_pos = CUDA_SM75_ATTN_BWD_SRC
+            .find(sig)
+            .expect("missing fire_attention_sm75_fwd signature");
+        let after_sig = &CUDA_SM75_ATTN_BWD_SRC[sig_pos + sig.len()..];
+        let close_paren = after_sig
+            .find(')')
+            .expect("missing closing paren for fire_attention_sm75_fwd params");
+        let params: Vec<&str> = after_sig[..close_paren]
+            .split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .collect();
+        assert_eq!(
+            params.len(),
+            17,
+            "fire_attention_sm75_fwd must accept exactly 17 parameters, got {params:?}"
+        );
+        let body = &after_sig[close_paren..];
+        for needle in [
+            "__shared__ __align__(16) HalfBits skv[32 * 128];",
+            "stage128(",
+            "mma8(",
+            "logf(",
+        ] {
+            assert!(body.contains(needle), "missing {needle}");
+        }
+        let (mut stack, mut in_str, mut esc) = (Vec::new(), false, false);
+        let mut chars = CUDA_SM75_ATTN_BWD_SRC.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if ch == '\\' {
+                    esc = true;
+                } else if ch == '"' {
+                    in_str = false;
+                }
+            } else if ch == '"' {
+                in_str = true;
+            } else if ch == '/' && chars.peek() == Some(&'/') {
+                let _ = chars.by_ref().find(|&c| c == '\n');
+            } else if matches!(ch, '{' | '(' | '[') {
+                stack.push(ch);
+            } else if let Some(exp) = match ch {
+                '}' => Some('{'),
+                ')' => Some('('),
+                ']' => Some('['),
+                _ => None,
+            } {
+                assert_eq!(stack.pop(), Some(exp));
+            }
+        }
+        assert!(!in_str && stack.is_empty());
+    }
+
+    #[test]
+    fn tc_attn_fwd_stage128_swizzle_and_mma_layout_invariants() {
+        let swiz = |r: usize, c: usize| r * 128 + (c ^ ((r & 7) * 8));
+        let stage128 = |src: &[u16]| -> [u16; 32 * 128] {
+            let mut dst = [0u16; 32 * 128];
+            let mut seen = [false; 32 * 128];
+            for tid in 0..128usize {
+                let col = (tid % 16) * 8;
+                for row in (tid / 16..32).step_by(8) {
+                    let s = swiz(row, col);
+                    for i in 0..8 {
+                        assert!(!seen[s + i], "duplicate stage128 write at {s}+{i}");
+                        seen[s + i] = true;
+                        dst[s + i] = src[row * 128 + col + i];
+                    }
+                }
+            }
+            assert!(seen.iter().all(|&v| v));
+            dst
+        };
+
+        let q_raw = det_values(32 * 128, 301, 0.4);
+        let k_raw = det_values(32 * 128, 302, 0.4);
+        let v_raw = det_values(32 * 128, 303, 0.4);
+        for dt in [DType::F16, DType::BF16] {
+            let to_b = |x: f32| {
+                if dt == DType::F16 {
+                    DType::f32_to_f16_bits(x)
+                } else {
+                    DType::f32_to_bf16_bits(x)
+                }
+            };
+            let to_f = |b: u16| {
+                if dt == DType::F16 {
+                    DType::f16_bits_to_f32(b)
+                } else {
+                    DType::bf16_bits_to_f32(b)
+                }
+            };
+            let q_b: Vec<u16> = q_raw.iter().map(|&x| to_b(x)).collect();
+            let k_b: Vec<u16> = k_raw.iter().map(|&x| to_b(x)).collect();
+            let v_b: Vec<u16> = v_raw.iter().map(|&x| to_b(x)).collect();
+            let (sq, sk, sv) = (stage128(&q_b), stage128(&k_b), stage128(&v_b));
+
+            // Verify warp-1 Q[16..32] @ K[8..16]^T via swizzled matrix2<false> + matrix1<false>.
+            let mut score = [[0.0f32; 8]; 16];
+            for j in 0..16 {
+                let pq: [usize; 16] = std::array::from_fn(|l| swiz(16 + l, j * 8));
+                let pk: [usize; 8] = std::array::from_fn(|l| swiz(8 + l, j * 8));
+                for r in 0..16 {
+                    for n in 0..8 {
+                        for k in 0..8 {
+                            score[r][n] += to_f(sq[pq[r] + k]) * to_f(sk[pk[n] + k]);
+                        }
+                    }
+                }
+            }
+            // Verify P[16x8] @ V[8..16, 24..32] via matrix1<true> transpose load layout.
+            let pv_bits: [[u16; 8]; 16] =
+                std::array::from_fn(|r| std::array::from_fn(|n| to_b(score[r][n] * 0.1)));
+            let p_v: [usize; 8] = std::array::from_fn(|l| swiz(8 + l, 24));
+            for r in 0..16 {
+                for n in 0..8 {
+                    let expected_qk: f32 = (0..128)
+                        .map(|d| to_f(q_b[(16 + r) * 128 + d]) * to_f(k_b[(8 + n) * 128 + d]))
+                        .sum();
+                    assert!((score[r][n] - expected_qk).abs() < 1e-4);
+                    let got_pv: f32 = (0..8)
+                        .map(|k| to_f(pv_bits[r][k]) * to_f(sv[p_v[k] + n]))
+                        .sum();
+                    let exp_pv: f32 = (0..8)
+                        .map(|k| to_f(pv_bits[r][k]) * to_f(v_b[(8 + k) * 128 + 24 + n]))
+                        .sum();
+                    assert!((got_pv - exp_pv).abs() < 1e-5);
+                }
+            }
         }
     }
 }

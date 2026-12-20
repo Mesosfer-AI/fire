@@ -344,3 +344,198 @@ extern "C" __global__ void fire_attention_sm75_dq(
     }
 }
 #endif
+
+__device__ __forceinline__ void stage128(HalfBits* dst, const HalfBits* src) {
+    int col = (threadIdx.x % 16) * 8;
+    #pragma unroll
+    for (int row = threadIdx.x / 16; row < 32; row += 8) {
+        const HalfBits* in = src + row * 128 + col;
+        HalfBits* out = dst + swizzle(row, col);
+        if (((Index)src & 15) == 0) {
+            unsigned a, b, c, d;
+            asm("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];"
+                : "=r"(a),"=r"(b),"=r"(c),"=r"(d) : "l"(in) : "memory");
+            asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};"
+                :: "r"(shared_addr(out)), "r"(a),"r"(b),"r"(c),"r"(d) : "memory");
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) out[i] = in[i];
+        }
+    }
+}
+
+// On-chip SRAM FlashAttention-2 forward for D=128, whole 32-row tiles (64 queries/CTA, 4 warps).
+extern "C" __global__ __launch_bounds__(128, 2) void fire_attention_sm75_fwd(
+    const HalfBits* q, const HalfBits* k, const HalfBits* v, const unsigned char* bias,
+    HalfBits* out, float* lse, unsigned heads, unsigned kv_heads, int length,
+    float scale, int mask, unsigned window, int bias_type,
+    Index stride_b, Index stride_h, Index stride_q, Index stride_k) {
+    __shared__ __align__(16) HalfBits skv[32 * 128];
+    Index bh = blockIdx.y;
+    Index b_idx = bh / heads;
+    Index h_idx = bh % heads;
+    Index gqa_ratio = heads / kv_heads;
+    Index kv_bh = b_idx * kv_heads + (h_idx / gqa_ratio);
+    q += bh * length * 128;
+    out += bh * length * 128;
+    lse += bh * length;
+    k += kv_bh * length * 128;
+    v += kv_bh * length * 128;
+    if (bias) bias += (b_idx * stride_b + h_idx * stride_h) * (bias_type == 0 ? 4 : 2);
+
+    int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    int r = lane / 4, c = (lane % 4) * 2, lane8 = lane % 8, lane16 = lane % 16;
+    int qi_cta = (int)blockIdx.x * 64;
+    int qi_w = qi_cta + warp * 16;
+    bool active = (qi_w < length);
+
+    unsigned qf[16][2];
+    stage128(skv, q + (Index)qi_cta * 128);
+    __syncthreads();
+    if (warp < 2) {
+        #pragma unroll
+        for (int j = 0; j < 16; ++j)
+            matrix2<false>(skv + swizzle(warp * 16 + lane16, j * 8), qf[j][0], qf[j][1]);
+    }
+    __syncthreads();
+    if (qi_cta + 32 < length) {
+        stage128(skv, q + (Index)(qi_cta + 32) * 128);
+        __syncthreads();
+        if (warp >= 2) {
+            #pragma unroll
+            for (int j = 0; j < 16; ++j)
+                matrix2<false>(skv + swizzle((warp - 2) * 16 + lane16, j * 8), qf[j][0], qf[j][1]);
+        }
+        __syncthreads();
+    }
+
+    int qi_cta_end = (qi_cta + 64 < length) ? (qi_cta + 64) : length;
+    int end_k = (mask == 1 || mask == 2) ? qi_cta_end : length;
+    int start_k = (mask == 2 && window > 0u && (unsigned)qi_cta >= window)
+        ? (((qi_cta + 1 - (int)window) / 32) * 32)
+        : 0;
+
+    Frag out_acc[16] = {};
+    float m_prev[2] = {fire_p2_neg_inf(), fire_p2_neg_inf()};
+    float l_prev[2] = {0.f, 0.f};
+
+    for (int ki = start_k; ki < end_k; ki += 32) {
+        stage128(skv, k + (Index)ki * 128);
+        __syncthreads();
+        bool warp_has_key = active
+            && !((mask == 1 || mask == 2) && ki >= qi_w + 16)
+            && !(mask == 2 && window > 0u && (unsigned)qi_w >= window
+                 && (unsigned)(ki + 31) <= (unsigned)qi_w - window);
+        unsigned p0[4], p1[4];
+        if (warp_has_key) {
+            Frag score[4] = {};
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    mma8(score[t], qf[j][0], qf[j][1],
+                         matrix1<false>(skv + swizzle(t * 8 + lane8, j * 8)));
+                }
+            }
+            float s[2][8];
+            #pragma unroll
+            for (int ri = 0; ri < 2; ++ri) {
+                int u = qi_w + r + ri * 8;
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    #pragma unroll
+                    for (int ci = 0; ci < 2; ++ci) {
+                        int w = ki + t * 8 + c + ci;
+                        float val = fire_p2_neg_inf();
+                        if (fire_p2_flash_unmasked(u, w, mask, window)) {
+                            float b = bias
+                                ? fire_load_elem(bias, (Index)u * stride_q + (Index)w * stride_k, bias_type)
+                                : 0.f;
+                            val = (b == fire_p2_neg_inf())
+                                ? fire_p2_neg_inf()
+                                : (__fmul_rn(score[t].x[ri * 2 + ci], scale) + b);
+                        }
+                        s[ri][t * 2 + ci] = val;
+                    }
+                }
+            }
+            #pragma unroll
+            for (int ri = 0; ri < 2; ++ri) {
+                float m_tile = fire_p2_neg_inf();
+                #pragma unroll
+                for (int idx = 0; idx < 8; ++idx) m_tile = fmaxf(m_tile, s[ri][idx]);
+                m_tile = fmaxf(m_tile, __shfl_xor_sync(0xffffffffu, m_tile, 1));
+                m_tile = fmaxf(m_tile, __shfl_xor_sync(0xffffffffu, m_tile, 2));
+                HalfBits pv[8];
+                float l_tile = 0.f;
+                bool tile_empty = (m_tile == fire_p2_neg_inf());
+                float m_new = m_prev[ri];
+                float alpha = 1.f;
+                if (tile_empty) {
+                    #pragma unroll
+                    for (int idx = 0; idx < 8; ++idx) pv[idx] = store16(0.f);
+                } else {
+                    m_new = fmaxf(m_prev[ri], m_tile);
+                    alpha = (m_prev[ri] == fire_p2_neg_inf()) ? 0.f : expf(m_prev[ri] - m_new);
+                    #pragma unroll
+                    for (int d = 0; d < 16; ++d) {
+                        out_acc[d].x[ri * 2] *= alpha;
+                        out_acc[d].x[ri * 2 + 1] *= alpha;
+                    }
+                    #pragma unroll
+                    for (int idx = 0; idx < 8; ++idx) {
+                        float p = (s[ri][idx] == fire_p2_neg_inf()) ? 0.f : expf(s[ri][idx] - m_new);
+                        l_tile += p;
+                        pv[idx] = store16(p);
+                    }
+                }
+                // Keep warp shuffles outside the per-row empty check so all 32 lanes converge.
+                l_tile += __shfl_xor_sync(0xffffffffu, l_tile, 1);
+                l_tile += __shfl_xor_sync(0xffffffffu, l_tile, 2);
+                if (!tile_empty) {
+                    l_prev[ri] = l_prev[ri] * alpha + l_tile;
+                    m_prev[ri] = m_new;
+                }
+                if (ri == 0) {
+                    #pragma unroll
+                    for (int t = 0; t < 4; ++t) p0[t] = pair16(pv[t * 2], pv[t * 2 + 1]);
+                } else {
+                    #pragma unroll
+                    for (int t = 0; t < 4; ++t) p1[t] = pair16(pv[t * 2], pv[t * 2 + 1]);
+                }
+            }
+        }
+        __syncthreads();
+        stage128(skv, v + (Index)ki * 128);
+        __syncthreads();
+        if (warp_has_key) {
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                #pragma unroll
+                for (int d = 0; d < 16; ++d) {
+                    mma8(out_acc[d], p0[t], p1[t],
+                         matrix1<true>(skv + swizzle(t * 8 + lane8, d * 8)));
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (active) {
+        #pragma unroll
+        for (int ri = 0; ri < 2; ++ri) {
+            int u = qi_w + r + ri * 8;
+            bool empty = (l_prev[ri] <= 0.f || m_prev[ri] == fire_p2_neg_inf());
+            float inv_l = empty ? 0.f : (1.f / l_prev[ri]);
+            float lse_val = empty ? fire_p2_neg_inf() : (m_prev[ri] + logf(l_prev[ri]));
+            if (c == 0) lse[u] = lse_val;
+            #pragma unroll
+            for (int d = 0; d < 16; ++d) {
+                out[(Index)u * 128 + d * 8 + c] =
+                    store16(empty ? 0.f : (out_acc[d].x[ri * 2] * inv_l));
+                out[(Index)u * 128 + d * 8 + c + 1] =
+                    store16(empty ? 0.f : (out_acc[d].x[ri * 2 + 1] * inv_l));
+            }
+        }
+    }
+}

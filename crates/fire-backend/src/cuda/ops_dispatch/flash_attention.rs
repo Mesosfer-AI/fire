@@ -40,6 +40,27 @@ fn attention_query_tile(dtype: DType, ratio: usize, q: usize, k: usize, mask: u3
 }
 
 #[inline]
+pub(crate) fn resolve_tc_attn_fwd_enabled(fwd_env: Option<&std::ffi::OsStr>) -> bool {
+    fwd_env != Some(std::ffi::OsStr::new("0"))
+}
+
+pub(crate) fn build_tc_attn_fwd_options(
+    arch_opt: &str,
+    is_bf16: bool,
+    soft_fp16: bool,
+) -> Vec<String> {
+    let mut options = Vec::with_capacity(3);
+    options.push(arch_opt.to_owned());
+    if is_bf16 {
+        options.push("-DFIRE_BF16=1".to_owned());
+    }
+    if soft_fp16 {
+        options.push("-DFIRE_SOFT_FP16=1".to_owned());
+    }
+    options
+}
+
+#[inline]
 pub(crate) fn resolve_tc_attn_bwd_enabled(
     tc_env: Option<&std::ffi::OsStr>,
     fused_env: Option<&std::ffi::OsStr>,
@@ -124,6 +145,18 @@ pub(crate) fn resolve_p3_fwd_chunk_batch(
         max_b = max_b.min((MAX_GRID_X / rows_per_b.max(1)).max(1));
     }
     Ok((max_b, per_b_scores))
+}
+
+fn checked_elem_device_ptr(
+    buf: &CudaBufRefP2<'_>,
+    offset: usize,
+    size: usize,
+    op: &str,
+) -> FireResult<u64> {
+    let delta = checked_elem_bytes(offset, size, op, "offset")?;
+    buf.device_ptr()
+        .checked_add(checked_u64(delta, op, "offset")?)
+        .ok_or_else(|| FireError::InvalidArgument("attention pointer overflow".into()))
 }
 
 fn checked_bias_chunk_off(
@@ -718,6 +751,82 @@ impl CudaContext {
             return Ok((out, lse));
         }
 
+        let is_bf16 = q.dtype == DType::BF16;
+        let tc_dtype_ok =
+            resolve_tc_attn_bwd_dtype_ok(q.dtype, self.compute_capability(), self.device_name());
+        let bh_total = batch.checked_mul(num_heads);
+        if tc_dtype_ok
+            && head_dim == 128
+            && seq_q == seq_k
+            && seq_q >= 32
+            && seq_q.is_multiple_of(32)
+            && seq_q <= 32768
+            && bh_total.is_some_and(|bh| bh <= 65535)
+            && matches!(score_mod_code, 0 | 1 | 2 | 7)
+            && self.handle.driver.is_live_library()
+            && resolve_tc_attn_fwd_enabled(std::env::var_os("FIRE_CUDA_TC_ATTN_FWD").as_deref())
+        {
+            let out = self.pool.alloc_uninit(out_bytes)?;
+            let lse = self.pool.alloc_uninit(lse_bytes)?;
+            let arch_opt = self.nvrtc_compute_arch_flag(if is_bf16 { (8, 0) } else { (7, 5) });
+            let options_owned = build_tc_attn_fwd_options(arch_opt.as_str(), is_bf16, false);
+            let options: Vec<&str> = options_owned.iter().map(String::as_str).collect();
+            let mut qp = checked_elem_device_ptr(&q_ref, q_off_sz, 2, OP)?;
+            let mut kp = checked_elem_device_ptr(&k_ref, k_off_sz, 2, OP)?;
+            let mut vp = checked_elem_device_ptr(&v_ref, v_off_sz, 2, OP)?;
+            let (mut bp, mut bias_type, [mut sb, mut sh, mut sq, mut sk]) = match &bias_info {
+                Some((buf, off, dt, st)) => (
+                    checked_elem_device_ptr(buf, *off, if *dt == 0 { 4 } else { 2 }, OP)?,
+                    *dt,
+                    *st,
+                ),
+                None => (0u64, 0i32, [0u64; 4]),
+            };
+            let mut op = out.device_ptr();
+            let mut lp = lse.device_ptr();
+            let mut heads = num_heads as u32;
+            let mut kv_heads = num_kv_heads as u32;
+            let mut length = seq_q as i32;
+            let mut scale_arg = scale;
+            let mut mask = score_mod_code as i32;
+            let mut window = checked_u32(window_size, OP, "window")?;
+            let mut args = [
+                arg_ptr(&mut qp),
+                arg_ptr(&mut kp),
+                arg_ptr(&mut vp),
+                arg_ptr(&mut bp),
+                arg_ptr(&mut op),
+                arg_ptr(&mut lp),
+                arg_ptr(&mut heads),
+                arg_ptr(&mut kv_heads),
+                arg_ptr(&mut length),
+                arg_ptr(&mut scale_arg),
+                arg_ptr(&mut mask),
+                arg_ptr(&mut window),
+                arg_ptr(&mut bias_type),
+                arg_ptr(&mut sb),
+                arg_ptr(&mut sh),
+                arg_ptr(&mut sq),
+                arg_ptr(&mut sk),
+            ];
+            let grid_x = seq_q.div_ceil(64) as u32;
+            let grid_y = bh_total.unwrap_or(0) as u32;
+            // SAFETY: Validated contiguous 16-bit Q/K/V and optional strided bias buffers; each
+            // CTA writes disjoint 64-row slices of `out` and `lse` matching the 17-arg CUDA ABI.
+            unsafe {
+                self.launch_cached_kernel(
+                    "fire_attention_sm75_fwd",
+                    CUDA_SM75_ATTN_BWD_SRC,
+                    &options,
+                    [grid_x, grid_y, 1],
+                    [128, 1, 1],
+                    0,
+                    &mut args,
+                )?;
+            }
+            return Ok((out, lse));
+        }
+
         let gqa_ratio = num_heads / num_kv_heads;
         let full_m_grp = gqa_ratio
             .checked_mul(seq_q)
@@ -1147,19 +1256,11 @@ impl CudaContext {
                 build_tc_attn_bwd_options(arch_opt.as_str(), is_bf16, tile_bytes.is_some(), reuse);
             let dk = self.pool.alloc_uninit(k_bytes)?;
             let dv = self.pool.alloc_uninit(v_bytes)?;
-            // Offsets are in elements. The six views and bias have already
-            // passed the same bounds checks as the GEMM path.
-            let address = |buf: &CudaBufRefP2<'_>, offset: usize, size: usize| -> FireResult<u64> {
-                let delta = checked_elem_bytes(offset, size, OP, "offset")?;
-                buf.device_ptr()
-                    .checked_add(checked_u64(delta, OP, "offset")?)
-                    .ok_or_else(|| FireError::InvalidArgument("attention pointer overflow".into()))
-            };
-            let mut qp = address(&q_ref, q_off_sz, 2)?;
-            let mut kp = address(&k_ref, k_off_sz, 2)?;
-            let mut vp = address(&v_ref, v_off_sz, 2)?;
-            let mut gp = address(&go_ref, go_off_sz, 2)?;
-            let mut op = address(&o_ref, o_off_sz, 2)?;
+            let mut qp = checked_elem_device_ptr(&q_ref, q_off_sz, 2, OP)?;
+            let mut kp = checked_elem_device_ptr(&k_ref, k_off_sz, 2, OP)?;
+            let mut vp = checked_elem_device_ptr(&v_ref, v_off_sz, 2, OP)?;
+            let mut gp = checked_elem_device_ptr(&go_ref, go_off_sz, 2, OP)?;
+            let mut op = checked_elem_device_ptr(&o_ref, o_off_sz, 2, OP)?;
             if reuse {
                 // dQ is written by a separate kernel after all dK/dV blocks
                 // finish. Its aligned 128 halfs per row temporarily hold one
@@ -1181,11 +1282,13 @@ impl CudaContext {
                 }
                 op = delta;
             }
-            let mut lp = address(&lse_ref, lse_off_sz, 4)?;
+            let mut lp = checked_elem_device_ptr(&lse_ref, lse_off_sz, 4, OP)?;
             let (mut bp, mut dt, [mut sb, mut sh, mut sq, mut sk]) = match &bias_info {
-                Some((buf, off, dt, st)) => {
-                    (address(buf, *off, if *dt == 0 { 4 } else { 2 })?, *dt, *st)
-                }
+                Some((buf, off, dt, st)) => (
+                    checked_elem_device_ptr(buf, *off, if *dt == 0 { 4 } else { 2 }, OP)?,
+                    *dt,
+                    *st,
+                ),
                 None => (0u64, 0i32, [0u64; 4]),
             };
             let mut dqp = workspace.device_ptr();
