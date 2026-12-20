@@ -12,45 +12,42 @@ _WAVE11_INSTALLED: bool = False
 
 
 def _residual_rms768(self: Tensor, branch: Tensor, eps: float = 1e-5) -> tuple[Tensor, Tensor]:
-    """Return FP32 sum and its FP16 RMSNorm from one CUDA launch."""
+    """Return residual sum and its unweighted RMSNorm from one CUDA launch."""
     norm = c_uint64()
     stream = _ffi.check_handle(_ffi.get_lib().fire_residual_rms768(self._handle, branch._handle, eps, byref(norm)))
     return Tensor._from_handle(stream), Tensor._from_handle(norm.value)
 
-
 def _mix_rms768(self: Tensor, branch: Tensor, a: Tensor, b: Tensor, eps: float = 1e-5) -> tuple[Tensor, Tensor]:
-    """Return a*self + b*branch in FP32 and its FP16 RMSNorm."""
+    """Return a*self + b*branch and its unweighted RMSNorm from one CUDA launch."""
     norm = c_uint64()
     stream = _ffi.check_handle(
         _ffi.get_lib().fire_mix_rms768(self._handle, branch._handle, a._handle, b._handle, eps, byref(norm))
     )
     return Tensor._from_handle(stream), Tensor._from_handle(norm.value)
 
-
 def _mlp_residual4(self: Tensor, projection: Tensor) -> Tensor:
-    """Add four times an FP16 or FP32 MLP projection to this FP32 stream."""
+    """Add four times an MLP projection to this residual stream on CUDA."""
     return Tensor._from_handle(_ffi.get_lib().fire_mlp_residual4(self._handle, projection._handle))
 
-
 def _softcap15(self: Tensor) -> Tensor:
-    """FP16 CUDA logits to FP32 with NanoChat softcap."""
+    """FP16/BF16 CUDA logits to FP32 with NanoChat softcap."""
     return Tensor._from_handle(_ffi.get_lib().fire_softcap15(self._handle))
 
-
 def _scaled_relu2(self: Tensor) -> Tensor:
-    """Fused CUDA FP16 (ReLU(x) / 2)^2 with FP32 intermediates."""
+    """Fused CUDA F16/BF16/F32 (ReLU(x) / 2)^2 with FP32 intermediates."""
     return Tensor._from_handle(_ffi.get_lib().fire_scaled_relu2(self._handle))
 
+def _relu2(self: Tensor) -> Tensor:
+    """Fused CUDA F16/BF16/F32 ReLU(x)^2 with FP32 intermediates."""
+    return Tensor._from_handle(_ffi.get_lib().fire_relu2(self._handle))
 
 def _matmul_fp32_out(self: Tensor, other: Tensor) -> Tensor:
-    """Multiply two CUDA FP16 matrices with FP32 accumulation and output."""
+    """Multiply two CUDA FP16/BF16 matrices with FP32 accumulation and output."""
     return Tensor._from_handle(_ffi.get_lib().fire_op_matmul_fp32_out(self._handle, other._handle))
 
-
 def _linear_fp32_grad(self: Tensor, weight: Tensor, fp32_out: bool = False) -> Tensor:
-    """CUDA FP16 [N,K] @ FP32 weight[M,K].T with FP16 operands and FP32 dW."""
+    """CUDA FP16/BF16 [N,K] @ FP32 weight[M,K].T with FP32 dW."""
     return Tensor._from_handle(_ffi.get_lib().fire_op_linear_fp32_grad(self._handle, weight._handle, int(fp32_out)))
-
 
 def _rope_rms_norm(
     self: Tensor, cos: Tensor, sin: Tensor, eps: float = 1e-6, scale: float = 1.0, conj: bool = False
@@ -141,6 +138,7 @@ def install_wave11_tensor_methods() -> None:
         "mlp_residual4": _mlp_residual4,
         "softcap15": _softcap15,
         "scaled_relu2": _scaled_relu2,
+        "relu2": _relu2,
         "matmul_fp32_out": _matmul_fp32_out,
         "linear_fp32_grad": _linear_fp32_grad,
         "rope_rms_norm": _rope_rms_norm,

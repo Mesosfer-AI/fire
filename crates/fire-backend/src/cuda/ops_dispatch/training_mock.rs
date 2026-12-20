@@ -1744,6 +1744,294 @@ pub(super) unsafe fn try_eval_mock_nanochat_kernel(
             }
             true
         }
+        "fire_residual_rms768" | "fire_residual_rms_norm" => {
+            let is_768 = name == "fire_residual_rms768";
+            let shift = usize::from(!is_768);
+            // SAFETY: Matches `run_residual_rms768` 17-arg (`dim==768`) and 18-arg ABIs.
+            let (
+                Some(x_ptr),
+                Some(b_ptr),
+                Some(res_ptr),
+                Some(norm_ptr),
+                Some(xo),
+                Some(bo),
+                Some(rows),
+                Some(dim),
+                Some(x_dt),
+                Some(b_dt),
+                Some(norm_dt),
+                Some(eps),
+                Some(sx_ptr),
+                Some(sx_off),
+                Some(sx_dt),
+                Some(sb_ptr),
+                Some(sb_off),
+                Some(sb_dt),
+            ) = (unsafe {
+                (
+                    read_arg::<u64>(params, 0),
+                    read_arg::<u64>(params, 1),
+                    read_arg::<u64>(params, 2),
+                    read_arg::<u64>(params, 3),
+                    read_arg::<u64>(params, 4),
+                    read_arg::<u64>(params, 5),
+                    read_arg::<u64>(params, 6),
+                    if is_768 {
+                        Some(768u64)
+                    } else {
+                        read_arg::<u64>(params, 7)
+                    },
+                    read_arg::<i32>(params, 7 + shift),
+                    read_arg::<i32>(params, 8 + shift),
+                    read_arg::<i32>(params, 9 + shift),
+                    read_arg::<f32>(params, 10 + shift),
+                    read_arg::<u64>(params, 11 + shift),
+                    read_arg::<u64>(params, 12 + shift),
+                    read_arg::<i32>(params, 13 + shift),
+                    read_arg::<u64>(params, 14 + shift),
+                    read_arg::<u64>(params, 15 + shift),
+                    read_arg::<i32>(params, 16 + shift),
+                )
+            })
+            else {
+                return true;
+            };
+            if let (Some(x), Some(b)) = (clone_vram(x_ptr), clone_vram(b_ptr)) {
+                let s_a = if sx_ptr != 0 {
+                    clone_vram(sx_ptr)
+                        .map_or(1.0f32, |v| load_float_elem(&v, sx_off as usize, sx_dt))
+                } else {
+                    1.0f32
+                };
+                let s_b = if sb_ptr != 0 {
+                    clone_vram(sb_ptr)
+                        .map_or(1.0f32, |v| load_float_elem(&v, sb_off as usize, sb_dt))
+                } else {
+                    1.0f32
+                };
+                let rows_u = rows as usize;
+                let dim_u = dim as usize;
+                let total = rows_u.saturating_mul(dim_u);
+                let mut residual = vec![0u8; total.saturating_mul(elem_bytes_for_float_code(x_dt))];
+                let mut normalized =
+                    vec![0u8; total.saturating_mul(elem_bytes_for_float_code(norm_dt))];
+                let mut row_vals = if is_768 {
+                    Vec::with_capacity(dim_u)
+                } else {
+                    Vec::new()
+                };
+                for r in 0..rows_u {
+                    let base = r.saturating_mul(dim_u);
+                    let mut ss = 0.0f32;
+                    row_vals.clear();
+                    for col in 0..dim_u {
+                        let i = base + col;
+                        let av = load_float_elem(&x, (xo as usize).saturating_add(i), x_dt);
+                        let bv = load_float_elem(&b, (bo as usize).saturating_add(i), b_dt);
+                        let val = if sx_ptr != 0 {
+                            av * s_a + bv * s_b
+                        } else {
+                            av + bv
+                        };
+                        store_float_elem(&mut residual, i, x_dt, val);
+                        ss += val * val;
+                        if is_768 {
+                            row_vals.push(val);
+                        }
+                    }
+                    let inv = 1.0f32 / (ss / (dim_u as f32) + eps).sqrt();
+                    if is_768 {
+                        for (col, &v) in row_vals.iter().enumerate() {
+                            store_float_elem(&mut normalized, base + col, norm_dt, v * inv);
+                        }
+                    } else {
+                        for col in 0..dim_u {
+                            let i = base + col;
+                            let v = load_float_elem(&residual, i, x_dt);
+                            store_float_elem(&mut normalized, i, norm_dt, v * inv);
+                        }
+                    }
+                }
+                write_vram(res_ptr, &residual);
+                write_vram(norm_ptr, &normalized);
+            }
+            true
+        }
+        "fire_weighted_residual_bwd" => {
+            // SAFETY: Matches `run_weighted_residual_bwd` 20-arg ABI.
+            let [Some(grad_ptr), Some(x_ptr), Some(b_ptr), Some(sx_ptr), Some(sb_ptr), Some(dx_ptr), Some(db_ptr), Some(dsx_ptr), Some(dsb_ptr), Some(go), Some(xo), Some(bo), Some(sx_off), Some(sb_off), Some(n)] =
+                [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+                    .map(|i| unsafe { read_arg::<u64>(params, i) })
+            else {
+                return true;
+            };
+            let [Some(grad_dt), Some(x_dt), Some(b_dt), Some(sx_dt), Some(sb_dt)] =
+                [15, 16, 17, 18, 19].map(|i| unsafe { read_arg::<i32>(params, i) })
+            else {
+                return true;
+            };
+            if let Some(grad) = clone_vram(grad_ptr) {
+                let x = if x_ptr != 0 { clone_vram(x_ptr) } else { None };
+                let branch = if b_ptr != 0 { clone_vram(b_ptr) } else { None };
+                let sa = if sx_ptr != 0 {
+                    clone_vram(sx_ptr)
+                        .map_or(1.0f32, |v| load_float_elem(&v, sx_off as usize, sx_dt))
+                } else {
+                    1.0f32
+                };
+                let s_b = if sb_ptr != 0 {
+                    clone_vram(sb_ptr)
+                        .map_or(1.0f32, |v| load_float_elem(&v, sb_off as usize, sb_dt))
+                } else {
+                    1.0f32
+                };
+                let n_u = n as usize;
+                let mut dx = (dx_ptr != 0)
+                    .then(|| vec![0u8; n_u.saturating_mul(elem_bytes_for_float_code(x_dt))]);
+                let mut db = (db_ptr != 0)
+                    .then(|| vec![0u8; n_u.saturating_mul(elem_bytes_for_float_code(b_dt))]);
+                let mut acc_sx = if dsx_ptr != 0 {
+                    clone_vram(dsx_ptr).map_or(0.0f32, |v| read_f32_le(&v, 0))
+                } else {
+                    0.0f32
+                };
+                let mut acc_sb = if dsb_ptr != 0 {
+                    clone_vram(dsb_ptr).map_or(0.0f32, |v| read_f32_le(&v, 0))
+                } else {
+                    0.0f32
+                };
+                for i in 0..n_u {
+                    let g = load_float_elem(&grad, (go as usize).saturating_add(i), grad_dt);
+                    if let Some(ref mut buf) = dx {
+                        store_float_elem(buf, i, x_dt, g * sa);
+                    }
+                    if let Some(ref mut buf) = db {
+                        store_float_elem(buf, i, b_dt, g * s_b);
+                    }
+                    if dsx_ptr != 0 {
+                        if let Some(ref xb) = x {
+                            acc_sx +=
+                                g * load_float_elem(xb, (xo as usize).saturating_add(i), x_dt);
+                        }
+                    }
+                    if dsb_ptr != 0 {
+                        if let Some(ref bb) = branch {
+                            acc_sb +=
+                                g * load_float_elem(bb, (bo as usize).saturating_add(i), b_dt);
+                        }
+                    }
+                }
+                if let Some(buf) = dx {
+                    write_vram(dx_ptr, &buf);
+                }
+                if let Some(buf) = db {
+                    write_vram(db_ptr, &buf);
+                }
+                if dsx_ptr != 0 {
+                    write_vram(dsx_ptr, &acc_sx.to_le_bytes());
+                }
+                if dsb_ptr != 0 {
+                    write_vram(dsb_ptr, &acc_sb.to_le_bytes());
+                }
+            }
+            true
+        }
+        "fire_mlp_residual4" => {
+            // SAFETY: Matches `run_mlp_residual4` 9-arg ABI.
+            let (
+                Some(s_ptr),
+                Some(p_ptr),
+                Some(out_ptr),
+                Some(so),
+                Some(po),
+                Some(n),
+                Some(s_dt),
+                Some(p_dt),
+                Some(out_dt),
+            ) = (unsafe {
+                (
+                    read_arg::<u64>(params, 0),
+                    read_arg::<u64>(params, 1),
+                    read_arg::<u64>(params, 2),
+                    read_arg::<u64>(params, 3),
+                    read_arg::<u64>(params, 4),
+                    read_arg::<u64>(params, 5),
+                    read_arg::<i32>(params, 6),
+                    read_arg::<i32>(params, 7),
+                    read_arg::<i32>(params, 8),
+                )
+            })
+            else {
+                return true;
+            };
+            if let Some(stream) = clone_vram(s_ptr) {
+                let proj = if p_ptr != 0 { clone_vram(p_ptr) } else { None };
+                let n_u = n as usize;
+                let mut out = vec![0u8; n_u.saturating_mul(elem_bytes_for_float_code(out_dt))];
+                for i in 0..n_u {
+                    let x = load_float_elem(&stream, (so as usize).saturating_add(i), s_dt);
+                    let y = if let Some(ref p) = proj {
+                        x + load_float_elem(p, (po as usize).saturating_add(i), p_dt) * 4.0f32
+                    } else {
+                        x * 4.0f32
+                    };
+                    store_float_elem(&mut out, i, out_dt, y);
+                }
+                write_vram(out_ptr, &out);
+            }
+            true
+        }
+        "fire_scaled_relu2" => {
+            // SAFETY: Matches `run_scaled_relu2` 8-arg ABI.
+            let (
+                Some(x_ptr),
+                Some(grad_ptr),
+                Some(out_ptr),
+                Some(xo),
+                Some(go),
+                Some(n),
+                Some(dt),
+                Some(scale),
+            ) = (unsafe {
+                (
+                    read_arg::<u64>(params, 0),
+                    read_arg::<u64>(params, 1),
+                    read_arg::<u64>(params, 2),
+                    read_arg::<u64>(params, 3),
+                    read_arg::<u64>(params, 4),
+                    read_arg::<u64>(params, 5),
+                    read_arg::<i32>(params, 6),
+                    read_arg::<f32>(params, 7),
+                )
+            })
+            else {
+                return true;
+            };
+            if let Some(x) = clone_vram(x_ptr) {
+                let grad = if grad_ptr != 0 {
+                    clone_vram(grad_ptr)
+                } else {
+                    None
+                };
+                let n_u = n as usize;
+                let mut out = vec![0u8; n_u.saturating_mul(elem_bytes_for_float_code(dt))];
+                for i in 0..n_u {
+                    let v = load_float_elem(&x, (xo as usize).saturating_add(i), dt);
+                    let h = if v <= 0.0f32 { 0.0f32 } else { v * scale };
+                    let y = match &grad {
+                        Some(g) => {
+                            (2.0f32 * scale)
+                                * h
+                                * load_float_elem(g, (go as usize).saturating_add(i), dt)
+                        }
+                        None => h * h,
+                    };
+                    store_float_elem(&mut out, i, dt, y);
+                }
+                write_vram(out_ptr, &out);
+            }
+            true
+        }
         _ => false,
     }
 }

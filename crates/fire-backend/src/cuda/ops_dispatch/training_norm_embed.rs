@@ -13,7 +13,7 @@ use crate::cpu::fused::{
     validate_embedding_backward, validate_rms_norm_backward,
 };
 use crate::cpu::write_float_at;
-use crate::cuda::kernels::cuda_unary_op_code;
+use crate::cuda::kernels::{cuda_dtype_header_str, cuda_unary_op_code};
 use crate::cuda::kernels_nanochat::{
     cuda_nanochat_float_dtype_code, CUDA_NANOCHAT_APPLY_ROPE_BWD_SRC,
     CUDA_NANOCHAT_APPLY_ROPE_FWD_SRC, CUDA_NANOCHAT_CE_EXT_FWD_SRC,
@@ -29,6 +29,53 @@ use crate::{CrossEntropyOpts, ReductionMode, TensorView, UnaryOp};
 
 pub(super) const EMBED_DET_MAX_INDICES: usize = 4096;
 const EMBED_DET_SORT_THREADS: u32 = 512;
+
+pub(crate) type WeightedResidualBwdCudaOut = (
+    Option<CudaBuffer>,
+    Option<CudaBuffer>,
+    Option<CudaBuffer>,
+    Option<CudaBuffer>,
+);
+
+/// Fused backward for weighted residual `sx * x + sb * branch` across `F32`/`F16`/`BF16`.
+///
+/// Computes optional `dx`, `db`, and warp-reduced FP32 `dsx`/`dsb` scalar gradients in one launch.
+pub(crate) const CUDA_WEIGHTED_RESIDUAL_BWD_SRC: &str = concat!(
+    cuda_dtype_header_str!(),
+    r#"
+extern "C" __global__ void fire_weighted_residual_bwd(
+    const unsigned char* grad, const unsigned char* x, const unsigned char* branch,
+    const unsigned char* sx, const unsigned char* sb,
+    unsigned char* dx, unsigned char* db, float* dsx, float* dsb,
+    unsigned long long go, unsigned long long xo, unsigned long long bo,
+    unsigned long long sx_off, unsigned long long sb_off, unsigned long long n,
+    int grad_dt, int x_dt, int b_dt, int sx_dt, int sb_dt) {
+    float sa = sx ? fire_load_elem(sx, sx_off, sx_dt) : 1.f;
+    float s_b = sb ? fire_load_elem(sb, sb_off, sb_dt) : 1.f;
+    float acc_sx = 0.f;
+    float acc_sb = 0.f;
+    unsigned long long stride = (unsigned long long)blockDim.x * gridDim.x;
+    for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+         i < n; i += stride) {
+        float g = fire_load_elem(grad, go + i, grad_dt);
+        if (dx) fire_store_elem(dx, i, x_dt, __fmul_rn(g, sa));
+        if (db) fire_store_elem(db, i, b_dt, __fmul_rn(g, s_b));
+        if (dsx) acc_sx += __fmul_rn(g, fire_load_elem(x, xo + i, x_dt));
+        if (dsb) acc_sb += __fmul_rn(g, fire_load_elem(branch, bo + i, b_dt));
+    }
+    if (dsx || dsb) {
+        for (int d = 16; d; d >>= 1) {
+            if (dsx) acc_sx += __shfl_down_sync(0xffffffffu, acc_sx, d);
+            if (dsb) acc_sb += __shfl_down_sync(0xffffffffu, acc_sb, d);
+        }
+        if ((threadIdx.x & 31) == 0) {
+            if (dsx) atomicAdd(dsx, acc_sx);
+            if (dsb) atomicAdd(dsb, acc_sb);
+        }
+    }
+}
+"#
+);
 
 impl CudaContext {
     // 4. Fused Extended Cross-Entropy Forward, Backward, & Valid Target Count
@@ -552,19 +599,34 @@ impl CudaContext {
         }
     }
 
+    fn validate_scalar_cuda_view(
+        &self,
+        view: TensorView<'_>,
+        op: &str,
+        label: &str,
+    ) -> FireResult<(u64, u64, i32)> {
+        let dt = cuda_nanochat_float_dtype_code(view.dtype)?;
+        if !view.shape.dims().is_empty() {
+            return Err(FireError::ShapeMismatch("expected scalar scale".into()));
+        }
+        let buf = self.require_cuda_buf_nc(&view, op, label)?;
+        let end = checked_range_bytes(view.offset, 1, view.dtype.byte_size(), op, label)?;
+        ensure_buf_capacity(buf, end, op, label)?;
+        Ok((buf.device_ptr(), checked_u64(view.offset, op, label)?, dt))
+    }
+
     pub(crate) fn run_residual_rms768(
         &self,
         x: TensorView<'_>,
         branch: TensorView<'_>,
         mut eps: f32,
+        norm_dtype: DType,
         scales: Option<[TensorView<'_>; 2]>,
     ) -> FireResult<(CudaBuffer, CudaBuffer)> {
         const OP: &str = "residual_rms768";
-        if x.dtype != DType::F32 || !matches!(branch.dtype, DType::F16 | DType::F32) {
-            return Err(FireError::DTypeMismatch(
-                "expected FP32 residual and FP16/FP32 branch".into(),
-            ));
-        }
+        let mut x_dtype = cuda_nanochat_float_dtype_code(x.dtype)?;
+        let mut branch_dtype = cuda_nanochat_float_dtype_code(branch.dtype)?;
+        let mut norm_dt_code = cuda_nanochat_float_dtype_code(norm_dtype)?;
         let Some(&dim) = x.shape.dims().last() else {
             return Err(FireError::ShapeMismatch(
                 "residual_rms_norm expects at least 1D inputs".into(),
@@ -575,40 +637,24 @@ impl CudaContext {
                 "residual_rms_norm expects matching non-empty last dimension".into(),
             ));
         }
-        let n = x.shape.checked_numel()?;
-        let mut coefficients = [0u64; 2];
-        if let Some(scales) = scales {
-            if branch.dtype != DType::F32 {
-                return Err(FireError::DTypeMismatch(
-                    "weighted residual requires FP32 inputs".into(),
-                ));
-            }
-            for (ptr, view) in coefficients.iter_mut().zip(scales) {
-                if view.dtype != DType::F32 {
-                    return Err(FireError::DTypeMismatch("expected FP32 scale".into()));
-                }
-                if !view.shape.dims().is_empty() {
-                    return Err(FireError::ShapeMismatch("expected scalar scale".into()));
-                }
-                let buf = self.require_cuda_buf_nc(&view, OP, "scale")?;
-                let end = checked_range_bytes(view.offset, 1, 4, OP, "scale")?;
-                ensure_buf_capacity(buf, end, OP, "scale")?;
-                *ptr = buf
-                    .device_ptr()
-                    .checked_add(checked_u64(end - 4, OP, "scale")?)
-                    .ok_or_else(|| FireError::InvalidArgument("scale pointer overflow".into()))?;
-            }
+        let (mut sx, mut sx_off, mut sx_dtype) = (0u64, 0u64, 0i32);
+        let (mut sb, mut sb_off, mut sb_dtype) = (0u64, 0u64, 0i32);
+        if let Some([sa_view, sb_view]) = scales {
+            (sx, sx_off, sx_dtype) = self.validate_scalar_cuda_view(sa_view, OP, "scale_x")?;
+            (sb, sb_off, sb_dtype) = self.validate_scalar_cuda_view(sb_view, OP, "scale_b")?;
         }
-        let [mut sx, mut sb] = coefficients;
-        let mut dtype = cuda_nanochat_float_dtype_code(branch.dtype)?;
+        let n = x.shape.checked_numel()?;
         let (a, ao) = self.ensure_contiguous_cuda_nc(x, OP, "x")?;
         let (b, bo) = self.ensure_contiguous_cuda_nc(branch, OP, "branch")?;
-        let residual = self
-            .pool
-            .alloc_uninit(checked_elem_bytes(n, 4, OP, "residual")?)?;
-        let normalized = self
-            .pool
-            .alloc_uninit(checked_elem_bytes(n, 2, OP, "normalized")?)?;
+        let residual =
+            self.pool
+                .alloc_uninit(checked_elem_bytes(n, x.dtype.byte_size(), OP, "residual")?)?;
+        let normalized = self.pool.alloc_uninit(checked_elem_bytes(
+            n,
+            norm_dtype.byte_size(),
+            OP,
+            "normalized",
+        )?)?;
         if n == 0 {
             return Ok((residual, normalized));
         }
@@ -630,12 +676,18 @@ impl CudaContext {
                 arg_ptr(&mut xo),
                 arg_ptr(&mut bo),
                 arg_ptr(&mut rows),
-                arg_ptr(&mut dtype),
+                arg_ptr(&mut x_dtype),
+                arg_ptr(&mut branch_dtype),
+                arg_ptr(&mut norm_dt_code),
                 arg_ptr(&mut eps),
                 arg_ptr(&mut sx),
+                arg_ptr(&mut sx_off),
+                arg_ptr(&mut sx_dtype),
                 arg_ptr(&mut sb),
+                arg_ptr(&mut sb_off),
+                arg_ptr(&mut sb_dtype),
             ];
-            // SAFETY: both input ranges validated above, each block writes one complete row at a time.
+            // SAFETY: Input and scale ranges are validated above; each block writes complete rows.
             unsafe {
                 self.launch_cached_kernel(
                     "fire_residual_rms768",
@@ -658,12 +710,18 @@ impl CudaContext {
                 arg_ptr(&mut bo),
                 arg_ptr(&mut rows),
                 arg_ptr(&mut dim_u64),
-                arg_ptr(&mut dtype),
+                arg_ptr(&mut x_dtype),
+                arg_ptr(&mut branch_dtype),
+                arg_ptr(&mut norm_dt_code),
                 arg_ptr(&mut eps),
                 arg_ptr(&mut sx),
+                arg_ptr(&mut sx_off),
+                arg_ptr(&mut sx_dtype),
                 arg_ptr(&mut sb),
+                arg_ptr(&mut sb_off),
+                arg_ptr(&mut sb_dtype),
             ];
-            // SAFETY: both input ranges validated above, each block reduces and writes one complete row at a time.
+            // SAFETY: Input and scale ranges are validated above; each block reduces and writes complete rows.
             unsafe {
                 self.launch_cached_kernel(
                     "fire_residual_rms_norm",
@@ -679,18 +737,190 @@ impl CudaContext {
         Ok((residual, normalized))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_weighted_residual_bwd(
+        &self,
+        grad: TensorView<'_>,
+        x: Option<TensorView<'_>>,
+        branch: Option<TensorView<'_>>,
+        sx: Option<TensorView<'_>>,
+        sb: Option<TensorView<'_>>,
+        need_dx: bool,
+        need_db: bool,
+        need_dsx: bool,
+        need_dsb: bool,
+        dx_dtype: DType,
+        db_dtype: DType,
+    ) -> FireResult<WeightedResidualBwdCudaOut> {
+        const OP: &str = "weighted_residual_bwd";
+        let mut grad_dt = cuda_nanochat_float_dtype_code(grad.dtype)?;
+        let mut x_dt = cuda_nanochat_float_dtype_code(dx_dtype)?;
+        let mut b_dt = cuda_nanochat_float_dtype_code(db_dtype)?;
+        let _ = self.require_cuda_buf_nc(&grad, OP, "grad")?;
+        if need_dsx && x.is_none() {
+            return Err(FireError::InvalidArgument(
+                "weighted_residual_bwd requires x when need_dsx is true".into(),
+            ));
+        }
+        if need_dsb && branch.is_none() {
+            return Err(FireError::InvalidArgument(
+                "weighted_residual_bwd requires branch when need_dsb is true".into(),
+            ));
+        }
+        if let Some(xv) = x {
+            if xv.dtype != dx_dtype {
+                return Err(FireError::DTypeMismatch(format!(
+                    "{OP}: x dtype {} != dx_dtype {dx_dtype}",
+                    xv.dtype
+                )));
+            }
+            if xv.shape != grad.shape {
+                return Err(FireError::ShapeMismatch(format!(
+                    "{OP}: x shape {} != grad shape {}",
+                    xv.shape, grad.shape
+                )));
+            }
+            let _ = self.require_cuda_buf_nc(&xv, OP, "x")?;
+        }
+        if let Some(bv) = branch {
+            if bv.dtype != db_dtype {
+                return Err(FireError::DTypeMismatch(format!(
+                    "{OP}: branch dtype {} != db_dtype {db_dtype}",
+                    bv.dtype
+                )));
+            }
+            if bv.shape != grad.shape {
+                return Err(FireError::ShapeMismatch(format!(
+                    "{OP}: branch shape {} != grad shape {}",
+                    bv.shape, grad.shape
+                )));
+            }
+            let _ = self.require_cuda_buf_nc(&bv, OP, "branch")?;
+        }
+        let (mut sx_ptr, mut sx_off, mut sx_dt) = match sx {
+            Some(sv) => self.validate_scalar_cuda_view(sv, OP, "sx")?,
+            None => (0u64, 0u64, 0i32),
+        };
+        let (mut sb_ptr, mut sb_off, mut sb_dt) = match sb {
+            Some(sv) => self.validate_scalar_cuda_view(sv, OP, "sb")?,
+            None => (0u64, 0u64, 0i32),
+        };
+
+        let n = grad.shape.checked_numel()?;
+        if !(need_dx || need_db || need_dsx || need_dsb) {
+            return Ok((None, None, None, None));
+        }
+        let dx = if need_dx {
+            Some(
+                self.pool
+                    .alloc_uninit(checked_elem_bytes(n, dx_dtype.byte_size(), OP, "dx")?)?,
+            )
+        } else {
+            None
+        };
+        let db = if need_db {
+            Some(
+                self.pool
+                    .alloc_uninit(checked_elem_bytes(n, db_dtype.byte_size(), OP, "db")?)?,
+            )
+        } else {
+            None
+        };
+        let dsx = if need_dsx {
+            Some(self.pool.alloc_zeroed(4)?)
+        } else {
+            None
+        };
+        let dsb = if need_dsb {
+            Some(self.pool.alloc_zeroed(4)?)
+        } else {
+            None
+        };
+        if n == 0 {
+            return Ok((dx, db, dsx, dsb));
+        }
+
+        let (g_ref, g_off) = self.ensure_contiguous_cuda_nc(grad, OP, "grad")?;
+        let x_ref = if need_dsx {
+            x.map(|v| self.ensure_contiguous_cuda_nc(v, OP, "x"))
+                .transpose()?
+        } else {
+            None
+        };
+        let b_ref = if need_dsb {
+            branch
+                .map(|v| self.ensure_contiguous_cuda_nc(v, OP, "branch"))
+                .transpose()?
+        } else {
+            None
+        };
+
+        let mut g_ptr = g_ref.device_ptr();
+        let (mut x_ptr, x_off_sz) = x_ref
+            .as_ref()
+            .map_or((0u64, 0usize), |(b, off)| (b.device_ptr(), *off));
+        let (mut b_ptr, b_off_sz) = b_ref
+            .as_ref()
+            .map_or((0u64, 0usize), |(b, off)| (b.device_ptr(), *off));
+        let mut dx_ptr = dx.as_ref().map_or(0u64, CudaBuffer::device_ptr);
+        let mut db_ptr = db.as_ref().map_or(0u64, CudaBuffer::device_ptr);
+        let mut dsx_ptr = dsx.as_ref().map_or(0u64, CudaBuffer::device_ptr);
+        let mut dsb_ptr = dsb.as_ref().map_or(0u64, CudaBuffer::device_ptr);
+        let mut go = checked_u64(g_off, OP, "go")?;
+        let mut xo = checked_u64(x_off_sz, OP, "xo")?;
+        let mut bo = checked_u64(b_off_sz, OP, "bo")?;
+        let mut count = checked_u64(n, OP, "n")?;
+        let mut args = [
+            arg_ptr(&mut g_ptr),
+            arg_ptr(&mut x_ptr),
+            arg_ptr(&mut b_ptr),
+            arg_ptr(&mut sx_ptr),
+            arg_ptr(&mut sb_ptr),
+            arg_ptr(&mut dx_ptr),
+            arg_ptr(&mut db_ptr),
+            arg_ptr(&mut dsx_ptr),
+            arg_ptr(&mut dsb_ptr),
+            arg_ptr(&mut go),
+            arg_ptr(&mut xo),
+            arg_ptr(&mut bo),
+            arg_ptr(&mut sx_off),
+            arg_ptr(&mut sb_off),
+            arg_ptr(&mut count),
+            arg_ptr(&mut grad_dt),
+            arg_ptr(&mut x_dt),
+            arg_ptr(&mut b_dt),
+            arg_ptr(&mut sx_dt),
+            arg_ptr(&mut sb_dt),
+        ];
+        // SAFETY: All non-null buffers belong to `self.pool` with validated capacities and offsets;
+        // `dsx`/`dsb` are zeroed 4-byte F32 buffers; `args` matches `fire_weighted_residual_bwd`.
+        unsafe {
+            self.launch_cached_kernel(
+                "fire_weighted_residual_bwd",
+                CUDA_WEIGHTED_RESIDUAL_BWD_SRC,
+                &[],
+                grid_1d_strided(n, OP)?,
+                [BLOCK_1D, 1, 1],
+                0,
+                &mut args,
+            )?;
+        }
+        Ok((dx, db, dsx, dsb))
+    }
+
     pub(crate) fn run_mlp_residual4(
         &self,
         stream: TensorView<'_>,
         projection: Option<TensorView<'_>>,
+        out_dtype: DType,
     ) -> FireResult<CudaBuffer> {
         const OP: &str = "mlp_residual4";
-        let dtype = projection.map_or(DType::F16, |p| p.dtype);
-        if stream.dtype != DType::F32 || !matches!(dtype, DType::F16 | DType::F32) {
-            return Err(FireError::DTypeMismatch(
-                "expected FP32 stream and FP16 or FP32 projection".into(),
-            ));
-        }
+        let mut stream_dtype = cuda_nanochat_float_dtype_code(stream.dtype)?;
+        let mut out_dt_code = cuda_nanochat_float_dtype_code(out_dtype)?;
+        let mut projection_dtype = match projection {
+            Some(p) => cuda_nanochat_float_dtype_code(p.dtype)?,
+            None => 0,
+        };
         if projection.is_some_and(|p| p.shape != stream.shape) {
             return Err(FireError::ShapeMismatch(
                 "MLP projection must match residual".into(),
@@ -701,10 +931,9 @@ impl CudaContext {
         let p = projection
             .map(|v| self.ensure_contiguous_cuda_nc(v, OP, "projection"))
             .transpose()?;
-        let bytes = if p.is_some() { 4 } else { 2 };
-        let out = self
-            .pool
-            .alloc_uninit(checked_elem_bytes(n, bytes, OP, "out")?)?;
+        let out =
+            self.pool
+                .alloc_uninit(checked_elem_bytes(n, out_dtype.byte_size(), OP, "out")?)?;
         if n == 0 {
             return Ok(out);
         }
@@ -716,7 +945,6 @@ impl CudaContext {
         let mut so = checked_u64(so, OP, "stream offset")?;
         let mut po = checked_u64(po, OP, "projection offset")?;
         let mut count = checked_u64(n, OP, "n")?;
-        let mut projection_dtype = cuda_nanochat_float_dtype_code(dtype)?;
         let mut args = [
             arg_ptr(&mut sp),
             arg_ptr(&mut pp),
@@ -724,9 +952,11 @@ impl CudaContext {
             arg_ptr(&mut so),
             arg_ptr(&mut po),
             arg_ptr(&mut count),
+            arg_ptr(&mut stream_dtype),
             arg_ptr(&mut projection_dtype),
+            arg_ptr(&mut out_dt_code),
         ];
-        // SAFETY: checked contiguous views, null pp selects FP16 gradient output.
+        // SAFETY: Checked contiguous views and output capacity; null pp selects gradient output.
         unsafe {
             self.launch_cached_kernel(
                 "fire_mlp_residual4",
@@ -745,11 +975,13 @@ impl CudaContext {
         &self,
         x: TensorView<'_>,
         grad: Option<TensorView<'_>>,
+        mut scale: f32,
     ) -> FireResult<CudaBuffer> {
         const OP: &str = "scaled_relu2";
-        if x.dtype != DType::F16 || grad.is_some_and(|g| g.dtype != x.dtype) {
+        let mut dtype_code = cuda_nanochat_float_dtype_code(x.dtype)?;
+        if grad.is_some_and(|g| g.dtype != x.dtype) {
             return Err(FireError::DTypeMismatch(
-                "scaled_relu2 requires FP16".into(),
+                "scaled_relu2 gradient dtype must match input".into(),
             ));
         }
         if grad.is_some_and(|g| g.shape != x.shape) {
@@ -767,7 +999,7 @@ impl CudaContext {
         }
         let out = self
             .pool
-            .alloc_uninit(checked_elem_bytes(n, 2, OP, "out")?)?;
+            .alloc_uninit(checked_elem_bytes(n, x.dtype.byte_size(), OP, "out")?)?;
         let mut xp = input.as_buf().device_ptr();
         let (mut gp, grad_offset) = upstream
             .as_ref()
@@ -783,8 +1015,10 @@ impl CudaContext {
             arg_ptr(&mut xo),
             arg_ptr(&mut go),
             arg_ptr(&mut count),
+            arg_ptr(&mut dtype_code),
+            arg_ptr(&mut scale),
         ];
-        // SAFETY: contiguous views have checked capacities and offsets. Null gp selects forward.
+        // SAFETY: Contiguous views have checked capacities and offsets; null gp selects forward.
         unsafe {
             self.launch_cached_kernel(
                 "fire_scaled_relu2",
@@ -1256,29 +1490,39 @@ impl CudaContext {
 mod residual_rms_tests {
     use fire_types::{DType, FireError, FireResult, Shape, Strides};
 
-    use crate::cuda::kernels_nanochat::CUDA_RESIDUAL_RMS768_SRC;
+    use super::CUDA_WEIGHTED_RESIDUAL_BWD_SRC;
+    use crate::cuda::kernels_nanochat::{
+        CUDA_MLP_RESIDUAL_SRC, CUDA_RESIDUAL_RMS768_SRC, CUDA_SCALED_RELU2_SRC,
+    };
     use crate::cuda::ops_dispatch::{mock_cuda_launch_count, new_mock_cuda_context};
     use crate::{StorageBuffer, TensorView};
 
     #[test]
     fn residual_rms_cuda_source_defines_both_standalone_kernels() {
-        assert!(
-            !CUDA_RESIDUAL_RMS768_SRC.contains("#include"),
-            "CUDA_RESIDUAL_RMS768_SRC must compile standalone without #include directives"
-        );
-        for (name, expected_params) in [
-            ("fire_residual_rms768", 11usize),
-            ("fire_residual_rms_norm", 12usize),
+        for (src, name, expected_params) in [
+            (CUDA_RESIDUAL_RMS768_SRC, "fire_residual_rms768", 17usize),
+            (CUDA_RESIDUAL_RMS768_SRC, "fire_residual_rms_norm", 18usize),
+            (
+                CUDA_WEIGHTED_RESIDUAL_BWD_SRC,
+                "fire_weighted_residual_bwd",
+                20usize,
+            ),
+            (CUDA_MLP_RESIDUAL_SRC, "fire_mlp_residual4", 9usize),
+            (CUDA_SCALED_RELU2_SRC, "fire_scaled_relu2", 8usize),
         ] {
+            assert!(
+                !src.contains("#include"),
+                "source for '{name}' must compile standalone without #include directives"
+            );
             assert!(
                 !name.contains("fused"),
                 "kernel '{name}' must not contain 'fused' so fast_modules caching applies"
             );
             let sig = format!(r#"extern "C" __global__ void {name}("#);
-            let pos = CUDA_RESIDUAL_RMS768_SRC
+            let pos = src
                 .find(&sig)
                 .unwrap_or_else(|| panic!("missing kernel signature '{sig}'"));
-            let after = &CUDA_RESIDUAL_RMS768_SRC[pos + sig.len()..];
+            let after = &src[pos + sig.len()..];
             let close = after
                 .find(')')
                 .unwrap_or_else(|| panic!("missing closing ')' for '{name}'"));
@@ -1292,20 +1536,23 @@ mod residual_rms_tests {
         let ctx = new_mock_cuda_context(931)?;
         let scalar_shape = Shape::new(&[]);
         let scalar_strides = Strides::contiguous(&scalar_shape);
-        let sx_buf = StorageBuffer::Cuda(ctx.alloc_zeroed(4)?);
-        let sb_buf = StorageBuffer::Cuda(ctx.alloc_zeroed(4)?);
+        let scale_bank: Vec<u8> = [0.25f32, 0.5, 0.75, 1.25]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let scale_buf = StorageBuffer::Cuda(ctx.alloc_from_bytes(&scale_bank)?);
         let vsx = TensorView {
-            buf: &sx_buf,
+            buf: &scale_buf,
             shape: &scalar_shape,
             strides: &scalar_strides,
-            offset: 0,
+            offset: 1,
             dtype: DType::F32,
         };
         let vsb = TensorView {
-            buf: &sb_buf,
+            buf: &scale_buf,
             shape: &scalar_shape,
             strides: &scalar_strides,
-            offset: 0,
+            offset: 3,
             dtype: DType::F32,
         };
 
@@ -1317,6 +1564,8 @@ mod residual_rms_tests {
             let x_buf = StorageBuffer::Cuda(ctx.alloc_zeroed(n * 4)?);
             let b_f16_buf = StorageBuffer::Cuda(ctx.alloc_zeroed(n * 2)?);
             let b_f32_buf = StorageBuffer::Cuda(ctx.alloc_zeroed(n * 4)?);
+            let x_bf16_buf = StorageBuffer::Cuda(ctx.alloc_zeroed(n * 2)?);
+            let b_bf16_buf = StorageBuffer::Cuda(ctx.alloc_zeroed(n * 2)?);
             let vx = TensorView {
                 buf: &x_buf,
                 shape: &shape,
@@ -1338,23 +1587,45 @@ mod residual_rms_tests {
                 offset: 0,
                 dtype: DType::F32,
             };
+            let vx_bf16 = TensorView {
+                buf: &x_bf16_buf,
+                shape: &shape,
+                strides: &strides,
+                offset: 0,
+                dtype: DType::BF16,
+            };
+            let vb_bf16 = TensorView {
+                buf: &b_bf16_buf,
+                shape: &shape,
+                strides: &strides,
+                offset: 0,
+                dtype: DType::BF16,
+            };
 
             let before_unweighted = mock_cuda_launch_count();
-            let (res, norm) = ctx.run_residual_rms768(vx, vb_f16, 1e-6, None)?;
+            let (res, norm) = ctx.run_residual_rms768(vx, vb_f16, 1e-6, DType::F16, None)?;
             assert_eq!(res.len(), n * 4);
             assert_eq!(norm.len(), n * 2);
             assert!(mock_cuda_launch_count() > before_unweighted);
 
             let before_weighted = mock_cuda_launch_count();
-            let (res_w, norm_w) = ctx.run_residual_rms768(vx, vb_f32, 1e-6, Some([vsx, vsb]))?;
+            let (res_w, norm_w) =
+                ctx.run_residual_rms768(vx, vb_f32, 1e-6, DType::F16, Some([vsx, vsb]))?;
             assert_eq!(res_w.len(), n * 4);
             assert_eq!(norm_w.len(), n * 2);
             assert!(mock_cuda_launch_count() > before_weighted);
+
+            let before_bf16 = mock_cuda_launch_count();
+            let (res_bf, norm_bf) =
+                ctx.run_residual_rms768(vx_bf16, vb_bf16, 1e-6, DType::BF16, Some([vsx, vsb]))?;
+            assert_eq!(res_bf.len(), n * 2);
+            assert_eq!(norm_bf.len(), n * 2);
+            assert!(mock_cuda_launch_count() > before_bf16);
         }
 
         // Reject 0D scalars.
         assert!(matches!(
-            ctx.run_residual_rms768(vsx, vsb, 1e-6, None),
+            ctx.run_residual_rms768(vsx, vsb, 1e-6, DType::F16, None),
             Err(FireError::ShapeMismatch(_))
         ));
 
@@ -1370,7 +1641,7 @@ mod residual_rms_tests {
             dtype: DType::F32,
         };
         assert!(matches!(
-            ctx.run_residual_rms768(vz, vz, 1e-6, None),
+            ctx.run_residual_rms768(vz, vz, 1e-6, DType::F16, None),
             Err(FireError::ShapeMismatch(_))
         ));
 
@@ -1396,7 +1667,7 @@ mod residual_rms_tests {
             dtype: DType::F16,
         };
         assert!(matches!(
-            ctx.run_residual_rms768(vx64, vb128, 1e-6, None),
+            ctx.run_residual_rms768(vx64, vb128, 1e-6, DType::F16, None),
             Err(FireError::ShapeMismatch(_))
         ));
 

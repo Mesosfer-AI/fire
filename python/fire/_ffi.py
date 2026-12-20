@@ -108,7 +108,7 @@ def _configure_signatures(lib: CDLL) -> CDLL:
     for name, args, res in (
         ("fire_op_matmul_fp32_out", [U, U], U),
         ("fire_op_linear_fp32_grad", [U, U, I], U),
-        ("fire_softcap15", [U], U),
+        ("fire_softcap15", [U], U), ("fire_relu2", [U], U),
         ("fire_mix_rms768", [U, U, U, U, F, PU], U),
         ("fire_mlp_residual4", [U, U], U),
         ("fire_cuda_training_plan_json", [I], P),

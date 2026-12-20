@@ -364,24 +364,31 @@ impl GradNode for Softcap15Backward {
     }
 }
 
-struct ScaledRelu2Backward(SavedSlot<(Tensor, SavedTensor)>);
+struct ScaledRelu2Backward {
+    state: SavedSlot<(Tensor, SavedTensor)>,
+    scale: f32,
+}
 
 impl GradNode for ScaledRelu2Backward {
     fn inputs(&self) -> Vec<Tensor> {
-        self.0
+        self.state
             .with_ref(|(x, _)| vec![x.clone()])
             .unwrap_or_default()
     }
 
     fn backward(&self, grad: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
-        let (_inp, saved) = self.0.get()?;
+        let (_inp, saved) = self.state.get()?;
         let x = saved.check_and_get()?;
         if is_grad_enabled() {
-            let half = scalar_const_like(0.5, x)?;
-            return Ok(vec![Some(grad.mul(&x.relu()?.mul(&half)?)?)]);
+            let coeff = scalar_const_like(2.0 * self.scale * self.scale, x)?;
+            return Ok(vec![Some(grad.mul(&x.relu()?.mul(&coeff)?)?)]);
         }
         let buf = Tensor::with_two_views(x, grad, |vx, vg| {
-            fire_backend::run_scaled_relu2_cuda(vx, Some(vg))
+            if self.scale == 1.0 {
+                fire_backend::run_relu2_cuda(vx, Some(vg))
+            } else {
+                fire_backend::run_scaled_relu2_cuda(vx, Some(vg))
+            }
         })?;
         Ok(vec![Some(Tensor::from_storage_buffer(
             buf,
@@ -391,7 +398,7 @@ impl GradNode for ScaledRelu2Backward {
     }
 
     fn release_variables(&self) {
-        self.0.release();
+        self.state.release();
     }
 }
 
@@ -856,15 +863,30 @@ impl Tensor {
         Ok(out.attach_grad_fn(Arc::new(Softcap15Backward(state))))
     }
 
-    /// CUDA FP16 (ReLU(x) / 2)^2 with FP32 arithmetic and a single output cast.
+    /// CUDA F16/BF16/F32 `(ReLU(x) / 2)^2` with FP32 arithmetic and a single output cast.
     pub fn scaled_relu2(&self) -> FireResult<Self> {
-        let buf = self.with_view(|vx| fire_backend::run_scaled_relu2_cuda(vx, None))?;
+        self.scaled_relu2_impl(0.5)
+    }
+
+    /// CUDA F16/BF16/F32 `ReLU(x)^2` with FP32 arithmetic and a single output cast.
+    pub fn relu2(&self) -> FireResult<Self> {
+        self.scaled_relu2_impl(1.0)
+    }
+
+    fn scaled_relu2_impl(&self, scale: f32) -> FireResult<Self> {
+        let buf = self.with_view(|vx| {
+            if scale == 1.0 {
+                fire_backend::run_relu2_cuda(vx, None)
+            } else {
+                fire_backend::run_scaled_relu2_cuda(vx, None)
+            }
+        })?;
         let out = Self::from_storage_buffer(buf, self.shape().clone(), self.dtype());
         if !is_grad_enabled() || !self.requires_grad() {
             return Ok(out);
         }
         let state = SavedSlot::new((self.clone(), SavedTensor::save(self)?));
-        Ok(out.attach_grad_fn(Arc::new(ScaledRelu2Backward(state))))
+        Ok(out.attach_grad_fn(Arc::new(ScaledRelu2Backward { state, scale })))
     }
 
     /// Elementwise square `self * self`.
@@ -1478,6 +1500,113 @@ mod tests {
                 2e-2,
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn relu2_and_scaled_relu2_bf16_f16_f32_mock_cuda_forward_backward_and_nan() -> FireResult<()> {
+        use fire_types::DType;
+
+        struct MockCudaGuard(usize);
+        impl Drop for MockCudaGuard {
+            fn drop(&mut self) {
+                let _ = fire_backend::cuda::ops_dispatch::remove_test_cuda_context(self.0);
+            }
+        }
+        let ord = 935usize;
+        let ctx = fire_backend::cuda::ops_dispatch::new_mock_cuda_context(ord)?;
+        let _ = fire_backend::cuda::ops_dispatch::install_test_cuda_context(ord, ctx);
+        let _guard = MockCudaGuard(ord);
+        let dev = Device::Cuda(ord);
+
+        for &(dt, tol) in &[
+            (DType::BF16, 3e-2f32),
+            (DType::F16, 2e-2f32),
+            (DType::F32, 1e-5f32),
+        ] {
+            let raw = [-3.0f32, -0.5, 0.0, 1.5, 3.0, f32::NAN];
+            let g_raw = [1.0f32, 2.0, 3.0, 0.5, -1.25, 1.0];
+            let x_base = Tensor::from_f32(&raw, &[6], Device::Cpu)?
+                .to_dtype(dt)?
+                .to_device(dev)?;
+            let g_gpu = Tensor::from_f32(&g_raw, &[6], Device::Cpu)?
+                .to_dtype(dt)?
+                .to_device(dev)?;
+            let x_q = x_base.to_device(Device::Cpu)?.to_f32_vec()?;
+            let g_q = g_gpu.to_device(Device::Cpu)?.to_f32_vec()?;
+
+            // 1. relu2
+            let x1 = x_base.detach().clone_tensor()?.with_requires_grad(true);
+            let y1 = x1.relu2()?;
+            assert_eq!(y1.dtype(), dt);
+            let y1_v = y1.to_device(Device::Cpu)?.to_f32_vec()?;
+            assert!(y1_v[5].is_nan());
+            let exp_y1: Vec<f32> = x_q[..5].iter().map(|&v| v.max(0.0).powi(2)).collect();
+            assert_close("relu2.fwd", &y1_v[..5], &exp_y1, tol);
+            y1.backward_with_grad(g_gpu.clone())?;
+            let dx1 = x1.grad().expect("relu2 grad");
+            assert_eq!(dx1.dtype(), dt);
+            let dx1_v = dx1.to_device(Device::Cpu)?.to_f32_vec()?;
+            assert!(dx1_v[5].is_nan());
+            let exp_dx1: Vec<f32> = x_q[..5]
+                .iter()
+                .zip(&g_q[..5])
+                .map(|(&v, &g)| 2.0 * v.max(0.0) * g)
+                .collect();
+            assert_close("relu2.bwd", &dx1_v[..5], &exp_dx1, tol);
+
+            // 2. scaled_relu2
+            let x2 = x_base.detach().clone_tensor()?.with_requires_grad(true);
+            let y2 = x2.scaled_relu2()?;
+            assert_eq!(y2.dtype(), dt);
+            let y2_v = y2.to_device(Device::Cpu)?.to_f32_vec()?;
+            assert!(y2_v[5].is_nan());
+            let exp_y2: Vec<f32> = x_q[..5]
+                .iter()
+                .map(|&v| (0.5 * v.max(0.0)).powi(2))
+                .collect();
+            assert_close("scaled_relu2.fwd", &y2_v[..5], &exp_y2, tol);
+            y2.backward_with_grad(g_gpu)?;
+            let dx2 = x2.grad().expect("scaled_relu2 grad");
+            assert_eq!(dx2.dtype(), dt);
+            let dx2_v = dx2.to_device(Device::Cpu)?.to_f32_vec()?;
+            assert!(dx2_v[5].is_nan());
+            let exp_dx2: Vec<f32> = x_q[..5]
+                .iter()
+                .zip(&g_q[..5])
+                .map(|(&v, &g)| 0.5 * v.max(0.0) * g)
+                .collect();
+            assert_close("scaled_relu2.bwd", &dx2_v[..5], &exp_dx2, tol);
+        }
+
+        // Higher-order derivative check (create_graph=true) on F32: d^2/dx^2 relu2(2.0) = 2.0.
+        let xh = Tensor::from_f32(&[-1.0, 2.0], &[2], dev)?.with_requires_grad(true);
+        let yh = xh.relu2()?.sum_dims(&[], false)?;
+        let g1 = grad_ext(&[yh], std::slice::from_ref(&xh), None, false, true, false)?[0]
+            .clone()
+            .expect("relu2 g1");
+        assert_close(
+            "relu2.g1",
+            &g1.to_device(Device::Cpu)?.to_f32_vec()?,
+            &[0.0, 4.0],
+            1e-5,
+        );
+        let g2 = grad_ext(
+            &[g1.sum_dims(&[], false)?],
+            &[xh],
+            None,
+            false,
+            false,
+            false,
+        )?[0]
+            .clone()
+            .expect("relu2 g2");
+        assert_close(
+            "relu2.g2",
+            &g2.to_device(Device::Cpu)?.to_f32_vec()?,
+            &[0.0, 2.0],
+            1e-5,
+        );
         Ok(())
     }
 }

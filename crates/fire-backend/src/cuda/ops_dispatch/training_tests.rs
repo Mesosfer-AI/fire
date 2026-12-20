@@ -1258,3 +1258,316 @@ fn cuda_unscale_check_inf_batch_dtypes_offsets_readonly_overflow_and_overlap() -
 
     Ok(())
 }
+
+#[test]
+fn cuda_bf16_f16_f32_fused_residual_rms_weighted_bwd_mlp4_and_relu2_parity() -> FireResult<()> {
+    let ordinal = 932;
+    let ctx = new_mock_cuda_context(ordinal)?;
+    let _guard = MockCudaContextGuard::install(ordinal, ctx.clone());
+
+    let upload_typed = |vals: &[f32], dt: DType| -> FireResult<StorageBuffer> {
+        let raw = match dt {
+            DType::F32 => f32_bytes(vals),
+            DType::F16 => f16_bytes(vals),
+            DType::BF16 => bf16_bytes(vals),
+            other => unreachable!("unexpected dtype {other}"),
+        };
+        ctx.alloc_from_bytes(&raw).map(StorageBuffer::Cuda)
+    };
+    let read_typed = |buf: &StorageBuffer, dt: DType| -> Vec<f32> {
+        match dt {
+            DType::F32 => buf.copy_to_host_f32().expect("d2h f32"),
+            DType::F16 => read_f16s(buf),
+            DType::BF16 => read_bf16s(buf),
+            other => unreachable!("unexpected dtype {other}"),
+        }
+    };
+    let quant = |v: f32, dt: DType| -> f32 {
+        match dt {
+            DType::F32 => v,
+            DType::F16 => DType::f16_bits_to_f32(DType::f32_to_f16_bits(v)),
+            DType::BF16 => DType::bf16_bits_to_f32(DType::f32_to_bf16_bits(v)),
+            other => unreachable!("unexpected dtype {other}"),
+        }
+    };
+
+    // 1-D [12] scale bank exercising non-zero element offsets (index 5 and index 9).
+    let scale_bank: Vec<f32> = (0..12).map(|i| 0.25 + (i as f32) * 0.125).collect();
+    let scalar_shape = Shape::scalar();
+    let scalar_strides = Strides::contiguous(&scalar_shape);
+    let scale_f32_sb = upload_typed(&scale_bank, DType::F32)?;
+    let scale_bf16_sb = upload_typed(&scale_bank, DType::BF16)?;
+
+    // 1. residual_rms768 (dim=768) & residual_rms_norm (dim=64) across BF16, F16, F32.
+    for &(dim, x_dt, b_dt, norm_dt, tol) in &[
+        (64usize, DType::BF16, DType::BF16, DType::BF16, 2e-2f32),
+        (768usize, DType::BF16, DType::BF16, DType::BF16, 2e-2f32),
+        (64usize, DType::F32, DType::BF16, DType::BF16, 2e-2f32),
+        (768usize, DType::F32, DType::F16, DType::F16, 5e-3f32),
+        (64usize, DType::F16, DType::F16, DType::F16, 5e-3f32),
+        (64usize, DType::F32, DType::F32, DType::F32, 1e-5f32),
+    ] {
+        let rows = 2usize;
+        let n = rows * dim;
+        let shape = Shape::new(&[rows, dim]);
+        let strides = Strides::contiguous(&shape);
+        let x_vals: Vec<f32> = (0..n).map(|i| ((i % 17) as f32 - 8.0) * 0.25).collect();
+        let b_vals: Vec<f32> = (0..n).map(|i| ((i % 13) as f32 - 6.0) * 0.2).collect();
+        let x_sb = upload_typed(&x_vals, x_dt)?;
+        let b_sb = upload_typed(&b_vals, b_dt)?;
+        let vx = TensorView {
+            buf: &x_sb,
+            shape: &shape,
+            strides: &strides,
+            offset: 0,
+            dtype: x_dt,
+        };
+        let vb = TensorView {
+            buf: &b_sb,
+            shape: &shape,
+            strides: &strides,
+            offset: 0,
+            dtype: b_dt,
+        };
+        let (sx_buf, sx_dt) = if x_dt == DType::BF16 {
+            (&scale_bf16_sb, DType::BF16)
+        } else {
+            (&scale_f32_sb, DType::F32)
+        };
+        let vsx = TensorView {
+            buf: sx_buf,
+            shape: &scalar_shape,
+            strides: &scalar_strides,
+            offset: 5,
+            dtype: sx_dt,
+        };
+        let vsb = TensorView {
+            buf: &scale_f32_sb,
+            shape: &scalar_shape,
+            strides: &scalar_strides,
+            offset: 9,
+            dtype: DType::F32,
+        };
+
+        let eps = 1e-5f32;
+        let sa = quant(scale_bank[5], sx_dt);
+        let sb_val = scale_bank[9];
+
+        // Weighted forward
+        let (res_w, norm_w) =
+            crate::run_weighted_residual_rms768_cuda(vx, vb, eps, norm_dt, Some([vsx, vsb]))?;
+        let got_res = read_typed(&res_w, x_dt);
+        let got_norm = read_typed(&norm_w, norm_dt);
+        for r in 0..rows {
+            let base = r * dim;
+            let mut ss = 0.0f32;
+            let mut row_ref = vec![0.0f32; dim];
+            for col in 0..dim {
+                let val =
+                    quant(x_vals[base + col], x_dt) * sa + quant(b_vals[base + col], b_dt) * sb_val;
+                row_ref[col] = val;
+                ss += val * val;
+                assert!(
+                    (got_res[base + col] - quant(val, x_dt)).abs() <= tol,
+                    "res mismatch dim={dim} ({x_dt},{b_dt})[{col}]"
+                );
+            }
+            let inv = 1.0f32 / (ss / (dim as f32) + eps).sqrt();
+            for col in 0..dim {
+                let exp_n = row_ref[col] * inv;
+                assert!(
+                    (got_norm[base + col] - exp_n).abs() <= tol,
+                    "norm mismatch dim={dim} ({x_dt},{b_dt}->{norm_dt})[{col}]: {} vs {exp_n}",
+                    got_norm[base + col]
+                );
+            }
+        }
+
+        // Unweighted forward
+        let (res_u, norm_u) = crate::run_residual_rms768_cuda(vx, vb, eps, norm_dt)?;
+        let got_res_u = read_typed(&res_u, x_dt);
+        let got_norm_u = read_typed(&norm_u, norm_dt);
+        for r in 0..rows {
+            let base = r * dim;
+            let mut ss = 0.0f32;
+            let mut row_ref = vec![0.0f32; dim];
+            for col in 0..dim {
+                let val = quant(x_vals[base + col], x_dt) + quant(b_vals[base + col], b_dt);
+                row_ref[col] = val;
+                ss += val * val;
+                assert!((got_res_u[base + col] - quant(val, x_dt)).abs() <= tol);
+            }
+            let inv = 1.0f32 / (ss / (dim as f32) + eps).sqrt();
+            for col in 0..dim {
+                assert!((got_norm_u[base + col] - row_ref[col] * inv).abs() <= tol);
+            }
+        }
+    }
+
+    // 2. fire_weighted_residual_bwd across BF16, F16, F32 with sliced scalar offsets.
+    for &(grad_dt, x_dt, b_dt, tol) in &[
+        (DType::BF16, DType::BF16, DType::BF16, 2e-2f32),
+        (DType::F32, DType::F32, DType::F32, 1e-4f32),
+        (DType::F16, DType::F16, DType::F16, 2e-2f32),
+    ] {
+        let sh = Shape::new(&[4, 16]);
+        let st = Strides::contiguous(&sh);
+        let n = 64usize;
+        let g_vals: Vec<f32> = (0..n).map(|i| ((i % 9) as f32 - 4.0) * 0.25).collect();
+        let x_vals: Vec<f32> = (0..n).map(|i| ((i % 7) as f32 - 3.0) * 0.5).collect();
+        let b_vals: Vec<f32> = (0..n).map(|i| ((i % 11) as f32 - 5.0) * 0.25).collect();
+        let g_sb = upload_typed(&g_vals, grad_dt)?;
+        let x_sb = upload_typed(&x_vals, x_dt)?;
+        let b_sb = upload_typed(&b_vals, b_dt)?;
+        let vg = TensorView {
+            buf: &g_sb,
+            shape: &sh,
+            strides: &st,
+            offset: 0,
+            dtype: grad_dt,
+        };
+        let vx = TensorView {
+            buf: &x_sb,
+            shape: &sh,
+            strides: &st,
+            offset: 0,
+            dtype: x_dt,
+        };
+        let vb = TensorView {
+            buf: &b_sb,
+            shape: &sh,
+            strides: &st,
+            offset: 0,
+            dtype: b_dt,
+        };
+        let vsx = TensorView {
+            buf: &scale_f32_sb,
+            shape: &scalar_shape,
+            strides: &scalar_strides,
+            offset: 5,
+            dtype: DType::F32,
+        };
+        let vsb = TensorView {
+            buf: &scale_f32_sb,
+            shape: &scalar_shape,
+            strides: &scalar_strides,
+            offset: 9,
+            dtype: DType::F32,
+        };
+        let (dx, db, dsx, dsb) = crate::run_weighted_residual_bwd_cuda(
+            vg,
+            Some(vx),
+            Some(vb),
+            Some(vsx),
+            Some(vsb),
+            true,
+            true,
+            true,
+            true,
+            x_dt,
+            b_dt,
+        )?;
+        let dx_v = read_typed(dx.as_ref().expect("dx"), x_dt);
+        let db_v = read_typed(db.as_ref().expect("db"), b_dt);
+        let dsx_v = dsx.as_ref().expect("dsx").copy_to_host_f32()?[0];
+        let dsb_v = dsb.as_ref().expect("dsb").copy_to_host_f32()?[0];
+        let mut exp_dsx = 0.0f32;
+        let mut exp_dsb = 0.0f32;
+        for i in 0..n {
+            let gq = quant(g_vals[i], grad_dt);
+            let xq = quant(x_vals[i], x_dt);
+            let bq = quant(b_vals[i], b_dt);
+            assert!((dx_v[i] - gq * scale_bank[5]).abs() <= tol);
+            assert!((db_v[i] - gq * scale_bank[9]).abs() <= tol);
+            exp_dsx += gq * xq;
+            exp_dsb += gq * bq;
+        }
+        assert!((dsx_v - exp_dsx).abs() <= 1e-3, "dsx {dsx_v} vs {exp_dsx}");
+        assert!((dsb_v - exp_dsb).abs() <= 1e-3, "dsb {dsb_v} vs {exp_dsb}");
+    }
+
+    // 3. fire_mlp_residual4 forward & backward across BF16, F16, F32.
+    for &(s_dt, p_dt, tol) in &[
+        (DType::BF16, DType::BF16, 2e-2f32),
+        (DType::F32, DType::BF16, 2e-2f32),
+        (DType::F32, DType::F16, 1e-2f32),
+        (DType::F16, DType::F16, 2e-2f32),
+    ] {
+        let sh = Shape::new(&[2, 8]);
+        let st = Strides::contiguous(&sh);
+        let s_vals: Vec<f32> = (0..16).map(|i| (i as f32 - 8.0) * 0.25).collect();
+        let p_vals: Vec<f32> = (0..16).map(|i| (i as f32 - 7.0) * 0.125).collect();
+        let s_sb = upload_typed(&s_vals, s_dt)?;
+        let p_sb = upload_typed(&p_vals, p_dt)?;
+        let vs = TensorView {
+            buf: &s_sb,
+            shape: &sh,
+            strides: &st,
+            offset: 0,
+            dtype: s_dt,
+        };
+        let vp = TensorView {
+            buf: &p_sb,
+            shape: &sh,
+            strides: &st,
+            offset: 0,
+            dtype: p_dt,
+        };
+        let fwd = crate::run_mlp_residual4_cuda(vs, Some(vp), s_dt)?;
+        let fwd_v = read_typed(&fwd, s_dt);
+        let bwd = crate::run_mlp_residual4_cuda(vs, None, p_dt)?;
+        let bwd_v = read_typed(&bwd, p_dt);
+        for i in 0..16 {
+            let exp_f = quant(s_vals[i], s_dt) + 4.0 * quant(p_vals[i], p_dt);
+            let exp_b = 4.0 * quant(s_vals[i], s_dt);
+            assert!((fwd_v[i] - exp_f).abs() <= tol);
+            assert!((bwd_v[i] - exp_b).abs() <= tol);
+        }
+    }
+
+    // 4. fire_scaled_relu2 (scale=0.5) & fire_relu2 (scale=1.0) across BF16, F16, F32 + NaN.
+    for &(dt, tol) in &[
+        (DType::BF16, 2e-2f32),
+        (DType::F16, 2e-2f32),
+        (DType::F32, 1e-5f32),
+    ] {
+        let sh = Shape::new(&[6]);
+        let st = Strides::contiguous(&sh);
+        let x_vals = [-3.0f32, -0.5, 0.0, 1.5, 4.0, f32::NAN];
+        let g_vals = [1.0f32, 2.0, 3.0, 0.5, -1.25, 1.0];
+        let x_sb = upload_typed(&x_vals, dt)?;
+        let g_sb = upload_typed(&g_vals, dt)?;
+        let vx = TensorView {
+            buf: &x_sb,
+            shape: &sh,
+            strides: &st,
+            offset: 0,
+            dtype: dt,
+        };
+        let vg = TensorView {
+            buf: &g_sb,
+            shape: &sh,
+            strides: &st,
+            offset: 0,
+            dtype: dt,
+        };
+        let sr_fwd = read_typed(&crate::run_scaled_relu2_cuda(vx, None)?, dt);
+        let sr_bwd = read_typed(&crate::run_scaled_relu2_cuda(vx, Some(vg))?, dt);
+        let r2_fwd = read_typed(&crate::run_relu2_cuda(vx, None)?, dt);
+        let r2_bwd = read_typed(&crate::run_relu2_cuda(vx, Some(vg))?, dt);
+
+        assert!(sr_fwd[5].is_nan() && sr_bwd[5].is_nan());
+        assert!(r2_fwd[5].is_nan() && r2_bwd[5].is_nan());
+        for i in 0..5 {
+            let xq = quant(x_vals[i], dt);
+            let gq = quant(g_vals[i], dt);
+            let r = xq.max(0.0);
+            assert!((sr_fwd[i] - (0.5 * r) * (0.5 * r)).abs() <= tol);
+            assert!((sr_bwd[i] - 0.5 * r * gq).abs() <= tol);
+            assert!((r2_fwd[i] - r * r).abs() <= tol);
+            assert!((r2_bwd[i] - 2.0 * r * gq).abs() <= tol);
+        }
+    }
+
+    Ok(())
+}

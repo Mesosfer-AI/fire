@@ -1085,20 +1085,25 @@ pub const CUDA_RESIDUAL_RMS768_SRC: &str = concat!(
     cuda_dtype_header_str!(),
     r#"
 extern "C" __global__ void fire_residual_rms768(
-    const float* x, const unsigned char* branch, float* residual, unsigned char* normalized,
-    unsigned long long xo, unsigned long long bo, unsigned long long rows, int branch_dtype,
-    float eps, const float* sx, const float* sb) {
+    const unsigned char* x, const unsigned char* branch, unsigned char* residual, unsigned char* normalized,
+    unsigned long long xo, unsigned long long bo, unsigned long long rows,
+    int x_dtype, int branch_dtype, int norm_dtype, float eps,
+    const unsigned char* sx, unsigned long long sx_off, int sx_dtype,
+    const unsigned char* sb, unsigned long long sb_off, int sb_dtype) {
     __shared__ float sums[8];
     unsigned int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    float s_a = sx ? fire_load_elem(sx, sx_off, sx_dtype) : 1.f;
+    float s_b = sb ? fire_load_elem(sb, sb_off, sb_dtype) : 1.f;
     for (unsigned long long row = blockIdx.x; row < rows; row += gridDim.x) {
         float v[3], ss = 0.f;
         #pragma unroll
         for (int j = 0; j < 3; ++j) {
             unsigned long long i = row * 768 + t + j * 256;
-            float a = x[xo + i], b = fire_load_elem(branch, bo + i, branch_dtype);
+            float a = fire_load_elem(x, xo + i, x_dtype);
+            float b = fire_load_elem(branch, bo + i, branch_dtype);
             // Match the two eager FP32 products. Do not contract into FMA.
-            v[j] = sx ? __fadd_rn(__fmul_rn(a, *sx), __fmul_rn(b, *sb)) : a + b;
-            residual[i] = v[j];
+            v[j] = sx ? __fadd_rn(__fmul_rn(a, s_a), __fmul_rn(b, s_b)) : a + b;
+            fire_store_elem(residual, i, x_dtype, v[j]);
             ss += v[j] * v[j];
         }
         for (int d = 16; d; d >>= 1)
@@ -1115,25 +1120,30 @@ extern "C" __global__ void fire_residual_rms768(
         float inv = sums[0];
         #pragma unroll
         for (int j = 0; j < 3; ++j)
-            fire_store_elem(normalized, row * 768 + t + j * 256, 1, v[j] * inv);
+            fire_store_elem(normalized, row * 768 + t + j * 256, norm_dtype, v[j] * inv);
         __syncthreads();
     }
 }
 
 extern "C" __global__ void fire_residual_rms_norm(
-    const float* x, const unsigned char* branch, float* residual, unsigned char* normalized,
+    const unsigned char* x, const unsigned char* branch, unsigned char* residual, unsigned char* normalized,
     unsigned long long xo, unsigned long long bo, unsigned long long rows, unsigned long long dim,
-    int branch_dtype, float eps, const float* sx, const float* sb) {
+    int x_dtype, int branch_dtype, int norm_dtype, float eps,
+    const unsigned char* sx, unsigned long long sx_off, int sx_dtype,
+    const unsigned char* sb, unsigned long long sb_off, int sb_dtype) {
     __shared__ float sums[8];
     unsigned int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    float s_a = sx ? fire_load_elem(sx, sx_off, sx_dtype) : 1.f;
+    float s_b = sb ? fire_load_elem(sb, sb_off, sb_dtype) : 1.f;
     for (unsigned long long row = blockIdx.x; row < rows; row += gridDim.x) {
         unsigned long long base = row * dim;
         float ss = 0.f;
         for (unsigned long long col = t; col < dim; col += 256ULL) {
             unsigned long long i = base + col;
-            float a = x[xo + i], b = fire_load_elem(branch, bo + i, branch_dtype);
-            float val = sx ? __fadd_rn(__fmul_rn(a, *sx), __fmul_rn(b, *sb)) : a + b;
-            residual[i] = val;
+            float a = fire_load_elem(x, xo + i, x_dtype);
+            float b = fire_load_elem(branch, bo + i, branch_dtype);
+            float val = sx ? __fadd_rn(__fmul_rn(a, s_a), __fmul_rn(b, s_b)) : a + b;
+            fire_store_elem(residual, i, x_dtype, val);
             ss += val * val;
         }
         for (int d = 16; d; d >>= 1)
@@ -1150,7 +1160,8 @@ extern "C" __global__ void fire_residual_rms_norm(
         float inv = sums[0];
         for (unsigned long long col = t; col < dim; col += 256ULL) {
             unsigned long long i = base + col;
-            fire_store_elem(normalized, i, 1, residual[i] * inv);
+            float val = fire_load_elem(residual, i, x_dtype);
+            fire_store_elem(normalized, i, norm_dtype, val * inv);
         }
         __syncthreads();
     }
@@ -1158,43 +1169,45 @@ extern "C" __global__ void fire_residual_rms_norm(
 "#
 );
 
-/// Restore the scaled MLP projection in FP32. Null projection selects dProjection.
+/// Restore the scaled MLP projection in FP32 math. Null projection selects dProjection.
 pub const CUDA_MLP_RESIDUAL_SRC: &str = concat!(
     cuda_dtype_header_str!(),
     r#"
 extern "C" __global__ void fire_mlp_residual4(
-    const float* stream, const unsigned char* projection, unsigned char* out,
-    unsigned long long so, unsigned long long po, unsigned long long n, int projection_dtype) {
+    const unsigned char* stream, const unsigned char* projection, unsigned char* out,
+    unsigned long long so, unsigned long long po, unsigned long long n,
+    int stream_dtype, int projection_dtype, int out_dtype) {
     unsigned long long stride = (unsigned long long)blockDim.x * gridDim.x;
     for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
          i < n; i += stride) {
-        float x = stream[so + i];
+        float x = fire_load_elem(stream, so + i, stream_dtype);
         if (projection) {
             float v = fire_load_elem(projection, po + i, projection_dtype);
-            ((float*)out)[i] = __fadd_rn(x, __fmul_rn(v, 4.f));
+            fire_store_elem(out, i, out_dtype, __fadd_rn(x, __fmul_rn(v, 4.f)));
         } else {
-            fire_store_elem(out, i, 1, __fmul_rn(x, 4.f));
+            fire_store_elem(out, i, out_dtype, __fmul_rn(x, 4.f));
         }
     }
 }
 "#
 );
 
-/// FP16 storage, FP32 intermediates. A null gradient selects the forward pass.
+/// F16/BF16/F32 storage, FP32 intermediates. A null gradient selects the forward pass.
 pub const CUDA_SCALED_RELU2_SRC: &str = concat!(
     cuda_dtype_header_str!(),
     r#"
 extern "C" __global__ void fire_scaled_relu2(
     const unsigned char* x, const unsigned char* grad, unsigned char* out,
-    unsigned long long xo, unsigned long long go, unsigned long long n) {
+    unsigned long long xo, unsigned long long go, unsigned long long n,
+    int dtype_code, float scale) {
     const unsigned long long stride = (unsigned long long)blockDim.x * gridDim.x;
     for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
          i < n; i += stride) {
-        float v = fire_load_elem(x, xo + i, 1);
-        // Preserve NaNs. d/dx (relu(x)/2)^2 = relu(x)/2.
-        float h = v <= 0.f ? 0.f : v * 0.5f;
-        float y = grad ? h * fire_load_elem(grad, go + i, 1) : h * h;
-        fire_store_elem(out, i, 1, y);
+        float v = fire_load_elem(x, xo + i, dtype_code);
+        // Preserve NaNs. d/dx (scale * relu(x))^2 = (2 * scale) * (scale * relu(x)).
+        float h = v <= 0.f ? 0.f : v * scale;
+        float y = grad ? (2.f * scale) * h * fire_load_elem(grad, go + i, dtype_code) : h * h;
+        fire_store_elem(out, i, dtype_code, y);
     }
 }
 "#

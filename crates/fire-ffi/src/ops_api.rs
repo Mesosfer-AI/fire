@@ -744,10 +744,16 @@ pub extern "C" fn fire_softcap15(x: u64) -> u64 {
     catch_handle(|| insert_tensor(get_tensor(x)?.softcap15()?))
 }
 
-/// Computes (ReLU(x) / 2)^2 on CUDA FP16 tensors.
+/// Computes (ReLU(x) / 2)^2 on CUDA FP16/BF16/FP32 tensors.
 #[no_mangle]
 pub extern "C" fn fire_scaled_relu2(x: u64) -> u64 {
     catch_handle(|| insert_tensor(get_tensor(x)?.scaled_relu2()?))
+}
+
+/// Computes ReLU(x)^2 on CUDA FP16/BF16/FP32 tensors.
+#[no_mangle]
+pub extern "C" fn fire_relu2(x: u64) -> u64 {
+    catch_handle(|| insert_tensor(get_tensor(x)?.relu2()?))
 }
 
 /// Fused half-split RoPE + unweighted RMSNorm + scalar scale (`scale * rms_norm(rope(x))`).
