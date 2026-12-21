@@ -1,20 +1,12 @@
 //! Parity evaluation engine implementing all 22 contract operations on the real Fire runtime.
 
-#[path = "eval_adv.rs"]
 mod eval_adv;
-#[path = "eval_comp.rs"]
 mod eval_comp;
-#[path = "eval_dropin.rs"]
 mod eval_dropin;
-#[path = "eval_full.rs"]
 mod eval_full;
-#[path = "eval_hp.rs"]
 mod eval_hp;
-#[path = "eval_med.rs"]
 mod eval_med;
-#[path = "eval_surface.rs"]
 mod eval_surface;
-#[path = "eval_wave14.rs"]
 mod eval_wave14;
 
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -62,7 +54,7 @@ pub fn canon_f32(v: f32) -> f64 {
     }
 }
 
-fn canon_tensor(t: &Tensor) -> FireResult<Vec<f64>> {
+pub(crate) fn canon_tensor(t: &Tensor) -> FireResult<Vec<f64>> {
     let vals = t.to_f32_vec()?;
     let mut out = Vec::with_capacity(vals.len());
     for v in vals {
@@ -76,18 +68,18 @@ fn canon_tensor(t: &Tensor) -> FireResult<Vec<f64>> {
     Ok(out)
 }
 
-fn req_field<'a>(obj: &'a Value, key: &str) -> FireResult<&'a Value> {
+pub(crate) fn req_field<'a>(obj: &'a Value, key: &str) -> FireResult<&'a Value> {
     obj.get(key)
         .ok_or_else(|| FireError::InvalidArgument(format!("Missing required field '{key}'")))
 }
 
-fn req_str<'a>(obj: &'a Value, key: &str) -> FireResult<&'a str> {
+pub(crate) fn req_str<'a>(obj: &'a Value, key: &str) -> FireResult<&'a str> {
     req_field(obj, key)?
         .as_str()
         .ok_or_else(|| FireError::InvalidArgument(format!("Field '{key}' must be a string")))
 }
 
-fn req_isize(obj: &Value, key: &str) -> FireResult<isize> {
+pub(crate) fn req_isize(obj: &Value, key: &str) -> FireResult<isize> {
     let v = req_field(obj, key)?
         .as_i64()
         .ok_or_else(|| FireError::InvalidArgument(format!("Field '{key}' must be an integer")))?;
@@ -95,7 +87,7 @@ fn req_isize(obj: &Value, key: &str) -> FireResult<isize> {
         .map_err(|_| FireError::InvalidArgument(format!("Field '{key}' out of isize range")))
 }
 
-fn opt_f32(obj: &Value, key: &str, default: f32) -> FireResult<f32> {
+pub(crate) fn opt_f32(obj: &Value, key: &str, default: f32) -> FireResult<f32> {
     match obj.get(key) {
         None | Some(Value::Null) => Ok(default),
         Some(v) => v
@@ -105,7 +97,7 @@ fn opt_f32(obj: &Value, key: &str, default: f32) -> FireResult<f32> {
     }
 }
 
-fn opt_f64(obj: &Value, key: &str, default: f64) -> FireResult<f64> {
+pub(crate) fn opt_f64(obj: &Value, key: &str, default: f64) -> FireResult<f64> {
     match obj.get(key) {
         None | Some(Value::Null) => Ok(default),
         Some(v) => v
@@ -114,7 +106,7 @@ fn opt_f64(obj: &Value, key: &str, default: f64) -> FireResult<f64> {
     }
 }
 
-fn opt_bool(obj: &Value, key: &str, default: bool) -> FireResult<bool> {
+pub(crate) fn opt_bool(obj: &Value, key: &str, default: bool) -> FireResult<bool> {
     match obj.get(key) {
         None | Some(Value::Null) => Ok(default),
         Some(v) => v
@@ -123,7 +115,7 @@ fn opt_bool(obj: &Value, key: &str, default: bool) -> FireResult<bool> {
     }
 }
 
-fn opt_isize(obj: &Value, key: &str, default: isize) -> FireResult<isize> {
+pub(crate) fn opt_isize(obj: &Value, key: &str, default: isize) -> FireResult<isize> {
     match obj.get(key) {
         None | Some(Value::Null) => Ok(default),
         Some(v) => {
@@ -137,7 +129,7 @@ fn opt_isize(obj: &Value, key: &str, default: isize) -> FireResult<isize> {
     }
 }
 
-fn opt_some_isize(obj: &Value, key: &str) -> FireResult<Option<isize>> {
+pub(crate) fn opt_some_isize(obj: &Value, key: &str) -> FireResult<Option<isize>> {
     match obj.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => {
@@ -152,7 +144,7 @@ fn opt_some_isize(obj: &Value, key: &str) -> FireResult<Option<isize>> {
     }
 }
 
-fn parse_signed_shape(val: &Value) -> FireResult<Vec<isize>> {
+pub(crate) fn parse_signed_shape(val: &Value) -> FireResult<Vec<isize>> {
     let arr = val
         .as_array()
         .ok_or_else(|| FireError::InvalidArgument("Shape must be an array".into()))?;
@@ -168,7 +160,7 @@ fn parse_signed_shape(val: &Value) -> FireResult<Vec<isize>> {
     Ok(dims)
 }
 
-fn parse_shape(val: &Value) -> FireResult<Vec<usize>> {
+pub(crate) fn parse_shape(val: &Value) -> FireResult<Vec<usize>> {
     let arr = val
         .as_array()
         .ok_or_else(|| FireError::InvalidArgument("Shape must be an array".into()))?;

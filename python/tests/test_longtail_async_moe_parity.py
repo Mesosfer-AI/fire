@@ -2000,7 +2000,7 @@ class FireLongtailAsyncMoeParityTest(unittest.TestCase):
         macro_field_re = re.compile(r"\b(?:step|zero_grad|set_lr|free)\s*:\s*(fire_[a-zA-Z0-9_]+)\b")
 
         rust_syms: set[str] = set()
-        for rs_file in sorted(ffi_src_dir.glob("*.rs")):
+        for rs_file in sorted(ffi_src_dir.rglob("*.rs")):
             src = rs_file.read_text(encoding="utf-8")
             rust_syms.update(direct_export_re.findall(src))
             for block in macro_block_re.findall(src):

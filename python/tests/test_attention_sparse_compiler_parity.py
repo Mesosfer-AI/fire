@@ -2116,7 +2116,17 @@ class FireAttentionSparseCompilerParityTest(unittest.TestCase):
                     syms.add(node.attr)
             return syms
 
-        rust_attn_syms = set(w14_rust_re.findall((ffi_src_dir / "wave14_tensor_attn_api.rs").read_text(encoding="utf-8")))
+        def _collect_w14_rust_syms(stem: str) -> set[str]:
+            syms: set[str] = set()
+            paths = [ffi_src_dir / f"{stem}.rs"]
+            sub_dir = ffi_src_dir / stem
+            if sub_dir.is_dir():
+                paths.extend(sorted(sub_dir.rglob("*.rs")))
+            for rs_path in paths:
+                syms.update(w14_rust_re.findall(rs_path.read_text(encoding="utf-8")))
+            return syms
+
+        rust_attn_syms = _collect_w14_rust_syms("wave14_tensor_attn_api")
         py_attn_syms = _extract_py_syms(fire_pkg_dir / "_ffi_wave14_attn.py", w14_py_re)
         self.assertEqual(len(rust_attn_syms), 54)
         self.assertEqual(
@@ -2126,7 +2136,7 @@ class FireAttentionSparseCompilerParityTest(unittest.TestCase):
             f"py-only={sorted(py_attn_syms - rust_attn_syms)}",
         )
 
-        rust_sys_syms = set(w14_rust_re.findall((ffi_src_dir / "wave14_sys_compile_api.rs").read_text(encoding="utf-8")))
+        rust_sys_syms = _collect_w14_rust_syms("wave14_sys_compile_api")
         py_sys_syms = _extract_py_syms(fire_pkg_dir / "_ffi_wave14_sys.py", w14_py_re)
         self.assertEqual(len(rust_sys_syms), 91)
         self.assertEqual(
@@ -2151,7 +2161,7 @@ class FireAttentionSparseCompilerParityTest(unittest.TestCase):
         macro_field_re = re.compile(r"\b(?:step|zero_grad|set_lr|free)\s*:\s*(fire_[a-zA-Z0-9_]+)\b")
 
         all_rust_syms: set[str] = set()
-        for rs_file in sorted(ffi_src_dir.glob("*.rs")):
+        for rs_file in sorted(ffi_src_dir.rglob("*.rs")):
             src = rs_file.read_text(encoding="utf-8")
             all_rust_syms.update(direct_export_re.findall(src))
             for block in macro_block_re.findall(src):

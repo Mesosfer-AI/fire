@@ -1203,7 +1203,7 @@ class FireHighPriorityParityTest(unittest.TestCase):
         ffi_src_dir = REPO_ROOT / "crates" / "fire-ffi" / "src"
         export_re = re.compile(r'\bpub\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+(fire_[a-zA-Z0-9_]+)\b')
         exported_symbols: set[str] = set()
-        for rs_file in ffi_src_dir.glob("*.rs"):
+        for rs_file in sorted(ffi_src_dir.rglob("*.rs")):
             exported_symbols.update(export_re.findall(rs_file.read_text(encoding="utf-8")))
 
         missing = sorted(bound_symbols - exported_symbols)

@@ -1,0 +1,1209 @@
+//! Runtime-loaded CUDA Driver API types, constants, symbol tables, and safe wrappers.
+
+use std::ffi::{c_char, c_int, c_uint, c_void};
+use std::fmt;
+use std::ptr;
+
+use fire_types::{FireError, FireResult};
+use libloading::Library;
+
+/// CUDA Driver API status code (`CUresult`); `0` (`CUDA_SUCCESS`) indicates success.
+pub type CuResult = c_int;
+
+/// CUDA Driver API device handle (`CUdevice`, C `int`).
+pub type CuDevice = c_int;
+
+/// CUDA 64-bit device memory pointer (`CUdeviceptr_v2`).
+pub type CuDevicePtr = u64;
+
+/// Opaque CUDA Driver API context handle (`CUcontext`).
+pub type CuContext = *mut c_void;
+
+/// Opaque CUDA Driver API module handle (`CUmodule`).
+pub type CuModule = *mut c_void;
+
+/// Opaque CUDA Driver API kernel function handle (`CUfunction`).
+pub type CuFunction = *mut c_void;
+
+/// Opaque CUDA Driver API stream handle (`CUstream`).
+pub type CuStream = *mut c_void;
+
+/// Opaque CUDA Driver API event handle (`CUevent`).
+pub type CuEvent = *mut c_void;
+
+/// Opaque CUDA Driver API graph handle (`CUgraph`).
+pub type CuGraph = *mut c_void;
+
+/// Opaque CUDA Driver API executable graph handle (`CUgraphExec`).
+pub type CuGraphExec = *mut c_void;
+
+/// CUDA Driver API stream capture mode enum (`CUstreamCaptureMode`).
+pub type CuStreamCaptureMode = c_int;
+
+/// C-style CUDA Driver API status alias (`CUresult`).
+#[allow(non_camel_case_types)]
+pub type CUresult = CuResult;
+
+/// C-style CUDA 64-bit device pointer alias (`CUdeviceptr`).
+#[allow(non_camel_case_types)]
+pub type CUdeviceptr = CuDevicePtr;
+
+/// C-style opaque CUDA stream handle alias (`CUstream`).
+#[allow(non_camel_case_types)]
+pub type CUstream = CuStream;
+
+/// C-style opaque CUDA event handle alias (`CUevent`).
+#[allow(non_camel_case_types)]
+pub type CUevent = CuEvent;
+
+/// C-style opaque CUDA graph handle alias (`CUgraph`).
+#[allow(non_camel_case_types)]
+pub type CUgraph = CuGraph;
+
+/// C-style opaque CUDA executable graph handle alias (`CUgraphExec`).
+#[allow(non_camel_case_types)]
+pub type CUgraphExec = CuGraphExec;
+
+/// CUDA Driver API success status (`CUDA_SUCCESS`).
+pub const CUDA_SUCCESS: CuResult = 0;
+
+/// CUDA Driver API `CUDA_ERROR_NOT_INITIALIZED`.
+pub const CUDA_ERROR_NOT_INITIALIZED: CuResult = 3;
+
+/// CUDA Driver API `CUDA_ERROR_NO_DEVICE`.
+pub const CUDA_ERROR_NO_DEVICE: CuResult = 100;
+
+/// CUDA Driver API `CUDA_ERROR_NOT_READY` (async stream/event work still in progress).
+pub const CUDA_ERROR_NOT_READY: CuResult = 600;
+
+/// Default automatic scheduling flag for `cuCtxCreate_v2`.
+pub const CU_CTX_SCHED_AUTO: c_uint = 0;
+
+/// Default stream creation flag (`CU_STREAM_DEFAULT`).
+pub const CU_STREAM_DEFAULT: c_uint = 0;
+
+/// Non-blocking stream creation flag (`CU_STREAM_NON_BLOCKING`).
+pub const CU_STREAM_NON_BLOCKING: c_uint = 1;
+
+/// Default event creation flag with timing enabled (`CU_EVENT_DEFAULT`).
+pub const CU_EVENT_DEFAULT: c_uint = 0;
+
+/// Blocking synchronization event creation flag (`CU_EVENT_BLOCKING_SYNC`).
+pub const CU_EVENT_BLOCKING_SYNC: c_uint = 1;
+
+/// Disable event timing flag (`CU_EVENT_DISABLE_TIMING`) for lower-overhead sync events.
+pub const CU_EVENT_DISABLE_TIMING: c_uint = 2;
+
+/// Global stream capture mode (`CU_STREAM_CAPTURE_MODE_GLOBAL`).
+pub const CU_STREAM_CAPTURE_MODE_GLOBAL: CuStreamCaptureMode = 0;
+
+/// Thread-local stream capture mode (`CU_STREAM_CAPTURE_MODE_THREAD_LOCAL`).
+pub const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: CuStreamCaptureMode = 1;
+
+/// Relaxed stream capture mode (`CU_STREAM_CAPTURE_MODE_RELAXED`).
+pub const CU_STREAM_CAPTURE_MODE_RELAXED: CuStreamCaptureMode = 2;
+
+// CUDA Driver API discovery function pointer signatures
+
+pub type FnCuInit = unsafe extern "system" fn(flags: c_uint) -> CuResult;
+pub type FnCuDriverGetVersion = unsafe extern "system" fn(driver_version: *mut c_int) -> CuResult;
+pub type FnCuDeviceGetCount = unsafe extern "system" fn(count: *mut c_int) -> CuResult;
+pub type FnCuDeviceGet =
+    unsafe extern "system" fn(device: *mut CuDevice, ordinal: c_int) -> CuResult;
+pub type FnCuDeviceGetName =
+    unsafe extern "system" fn(name: *mut c_char, len: c_int, dev: CuDevice) -> CuResult;
+pub type FnCuDeviceTotalMemV2 =
+    unsafe extern "system" fn(bytes: *mut usize, dev: CuDevice) -> CuResult;
+pub type FnCuDeviceTotalMemV1 =
+    unsafe extern "system" fn(bytes: *mut c_uint, dev: CuDevice) -> CuResult;
+
+// CUDA Driver API runtime execution function pointer signatures
+
+pub type FnCuCtxCreate =
+    unsafe extern "system" fn(pctx: *mut CuContext, flags: c_uint, dev: CuDevice) -> CuResult;
+pub type FnCuCtxDestroy = unsafe extern "system" fn(ctx: CuContext) -> CuResult;
+pub type FnCuCtxSetCurrent = unsafe extern "system" fn(ctx: CuContext) -> CuResult;
+pub type FnCuMemAlloc =
+    unsafe extern "system" fn(dptr: *mut CuDevicePtr, bytesize: usize) -> CuResult;
+pub type FnCuMemFree = unsafe extern "system" fn(dptr: CuDevicePtr) -> CuResult;
+pub type FnCuMemcpyHtoD = unsafe extern "system" fn(
+    dst_device: CuDevicePtr,
+    src_host: *const c_void,
+    byte_count: usize,
+) -> CuResult;
+pub type FnCuMemcpyDtoH = unsafe extern "system" fn(
+    dst_host: *mut c_void,
+    src_device: CuDevicePtr,
+    byte_count: usize,
+) -> CuResult;
+pub type FnCuMemcpyDtoD = unsafe extern "system" fn(
+    dst_device: CuDevicePtr,
+    src_device: CuDevicePtr,
+    byte_count: usize,
+) -> CuResult;
+pub type FnCuMemsetD8 =
+    unsafe extern "system" fn(dst_device: CuDevicePtr, uc: u8, n: usize) -> CuResult;
+pub type FnCuModuleLoadData =
+    unsafe extern "system" fn(module: *mut CuModule, image: *const c_void) -> CuResult;
+pub type FnCuModuleUnload = unsafe extern "system" fn(hmod: CuModule) -> CuResult;
+pub type FnCuModuleGetFunction = unsafe extern "system" fn(
+    hfunc: *mut CuFunction,
+    hmod: CuModule,
+    name: *const c_char,
+) -> CuResult;
+pub type FnCuLaunchKernel = unsafe extern "system" fn(
+    f: CuFunction,
+    grid_dim_x: c_uint,
+    grid_dim_y: c_uint,
+    grid_dim_z: c_uint,
+    block_dim_x: c_uint,
+    block_dim_y: c_uint,
+    block_dim_z: c_uint,
+    shared_mem_bytes: c_uint,
+    h_stream: CuStream,
+    kernel_params: *mut *mut c_void,
+    extra: *mut *mut c_void,
+) -> CuResult;
+pub type FnCuStreamCreate =
+    unsafe extern "system" fn(ph_stream: *mut CuStream, flags: c_uint) -> CuResult;
+pub type FnCuStreamCreateWithPriority =
+    unsafe extern "system" fn(ph_stream: *mut CuStream, flags: c_uint, priority: c_int) -> CuResult;
+pub type FnCuStreamDestroy = unsafe extern "system" fn(h_stream: CuStream) -> CuResult;
+pub type FnCuStreamSynchronize = unsafe extern "system" fn(h_stream: CuStream) -> CuResult;
+pub type FnCuStreamQuery = unsafe extern "system" fn(h_stream: CuStream) -> CuResult;
+pub type FnCuStreamWaitEvent =
+    unsafe extern "system" fn(h_stream: CuStream, h_event: CuEvent, flags: c_uint) -> CuResult;
+pub type FnCuCtxSynchronize = unsafe extern "system" fn() -> CuResult;
+
+// Optional CUDA Driver API event, pinned host, async memcpy & graph signatures
+
+pub type FnCuEventCreate =
+    unsafe extern "system" fn(ph_event: *mut CuEvent, flags: c_uint) -> CuResult;
+pub type FnCuEventDestroy = unsafe extern "system" fn(h_event: CuEvent) -> CuResult;
+pub type FnCuEventRecord =
+    unsafe extern "system" fn(h_event: CuEvent, h_stream: CuStream) -> CuResult;
+pub type FnCuEventSynchronize = unsafe extern "system" fn(h_event: CuEvent) -> CuResult;
+pub type FnCuEventQuery = unsafe extern "system" fn(h_event: CuEvent) -> CuResult;
+pub type FnCuEventElapsedTime = unsafe extern "system" fn(
+    p_milliseconds: *mut f32,
+    h_start: CuEvent,
+    h_end: CuEvent,
+) -> CuResult;
+
+pub type FnCuMemAllocHost =
+    unsafe extern "system" fn(pp: *mut *mut c_void, bytesize: usize) -> CuResult;
+pub type FnCuMemFreeHost = unsafe extern "system" fn(p: *mut c_void) -> CuResult;
+pub type FnCuMemcpyHtoDAsync = unsafe extern "system" fn(
+    dst_device: CuDevicePtr,
+    src_host: *const c_void,
+    byte_count: usize,
+    h_stream: CuStream,
+) -> CuResult;
+pub type FnCuMemcpyDtoHAsync = unsafe extern "system" fn(
+    dst_host: *mut c_void,
+    src_device: CuDevicePtr,
+    byte_count: usize,
+    h_stream: CuStream,
+) -> CuResult;
+pub type FnCuMemcpyDtoDAsync = unsafe extern "system" fn(
+    dst_device: CuDevicePtr,
+    src_device: CuDevicePtr,
+    byte_count: usize,
+    h_stream: CuStream,
+) -> CuResult;
+pub type FnCuMemsetD8Async = unsafe extern "system" fn(
+    dst_device: CuDevicePtr,
+    uc: u8,
+    n: usize,
+    h_stream: CuStream,
+) -> CuResult;
+
+pub type FnCuStreamBeginCapture =
+    unsafe extern "system" fn(h_stream: CuStream, mode: CuStreamCaptureMode) -> CuResult;
+pub type FnCuStreamEndCapture =
+    unsafe extern "system" fn(h_stream: CuStream, ph_graph: *mut CuGraph) -> CuResult;
+pub type FnCuGraphInstantiateWithFlags = unsafe extern "system" fn(
+    ph_graph_exec: *mut CuGraphExec,
+    h_graph: CuGraph,
+    flags: u64,
+) -> CuResult;
+pub type FnCuGraphInstantiateV2 = unsafe extern "system" fn(
+    ph_graph_exec: *mut CuGraphExec,
+    h_graph: CuGraph,
+    ph_error_node: *mut *mut c_void,
+    log_buffer: *mut c_char,
+    buffer_size: usize,
+) -> CuResult;
+pub type FnCuGraphLaunch =
+    unsafe extern "system" fn(h_graph_exec: CuGraphExec, h_stream: CuStream) -> CuResult;
+pub type FnCuGraphDestroy = unsafe extern "system" fn(h_graph: CuGraph) -> CuResult;
+pub type FnCuGraphExecDestroy = unsafe extern "system" fn(h_graph_exec: CuGraphExec) -> CuResult;
+
+/// Version-dispatched `cuDeviceTotalMem_v2` / `cuDeviceTotalMem` entry point.
+#[derive(Clone, Copy)]
+pub enum TotalMemFn {
+    V2(FnCuDeviceTotalMemV2),
+    V1(FnCuDeviceTotalMemV1),
+}
+
+impl TotalMemFn {
+    /// Queries total global device memory in bytes for a valid `CUdevice` handle.
+    ///
+    /// # Safety
+    /// `dev` must be a valid `CUdevice` obtained from `cuDeviceGet` on the same loaded driver.
+    pub unsafe fn query(self, dev: CuDevice) -> Option<usize> {
+        match self {
+            Self::V2(f) => {
+                let mut bytes: usize = 0;
+                // SAFETY: Caller guarantees `dev` is a valid CUDA device handle and `&mut bytes`
+                // is a valid, properly aligned pointer to `size_t` (`usize`).
+                let res = unsafe { f(&mut bytes, dev) };
+                (res == CUDA_SUCCESS).then_some(bytes)
+            }
+            Self::V1(f) => {
+                let mut bytes: c_uint = 0;
+                // SAFETY: Caller guarantees `dev` is a valid CUDA device handle and `&mut bytes`
+                // is a valid, properly aligned pointer to `unsigned int` (`c_uint`).
+                let res = unsafe { f(&mut bytes, dev) };
+                (res == CUDA_SUCCESS).then_some(bytes as usize)
+            }
+        }
+    }
+}
+
+/// Complete CUDA Driver API discovery + runtime execution function table.
+///
+/// Exposed publicly with plain function pointer fields so unit tests on non-NVIDIA hosts can
+/// inject deterministic mock C-ABI tables without loading `nvcuda.dll` or `libcuda.so.1`.
+#[derive(Clone, Copy)]
+pub struct CudaRuntimeSymbols {
+    // Discovery
+    pub cu_init: FnCuInit,
+    pub cu_driver_get_version: Option<FnCuDriverGetVersion>,
+    pub cu_device_get_count: FnCuDeviceGetCount,
+    pub cu_device_get: FnCuDeviceGet,
+    pub cu_device_get_name: FnCuDeviceGetName,
+    pub cu_device_total_mem: Option<TotalMemFn>,
+    // Context management
+    pub cu_ctx_create: FnCuCtxCreate,
+    pub cu_ctx_destroy: FnCuCtxDestroy,
+    pub cu_ctx_set_current: FnCuCtxSetCurrent,
+    // Device memory & transfers
+    pub cu_mem_alloc: FnCuMemAlloc,
+    pub cu_mem_free: FnCuMemFree,
+    pub cu_memcpy_htod: FnCuMemcpyHtoD,
+    pub cu_memcpy_dtoh: FnCuMemcpyDtoH,
+    pub cu_memcpy_dtod: FnCuMemcpyDtoD,
+    pub cu_memset_d8: FnCuMemsetD8,
+    // Module & kernel launch
+    pub cu_module_load_data: FnCuModuleLoadData,
+    pub cu_module_unload: FnCuModuleUnload,
+    pub cu_module_get_function: FnCuModuleGetFunction,
+    pub cu_launch_kernel: FnCuLaunchKernel,
+    // Streams & synchronization
+    pub cu_stream_create: FnCuStreamCreate,
+    pub cu_stream_destroy: FnCuStreamDestroy,
+    pub cu_stream_synchronize: FnCuStreamSynchronize,
+    pub cu_ctx_synchronize: FnCuCtxSynchronize,
+}
+
+impl fmt::Debug for CudaRuntimeSymbols {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CudaRuntimeSymbols")
+            .field("has_driver_version", &self.cu_driver_get_version.is_some())
+            .field("has_total_mem", &self.cu_device_total_mem.is_some())
+            .finish()
+    }
+}
+
+/// Optional CUDA Driver API async stream, event, pinned host memory, async transfer, and CUDA
+/// Graph function pointers.
+///
+/// Every entry is optional so older drivers lacking graph or newer stream APIs continue to load
+/// cleanly while returning [`FireError::BackendUnavailable`] only if an absent API is called.
+#[derive(Clone, Copy, Default)]
+pub struct CudaAsyncSymbols {
+    // Extended streams
+    pub cu_stream_create_with_priority: Option<FnCuStreamCreateWithPriority>,
+    pub cu_stream_query: Option<FnCuStreamQuery>,
+    pub cu_stream_wait_event: Option<FnCuStreamWaitEvent>,
+    // Events
+    pub cu_event_create: Option<FnCuEventCreate>,
+    pub cu_event_destroy: Option<FnCuEventDestroy>,
+    pub cu_event_record: Option<FnCuEventRecord>,
+    pub cu_event_synchronize: Option<FnCuEventSynchronize>,
+    pub cu_event_query: Option<FnCuEventQuery>,
+    pub cu_event_elapsed_time: Option<FnCuEventElapsedTime>,
+    // Pinned host memory & async transfers
+    pub cu_mem_alloc_host: Option<FnCuMemAllocHost>,
+    pub cu_mem_free_host: Option<FnCuMemFreeHost>,
+    pub cu_memcpy_htod_async: Option<FnCuMemcpyHtoDAsync>,
+    pub cu_memcpy_dtoh_async: Option<FnCuMemcpyDtoHAsync>,
+    pub cu_memcpy_dtod_async: Option<FnCuMemcpyDtoDAsync>,
+    pub cu_memset_d8_async: Option<FnCuMemsetD8Async>,
+    // CUDA Graphs
+    pub cu_stream_begin_capture: Option<FnCuStreamBeginCapture>,
+    pub cu_stream_end_capture: Option<FnCuStreamEndCapture>,
+    pub cu_graph_instantiate_with_flags: Option<FnCuGraphInstantiateWithFlags>,
+    pub cu_graph_instantiate_v2: Option<FnCuGraphInstantiateV2>,
+    pub cu_graph_launch: Option<FnCuGraphLaunch>,
+    pub cu_graph_destroy: Option<FnCuGraphDestroy>,
+    pub cu_graph_exec_destroy: Option<FnCuGraphExecDestroy>,
+}
+
+impl fmt::Debug for CudaAsyncSymbols {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CudaAsyncSymbols")
+            .field(
+                "has_stream_priority",
+                &self.cu_stream_create_with_priority.is_some(),
+            )
+            .field("has_stream_query", &self.cu_stream_query.is_some())
+            .field("has_events", &self.cu_event_create.is_some())
+            .field(
+                "has_pinned_host",
+                &(self.cu_mem_alloc_host.is_some() && self.cu_mem_free_host.is_some()),
+            )
+            .field(
+                "has_async_memcpy",
+                &(self.cu_memcpy_htod_async.is_some() && self.cu_memcpy_dtoh_async.is_some()),
+            )
+            .field(
+                "has_graphs",
+                &(self.cu_stream_begin_capture.is_some()
+                    && self.cu_stream_end_capture.is_some()
+                    && (self.cu_graph_instantiate_with_flags.is_some()
+                        || self.cu_graph_instantiate_v2.is_some())
+                    && self.cu_graph_launch.is_some()),
+            )
+            .finish()
+    }
+}
+
+/// Owned CUDA Driver API handle keeping the dynamically loaded shared library alive for the
+/// lifetime of all function pointers in [`CudaRuntimeSymbols`] and [`CudaAsyncSymbols`].
+pub struct LoadedCudaDriver {
+    pub symbols: CudaRuntimeSymbols,
+    pub async_symbols: CudaAsyncSymbols,
+    _lib: Option<Library>,
+}
+
+/// Canonical alias for [`LoadedCudaDriver`].
+pub type CudaDriver = LoadedCudaDriver;
+
+impl fmt::Debug for LoadedCudaDriver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoadedCudaDriver")
+            .field("dynamic_lib_loaded", &self._lib.is_some())
+            .field("symbols", &self.symbols)
+            .field("async_symbols", &self.async_symbols)
+            .finish()
+    }
+}
+
+/// Returns platform-standard NVIDIA CUDA Driver API shared library filenames.
+pub fn driver_library_candidates() -> &'static [&'static str] {
+    #[cfg(target_os = "windows")]
+    {
+        &["nvcuda.dll"]
+    }
+    #[cfg(target_os = "linux")]
+    {
+        &["libcuda.so.1", "libcuda.so"]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        &["/usr/local/cuda/lib/libcuda.dylib", "libcuda.dylib"]
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    {
+        &["libcuda.so.1", "libcuda.so"]
+    }
+}
+
+macro_rules! load_sym_req {
+    ($lib:expr, $primary:literal, $ty:ty) => {{
+        load_sym_opt!($lib, $primary, $ty).ok_or_else(|| {
+            FireError::BackendUnavailable(format!(
+                "Required CUDA Driver symbol '{}' is missing",
+                String::from_utf8_lossy($primary).trim_end_matches('\0')
+            ))
+        })?
+    }};
+    ($lib:expr, $primary:literal, $fallback:literal, $ty:ty) => {{
+        load_sym_opt!($lib, $primary, $ty)
+            .or_else(|| load_sym_opt!($lib, $fallback, $ty))
+            .ok_or_else(|| {
+                FireError::BackendUnavailable(format!(
+                    "Required CUDA Driver symbol '{}'/'{}' is missing",
+                    String::from_utf8_lossy($primary).trim_end_matches('\0'),
+                    String::from_utf8_lossy($fallback).trim_end_matches('\0')
+                ))
+            })?
+    }};
+}
+
+impl LoadedCudaDriver {
+    /// Dynamically loads the platform CUDA Driver API shared library using tiered discovery
+    /// and resolves all symbols.
+    pub fn load() -> FireResult<Self> {
+        let Some(loaded) = crate::cuda::lib_discovery::load_cuda_library_tiered(
+            driver_library_candidates(),
+            None,
+            crate::cuda::lib_discovery::CudaCompanionKind::None,
+        ) else {
+            return Err(FireError::BackendUnavailable(
+                "CUDA Driver library (nvcuda.dll / libcuda.so.1) is not available on this host"
+                    .into(),
+            ));
+        };
+        Self::from_library(loaded.lib)
+    }
+
+    /// Dynamically loads a CUDA Driver shared library from `candidates` and resolves all symbols.
+    pub fn load_from_candidates(candidates: &[&str]) -> FireResult<Self> {
+        let mut loaded = None;
+        for name in candidates {
+            // SAFETY: Loading standard CUDA Driver shared library by name; failure returns
+            // `BackendUnavailable` cleanly.
+            if let Ok(lib) = unsafe { Library::new(name) } {
+                loaded = Some(lib);
+                break;
+            }
+        }
+        let Some(lib) = loaded else {
+            return Err(FireError::BackendUnavailable(
+                "CUDA Driver library (nvcuda.dll / libcuda.so.1) is not available on this host"
+                    .into(),
+            ));
+        };
+
+        Self::from_library(lib)
+    }
+
+    fn from_library(lib: Library) -> FireResult<Self> {
+        let symbols = CudaRuntimeSymbols {
+            cu_init: load_sym_req!(lib, b"cuInit\0", FnCuInit),
+            cu_driver_get_version: load_sym_opt!(
+                lib,
+                b"cuDriverGetVersion\0",
+                FnCuDriverGetVersion
+            ),
+            cu_device_get_count: load_sym_req!(lib, b"cuDeviceGetCount\0", FnCuDeviceGetCount),
+            cu_device_get: load_sym_req!(lib, b"cuDeviceGet\0", FnCuDeviceGet),
+            cu_device_get_name: load_sym_req!(lib, b"cuDeviceGetName\0", FnCuDeviceGetName),
+            cu_device_total_mem: load_sym_opt!(lib, b"cuDeviceTotalMem_v2\0", FnCuDeviceTotalMemV2)
+                .map(TotalMemFn::V2)
+                .or_else(|| {
+                    load_sym_opt!(lib, b"cuDeviceTotalMem\0", FnCuDeviceTotalMemV1)
+                        .map(TotalMemFn::V1)
+                }),
+            cu_ctx_create: load_sym_req!(lib, b"cuCtxCreate_v2\0", b"cuCtxCreate\0", FnCuCtxCreate),
+            cu_ctx_destroy: load_sym_req!(
+                lib,
+                b"cuCtxDestroy_v2\0",
+                b"cuCtxDestroy\0",
+                FnCuCtxDestroy
+            ),
+            cu_ctx_set_current: load_sym_req!(lib, b"cuCtxSetCurrent\0", FnCuCtxSetCurrent),
+            cu_mem_alloc: load_sym_req!(lib, b"cuMemAlloc_v2\0", b"cuMemAlloc\0", FnCuMemAlloc),
+            cu_mem_free: load_sym_req!(lib, b"cuMemFree_v2\0", b"cuMemFree\0", FnCuMemFree),
+            cu_memcpy_htod: load_sym_req!(
+                lib,
+                b"cuMemcpyHtoD_v2\0",
+                b"cuMemcpyHtoD\0",
+                FnCuMemcpyHtoD
+            ),
+            cu_memcpy_dtoh: load_sym_req!(
+                lib,
+                b"cuMemcpyDtoH_v2\0",
+                b"cuMemcpyDtoH\0",
+                FnCuMemcpyDtoH
+            ),
+            cu_memcpy_dtod: load_sym_req!(
+                lib,
+                b"cuMemcpyDtoD_v2\0",
+                b"cuMemcpyDtoD\0",
+                FnCuMemcpyDtoD
+            ),
+            cu_memset_d8: load_sym_req!(lib, b"cuMemsetD8_v2\0", b"cuMemsetD8\0", FnCuMemsetD8),
+            cu_module_load_data: load_sym_req!(lib, b"cuModuleLoadData\0", FnCuModuleLoadData),
+            cu_module_unload: load_sym_req!(lib, b"cuModuleUnload\0", FnCuModuleUnload),
+            cu_module_get_function: load_sym_req!(
+                lib,
+                b"cuModuleGetFunction\0",
+                FnCuModuleGetFunction
+            ),
+            cu_launch_kernel: load_sym_req!(lib, b"cuLaunchKernel\0", FnCuLaunchKernel),
+            cu_stream_create: load_sym_req!(lib, b"cuStreamCreate\0", FnCuStreamCreate),
+            cu_stream_destroy: load_sym_req!(
+                lib,
+                b"cuStreamDestroy_v2\0",
+                b"cuStreamDestroy\0",
+                FnCuStreamDestroy
+            ),
+            cu_stream_synchronize: load_sym_req!(
+                lib,
+                b"cuStreamSynchronize\0",
+                FnCuStreamSynchronize
+            ),
+            cu_ctx_synchronize: load_sym_req!(lib, b"cuCtxSynchronize\0", FnCuCtxSynchronize),
+        };
+
+        let async_symbols = CudaAsyncSymbols {
+            cu_stream_create_with_priority: load_sym_opt!(
+                lib,
+                b"cuStreamCreateWithPriority\0",
+                FnCuStreamCreateWithPriority
+            ),
+            cu_stream_query: load_sym_opt!(lib, b"cuStreamQuery\0", FnCuStreamQuery),
+            cu_stream_wait_event: load_sym_opt!(lib, b"cuStreamWaitEvent\0", FnCuStreamWaitEvent),
+            cu_event_create: load_sym_opt!(lib, b"cuEventCreate\0", FnCuEventCreate),
+            cu_event_destroy: load_sym_opt!(lib, b"cuEventDestroy_v2\0", FnCuEventDestroy)
+                .or_else(|| load_sym_opt!(lib, b"cuEventDestroy\0", FnCuEventDestroy)),
+            cu_event_record: load_sym_opt!(lib, b"cuEventRecord\0", FnCuEventRecord),
+            cu_event_synchronize: load_sym_opt!(lib, b"cuEventSynchronize\0", FnCuEventSynchronize),
+            cu_event_query: load_sym_opt!(lib, b"cuEventQuery\0", FnCuEventQuery),
+            cu_event_elapsed_time: load_sym_opt!(
+                lib,
+                b"cuEventElapsedTime\0",
+                FnCuEventElapsedTime
+            ),
+            cu_mem_alloc_host: load_sym_opt!(lib, b"cuMemAllocHost_v2\0", FnCuMemAllocHost)
+                .or_else(|| load_sym_opt!(lib, b"cuMemAllocHost\0", FnCuMemAllocHost)),
+            cu_mem_free_host: load_sym_opt!(lib, b"cuMemFreeHost\0", FnCuMemFreeHost),
+            cu_memcpy_htod_async: load_sym_opt!(
+                lib,
+                b"cuMemcpyHtoDAsync_v2\0",
+                FnCuMemcpyHtoDAsync
+            )
+            .or_else(|| load_sym_opt!(lib, b"cuMemcpyHtoDAsync\0", FnCuMemcpyHtoDAsync)),
+            cu_memcpy_dtoh_async: load_sym_opt!(
+                lib,
+                b"cuMemcpyDtoHAsync_v2\0",
+                FnCuMemcpyDtoHAsync
+            )
+            .or_else(|| load_sym_opt!(lib, b"cuMemcpyDtoHAsync\0", FnCuMemcpyDtoHAsync)),
+            cu_memcpy_dtod_async: load_sym_opt!(
+                lib,
+                b"cuMemcpyDtoDAsync_v2\0",
+                FnCuMemcpyDtoDAsync
+            )
+            .or_else(|| load_sym_opt!(lib, b"cuMemcpyDtoDAsync\0", FnCuMemcpyDtoDAsync)),
+            cu_memset_d8_async: load_sym_opt!(lib, b"cuMemsetD8Async\0", FnCuMemsetD8Async),
+            cu_stream_begin_capture: load_sym_opt!(
+                lib,
+                b"cuStreamBeginCapture_v2\0",
+                FnCuStreamBeginCapture
+            )
+            .or_else(|| load_sym_opt!(lib, b"cuStreamBeginCapture\0", FnCuStreamBeginCapture)),
+            cu_stream_end_capture: load_sym_opt!(
+                lib,
+                b"cuStreamEndCapture\0",
+                FnCuStreamEndCapture
+            ),
+            cu_graph_instantiate_with_flags: load_sym_opt!(
+                lib,
+                b"cuGraphInstantiateWithFlags\0",
+                FnCuGraphInstantiateWithFlags
+            ),
+            cu_graph_instantiate_v2: load_sym_opt!(
+                lib,
+                b"cuGraphInstantiate_v2\0",
+                FnCuGraphInstantiateV2
+            )
+            .or_else(|| load_sym_opt!(lib, b"cuGraphInstantiate\0", FnCuGraphInstantiateV2)),
+            cu_graph_launch: load_sym_opt!(lib, b"cuGraphLaunch\0", FnCuGraphLaunch),
+            cu_graph_destroy: load_sym_opt!(lib, b"cuGraphDestroy\0", FnCuGraphDestroy),
+            cu_graph_exec_destroy: load_sym_opt!(
+                lib,
+                b"cuGraphExecDestroy\0",
+                FnCuGraphExecDestroy
+            ),
+        };
+
+        Ok(Self {
+            symbols,
+            async_symbols,
+            _lib: Some(lib),
+        })
+    }
+
+    /// Constructs a `LoadedCudaDriver` from an injected function pointer table (for unit tests).
+    pub fn from_symbols(symbols: CudaRuntimeSymbols) -> Self {
+        Self {
+            symbols,
+            async_symbols: CudaAsyncSymbols::default(),
+            _lib: None,
+        }
+    }
+
+    /// Constructs a `LoadedCudaDriver` from injected core and optional async/event/graph symbol
+    /// tables (for unit tests on non-NVIDIA hosts).
+    pub fn from_symbols_with_async(
+        symbols: CudaRuntimeSymbols,
+        async_symbols: CudaAsyncSymbols,
+    ) -> Self {
+        Self {
+            symbols,
+            async_symbols,
+            _lib: None,
+        }
+    }
+
+    /// Returns `true` if this driver was loaded from a live shared library (`nvcuda.dll` /
+    /// `libcuda.so.1`) rather than constructed from mock symbols.
+    #[inline]
+    pub fn is_live_library(&self) -> bool {
+        self._lib.is_some()
+    }
+
+    /// Creates a CUDA stream via `cuStreamCreate`.
+    pub fn stream_create(&self, flags: c_uint) -> FireResult<CUstream> {
+        let mut stream: CUstream = ptr::null_mut();
+        // SAFETY: `cu_stream_create` is a valid resolved CUDA Driver symbol and `&mut stream` is
+        // an aligned output handle slot.
+        let res = unsafe { (self.symbols.cu_stream_create)(&mut stream, flags) };
+        cu_check(res, "cuStreamCreate")?;
+        if stream.is_null() {
+            return Err(FireError::BackendError(
+                "cuStreamCreate returned null CUstream".into(),
+            ));
+        }
+        Ok(stream)
+    }
+
+    /// Creates a CUDA stream with priority via `cuStreamCreateWithPriority`.
+    pub fn stream_create_with_priority(
+        &self,
+        flags: c_uint,
+        priority: c_int,
+    ) -> FireResult<CUstream> {
+        let f = self
+            .async_symbols
+            .cu_stream_create_with_priority
+            .ok_or_else(|| {
+                FireError::BackendUnavailable(
+                    "CUDA Driver symbol 'cuStreamCreateWithPriority' is not available".into(),
+                )
+            })?;
+        let mut stream: CUstream = ptr::null_mut();
+        // SAFETY: `f` is a resolved `cuStreamCreateWithPriority` symbol and `&mut stream` is valid.
+        let res = unsafe { f(&mut stream, flags, priority) };
+        cu_check(res, "cuStreamCreateWithPriority")?;
+        if stream.is_null() {
+            return Err(FireError::BackendError(
+                "cuStreamCreateWithPriority returned null CUstream".into(),
+            ));
+        }
+        Ok(stream)
+    }
+
+    /// Destroys a non-default CUDA stream via `cuStreamDestroy_v2` (no-op for null stream 0).
+    ///
+    /// # Safety
+    /// If non-null, `stream` must be a valid, live `CUstream` created on the currently bound CUDA
+    /// context and must not be used again or destroyed twice after this call.
+    pub(crate) unsafe fn stream_destroy(&self, stream: CUstream) -> FireResult<()> {
+        if stream.is_null() {
+            return Ok(());
+        }
+        // SAFETY: `cu_stream_destroy` is a valid resolved symbol and caller guarantees `stream` is
+        // a live non-null handle belonging to the current context.
+        let res = unsafe { (self.symbols.cu_stream_destroy)(stream) };
+        cu_check(res, "cuStreamDestroy_v2")
+    }
+
+    /// Blocks the calling host thread until all prior work on `stream` completes.
+    ///
+    /// # Safety
+    /// `stream` must be null (default stream 0 on the currently bound context) or a valid, live
+    /// `CUstream` handle that remains alive for the duration of this call.
+    pub(crate) unsafe fn stream_synchronize(&self, stream: CUstream) -> FireResult<()> {
+        // SAFETY: `cu_stream_synchronize` is a valid resolved symbol and caller guarantees `stream`
+        // is null or a live `CUstream` handle.
+        let res = unsafe { (self.symbols.cu_stream_synchronize)(stream) };
+        cu_check(res, "cuStreamSynchronize")
+    }
+
+    /// Queries whether all prior operations on `stream` have completed (`cuStreamQuery`).
+    ///
+    /// # Safety
+    /// `stream` must be null (default stream 0 on the currently bound context) or a valid, live
+    /// `CUstream` handle that remains alive for the duration of this call.
+    pub(crate) unsafe fn stream_query(&self, stream: CUstream) -> FireResult<bool> {
+        let f = self.async_symbols.cu_stream_query.ok_or_else(|| {
+            FireError::BackendUnavailable(
+                "CUDA Driver symbol 'cuStreamQuery' is not available".into(),
+            )
+        })?;
+        // SAFETY: `f` is a resolved `cuStreamQuery` symbol and caller guarantees `stream` is null
+        // or a live `CUstream` handle.
+        let res = unsafe { f(stream) };
+        if res == CUDA_SUCCESS {
+            Ok(true)
+        } else if res == CUDA_ERROR_NOT_READY {
+            Ok(false)
+        } else {
+            cu_check(res, "cuStreamQuery").map(|()| false)
+        }
+    }
+
+    /// Makes all future work submitted to `stream` wait for `event` (`cuStreamWaitEvent`).
+    ///
+    /// # Safety
+    /// `stream` must be null (default stream 0 on the currently bound context) or a valid, live
+    /// `CUstream` handle, and `event` (if non-null) must be a valid, live `CUevent` handle that
+    /// remains alive until this call returns.
+    pub(crate) unsafe fn stream_wait_event(
+        &self,
+        stream: CUstream,
+        event: CUevent,
+        flags: c_uint,
+    ) -> FireResult<()> {
+        let f = self.async_symbols.cu_stream_wait_event.ok_or_else(|| {
+            FireError::BackendUnavailable(
+                "CUDA Driver symbol 'cuStreamWaitEvent' is not available".into(),
+            )
+        })?;
+        if event.is_null() {
+            return Err(FireError::InvalidArgument(
+                "cuStreamWaitEvent received null CUevent".into(),
+            ));
+        }
+        // SAFETY: `f` is a resolved `cuStreamWaitEvent` symbol, `event` is checked non-null, and
+        // caller guarantees both handles are valid and live.
+        let res = unsafe { f(stream, event, flags) };
+        cu_check(res, "cuStreamWaitEvent")
+    }
+
+    /// Creates a CUDA event via `cuEventCreate`.
+    pub fn event_create(&self, flags: c_uint) -> FireResult<CUevent> {
+        let f = self.async_symbols.cu_event_create.ok_or_else(|| {
+            FireError::BackendUnavailable(
+                "CUDA Driver symbol 'cuEventCreate' is not available".into(),
+            )
+        })?;
+        let mut event: CUevent = ptr::null_mut();
+        // SAFETY: `f` is a resolved `cuEventCreate` symbol and `&mut event` is a valid slot.
+        let res = unsafe { f(&mut event, flags) };
+        cu_check(res, "cuEventCreate")?;
+        if event.is_null() {
+            return Err(FireError::BackendError(
+                "cuEventCreate returned null CUevent".into(),
+            ));
+        }
+        Ok(event)
+    }
+
+    /// Destroys a CUDA event via `cuEventDestroy_v2` (no-op for null).
+    ///
+    /// # Safety
+    /// If non-null, `event` must be a valid, live `CUevent` created on this driver and must not be
+    /// used again or destroyed twice after this call.
+    pub(crate) unsafe fn event_destroy(&self, event: CUevent) -> FireResult<()> {
+        if event.is_null() {
+            return Ok(());
+        }
+        let f = self.async_symbols.cu_event_destroy.ok_or_else(|| {
+            FireError::BackendUnavailable(
+                "CUDA Driver symbol 'cuEventDestroy_v2' is not available".into(),
+            )
+        })?;
+        // SAFETY: `f` is a resolved `cuEventDestroy_v2` symbol and caller guarantees `event` is a
+        // valid, live non-null handle.
+        let res = unsafe { f(event) };
+        cu_check(res, "cuEventDestroy_v2")
+    }
+
+    /// Records `event` on `stream` via `cuEventRecord`.
+    ///
+    /// # Safety
+    /// If non-null, `event` must be a valid, live `CUevent` handle, and `stream` must be null
+    /// (default stream 0 on the currently bound context) or a valid, live `CUstream` handle
+    /// belonging to the same CUDA context as `event`.
+    pub(crate) unsafe fn event_record(&self, event: CUevent, stream: CUstream) -> FireResult<()> {
+        let f = self.async_symbols.cu_event_record.ok_or_else(|| {
+            FireError::BackendUnavailable(
+                "CUDA Driver symbol 'cuEventRecord' is not available".into(),
+            )
+        })?;
+        if event.is_null() {
+            return Err(FireError::InvalidArgument(
+                "cuEventRecord received null CUevent".into(),
+            ));
+        }
+        // SAFETY: `f` is a resolved `cuEventRecord` symbol, `event` is checked non-null, and
+        // caller guarantees both handles are valid and live on the bound context.
+        let res = unsafe { f(event, stream) };
+        cu_check(res, "cuEventRecord")
+    }
+
+    /// Blocks the host thread until `event` completes (`cuEventSynchronize`).
+    ///
+    /// # Safety
+    /// If non-null, `event` must be a valid, live `CUevent` handle that remains alive until this
+    /// call returns.
+    pub(crate) unsafe fn event_synchronize(&self, event: CUevent) -> FireResult<()> {
+        let f = self.async_symbols.cu_event_synchronize.ok_or_else(|| {
+            FireError::BackendUnavailable(
+                "CUDA Driver symbol 'cuEventSynchronize' is not available".into(),
+            )
+        })?;
+        if event.is_null() {
+            return Err(FireError::InvalidArgument(
+                "cuEventSynchronize received null CUevent".into(),
+            ));
+        }
+        // SAFETY: `f` is a resolved `cuEventSynchronize` symbol and caller guarantees `event` is
+        // a valid, live non-null handle.
+        let res = unsafe { f(event) };
+        cu_check(res, "cuEventSynchronize")
+    }
+
+    /// Queries whether `event` has completed (`cuEventQuery`; unrecorded/null returns `true`).
+    ///
+    /// # Safety
+    /// If non-null, `event` must be a valid, live `CUevent` handle that remains alive until this
+    /// call returns.
+    pub(crate) unsafe fn event_query(&self, event: CUevent) -> FireResult<bool> {
+        let f = self.async_symbols.cu_event_query.ok_or_else(|| {
+            FireError::BackendUnavailable(
+                "CUDA Driver symbol 'cuEventQuery' is not available".into(),
+            )
+        })?;
+        if event.is_null() {
+            return Ok(true);
+        }
+        // SAFETY: `f` is a resolved `cuEventQuery` symbol and caller guarantees `event` is a
+        // valid, live non-null handle.
+        let res = unsafe { f(event) };
+        if res == CUDA_SUCCESS {
+            Ok(true)
+        } else if res == CUDA_ERROR_NOT_READY {
+            Ok(false)
+        } else {
+            cu_check(res, "cuEventQuery").map(|()| false)
+        }
+    }
+
+    /// Computes elapsed milliseconds between two recorded timing events (`cuEventElapsedTime`).
+    ///
+    /// # Safety
+    /// If non-null, `start` and `end` must be valid, live `CUevent` handles created on the same
+    /// CUDA context that remain alive until this call returns.
+    pub(crate) unsafe fn event_elapsed_time(
+        &self,
+        start: CUevent,
+        end: CUevent,
+    ) -> FireResult<f32> {
+        let f = self.async_symbols.cu_event_elapsed_time.ok_or_else(|| {
+            FireError::BackendUnavailable(
+                "CUDA Driver symbol 'cuEventElapsedTime' is not available".into(),
+            )
+        })?;
+        if start.is_null() || end.is_null() {
+            return Err(FireError::InvalidArgument(
+                "cuEventElapsedTime received null CUevent".into(),
+            ));
+        }
+        let mut ms: f32 = 0.0;
+        // SAFETY: `f` is a resolved `cuEventElapsedTime` symbol, `&mut ms` is valid, and caller
+        // guarantees both non-null event handles are valid and live.
+        let res = unsafe { f(&mut ms, start, end) };
+        cu_check(res, "cuEventElapsedTime")?;
+        Ok(ms)
+    }
+
+    /// Allocates `byte_size` bytes of page-locked host memory via `cuMemAllocHost_v2`.
+    pub fn mem_alloc_host(&self, byte_size: usize) -> FireResult<*mut c_void> {
+        if byte_size == 0 {
+            return Ok(ptr::null_mut());
+        }
+        let f = self.async_symbols.cu_mem_alloc_host.ok_or_else(|| {
+            FireError::BackendUnavailable(
+                "CUDA Driver symbol 'cuMemAllocHost_v2' is not available".into(),
+            )
+        })?;
+        let mut host_ptr: *mut c_void = ptr::null_mut();
+        // SAFETY: `f` is a resolved `cuMemAllocHost_v2` symbol, `&mut host_ptr` is valid, and
+        // `byte_size > 0`.
+        let res = unsafe { f(&mut host_ptr, byte_size) };
+        cu_check(res, "cuMemAllocHost_v2")?;
+        if host_ptr.is_null() {
+            return Err(FireError::BackendError(
+                "cuMemAllocHost_v2 returned null host pointer".into(),
+            ));
+        }
+        Ok(host_ptr)
+    }
+
+    /// Frees page-locked host memory allocated by `cuMemAllocHost_v2` via `cuMemFreeHost`.
+    ///
+    /// # Safety
+    /// If non-null, `host_ptr` must have been allocated by `cuMemAllocHost_v2` on this driver,
+    /// must have no remaining live host or in-flight GPU DMA references, and must not be freed
+    /// more than once.
+    pub(crate) unsafe fn mem_free_host(&self, host_ptr: *mut c_void) -> FireResult<()> {
+        if host_ptr.is_null() {
+            return Ok(());
+        }
+        let f = self.async_symbols.cu_mem_free_host.ok_or_else(|| {
+            FireError::BackendUnavailable(
+                "CUDA Driver symbol 'cuMemFreeHost' is not available".into(),
+            )
+        })?;
+        // SAFETY: `f` is a resolved `cuMemFreeHost` symbol and caller guarantees `host_ptr` is a
+        // valid, unfreed pointer returned by `cuMemAllocHost_v2`.
+        let res = unsafe { f(host_ptr) };
+        cu_check(res, "cuMemFreeHost")
+    }
+
+    /// Asynchronously copies host bytes to device memory via `cuMemcpyHtoDAsync_v2`.
+    ///
+    /// # Safety
+    /// `dst_device` must be a live CUDA device allocation on the bound context with at least
+    /// `src_host.len()` writable bytes, `stream` must be null or a valid live `CUstream`, and the
+    /// backing memory of both `src_host` and `dst_device` must remain valid and free of
+    /// conflicting mutations until `stream` completes or is synchronized.
+    pub(crate) unsafe fn memcpy_htod_async(
+        &self,
+        dst_device: CUdeviceptr,
+        src_host: &[u8],
+        stream: CUstream,
+    ) -> FireResult<()> {
+        if src_host.is_empty() {
+            return Ok(());
+        }
+        let f = self.async_symbols.cu_memcpy_htod_async.ok_or_else(|| {
+            FireError::BackendUnavailable(
+                "CUDA Driver symbol 'cuMemcpyHtoDAsync_v2' is not available".into(),
+            )
+        })?;
+        if dst_device == 0 {
+            return Err(FireError::InvalidArgument(
+                "cuMemcpyHtoDAsync_v2 received null device pointer".into(),
+            ));
+        }
+        // SAFETY: `f` is a resolved `cuMemcpyHtoDAsync_v2` symbol, `dst_device` is non-zero, and
+        // caller upholds host/device lifetime and `stream` validity invariants across async DMA.
+        let res = unsafe { f(dst_device, src_host.as_ptr().cast(), src_host.len(), stream) };
+        cu_check(res, "cuMemcpyHtoDAsync_v2")
+    }
+
+    /// Asynchronously copies device memory to host bytes via `cuMemcpyDtoHAsync_v2`.
+    ///
+    /// # Safety
+    /// `src_device` must be a live CUDA device allocation on the bound context with at least
+    /// `dst_host.len()` readable bytes, `stream` must be null or a valid live `CUstream`, and the
+    /// backing memory of both `dst_host` and `src_device` must remain valid and free of
+    /// conflicting reads/writes until `stream` completes or is synchronized.
+    pub(crate) unsafe fn memcpy_dtoh_async(
+        &self,
+        dst_host: &mut [u8],
+        src_device: CUdeviceptr,
+        stream: CUstream,
+    ) -> FireResult<()> {
+        if dst_host.is_empty() {
+            return Ok(());
+        }
+        let f = self.async_symbols.cu_memcpy_dtoh_async.ok_or_else(|| {
+            FireError::BackendUnavailable(
+                "CUDA Driver symbol 'cuMemcpyDtoHAsync_v2' is not available".into(),
+            )
+        })?;
+        if src_device == 0 {
+            return Err(FireError::InvalidArgument(
+                "cuMemcpyDtoHAsync_v2 received null device pointer".into(),
+            ));
+        }
+        // SAFETY: `f` is a resolved `cuMemcpyDtoHAsync_v2` symbol, `src_device` is non-zero, and
+        // caller upholds host/device lifetime and `stream` validity invariants across async DMA.
+        let res = unsafe {
+            f(
+                dst_host.as_mut_ptr().cast(),
+                src_device,
+                dst_host.len(),
+                stream,
+            )
+        };
+        cu_check(res, "cuMemcpyDtoHAsync_v2")
+    }
+
+    /// Begins CUDA Graph stream capture via `cuStreamBeginCapture_v2`.
+    ///
+    /// # Safety
+    /// `stream` must be a valid, live non-default `CUstream` handle on the currently bound CUDA
+    /// context and must remain alive until capture ends.
+    pub(crate) unsafe fn stream_begin_capture(
+        &self,
+        stream: CUstream,
+        mode: CuStreamCaptureMode,
+    ) -> FireResult<()> {
+        let f = self.async_symbols.cu_stream_begin_capture.ok_or_else(|| {
+            FireError::BackendUnavailable(
+                "CUDA Driver symbol 'cuStreamBeginCapture_v2' is not available".into(),
+            )
+        })?;
+        // SAFETY: `f` is a resolved `cuStreamBeginCapture_v2` symbol and caller guarantees `stream`
+        // is a valid live `CUstream` handle on the bound context.
+        let res = unsafe { f(stream, mode) };
+        cu_check(res, "cuStreamBeginCapture_v2")
+    }
+
+    /// Ends CUDA Graph stream capture via `cuStreamEndCapture` and returns the captured `CUgraph`.
+    ///
+    /// # Safety
+    /// `stream` must be a valid, live `CUstream` handle currently in capture mode on the bound
+    /// CUDA context.
+    pub(crate) unsafe fn stream_end_capture(&self, stream: CUstream) -> FireResult<CUgraph> {
+        let f = self.async_symbols.cu_stream_end_capture.ok_or_else(|| {
+            FireError::BackendUnavailable(
+                "CUDA Driver symbol 'cuStreamEndCapture' is not available".into(),
+            )
+        })?;
+        let mut graph: CUgraph = ptr::null_mut();
+        // SAFETY: `f` is a resolved `cuStreamEndCapture` symbol, `&mut graph` is valid, and caller
+        // guarantees `stream` is a live capturing `CUstream`.
+        let res = unsafe { f(stream, &mut graph) };
+        cu_check(res, "cuStreamEndCapture")?;
+        if graph.is_null() {
+            return Err(FireError::BackendError(
+                "cuStreamEndCapture returned null CUgraph".into(),
+            ));
+        }
+        Ok(graph)
+    }
+
+    /// Instantiates a captured `CUgraph` into a launchable `CUgraphExec`, preferring
+    /// `cuGraphInstantiateWithFlags` and falling back to `cuGraphInstantiate_v2`.
+    ///
+    /// # Safety
+    /// If non-null, `graph` must be a valid, live `CUgraph` handle created on this driver that
+    /// remains alive until this call returns.
+    pub(crate) unsafe fn graph_instantiate(
+        &self,
+        graph: CUgraph,
+        flags: u64,
+    ) -> FireResult<CUgraphExec> {
+        if graph.is_null() {
+            return Err(FireError::InvalidArgument(
+                "cuGraphInstantiate received null CUgraph".into(),
+            ));
+        }
+        if let Some(f) = self.async_symbols.cu_graph_instantiate_with_flags {
+            let mut exec: CUgraphExec = ptr::null_mut();
+            // SAFETY: `f` is a resolved `cuGraphInstantiateWithFlags` symbol, `graph` is checked
+            // non-null and guaranteed valid by caller, and `&mut exec` is a valid output slot.
+            let res = unsafe { f(&mut exec, graph, flags) };
+            cu_check(res, "cuGraphInstantiateWithFlags")?;
+            if exec.is_null() {
+                return Err(FireError::BackendError(
+                    "cuGraphInstantiateWithFlags returned null CUgraphExec".into(),
+                ));
+            }
+            return Ok(exec);
+        }
+        if let Some(f) = self.async_symbols.cu_graph_instantiate_v2 {
+            let mut exec: CUgraphExec = ptr::null_mut();
+            // SAFETY: `f` is a resolved `cuGraphInstantiate_v2` symbol, `graph` is checked
+            // non-null and guaranteed valid by caller, `&mut exec` is valid, and error-node/log
+            // pointers may be null.
+            let res = unsafe { f(&mut exec, graph, ptr::null_mut(), ptr::null_mut(), 0) };
+            cu_check(res, "cuGraphInstantiate_v2")?;
+            if exec.is_null() {
+                return Err(FireError::BackendError(
+                    "cuGraphInstantiate_v2 returned null CUgraphExec".into(),
+                ));
+            }
+            return Ok(exec);
+        }
+        Err(FireError::BackendUnavailable(
+            "CUDA Driver symbol 'cuGraphInstantiateWithFlags'/'cuGraphInstantiate_v2' is not available"
+                .into(),
+        ))
+    }
+
+    /// Launches an instantiated `CUgraphExec` on `stream` via `cuGraphLaunch`.
+    ///
+    /// # Safety
+    /// If non-null, `graph_exec` must be a valid, live `CUgraphExec` handle on the bound context,
+    /// `stream` must be null or a valid live `CUstream`, and all device memory referenced by the
+    /// captured graph must remain valid until execution on `stream` completes.
+    pub(crate) unsafe fn graph_launch(
+        &self,
+        graph_exec: CUgraphExec,
+        stream: CUstream,
+    ) -> FireResult<()> {
+        let f = self.async_symbols.cu_graph_launch.ok_or_else(|| {
+            FireError::BackendUnavailable(
+                "CUDA Driver symbol 'cuGraphLaunch' is not available".into(),
+            )
+        })?;
+        if graph_exec.is_null() {
+            return Err(FireError::InvalidArgument(
+                "cuGraphLaunch received null CUgraphExec".into(),
+            ));
+        }
+        // SAFETY: `f` is a resolved `cuGraphLaunch` symbol, `graph_exec` is checked non-null, and
+        // caller guarantees both handles and captured resource lifetimes are valid.
+        let res = unsafe { f(graph_exec, stream) };
+        cu_check(res, "cuGraphLaunch")
+    }
+
+    /// Destroys a captured `CUgraph` via `cuGraphDestroy` (no-op for null).
+    ///
+    /// # Safety
+    /// If non-null, `graph` must be a valid, live `CUgraph` created on this driver and must not be
+    /// used again or destroyed twice after this call.
+    pub(crate) unsafe fn graph_destroy(&self, graph: CUgraph) -> FireResult<()> {
+        if graph.is_null() {
+            return Ok(());
+        }
+        let f = self.async_symbols.cu_graph_destroy.ok_or_else(|| {
+            FireError::BackendUnavailable(
+                "CUDA Driver symbol 'cuGraphDestroy' is not available".into(),
+            )
+        })?;
+        // SAFETY: `f` is a resolved `cuGraphDestroy` symbol and caller guarantees `graph` is a
+        // valid, live non-null handle.
+        let res = unsafe { f(graph) };
+        cu_check(res, "cuGraphDestroy")
+    }
+
+    /// Destroys an instantiated `CUgraphExec` via `cuGraphExecDestroy` (no-op for null).
+    ///
+    /// # Safety
+    /// If non-null, `graph_exec` must be a valid, live `CUgraphExec` created on this driver and
+    /// must not be used again or destroyed twice after this call.
+    pub(crate) unsafe fn graph_exec_destroy(&self, graph_exec: CUgraphExec) -> FireResult<()> {
+        if graph_exec.is_null() {
+            return Ok(());
+        }
+        let f = self.async_symbols.cu_graph_exec_destroy.ok_or_else(|| {
+            FireError::BackendUnavailable(
+                "CUDA Driver symbol 'cuGraphExecDestroy' is not available".into(),
+            )
+        })?;
+        // SAFETY: `f` is a resolved `cuGraphExecDestroy` symbol and caller guarantees `graph_exec`
+        // is a valid, live non-null handle.
+        let res = unsafe { f(graph_exec) };
+        cu_check(res, "cuGraphExecDestroy")
+    }
+}
+
+/// Converts a CUDA Driver API `CUresult` into `FireResult<()>`.
+#[inline]
+pub fn cu_check(res: CuResult, op: &str) -> FireResult<()> {
+    if res == CUDA_SUCCESS {
+        Ok(())
+    } else if res == CUDA_ERROR_NO_DEVICE || res == CUDA_ERROR_NOT_INITIALIZED {
+        Err(FireError::BackendUnavailable(format!(
+            "CUDA Driver '{op}' unavailable (CUresult {res})"
+        )))
+    } else {
+        Err(FireError::BackendError(format!(
+            "CUDA Driver '{op}' failed with CUresult {res}"
+        )))
+    }
+}
