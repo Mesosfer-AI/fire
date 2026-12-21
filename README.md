@@ -1,27 +1,27 @@
 # Fire
 
-![Status: Private Beta v0.2.0-beta.2](https://img.shields.io/badge/status-private%20beta%20%28v0.2.0--beta.2%29-blue)
+![Status: Private Beta v0.2.0-beta.5](https://img.shields.io/badge/status-private%20beta%20%28v0.2.0--beta.5%29-blue)
 
 > [!NOTE]
-> **Private Beta (`v0.2.0-beta.2` / Research Preview):** Fire is an active research deep learning engine entering Private Beta for early CUDA (`sm_75+`), OpenCL 3.0 iGPU, and CPU testing. APIs and kernel internals may still evolve before `v1.0`. See the [Private Beta onboarding guide](docs/private-beta.md) to get started.
+> **Private Beta (`v0.2.0-beta.5` / Research Preview):** Fire is an active research deep learning engine in Private Beta for CUDA (`sm_75+`, verified on Tesla T4 `sm_75` and NVIDIA L4 `sm_89`), OpenCL 3.0 iGPU, and CPU testing. APIs and kernel internals may still evolve before `v1.0`. See the [Private Beta onboarding guide](docs/private-beta.md) to get started.
 
 **Fire** is a fast-compiling, memory-efficient deep learning framework written in Rust with a PyTorch-compatible Python SDK and native CPU, CUDA 12/13, ROCm, and OpenCL 3.0 iGPU backends.
 
-- [Private Beta (`v0.2.0-beta.2`) Onboarding Guide](docs/private-beta.md) — supported hardware matrix, prebuilt wheel install, and tester verification checklist.
+- [Private Beta (`v0.2.0-beta.5`) Onboarding Guide](docs/private-beta.md) — supported hardware matrix, prebuilt wheel install, and tester verification checklist.
 - [Python Wheel & API Guide](docs/python-release.md) — wheel builds, native `AdamW` / `GradScaler` APIs, CUDA 12/13 auto-discovery, and GPU regression probes.
 - [Checkpoint Recovery Guide](docs/recovery.md) — bit-exact cross-process checkpoint recovery and D12 stability tests.
 
 ## Architecture
 
-Fire is structured as a 16-crate Cargo workspace with strict separation between metadata, memory pools, compute backends, autograd, graph compilation, high-level ML subsystems, and language bindings:
+Fire is structured as a 16-crate Cargo workspace (`846` domain-partitioned Rust source files under `crates/*/src/**`, CI-enforced at `< 1,650` lines and `< 85,000` bytes by `crates/fire/tests/workspace_module_hygiene.rs`) with strict separation between metadata, memory pools, compute backends, autograd, graph compilation, high-level ML subsystems, and language bindings:
 
 - **`fire-types`**: 17 scalar dtypes (`F32`, `F64`, `F16`, `BF16`, `F8E4M3Fn`, `F8E5M2`, `Complex64`, `Complex128`, `I8`, `I16`, `I32`, `I64`, `U8`, `U16`, `U32`, `U64`, `Bool`), stack-inline `Shape` / `Strides` (`SmallVec`), `Device`, `Generator`, and structured `FireError` codes.
 - **`fire-alloc`**: 64-byte aligned CPU slab pool (`CpuSlabPool`) and active/peak/reserved `MemoryTracker`.
-- **`fire-backend`**: 205 domain-partitioned Rust modules across CPU, CUDA 12/13 (80 standalone NVRTC kernels + cuBLAS + dynamic-SM Tensor Core FlashAttention/SDPA + batched multi-tensor FP32 `AdamW` & `GradScaler` + automatic CUDA shared-library discovery), ROCm (80 HIPRTC kernels), and OpenCL 3.0 iGPU (`libloading`, zero compile-time SDK lock-in, persistent binary/PTX caching, and explicit `BackendExecutionStats` provenance).
-- **`fire-tensor`**: PyTorch-semantic `Tensor` with zero-copy `view` / `transpose` / `narrow` / `expand` (`stride=0`), `storage_offset`, shared storage aliasing, in-place mutation version counters, reverse-mode autograd, `no_grad`, AMP (`autocast`, `GradScaler`), and activation checkpointing.
+- **`fire-backend`**: 347 domain-partitioned Rust modules (enforced by `module_hygiene.rs`) across CPU, CUDA 12/13 (80 standalone NVRTC kernels + `cuBLAS` / cached CUDA 12 & 13 `cuBLASLt` FP8 + SRAM Tensor-Core FlashAttention-2 + fused dual-output `sm_89+` PTX FP8 quantize + batched multi-tensor FP32 `AdamW`, Tensor-Core `Muon`, & `GradScaler` + `CudaSlabPool` / `CudaTrainingPlan` + automatic CUDA shared-library discovery), ROCm (80 HIPRTC kernels), and OpenCL 3.0 iGPU (`libloading`, zero compile-time SDK lock-in, persistent binary/PTX caching, and explicit `BackendExecutionStats` provenance).
+- **`fire-tensor`**: PyTorch-semantic `Tensor` with zero-copy `view` / `transpose` / `narrow` / `expand` (`stride=0`), `storage_offset`, shared storage aliasing, storage-free `WeakStorage` autograd edges, in-place mutation version counters, reverse-mode autograd, native differentiable `F.fp8_linear` / `F.fp8_qkv_linear` and fused transformer ops (`F.qk_rope_rms_norm`, `F.softcap15_cross_entropy`, `F.residual_rms_norm`, `F.relu2`, `F.embedding_cast`), `no_grad`, AMP (`autocast`, `GradScaler`), and activation checkpointing.
 - **`fire-compile`**: Static SSA graph builder (`GraphBuilder`), pointwise fusion pass, static liveness buffer-slot planner, and `CompiledGraph` / `CompiledTrainingGraph` runtime.
-- **`fire-nn`**: `Linear`, quantized & adapter layers (`Int8Linear`, `Int4Linear`, `Nf4Linear`, `LoRALinear`, `DoRALinear`), `RMSNorm`, `LayerNorm`, `Embedding`, `CausalSelfAttention`, `GPT`, and zero-dependency Safetensors I/O.
-- **`fire-optim`**: Decoupled `AdamW` (with batched multi-tensor CUDA FP32 updates and full `state_dict` / `load_state_dict`), block-wise `AdamW8bit`, `Muon`, `SGD`, LR schedulers, and gradient clipping.
+- **`fire-nn`**: `Linear`, `Float8Linear`, quantized & adapter layers (`Int8Linear`, `Int4Linear`, `Nf4Linear`, `LoRALinear`, `DoRALinear`), `RMSNorm`, `LayerNorm`, `Embedding`, `CausalSelfAttention`, `GPT`, and zero-dependency Safetensors I/O.
+- **`fire-optim`**: Decoupled `AdamW` (`fire.optim.install_multi_adamw` batched CUDA updates with full `state_dict` / `load_state_dict`), block-wise `AdamW8bit`, Tensor-Core `Muon` (`fire.optim.install_multi_muon`), `SGD`, LR schedulers, and gradient clipping.
 - **`fire-data`**: Native Rust `Dataset`, `TensorDataset`, samplers, multi-threaded prefetch `DataLoader`, and `TokenBatchLoader`.
 - **`fire-distributed`**: Pure-Rust collective communication (`inproc` + `tcp`), `DistributedDataParallel`, `FullyShardedDataParallel`, `DTensor` / `DeviceMesh`, pipeline stages, and ZeRO-2 `DistributedMuonAdamW`.
 - **`fire-distributions`**: PyTorch-compatible probability distributions, reparameterized sampling, bijective transforms/constraints, and analytical KL divergences.
@@ -110,23 +110,40 @@ optimizer.load_state_dict(ckpt["optimizer"])
 scaler.load_state_dict(ckpt["scaler"])
 ```
 
-## Verified GPU Benchmarks (Google Colab Tesla T4 `sm_75`, CUDA 13.0 — NanoChat D12, 286.26M params)
+## Verified GPU Benchmarks (NanoChat D12, 286.3M params, `T=512`, Zero `FIRE_*` Env Vars)
 
-### End-to-End NanoChat D12 vs PyTorch `torch.compile` (`v0.2.0-beta.2`)
+### NVIDIA L4 (`sm_89`, 24 GB, CUDA 13.0 / cuBLAS 13.1) — `v0.2.0-beta.5` vs PyTorch `torch.compile`
 
-Same live Colab T4 session, `float16`, zero `FIRE_CUDA_*` env vars. PyTorch `2.14.1+cu130` runs `torch.compile` + Triton with fused AdamW/Muon. Full report with per-stage timeline and chat samples: [`fire-v0.2.0-beta.2-vs-pytorch-t4-benchmark.pdf`](https://github.com/Mesosfer-AI/fire/releases/download/v0.2.0-beta.2/fire-v0.2.0-beta.2-vs-pytorch-t4-benchmark.pdf).
+Measured on Google Colab Pro NVIDIA L4 on identical real ClimbMix full training steps (forward + backward + Muon/AdamW optimizer), fresh child process per config, `0` required `FIRE_*` env vars, and `cpu_fallback_ops == 0`. PyTorch `2.14.1+cu130` runs `torch.compile` + Triton (`47.0 s` Inductor warmup vs `1.45 s` Fire cold warmup):
 
-| Stage | Fire `v0.2.0-beta.2` | PyTorch `torch.compile` | Result |
+| Mode & Batch (`tokens/step`) | Fire `v0.2.0-beta.5` | PyTorch `torch.compile` | Peak Active VRAM (Fire) | Speedup vs `torch.compile` |
+|---|---:|---:|---:|---|
+| `FP16` `B=8` (`4,096`) | **186.19 ms** (`21,999 tok/s`) | 371.64 ms (`11,021 tok/s`) | — | **Fire 2.00x faster** |
+| `FP16` `B=16` (`8,192`) | **289.76 ms** (`28,272 tok/s`) | 492.41 ms (`16,636 tok/s`) | — | **Fire 1.70x faster** |
+| `BF16` `B=8` (`4,096`) | **163.47 ms** (`25,056 tok/s`) | 203.56 ms (`20,122 tok/s`) | 4,028 MiB | **Fire 1.25x faster** |
+| `BF16` `B=16` (`8,192`) | **252.02 ms** (`32,506 tok/s`) | 281.98 ms (`29,051 tok/s`) | 5,901 MiB | **Fire 1.12x faster** |
+| `BF16` `B=32` (`16,384`) | **432.95 ms** (`37,843 tok/s`) | unmeasured | 9,646 MiB | — |
+| `FP8` `B=8` (`4,096`) | **150.79 ms** (`27,163 tok/s`) | 203.56 ms (`BF16`) | **3,695 MiB** (`-333 MiB`) | **Fire 1.35x faster** (`+8.4%` vs Fire BF16) |
+| `FP8` `B=16` (`8,192`) | **233.99 ms** (`35,011 tok/s`) | 281.98 ms (`BF16`) | **5,316 MiB** (`-585 MiB`) | **Fire 1.21x faster** (`+7.7%` vs Fire BF16) |
+| `FP8` `B=32` (`16,384`) | **417.92 ms** (`39,204 tok/s`) | unmeasured | **8,557 MiB** (`-1,089 MiB`) | **2.35x** vs `v0.2.0-beta.3` L4 |
+
+- **100-step ClimbMix convergence soak (`B=16`, `819,200` tokens):** FP8 completes in `25.07 s` (`32,677 tok/s`) vs BF16 `26.91 s` (`30,446 tok/s`), with `|loss_step100_delta| = 0.0013` (`6.1949` vs `6.1962`), `0.0 MiB` VRAM drift, `0` NaN, and `0` training CPU fallbacks.
+
+### Tesla T4 (`sm_75`, 16 GB, CUDA 13.0) — Pretrain Soak (`v0.2.0-beta.3+`) & End-to-End Comparison (`v0.2.0-beta.2`)
+
+- **`v0.2.0-beta.3+` VRAM & throughput update (4,186-step ClimbMix pretrain soak, `17.15M` tokens, `FP16 B=8`, `0` NaN):** Storage-free `WeakStorage` autograd edges, fused `F.rope_rms_norm`, and transient slab-pooled Muon workspace cut peak step VRAM by **`-2,376 MiB`** (`7,685 -> 5,309 MiB`, matching `torch.compile`'s `5,289 MiB`) while sustaining **`9,265 tok/s`** (`1.72x` faster than `torch.compile`, `val_bpb 3.2017 -> 1.3603`).
+- **`v0.2.0-beta.2` full 6-stage Pretrain + SFT + Eval comparison vs `PyTorch 2.14.1+cu130 torch.compile`** (full report with timeline and chat samples: [`fire-v0.2.0-beta.2-vs-pytorch-t4-benchmark.pdf`](https://github.com/Mesosfer-AI/fire/releases/download/v0.2.0-beta.2/fire-v0.2.0-beta.2-vs-pytorch-t4-benchmark.pdf)):
+
+| Stage (`v0.2.0-beta.2` baseline on T4) | Fire `v0.2.0-beta.2` | PyTorch `torch.compile` | Result |
 |---|---:|---:|---|
 | Pretrain, 1,200 steps (4.9M tokens) | **7,386 tok/s** · 12m 36s | 5,380 tok/s · 17m 04s | **Fire 1.35x faster** |
 | SFT, 1,500 steps (6.1M tokens, 3-dataset mix) | **7,324 tok/s** · 15m 13s | 5,436 tok/s · 19m 37s | **Fire 1.29x faster** |
 | Final SFT `val_bpb` (lower is better) | **1.0135** | 1.0243 | Fire better |
-| Peak allocated VRAM (training) | 7,685 MiB | **5,277 MiB** | PyTorch lower |
 | Inference decode, `B=1 / 4 / 16` | 42 / 133 / 400 tok/s | **66 / 265 / 993 tok/s** | PyTorch 1.56–2.48x faster |
-| Startup (no compile warmup) | **< 1 s** | 52–83 s Inductor compile | Fire |
+| Startup (no compile warmup) | **< 1.5 s** | 47–83 s Inductor compile | Fire |
 
 > [!WARNING]
-> **Known gap:** KV-cache inference decode and prefill are still slower than PyTorch, and training peak VRAM is higher. Both are the main targets for `v0.2.0-beta.3`.
+> **Known gap:** Single-request KV-cache autoregressive inference decode (`B=1..16`) is still slower than PyTorch `torch.compile` and uses small host-side sampling fallbacks during stochastic token generation (`train_cpu_fallback_ops == 0` during training).
 
 ### Training-Step Micro-Benchmark vs PyTorch Eager (`v0.2.0-beta.1`)
 
@@ -170,7 +187,7 @@ python scripts/traffic_diff.py live-compare \
 ## GitHub Actions CI & Wheel Workflows
 
 - **`.github/workflows/ci.yml`** (manual `workflow_dispatch`): verifies `cargo fmt`, `cargo clippy -- -D warnings`, `cargo test --workspace`, Python parity tests, and frozen SHA-256 `traffic_diff.py` verify + concurrent `live-compare` suites on Ubuntu (including OpenCL ICD via `pocl`) and Windows MSVC.
-- **`.github/workflows/wheel.yml`** (PRs, pushes to `main`/`master`, and manual `workflow_dispatch`): builds and tests isolated `fire-ml` wheels on `ubuntu-22.04` and `windows-2022` (`release_smoke.py` and 5,000-step `release_recovery.py`), plus an optional self-hosted CUDA 12/13 GPU matrix (`T4`, `L4`, `A100`) running `release_gpu.py` and CUDA `release_recovery.py`.
+- **`.github/workflows/wheel.yml`** (pushes to `main` and manual `workflow_dispatch`): builds and tests isolated `fire-ml` wheels on `ubuntu-22.04` and `windows-2022` (`release_smoke.py` and 5,000-step `release_recovery.py`), plus an optional self-hosted CUDA 12/13 GPU matrix (`T4`, `L4`, `A100`) running `release_gpu.py` and CUDA `release_recovery.py`.
 - **`.github/workflows/benchmark.yml`** (manual `workflow_dispatch`): runs on a 16 GB RAM `ubuntu-latest` runner with `g++`/`lld`/`ninja` to measure `torch.compile(backend="inductor")` vs `fire.compile`, Linux OS peak RSS (`VmHWM`), and optional clean + 3x incremental PyTorch C++ source build vs Fire Cargo release build, publishing the report to GitHub Step Summary and uploading `report/banchmark pytorch vs fire/` as an artifact.
 
 ## Contributing
