@@ -1,13 +1,13 @@
-# Fire `v0.2.0-beta.2` Private Beta Invitation & Onboarding Guide
+# Fire `v0.2.0-beta.5` Private Beta Invitation & Onboarding Guide
 
-Welcome to the **Fire `v0.2.0-beta.2` Private Beta**. This guide covers the
+Welcome to the **Fire `v0.2.0-beta.5` Private Beta**. This guide covers the
 supported hardware/software matrix, prebuilt wheel installation, mandatory
 verification gates, known beta boundaries, and how to submit your onboarding
 report.
 
 ## Scope & Supported Matrix
 
-| Dimension | Supported in `v0.2.0-beta.2` |
+| Dimension | Supported in `v0.2.0-beta.5` |
 |---|---|
 | **Operating Systems** | Ubuntu 22.04+ x86_64 (`glibc >= 2.35`), Windows 10/11 x64 |
 | **Python** | `>= 3.10` (`py3-none` ABI; zero required Python dependencies for `fire-ml`) |
@@ -134,21 +134,22 @@ with `cpu_fallback_ops == 0`. See [recovery.md](recovery.md) for details.
   or musl Linux should build from source (`cargo` + `python -m pip wheel --no-deps -w dist .`).
 - **Single-GPU focus:** This Private Beta validates single-GPU CUDA (`sm_75+`),
   OpenCL 3.0 iGPU, and CPU execution. Multi-GPU distributed training
-  (`fire-distributed`) is outside the `v0.2.0-beta.2` beta gate.
-- **GPU architecture coverage:** Full 1,000-step D12 training benchmarks are
-  verified on Tesla T4 (`sm_75`, CUDA 13.0 — see
-  [T4 benchmark report](../report/banchmark%20pytorch%20vs%20fire/d12_stable_colab_t4_report.md)).
-  Community verification on Ampere (`sm_80`/`sm_86`), Ada (`sm_89`), and Hopper
-  (`sm_90`) GPUs and across Windows x64 CUDA 12/13 is explicitly welcome.
+  (`fire-distributed`) is outside the `v0.2.0-beta.5` beta gate.
+- **GPU architecture coverage:** Full NanoChat D12 training benchmarks and
+  convergence soaks are verified on Tesla T4 (`sm_75`, CUDA 13.0 — see
+  [T4 benchmark report](../report/banchmark%20pytorch%20vs%20fire/d12_stable_colab_t4_report.md))
+  and NVIDIA L4 (`sm_89`, CUDA 13.0 / cuBLAS 13.1 — FP16, BF16, and native
+  `cuBLASLt` FP8). Community verification on Ampere (`sm_80`/`sm_86`), Hopper
+  (`sm_90`), and Windows x64 CUDA 12/13 is explicitly welcome.
 - **Platforms out of scope for this drop:** Prebuilt macOS / MPS and ROCm
-  wheels are not included in `v0.2.0-beta.2`.
+  wheels are not included in `v0.2.0-beta.5`.
 - **API stability:** Public Python and Rust APIs are stabilizing toward PyTorch
   parity, but minor breaking changes may still occur before `v1.0`.
 
 ## Ready-to-Send Tester Invitation Snippet
 
 ```text
-You're invited to test Fire v0.2.0-beta.2 (Private Beta) — a fast-compiling,
+You're invited to test Fire v0.2.0-beta.5 (Private Beta) — a fast-compiling,
 memory-efficient Rust deep learning engine with a PyTorch-compatible Python SDK
 and native CUDA 12/13, OpenCL 3.0 iGPU, and CPU backends.
 
