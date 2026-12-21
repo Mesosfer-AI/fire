@@ -138,6 +138,12 @@ pub extern "C" fn fire_tensor_clone(handle: u64) -> u64 {
     catch_handle(|| insert_tensor(get_tensor(handle)?.clone_tensor()?))
 }
 
+/// Duplicates a tensor handle in O(1) via `Arc` refcount bump (zero copy, preserves `grad_fn`).
+#[no_mangle]
+pub extern "C" fn fire_tensor_dup_handle(handle: u64) -> u64 {
+    catch_handle(|| insert_tensor(get_tensor(handle)?))
+}
+
 /// Returns the tensor rank (number of dimensions), or `-1` on error.
 #[no_mangle]
 pub extern "C" fn fire_tensor_rank(handle: u64) -> i64 {

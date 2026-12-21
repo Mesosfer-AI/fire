@@ -127,7 +127,7 @@ def _configure_signatures(lib: CDLL) -> CDLL:
     reg(["fire_execution_stats_json"], [], P)
     reg(["fire_string_free"], [P], None)
     reg([
-        "fire_tensor_clone", "fire_tensor_detach", "fire_tensor_contiguous", "fire_tensor_squeeze",
+        "fire_tensor_clone", "fire_tensor_dup_handle", "fire_tensor_detach", "fire_tensor_contiguous", "fire_tensor_squeeze",
         "fire_tensor_grad", "fire_op_isnan", "fire_op_isinf", "fire_op_logical_not",
         "fire_generator_new", "fire_generator_initial_seed", "fire_generator_get_state",
         "fire_sin", "fire_cos", "fire_scaled_relu2", "fire_square", "fire_reciprocal",

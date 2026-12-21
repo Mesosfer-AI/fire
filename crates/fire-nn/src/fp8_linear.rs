@@ -1,7 +1,6 @@
 //! Dynamic tensorwise FP8 training (`to_fp8_dynamic`, `float8_matmul`, `Float8Linear`,
 //! `Float8LinearConfig`, `convert_to_float8_training`) matching `nanochat/fp8.py`.
 
-use fire_tensor::custom_fn::apply_custom_function;
 use fire_tensor::{no_grad, Tensor};
 use fire_types::{finfo, DType, Device, FireError, FireResult};
 
@@ -71,12 +70,6 @@ pub fn to_fp8_dynamic(x: &Tensor, fp8_dtype: DType) -> FireResult<(Tensor, f32)>
     })
 }
 
-/// Rearranges a 2D tensor's memory into column-major layout (`x.t().contiguous().t()`),
-/// matching `nanochat/fp8.py::_to_col_major`.
-fn to_col_major(x: &Tensor) -> FireResult<Tensor> {
-    x.transpose(0, 1)?.contiguous()?.transpose(0, 1)
-}
-
 /// Differentiable 2D FP8 scaled matrix multiplication `input_2d @ weight^T` using tensorwise
 /// dynamic scaling (`F8E4M3Fn` forward, `F8E5M2` backward `grad_output`), matching
 /// `nanochat/fp8.py::_Float8Matmul`.
@@ -109,83 +102,11 @@ pub fn float8_matmul(input_2d: &Tensor, weight: &Tensor) -> FireResult<Tensor> {
         )));
     }
 
-    let (in_fp8, in_inv) = to_fp8_dynamic(input_2d, DType::F8E4M3Fn)?;
-    let (w_fp8, w_inv) = to_fp8_dynamic(weight, DType::F8E4M3Fn)?;
-    let w_fp8_t = w_fp8.transpose(0, 1)?;
-    let out_raw = Tensor::scaled_mm(
-        &in_fp8,
-        &w_fp8_t,
-        in_inv,
-        w_inv,
-        None,
-        input_2d.dtype(),
-        true,
-    )?;
-
-    let need_in_grad = input_2d.requires_grad();
-    let need_w_grad = weight.requires_grad();
-    let in_dtype = input_2d.dtype();
-    let w_dtype = weight.dtype();
-
-    apply_custom_function(
-        &[input_2d.clone(), weight.clone()],
-        out_raw,
-        &[in_fp8, w_fp8],
-        move |saved, grad_output| {
-            let in_fp8 = &saved[0];
-            let w_fp8 = &saved[1];
-
-            let go_contig = grad_output.contiguous()?;
-            let (go_fp8, go_inv) = to_fp8_dynamic(&go_contig, DType::F8E5M2)?;
-
-            let grad_input = if need_in_grad {
-                let w_col = to_col_major(w_fp8)?;
-                let gi = Tensor::scaled_mm(
-                    &go_fp8,
-                    &w_col,
-                    go_inv,
-                    w_inv,
-                    None,
-                    grad_output.dtype(),
-                    false,
-                )?;
-                Some(if gi.dtype() == in_dtype {
-                    gi
-                } else {
-                    gi.to_dtype(in_dtype)?
-                })
-            } else {
-                None
-            };
-
-            let grad_weight = if need_w_grad {
-                let go_t = go_fp8.transpose(0, 1)?.contiguous()?;
-                let in_col = to_col_major(in_fp8)?;
-                let gw = Tensor::scaled_mm(
-                    &go_t,
-                    &in_col,
-                    go_inv,
-                    in_inv,
-                    None,
-                    grad_output.dtype(),
-                    false,
-                )?;
-                Some(if gw.dtype() == w_dtype {
-                    gw
-                } else {
-                    gw.to_dtype(w_dtype)?
-                })
-            } else {
-                None
-            };
-
-            Ok(vec![grad_input, grad_weight])
-        },
-    )
+    input_2d.fp8_linear(weight, None, None)
 }
 
 /// Drop-in [`Linear`] replacement that keeps master weights/biases in full precision
-/// (`F32`/`BF16`/`F16`) and executes the forward/backward GEMMs in FP8 via [`Tensor::scaled_mm`],
+/// (`F32`/`BF16`/`F16`) and executes the forward/backward GEMMs in FP8 via [`Tensor::fp8_linear`],
 /// matching `nanochat/fp8.py::Float8Linear`.
 #[derive(Debug, Clone)]
 pub struct Float8Linear {
@@ -193,6 +114,7 @@ pub struct Float8Linear {
     pub bias: Option<Tensor>,
     in_features: usize,
     out_features: usize,
+    fp32_out: bool,
 }
 
 impl Float8Linear {
@@ -235,9 +157,9 @@ impl Float8Linear {
                 weight.shape()
             )));
         }
-        if !weight.dtype().is_floating_point() {
+        if !matches!(weight.dtype(), DType::F32 | DType::BF16 | DType::F16) {
             return Err(FireError::DTypeMismatch(format!(
-                "Float8Linear weight must be floating-point, got {}",
+                "Float8Linear weight must be F32, BF16, or F16, got {}",
                 weight.dtype()
             )));
         }
@@ -269,7 +191,21 @@ impl Float8Linear {
             bias,
             in_features,
             out_features,
+            fp32_out: false,
         })
+    }
+
+    /// Enables or disables FP32 output accumulation when projecting `F16` inputs.
+    #[inline]
+    pub fn with_fp32_out(mut self, fp32_out: bool) -> Self {
+        self.fp32_out = fp32_out;
+        self
+    }
+
+    /// Returns whether `F16` inputs produce `F32` outputs.
+    #[inline]
+    pub fn fp32_out(&self) -> bool {
+        self.fp32_out
     }
 
     /// Returns a reference to the `[out_features, in_features]` master weight tensor.
@@ -308,6 +244,7 @@ impl Float8Linear {
             bias,
             in_features: self.in_features,
             out_features: self.out_features,
+            fp32_out: self.fp32_out,
         })
     }
 
@@ -328,7 +265,6 @@ impl Float8Linear {
                 self.weight.shape()
             )));
         }
-        let out_features = self.weight.dims()[0];
         let in_features = self.weight.dims()[1];
         let last_dim = x.dims()[x.rank() - 1];
         if last_dim != in_features {
@@ -344,33 +280,8 @@ impl Float8Linear {
             )));
         }
 
-        let orig_dims = x.dims();
-        let leading = &orig_dims[..orig_dims.len() - 1];
-        let rows: usize = leading.iter().copied().product();
-        let input_2d = if x.rank() == 2 {
-            x.clone()
-        } else {
-            x.reshape(&[rows, in_features])?
-        };
-        let y2d = float8_matmul(&input_2d, &self.weight)?;
-        let mut out = if x.rank() == 2 {
-            y2d
-        } else {
-            let mut out_dims = Vec::with_capacity(x.rank());
-            out_dims.extend_from_slice(leading);
-            out_dims.push(out_features);
-            y2d.reshape(&out_dims)?
-        };
-
-        if let Some(ref b) = self.bias {
-            if b.dtype() != out.dtype() {
-                let b_cast = b.to_dtype(out.dtype())?;
-                out = out.add(&b_cast)?;
-            } else {
-                out = out.add(b)?;
-            }
-        }
-        Ok(out)
+        let out_dtype = (self.fp32_out && x.dtype() == DType::F16).then_some(DType::F32);
+        x.fp8_linear(&self.weight, self.bias.as_ref(), out_dtype)
     }
 
     /// Returns all trainable parameters (`[weight]` or `[weight, bias]`).
@@ -637,6 +548,182 @@ mod tests {
             layer_1d.forward(&scalar),
             Err(FireError::ShapeMismatch(_))
         ));
+        Ok(())
+    }
+
+    struct MockCudaGuard {
+        ordinal: usize,
+    }
+
+    impl MockCudaGuard {
+        fn install(ordinal: usize) -> FireResult<Self> {
+            let ctx = fire_backend::cuda::ops_dispatch::new_mock_cuda_context(ordinal)?;
+            let _ = fire_backend::cuda::ops_dispatch::install_test_cuda_context(ordinal, ctx);
+            Ok(Self { ordinal })
+        }
+    }
+
+    impl Drop for MockCudaGuard {
+        fn drop(&mut self) {
+            let _ = fire_backend::cuda::ops_dispatch::remove_test_cuda_context(self.ordinal);
+        }
+    }
+
+    #[test]
+    fn float8_linear_cuda_zero_sync_forward_backward_and_partial_grad_parity() -> FireResult<()> {
+        let _guard = MockCudaGuard::install(885)?;
+        let dev = Device::Cuda(885);
+
+        let x_cpu =
+            Tensor::deterministic_sin(&[4, 6], 464.0, 0.9, Device::Cpu)?.with_requires_grad(true);
+        let w_cpu =
+            Tensor::deterministic_sin(&[5, 6], 465.0, 0.7, Device::Cpu)?.with_requires_grad(true);
+        let b_cpu =
+            Tensor::deterministic_sin(&[5], 466.0, 0.2, Device::Cpu)?.with_requires_grad(true);
+        let loss_w_cpu = deterministic_weight(&[4, 5], Device::Cpu)?;
+
+        let layer_cpu = Float8Linear::from_tensors(w_cpu.clone(), Some(b_cpu.clone()))?;
+        let out_cpu = layer_cpu.forward(&x_cpu)?;
+        out_cpu.mul(&loss_w_cpu)?.sum_dims(&[], false)?.backward()?;
+
+        // CUDA zero-sync forward + backward matches CPU parity.
+        let x_gpu = x_cpu.detach().to_device(dev)?.with_requires_grad(true);
+        let w_gpu = w_cpu.detach().to_device(dev)?.with_requires_grad(true);
+        let b_gpu = b_cpu.detach().to_device(dev)?.with_requires_grad(true);
+        let loss_w_gpu = loss_w_cpu.to_device(dev)?;
+        let layer_gpu = Float8Linear::from_tensors(w_gpu.clone(), Some(b_gpu.clone()))?;
+        let out_gpu = layer_gpu.forward(&x_gpu)?;
+        out_gpu.mul(&loss_w_gpu)?.sum_dims(&[], false)?.backward()?;
+
+        assert_close(&out_gpu.to_f32_vec()?, &out_cpu.to_f32_vec()?, 1e-3);
+        assert_close(
+            &x_gpu.grad().expect("cuda gx").to_f32_vec()?,
+            &x_cpu.grad().expect("cpu gx").to_f32_vec()?,
+            1e-3,
+        );
+        assert_close(
+            &w_gpu.grad().expect("cuda gw").to_f32_vec()?,
+            &w_cpu.grad().expect("cpu gw").to_f32_vec()?,
+            1e-3,
+        );
+        assert_close(
+            &b_gpu.grad().expect("cuda gb").to_f32_vec()?,
+            &b_cpu.grad().expect("cpu gb").to_f32_vec()?,
+            1e-3,
+        );
+
+        // Inference (no_grad) and partial requires_grad paths on CUDA.
+        let x_ng = x_cpu.detach().to_device(dev)?;
+        let w_ng = w_cpu.detach().to_device(dev)?;
+        let y_ng = no_grad(|| float8_matmul(&x_ng, &w_ng))?;
+        assert!(!y_ng.requires_grad());
+
+        let x_only = x_cpu.detach().to_device(dev)?.with_requires_grad(true);
+        let w_frozen = w_cpu.detach().to_device(dev)?;
+        let y_xo = float8_matmul(&x_only, &w_frozen)?;
+        y_xo.mul(&loss_w_gpu)?.sum_dims(&[], false)?.backward()?;
+        assert!(x_only.grad().is_some());
+        assert!(w_frozen.grad().is_none());
+
+        let x_frozen = x_cpu.detach().to_device(dev)?;
+        let w_only = w_cpu.detach().to_device(dev)?.with_requires_grad(true);
+        let y_wo = float8_matmul(&x_frozen, &w_only)?;
+        y_wo.mul(&loss_w_gpu)?.sum_dims(&[], false)?.backward()?;
+        assert!(x_frozen.grad().is_none());
+        assert!(w_only.grad().is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn float8_linear_with_fp32_out_f16_vs_bf16() -> FireResult<()> {
+        let w_base = Tensor::deterministic_sin(&[5, 6], 480.0, 0.7, Device::Cpu)?;
+        let b_base = Tensor::deterministic_sin(&[5], 481.0, 0.2, Device::Cpu)?;
+
+        assert!(!Float8Linear::new(6, 5, false, 7, Device::Cpu)?.fp32_out());
+        let default_layer = Float8Linear::from_tensors(w_base.clone(), Some(b_base.clone()))?;
+        assert!(!default_layer.fp32_out());
+        assert!(!default_layer.to_device(Device::Cpu)?.fp32_out());
+
+        // Default (fp32_out = false) keeps the input dtype for both F16 and BF16.
+        let x_f16_def =
+            Tensor::deterministic_sin(&[2, 6], 482.0, 0.8, Device::Cpu)?.to_dtype(DType::F16)?;
+        let y_f16_def = default_layer.forward(&x_f16_def)?;
+        assert_eq!(y_f16_def.dtype(), DType::F16);
+        assert_eq!(y_f16_def.dims(), &[2, 5]);
+
+        let x_bf16_def =
+            Tensor::deterministic_sin(&[2, 6], 483.0, 0.8, Device::Cpu)?.to_dtype(DType::BF16)?;
+        let y_bf16_def = default_layer.forward(&x_bf16_def)?;
+        assert_eq!(y_bf16_def.dtype(), DType::BF16);
+        assert_eq!(y_bf16_def.dims(), &[2, 5]);
+
+        // fp32_out = true promotes F16 outputs to F32, keeps BF16 outputs in BF16,
+        // and is preserved across to_device().
+        let w_f16 = w_base.detach().with_requires_grad(true);
+        let b_f16 = b_base.detach().with_requires_grad(true);
+        let layer_f16 =
+            Float8Linear::from_tensors(w_f16.clone(), Some(b_f16.clone()))?.with_fp32_out(true);
+        assert!(layer_f16.fp32_out());
+        assert!(layer_f16.to_device(Device::Cpu)?.fp32_out());
+
+        let x_f16 = x_f16_def.detach().with_requires_grad(true);
+        let y_f16 = layer_f16.forward(&x_f16)?;
+        assert_eq!(y_f16.dtype(), DType::F32);
+        assert_eq!(y_f16.dims(), &[2, 5]);
+        assert!(y_f16.to_f32_vec()?.iter().all(|v| v.is_finite()));
+        assert_close(&y_f16.to_f32_vec()?, &y_f16_def.to_f32_vec()?, 5e-2);
+        y_f16.sum_dims(&[], false)?.backward()?;
+        let gx_f16 = x_f16.grad().expect("f16 grad_x");
+        assert_eq!(gx_f16.dtype(), DType::F16);
+        assert_eq!(gx_f16.dims(), &[2, 6]);
+        let gw_f16 = w_f16.grad().expect("f16 grad_w");
+        assert_eq!(gw_f16.dtype(), DType::F32);
+        assert_eq!(gw_f16.dims(), &[5, 6]);
+        let gb_f16 = b_f16.grad().expect("f16 grad_b");
+        assert_eq!(gb_f16.dtype(), DType::F32);
+        assert_eq!(gb_f16.dims(), &[5]);
+
+        let w_bf16 = w_base.detach().with_requires_grad(true);
+        let b_bf16 = b_base.detach().with_requires_grad(true);
+        let layer_bf16 =
+            Float8Linear::from_tensors(w_bf16.clone(), Some(b_bf16.clone()))?.with_fp32_out(true);
+        let x_bf16 = x_bf16_def.detach().with_requires_grad(true);
+        let y_bf16 = layer_bf16.forward(&x_bf16)?;
+        assert_eq!(y_bf16.dtype(), DType::BF16);
+        assert_eq!(y_bf16.dims(), &[2, 5]);
+        assert!(y_bf16.to_f32_vec()?.iter().all(|v| v.is_finite()));
+        y_bf16.sum_dims(&[], false)?.backward()?;
+        let gx_bf16 = x_bf16.grad().expect("bf16 grad_x");
+        assert_eq!(gx_bf16.dtype(), DType::BF16);
+        assert_eq!(gx_bf16.dims(), &[2, 6]);
+        let gw_bf16 = w_bf16.grad().expect("bf16 grad_w");
+        assert_eq!(gw_bf16.dtype(), DType::F32);
+        assert_eq!(gw_bf16.dims(), &[5, 6]);
+        let gb_bf16 = b_bf16.grad().expect("bf16 grad_b");
+        assert_eq!(gb_bf16.dtype(), DType::F32);
+        assert_eq!(gb_bf16.dims(), &[5]);
+
+        let x_1d = Tensor::deterministic_sin(&[6], 484.0, 0.5, Device::Cpu)?;
+        assert!(matches!(
+            float8_matmul(&x_1d, &w_base),
+            Err(FireError::ShapeMismatch(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn float8_linear_from_tensors_rejects_unsupported_weight_dtypes() -> FireResult<()> {
+        for bad_dt in [DType::F64, DType::F8E4M3Fn, DType::I32] {
+            let w_bad = Tensor::zeros(&[4, 6], bad_dt, Device::Cpu)?;
+            assert!(matches!(
+                Float8Linear::from_tensors(w_bad, None),
+                Err(FireError::DTypeMismatch(_))
+            ));
+        }
+        for ok_dt in [DType::F32, DType::BF16, DType::F16] {
+            let w_ok = Tensor::zeros(&[4, 6], ok_dt, Device::Cpu)?;
+            assert!(Float8Linear::from_tensors(w_ok, None).is_ok());
+        }
         Ok(())
     }
 }

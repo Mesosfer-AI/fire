@@ -1,14 +1,14 @@
-"""Wave 14 Tensor, Attention, Sobol & Sparse C-ABI ctypes signatures (54 `fire_w14_*` symbols)."""
+"""Wave 14 Tensor, Attention, Sobol & Sparse C-ABI ctypes signatures (54 `fire_w14_*` + 7 fused v2 / FP8 symbols)."""
 
 from __future__ import annotations
 
 from ctypes import (
-    CDLL, POINTER, c_double, c_int32, c_int64,
+    CDLL, POINTER, c_double, c_float, c_int32, c_int64,
     c_size_t, c_uint32, c_uint64, c_void_p,
 )
 from typing import Any
 
-_U, _U32, _I, _I64, _Z, _D, _P = c_uint64, c_uint32, c_int32, c_int64, c_size_t, c_double, c_void_p
+_U, _U32, _I, _I64, _Z, _F, _D, _P = c_uint64, c_uint32, c_int32, c_int64, c_size_t, c_float, c_double, c_void_p
 _PU, _PZ = POINTER(_U), POINTER(_Z)
 
 _SPECS: tuple[tuple[str, list[Any], Any], ...] = (
@@ -71,13 +71,21 @@ _SPECS: tuple[tuple[str, list[Any], Any], ...] = (
     ("fire_w14_sparse_semi_mm", [_U, _U], _U),
     ("fire_w14_sparse_semi_linear", [_U, _U, _U], _U),
     ("fire_w14_sparse_semi_free", [_U], _I),
+    # Fused transformer v2 & FP8 primitives (7)
+    ("fire_softcap15_cross_entropy", [_U, _U, _I64, _I, _F], _U),
+    ("fire_embedding_cast", [_U, _U, _I], _U),
+    ("fire_qkv_linear_fp32_grad", [_U, _U, _U, _U, _PU, _PU], _U),
+    ("fire_qk_rope_rms_norm", [_U, _U, _U, _U, _F, _F, _F, _I, _PU], _U),
+    ("fire_fp8_quantize", [_U, _I, _I, _PU], _U),
+    ("fire_fp8_linear", [_U, _U, _U, _I], _U),
+    ("fire_fp8_qkv_linear", [_U, _U, _U, _U, _PU, _PU], _U),
 )
 
 WAVE14_ATTN_SYMBOLS: tuple[str, ...] = tuple(name for name, _, _ in _SPECS)
 
 
 def configure_wave14_attn(lib: CDLL) -> None:
-    """Configures fail-fast ctypes argtypes/restype for all 54 Wave 14 attention/sparse C-ABI symbols."""
+    """Configures fail-fast ctypes argtypes/restype for Wave 14 attention/sparse and fused v2 C-ABI symbols."""
     for name, argtypes, restype in _SPECS:
         fn = getattr(lib, name)
         fn.argtypes = argtypes

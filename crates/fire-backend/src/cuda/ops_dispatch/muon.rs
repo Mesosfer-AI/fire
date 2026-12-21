@@ -1,21 +1,13 @@
 //! Native FP32 CUDA Muon optimizer kernels and batched Newton-Schulz dispatcher with optional
-//! FP16 Tensor Core acceleration (`tc_level` 0/1/2) and compact workspace aliasing.
-
-use std::ffi::{c_int, c_void};
+//! BF16/FP16 Tensor Core acceleration (`tc_level` 0/1/2) and compact workspace aliasing.
 
 use fire_types::{FireError, FireResult};
 
+use super::muon_fast::{checked_i32, checked_ptr_add, use_bf16_tc, MuonLoopSession, MUON_OP};
 use super::{
-    arg_ptr, checked_elem_bytes, checked_range_bytes, checked_u32, ensure_buf_capacity,
-    grid_1d_unclamped, BLOCK_1D,
+    arg_ptr, checked_elem_bytes, checked_range_bytes, checked_u32, ensure_buf_capacity, BLOCK_1D,
 };
-use crate::cuda::async_rt;
-use crate::cuda::driver::{
-    cu_check, cublas_check, CublasOperation, CublasStatus, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT,
-    CUBLAS_GEMM_DEFAULT_TENSOR_OP, CUBLAS_OP_N, CUBLAS_OP_T, CUBLAS_STATUS_SUCCESS, CUDA_R_16F,
-    CUDA_R_32F,
-};
-use crate::cuda::kernels::cuda_dtype_header_str;
+use crate::cuda::driver::{CUBLAS_OP_N, CUBLAS_OP_T};
 use crate::cuda::pool::CudaBuffer;
 use crate::cuda::CudaContext;
 
@@ -24,15 +16,6 @@ pub(crate) const MUON_MAX_BATCH: usize = 64;
 
 /// Maximum number of Newton-Schulz iteration steps supported per Muon CUDA step.
 pub(crate) const MUON_MAX_STEPS: usize = 16;
-
-const MUON_OP: &str = "CudaContext::launch_muon_f32_step";
-
-const EX_ATTEMPTS: [(c_int, c_int); 4] = [
-    (CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
-    (CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
-    (CUDA_R_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
-    (CUDA_R_32F, CUBLAS_GEMM_DEFAULT),
-];
 
 /// By-value batch of gradient device pointers passed to `fire_cuda_muon_nesterov`.
 ///
@@ -131,11 +114,9 @@ pub(crate) fn required_muon_work_f32_elems(
         })
 }
 
-/// Standalone NVRTC CUDA C++ source for all 12 Muon optimizer kernels with zero `#include`
+/// Standalone NVRTC CUDA C++ source for `fire_cuda_muon_nesterov` with zero `#include`
 /// directives, lazily compiled via `CudaContext::launch_cached_kernel`.
-pub const CUDA_MUON_OPT_SRC: &str = concat!(
-    cuda_dtype_header_str!(),
-    r#"
+pub const CUDA_MUON_OPT_SRC: &str = r#"
 __device__ __forceinline__ float muon_sum_block(float x) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     __shared__ float partial[8];
@@ -167,32 +148,8 @@ __device__ __forceinline__ float muon_sum_block(float x) {
 #endif
 }
 
-__device__ __forceinline__ unsigned short muon_f32_to_f16_rn(float v) {
-#if defined(__CUDA_ARCH__) && !defined(FIRE_SOFT_FP16)
-    unsigned short out;
-    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(out) : "f"(v));
-    return out;
-#else
-    return fire_f32_to_f16(v);
-#endif
-}
-
 struct MuonGradBatch {
     unsigned long long data[64];
-};
-
-struct __align__(16) MuonFloat4 {
-    float x;
-    float y;
-    float z;
-    float w;
-};
-
-struct __align__(8) MuonHalf4 {
-    unsigned short x;
-    unsigned short y;
-    unsigned short z;
-    unsigned short w;
 };
 
 extern "C" __global__ void fire_cuda_muon_nesterov(
@@ -224,208 +181,7 @@ extern "C" __global__ void fire_cuda_muon_nesterov(
         sums[row] = s;
     }
 }
-
-extern "C" __global__ void fire_cuda_muon_partial_norm(
-    const float* x,
-    float* parts,
-    int n
-) {
-    float s = 0.0f;
-    long long base = (long long)blockIdx.y * (long long)n;
-    long long stride = (long long)gridDim.x * 256LL;
-    for (long long i = (long long)blockIdx.x * 256LL + (long long)threadIdx.x; i < (long long)n; i += stride) {
-        float v = x[base + i];
-        s += __fmul_rn(v, v);
-    }
-    s = muon_sum_block(s);
-    if (threadIdx.x == 0) {
-        parts[(long long)blockIdx.y * (long long)gridDim.x + (long long)blockIdx.x] = s;
-    }
-}
-
-extern "C" __global__ void fire_cuda_muon_finish_norm(
-    const float* parts,
-    float* norms,
-    int chunks
-) {
-    int i = (int)threadIdx.x;
-    float s = muon_sum_block(
-        (i < chunks) ? parts[(long long)blockIdx.x * (long long)chunks + (long long)i] : 0.0f
-    );
-    if (i == 0) {
-        norms[blockIdx.x] = sqrtf(s);
-    }
-}
-
-extern "C" __global__ void fire_cuda_muon_equilibrate(
-    float* x,
-    const float* sums,
-    const float* norms,
-    int rows,
-    int cols
-) {
-    int i = (int)blockIdx.x * 256 + (int)threadIdx.x;
-    int row = i / cols;
-    float target = norms[row / rows] / sqrtf((float)rows);
-    x[i] *= target / fmaxf(sqrtf(sums[row]), 1e-6f);
-}
-
-extern "C" __global__ void fire_cuda_muon_normalize(
-    float* x,
-    const float* norms,
-    int n,
-    unsigned short* sx_out
-) {
-    int i = (int)blockIdx.x * 256 + (int)threadIdx.x;
-    float val = x[i] / (__fmul_rn(norms[i / n], 1.01f) + 1e-6f);
-    x[i] = val;
-    if (sx_out != 0) {
-        sx_out[i] = muon_f32_to_f16_rn(val);
-    }
-}
-
-extern "C" __global__ void fire_cuda_muon_polynomial(
-    float* m,
-    const float* g,
-    int d,
-    float a,
-    float b,
-    float c,
-    float* acc_out,
-    unsigned short* sm_out,
-    int write_m
-) {
-    int i = (int)blockIdx.x * 256 + (int)threadIdx.x;
-    float val = (__fmul_rn(c, m[i]) + __fmul_rn(b, g[i]))
-        + ((i % d == (i / d) % d) ? a : 0.0f);
-    if (write_m != 0) {
-        m[i] = val;
-    }
-    if (acc_out != 0) {
-        acc_out[i] = val;
-    }
-    if (sm_out != 0) {
-        sm_out[i] = muon_f32_to_f16_rn(val);
-    }
-}
-
-extern "C" __global__ void fire_cuda_muon_residual(
-    float* y,
-    const float* x,
-    float a,
-    unsigned short* sx_out
-) {
-    int i = (int)blockIdx.x * 256 + (int)threadIdx.x;
-    float val = y[i] + __fmul_rn(a, x[i]);
-    y[i] = val;
-    if (sx_out != 0) {
-        sx_out[i] = muon_f32_to_f16_rn(val);
-    }
-}
-
-extern "C" __global__ void fire_cuda_muon_energy(
-    const float* x,
-    float* sums,
-    const float* norms,
-    int d,
-    int l,
-    int wide
-) {
-    int j = (int)blockIdx.x;
-    int b = j / l;
-    float norm = sqrtf((float)d) / fmaxf(norms[b], 1e-6f);
-    float s = 0.0f;
-    for (int k = (int)threadIdx.x; k < d; k += 256) {
-        int idx = (wide != 0) ? ((b * d + k) * l + (j % l)) : (j * d + k);
-        float v = x[idx] * norm;
-        s += __fmul_rn(v, v);
-    }
-    s = muon_sum_block(s);
-    if (threadIdx.x == 0) {
-        sums[j] = s / (float)d;
-    }
-}
-
-extern "C" __global__ void fire_cuda_muon_variance(
-    float* sums,
-    float* v,
-    float beta,
-    int d,
-    int l
-) {
-    int base = (int)blockIdx.x * l;
-    float before = 0.0f;
-    float after = 0.0f;
-    for (int i = (int)threadIdx.x; i < l; i += 256) {
-        int j = base + i;
-        float mean = sums[j];
-        v[j] += (1.0f - beta) * (mean - v[j]);
-        float inv = rsqrtf(fmaxf(v[j], 1e-10f));
-        before += mean;
-        after += __fmul_rn(__fmul_rn(mean, (float)d), __fmul_rn(inv, inv));
-        sums[j] = inv;
-    }
-    before = muon_sum_block(before);
-    __syncthreads();
-    after = muon_sum_block(after);
-    __shared__ float ratio;
-    if (threadIdx.x == 0) {
-        ratio = sqrtf(before * (float)d) / fmaxf(sqrtf(after), 1e-10f);
-    }
-    __syncthreads();
-    for (int i = (int)threadIdx.x; i < l; i += 256) {
-        sums[base + i] *= ratio;
-    }
-}
-
-extern "C" __global__ void fire_cuda_muon_update(
-    float* p,
-    const float* x,
-    const float* f,
-    const float* norms,
-    int d,
-    int l,
-    int wide,
-    float lr,
-    float wd
-) {
-    int i = (int)blockIdx.x * 256 + (int)threadIdx.x;
-    int b = i / (l * d);
-    float norm = sqrtf((float)d) / fmaxf(norms[b], 1e-6f);
-    float g = (x[i] * norm) * f[(wide != 0) ? (b * l + (i % l)) : (i / d)];
-    float decay = __fmul_rn(__fmul_rn(lr * wd, p[i]), (float)(g * p[i] >= 0.0f));
-    p[i] -= __fmul_rn(lr, g) + decay;
-}
-
-extern "C" __global__ void fire_cuda_muon_pack_half(
-    const float* src,
-    unsigned short* dst,
-    int n
-) {
-    int i = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
-    if (i < n) {
-        dst[i] = muon_f32_to_f16_rn(src[i]);
-    }
-}
-
-extern "C" __global__ void fire_cuda_muon_pack_half_vec4(
-    const float* src,
-    unsigned short* dst,
-    int n4
-) {
-    int i = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
-    if (i < n4) {
-        MuonFloat4 v = ((const MuonFloat4*)src)[i];
-        MuonHalf4 out;
-        out.x = muon_f32_to_f16_rn(v.x);
-        out.y = muon_f32_to_f16_rn(v.y);
-        out.z = muon_f32_to_f16_rn(v.z);
-        out.w = muon_f32_to_f16_rn(v.w);
-        ((MuonHalf4*)dst)[i] = out;
-    }
-}
-"#
-);
+"#;
 
 /// Parameters for [`CudaContext::launch_muon_f32_step`].
 pub struct CudaMuonStepParams<'a> {
@@ -449,590 +205,7 @@ pub struct CudaMuonStepParams<'a> {
     pub grad_scale: f32,
 }
 
-#[inline]
-fn checked_i32(val: usize, name: &str) -> FireResult<i32> {
-    i32::try_from(val)
-        .map_err(|_| FireError::InvalidArgument(format!("{MUON_OP}: {name} ({val}) overflows i32")))
-}
-
-#[inline]
-fn checked_ptr_add(base: u64, byte_off: usize, label: &str) -> FireResult<u64> {
-    if base == 0 {
-        return Err(FireError::InvalidArgument(format!(
-            "{MUON_OP}: null device pointer for {label}"
-        )));
-    }
-    let off_u64 = u64::try_from(byte_off).map_err(|_| {
-        FireError::InvalidArgument(format!(
-            "{MUON_OP}: byte offset {byte_off} overflows u64 for {label}"
-        ))
-    })?;
-    base.checked_add(off_u64).ok_or_else(|| {
-        FireError::InvalidArgument(format!("{MUON_OP}: device pointer overflow for {label}"))
-    })
-}
-
 impl CudaContext {
-    #[allow(clippy::too_many_arguments)]
-    fn muon_tc_gemm_col_major(
-        &self,
-        a_ptr: u64,
-        b_ptr: u64,
-        c_ptr: u64,
-        m: i32,
-        n: i32,
-        k: i32,
-        ta: CublasOperation,
-        tb: CublasOperation,
-        batch: i32,
-    ) -> FireResult<usize> {
-        let cublas_mutex = self.cublas.as_ref().ok_or_else(|| {
-            FireError::BackendUnavailable(format!(
-                "{MUON_OP}: cuBLAS is not available on cuda:{}",
-                self.ordinal
-            ))
-        })?;
-
-        let lda = if ta == CUBLAS_OP_T { k } else { m };
-        let ldb = if tb == CUBLAS_OP_T { n } else { k };
-        let ldc = m;
-        let stride_a = i64::from(m) * i64::from(k);
-        let stride_b = i64::from(n) * i64::from(k);
-        let stride_c = i64::from(m) * i64::from(n);
-        let alpha = 1.0f32;
-        let beta = 0.0f32;
-        let alpha_ptr = (&alpha as *const f32).cast::<c_void>();
-        let beta_ptr = (&beta as *const f32).cast::<c_void>();
-
-        // Lock order: `stream` -> `cublas`, matching `cublas.rs`.
-        let stream_guard = self.handle.stream.lock().unwrap_or_else(|e| e.into_inner());
-        let state = cublas_mutex.lock().unwrap_or_else(|e| e.into_inner());
-        self.handle.bind_context()?;
-
-        let cur = async_rt::current_cuda_stream(self.ordinal);
-        let cur_raw = cur.raw_handle();
-        let launch_stream = if !cur.is_default() && !cur_raw.is_null() {
-            cur_raw
-        } else {
-            *stream_guard
-        };
-        let is_capturing = cur.is_capturing();
-
-        if let Some(set_stream) = state.lib.symbols.cublas_set_stream {
-            // SAFETY: Valid cuBLAS handle and live stream on bound context.
-            let st_stream = unsafe { set_stream(state.handle, launch_stream) };
-            cublas_check(st_stream, "cublasSetStream_v2")?;
-        } else if !is_capturing {
-            // SAFETY: `launch_stream` is valid on the bound context; drain before stream-0 cuBLAS.
-            let pre_sync =
-                unsafe { (self.handle.driver.symbols.cu_stream_synchronize)(launch_stream) };
-            cu_check(pre_sync, "cuStreamSynchronize")?;
-        }
-
-        let syms = state.lib.symbols;
-        let calls = if let Some(gemm_sb_ex) = syms.cublas_gemm_strided_batched_ex {
-            let mut succeeded = false;
-            let mut last_status: Option<CublasStatus> = None;
-            for (compute_type, algo) in EX_ATTEMPTS {
-                // SAFETY: Valid cuBLAS handle on bound context; device addresses and strides were
-                // validated against `work`'s allocation bounds before dispatch.
-                let status = unsafe {
-                    gemm_sb_ex(
-                        state.handle,
-                        ta,
-                        tb,
-                        m,
-                        n,
-                        k,
-                        alpha_ptr,
-                        a_ptr as *const c_void,
-                        CUDA_R_16F,
-                        lda,
-                        stride_a,
-                        b_ptr as *const c_void,
-                        CUDA_R_16F,
-                        ldb,
-                        stride_b,
-                        beta_ptr,
-                        c_ptr as *mut c_void,
-                        CUDA_R_32F,
-                        ldc,
-                        stride_c,
-                        batch,
-                        compute_type,
-                        algo,
-                    )
-                };
-                if status == CUBLAS_STATUS_SUCCESS {
-                    succeeded = true;
-                    break;
-                }
-                last_status = Some(status);
-            }
-            if !succeeded {
-                if let Some(st) = last_status {
-                    return cublas_check(st, "cublasGemmStridedBatchedEx").map(|()| 0);
-                }
-                return Err(FireError::BackendError(format!(
-                    "{MUON_OP}: cublasGemmStridedBatchedEx failed"
-                )));
-            }
-            1
-        } else if let Some(gemm_ex) = syms.cublas_gemm_ex {
-            let mut winning_mode: Option<(c_int, c_int)> = None;
-            let mut last_status: Option<CublasStatus> = None;
-            for (compute_type, algo) in EX_ATTEMPTS {
-                // SAFETY: Valid cuBLAS handle and validated batch-0 pointers.
-                let status = unsafe {
-                    gemm_ex(
-                        state.handle,
-                        ta,
-                        tb,
-                        m,
-                        n,
-                        k,
-                        alpha_ptr,
-                        a_ptr as *const c_void,
-                        CUDA_R_16F,
-                        lda,
-                        b_ptr as *const c_void,
-                        CUDA_R_16F,
-                        ldb,
-                        beta_ptr,
-                        c_ptr as *mut c_void,
-                        CUDA_R_32F,
-                        ldc,
-                        compute_type,
-                        algo,
-                    )
-                };
-                if status == CUBLAS_STATUS_SUCCESS {
-                    winning_mode = Some((compute_type, algo));
-                    break;
-                }
-                last_status = Some(status);
-            }
-            let Some((compute_type, algo)) = winning_mode else {
-                if let Some(st) = last_status {
-                    return cublas_check(st, "cublasGemmEx").map(|()| 0);
-                }
-                return Err(FireError::BackendError(format!(
-                    "{MUON_OP}: cublasGemmEx failed"
-                )));
-            };
-            let batch_u = usize::try_from(batch).map_err(|_| {
-                FireError::InvalidArgument(format!("{MUON_OP}: negative batch {batch}"))
-            })?;
-            let sa_bytes = usize::try_from(stride_a)
-                .ok()
-                .and_then(|v| v.checked_mul(2))
-                .ok_or_else(|| {
-                    FireError::InvalidArgument(format!("{MUON_OP}: stride_a byte overflow"))
-                })?;
-            let sb_bytes = usize::try_from(stride_b)
-                .ok()
-                .and_then(|v| v.checked_mul(2))
-                .ok_or_else(|| {
-                    FireError::InvalidArgument(format!("{MUON_OP}: stride_b byte overflow"))
-                })?;
-            let sc_bytes = usize::try_from(stride_c)
-                .ok()
-                .and_then(|v| v.checked_mul(4))
-                .ok_or_else(|| {
-                    FireError::InvalidArgument(format!("{MUON_OP}: stride_c byte overflow"))
-                })?;
-            for bi in 1..batch_u {
-                let a_bi = checked_ptr_add(a_ptr, bi * sa_bytes, "tc_gemm.A")?;
-                let b_bi = checked_ptr_add(b_ptr, bi * sb_bytes, "tc_gemm.B")?;
-                let c_bi = checked_ptr_add(c_ptr, bi * sc_bytes, "tc_gemm.C")?;
-                // SAFETY: Valid cuBLAS handle and validated per-batch device addresses.
-                let status = unsafe {
-                    gemm_ex(
-                        state.handle,
-                        ta,
-                        tb,
-                        m,
-                        n,
-                        k,
-                        alpha_ptr,
-                        a_bi as *const c_void,
-                        CUDA_R_16F,
-                        lda,
-                        b_bi as *const c_void,
-                        CUDA_R_16F,
-                        ldb,
-                        beta_ptr,
-                        c_bi as *mut c_void,
-                        CUDA_R_32F,
-                        ldc,
-                        compute_type,
-                        algo,
-                    )
-                };
-                cublas_check(status, "cublasGemmEx")?;
-            }
-            batch_u
-        } else {
-            return Err(FireError::BackendUnavailable(format!(
-                "{MUON_OP}: cuBLAS GemmStridedBatchedEx/GemmEx is unavailable for TC mode"
-            )));
-        };
-
-        if is_capturing {
-            Ok(calls)
-        } else if syms.cublas_set_stream.is_some() {
-            if cur.is_default() {
-                Ok(calls)
-            } else {
-                // SAFETY: Non-default user stream synchronizes before releasing locks.
-                let post_sync =
-                    unsafe { (self.handle.driver.symbols.cu_stream_synchronize)(launch_stream) };
-                cu_check(post_sync, "cuStreamSynchronize")?;
-                Ok(calls)
-            }
-        } else {
-            // SAFETY: cuBLAS executed on stream 0; synchronize context before releasing locks.
-            let post_sync = unsafe { (self.handle.driver.symbols.cu_ctx_synchronize)() };
-            cu_check(post_sync, "cuCtxSynchronize")?;
-            Ok(calls)
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn muon_sgemm_strided_col_major(
-        &self,
-        a_ptr: u64,
-        b_ptr: u64,
-        c_ptr: u64,
-        m: i32,
-        n: i32,
-        k: i32,
-        ta: CublasOperation,
-        tb: CublasOperation,
-        batch: i32,
-    ) -> FireResult<usize> {
-        let cublas_mutex = self.cublas.as_ref().ok_or_else(|| {
-            FireError::BackendUnavailable(format!(
-                "{MUON_OP}: cuBLAS is not available on cuda:{}",
-                self.ordinal
-            ))
-        })?;
-
-        let lda = if ta == CUBLAS_OP_T { k } else { m };
-        let ldb = if tb == CUBLAS_OP_T { n } else { k };
-        let ldc = m;
-        let stride_a = i64::from(m) * i64::from(k);
-        let stride_b = i64::from(n) * i64::from(k);
-        let stride_c = i64::from(m) * i64::from(n);
-        let one = 1.0f32;
-        let zero = 0.0f32;
-
-        // Lock order: `stream` -> `cublas`, matching `cublas.rs`.
-        let stream_guard = self.handle.stream.lock().unwrap_or_else(|e| e.into_inner());
-        let state = cublas_mutex.lock().unwrap_or_else(|e| e.into_inner());
-        self.handle.bind_context()?;
-
-        let cur = async_rt::current_cuda_stream(self.ordinal);
-        let cur_raw = cur.raw_handle();
-        let launch_stream = if !cur.is_default() && !cur_raw.is_null() {
-            cur_raw
-        } else {
-            *stream_guard
-        };
-        let is_capturing = cur.is_capturing();
-
-        if let Some(set_stream) = state.lib.symbols.cublas_set_stream {
-            // SAFETY: Valid cuBLAS handle and live stream on bound context.
-            let st_stream = unsafe { set_stream(state.handle, launch_stream) };
-            cublas_check(st_stream, "cublasSetStream_v2")?;
-        } else if !is_capturing {
-            // SAFETY: `launch_stream` is valid on the bound context; drain before stream-0 cuBLAS.
-            let pre_sync =
-                unsafe { (self.handle.driver.symbols.cu_stream_synchronize)(launch_stream) };
-            cu_check(pre_sync, "cuStreamSynchronize")?;
-        }
-
-        let syms = state.lib.symbols;
-        let calls = if let Some(sgemm_sb) = syms.cublas_sgemm_strided_batched {
-            // SAFETY: Valid cuBLAS handle on bound context; all batched bounds validated above.
-            let status = unsafe {
-                sgemm_sb(
-                    state.handle,
-                    ta,
-                    tb,
-                    m,
-                    n,
-                    k,
-                    &one,
-                    a_ptr as *const f32,
-                    lda,
-                    stride_a,
-                    b_ptr as *const f32,
-                    ldb,
-                    stride_b,
-                    &zero,
-                    c_ptr as *mut f32,
-                    ldc,
-                    stride_c,
-                    batch,
-                )
-            };
-            cublas_check(status, "cublasSgemmStridedBatched")?;
-            1
-        } else {
-            let batch_u = usize::try_from(batch).map_err(|_| {
-                FireError::InvalidArgument(format!("{MUON_OP}: negative batch {batch}"))
-            })?;
-            let sa_bytes = usize::try_from(stride_a)
-                .ok()
-                .and_then(|v| v.checked_mul(4))
-                .ok_or_else(|| {
-                    FireError::InvalidArgument(format!("{MUON_OP}: stride_a byte overflow"))
-                })?;
-            let sb_bytes = usize::try_from(stride_b)
-                .ok()
-                .and_then(|v| v.checked_mul(4))
-                .ok_or_else(|| {
-                    FireError::InvalidArgument(format!("{MUON_OP}: stride_b byte overflow"))
-                })?;
-            let sc_bytes = usize::try_from(stride_c)
-                .ok()
-                .and_then(|v| v.checked_mul(4))
-                .ok_or_else(|| {
-                    FireError::InvalidArgument(format!("{MUON_OP}: stride_c byte overflow"))
-                })?;
-            for bi in 0..batch_u {
-                let a_bi = checked_ptr_add(a_ptr, bi * sa_bytes, "sgemm.A")?;
-                let b_bi = checked_ptr_add(b_ptr, bi * sb_bytes, "sgemm.B")?;
-                let c_bi = checked_ptr_add(c_ptr, bi * sc_bytes, "sgemm.C")?;
-                // SAFETY: Valid cuBLAS handle and validated per-batch device addresses.
-                let status = unsafe {
-                    (syms.cublas_sgemm)(
-                        state.handle,
-                        ta,
-                        tb,
-                        m,
-                        n,
-                        k,
-                        &one,
-                        a_bi as *const f32,
-                        lda,
-                        b_bi as *const f32,
-                        ldb,
-                        &zero,
-                        c_bi as *mut f32,
-                        ldc,
-                    )
-                };
-                cublas_check(status, "cublasSgemm_v2")?;
-            }
-            batch_u
-        };
-
-        if is_capturing {
-            Ok(calls)
-        } else if syms.cublas_set_stream.is_some() {
-            if cur.is_default() {
-                Ok(calls)
-            } else {
-                // SAFETY: Non-default user stream synchronizes before releasing locks.
-                let post_sync =
-                    unsafe { (self.handle.driver.symbols.cu_stream_synchronize)(launch_stream) };
-                cu_check(post_sync, "cuStreamSynchronize")?;
-                Ok(calls)
-            }
-        } else {
-            // SAFETY: cuBLAS executed on stream 0; synchronize context before releasing locks.
-            let post_sync = unsafe { (self.handle.driver.symbols.cu_ctx_synchronize)() };
-            cu_check(post_sync, "cuCtxSynchronize")?;
-            Ok(calls)
-        }
-    }
-
-    fn launch_muon_pack_half(&self, src_ptr: u64, dst_ptr: u64, n: usize) -> FireResult<usize> {
-        if n == 0 {
-            return Ok(0);
-        }
-        if n.is_multiple_of(4) && src_ptr.is_multiple_of(16) && dst_ptr.is_multiple_of(8) {
-            let n4 = n >> 2;
-            let mut src = src_ptr;
-            let mut dst = dst_ptr;
-            let mut n4_i32 = checked_i32(n4, "pack_half_vec4.n4")?;
-            let grid = grid_1d_unclamped(n4, MUON_OP)?;
-            let mut args = [arg_ptr(&mut src), arg_ptr(&mut dst), arg_ptr(&mut n4_i32)];
-            // SAFETY: `src` is 16-byte aligned and `dst` is 8-byte aligned within validated `work`
-            // bounds; arguments match `fire_cuda_muon_pack_half_vec4`.
-            unsafe {
-                self.launch_cached_kernel(
-                    "fire_cuda_muon_pack_half_vec4",
-                    CUDA_MUON_OPT_SRC,
-                    &[],
-                    grid,
-                    [BLOCK_1D, 1, 1],
-                    0,
-                    &mut args,
-                )?;
-            }
-        } else {
-            let mut src = src_ptr;
-            let mut dst = dst_ptr;
-            let mut n_i32 = checked_i32(n, "pack_half.n")?;
-            let grid = grid_1d_unclamped(n, MUON_OP)?;
-            let mut args = [arg_ptr(&mut src), arg_ptr(&mut dst), arg_ptr(&mut n_i32)];
-            // SAFETY: `src` and `dst` are within validated `work` bounds; arguments match
-            // `fire_cuda_muon_pack_half`.
-            unsafe {
-                self.launch_cached_kernel(
-                    "fire_cuda_muon_pack_half",
-                    CUDA_MUON_OPT_SRC,
-                    &[],
-                    grid,
-                    [BLOCK_1D, 1, 1],
-                    0,
-                    &mut args,
-                )?;
-            }
-        }
-        Ok(1)
-    }
-
-    fn launch_muon_norms_of(
-        &self,
-        x_ptr: u64,
-        parts_ptr: u64,
-        norms_ptr: u64,
-        batch: usize,
-        n: usize,
-    ) -> FireResult<usize> {
-        let chunks = if n < 4096 { 1 } else { (n / 256).min(256) };
-        let chunks_u32 = checked_u32(chunks, MUON_OP, "partial_norm.chunks")?;
-        let batch_u32 = checked_u32(batch, MUON_OP, "partial_norm.batch")?;
-        let mut x = x_ptr;
-        let mut parts = parts_ptr;
-        let mut n_i32 = checked_i32(n, "partial_norm.n")?;
-        let mut partial_args = [arg_ptr(&mut x), arg_ptr(&mut parts), arg_ptr(&mut n_i32)];
-        // SAFETY: `x` holds `batch * n` floats and `parts` holds at least `batch * chunks` floats
-        // inside validated `work`; arguments match `fire_cuda_muon_partial_norm`.
-        unsafe {
-            self.launch_cached_kernel(
-                "fire_cuda_muon_partial_norm",
-                CUDA_MUON_OPT_SRC,
-                &[],
-                [chunks_u32, batch_u32, 1],
-                [BLOCK_1D, 1, 1],
-                0,
-                &mut partial_args,
-            )?;
-        }
-
-        let mut parts2 = parts_ptr;
-        let mut norms = norms_ptr;
-        let mut chunks_i32 = checked_i32(chunks, "finish_norm.chunks")?;
-        let mut finish_args = [
-            arg_ptr(&mut parts2),
-            arg_ptr(&mut norms),
-            arg_ptr(&mut chunks_i32),
-        ];
-        // SAFETY: `parts2` and `norms` reside within validated `work`; arguments match
-        // `fire_cuda_muon_finish_norm`.
-        unsafe {
-            self.launch_cached_kernel(
-                "fire_cuda_muon_finish_norm",
-                CUDA_MUON_OPT_SRC,
-                &[],
-                [batch_u32, 1, 1],
-                [BLOCK_1D, 1, 1],
-                0,
-                &mut finish_args,
-            )?;
-        }
-        Ok(2)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn launch_muon_polynomial(
-        &self,
-        m_ptr: u64,
-        g_ptr: u64,
-        d_i32: i32,
-        a: f32,
-        b: f32,
-        c: f32,
-        acc_out_ptr: u64,
-        sm_out_ptr: u64,
-        write_m: i32,
-        small_blocks: u32,
-    ) -> FireResult<usize> {
-        let mut m = m_ptr;
-        let mut g = g_ptr;
-        let mut d = d_i32;
-        let mut a_v = a;
-        let mut b_v = b;
-        let mut c_v = c;
-        let mut acc_out = acc_out_ptr;
-        let mut sm_out = sm_out_ptr;
-        let mut wm = write_m;
-        let mut args = [
-            arg_ptr(&mut m),
-            arg_ptr(&mut g),
-            arg_ptr(&mut d),
-            arg_ptr(&mut a_v),
-            arg_ptr(&mut b_v),
-            arg_ptr(&mut c_v),
-            arg_ptr(&mut acc_out),
-            arg_ptr(&mut sm_out),
-            arg_ptr(&mut wm),
-        ];
-        // SAFETY: All non-zero device pointers reside within validated `work` bounds and cover
-        // `small = small_blocks * 256` elements; arguments match `fire_cuda_muon_polynomial`.
-        unsafe {
-            self.launch_cached_kernel(
-                "fire_cuda_muon_polynomial",
-                CUDA_MUON_OPT_SRC,
-                &[],
-                [small_blocks, 1, 1],
-                [BLOCK_1D, 1, 1],
-                0,
-                &mut args,
-            )?;
-        }
-        Ok(1)
-    }
-
-    fn launch_muon_residual(
-        &self,
-        y_ptr: u64,
-        x_ptr: u64,
-        a: f32,
-        sx_out_ptr: u64,
-        size_blocks: u32,
-    ) -> FireResult<usize> {
-        let mut y = y_ptr;
-        let mut x = x_ptr;
-        let mut a_v = a;
-        let mut sx_out = sx_out_ptr;
-        let mut args = [
-            arg_ptr(&mut y),
-            arg_ptr(&mut x),
-            arg_ptr(&mut a_v),
-            arg_ptr(&mut sx_out),
-        ];
-        // SAFETY: `y`, `x`, and optional `sx_out` reside within validated `work` bounds and cover
-        // `size = size_blocks * 256` elements; arguments match `fire_cuda_muon_residual`.
-        unsafe {
-            self.launch_cached_kernel(
-                "fire_cuda_muon_residual",
-                CUDA_MUON_OPT_SRC,
-                &[],
-                [size_blocks, 1, 1],
-                [BLOCK_1D, 1, 1],
-                0,
-                &mut args,
-            )?;
-        }
-        Ok(1)
-    }
-
     /// Executes one batched in-place FP32 CUDA Muon optimizer step across `p.grads.len()`
     /// matrices of shape `[rows, cols]`, returning the total kernel + cuBLAS launch count.
     pub(crate) fn launch_muon_f32_step(&self, p: &mut CudaMuonStepParams<'_>) -> FireResult<usize> {
@@ -1162,14 +335,13 @@ impl CudaContext {
         let cols_i32 = checked_i32(p.cols, "cols")?;
         let d_i32 = checked_i32(d, "d")?;
         let l_i32 = checked_i32(l, "l")?;
-        let mat_elems_i32 = checked_i32(mat_elems, "mat_elems")?;
         let _size_i32 = checked_i32(size, "size")?;
         let _small_i32 = checked_i32(small, "small")?;
         let batch_i32 = checked_i32(batch, "batch")?;
         let batch_rows_u32 = checked_u32(batch_rows, MUON_OP, "batch*rows")?;
-        let batch_l_u32 = checked_u32(batch_l, MUON_OP, "batch*l")?;
+        let cols_tiles_u32 = checked_u32(p.cols / 32, MUON_OP, "cols_tiles")?;
         let batch_u32 = checked_u32(batch, MUON_OP, "batch")?;
-        let size_blocks = checked_u32(size / (BLOCK_1D as usize), MUON_OP, "size_blocks")?;
+        let size_vec4_blocks = checked_u32(size / 1024, MUON_OP, "size_vec4_blocks")?;
         let small_blocks = checked_u32(small / (BLOCK_1D as usize), MUON_OP, "small_blocks")?;
 
         self.ensure_pool_nc(p.weights, MUON_OP, "weights")?;
@@ -1249,6 +421,7 @@ impl CudaContext {
 
         let tc = p.tc_level >= 1;
         let tc_full = p.tc_level == 2;
+        let use_bf16 = use_bf16_tc(self, tc);
         let (sx_ptr, sm_ptr, s2_ptr) = if tc {
             let norms_padded = batch.checked_next_multiple_of(8).ok_or_else(|| {
                 FireError::InvalidArgument(format!("{MUON_OP}: norms_padded overflow"))
@@ -1271,7 +444,7 @@ impl CudaContext {
 
         let mut launches = 0usize;
 
-        // Nesterov momentum update and row-norm accumulation.
+        // Pre-loop: Nesterov update, scale prep from row sums, and vectorized equilibrate/normalize/pack.
         {
             let mut mom_arg = mom_ptr;
             let mut x_arg = x_ptr;
@@ -1306,68 +479,17 @@ impl CudaContext {
             }
             launches += 1;
         }
-
-        launches += self.launch_muon_norms_of(x_ptr, y_ptr, norms_ptr, batch, mat_elems)?;
-
-        // Row equilibration.
-        {
-            let mut x_arg = x_ptr;
-            let mut sums_arg = sums_ptr;
-            let mut norms_arg = norms_ptr;
-            let mut rows_arg = rows_i32;
-            let mut cols_arg = cols_i32;
-            let mut args = [
-                arg_ptr(&mut x_arg),
-                arg_ptr(&mut sums_arg),
-                arg_ptr(&mut norms_arg),
-                arg_ptr(&mut rows_arg),
-                arg_ptr(&mut cols_arg),
-            ];
-            // SAFETY: `x`, `sums`, and `norms` reside within validated `work` bounds; arguments
-            // match `fire_cuda_muon_equilibrate`.
-            unsafe {
-                self.launch_cached_kernel(
-                    "fire_cuda_muon_equilibrate",
-                    CUDA_MUON_OPT_SRC,
-                    &[],
-                    [size_blocks, 1, 1],
-                    [BLOCK_1D, 1, 1],
-                    0,
-                    &mut args,
-                )?;
-            }
-            launches += 1;
-        }
-
-        launches += self.launch_muon_norms_of(x_ptr, y_ptr, norms_ptr, batch, mat_elems)?;
-
-        // Matrix normalization (and initial FP16 pack into `sx` when TC is enabled).
-        {
-            let mut x_arg = x_ptr;
-            let mut norms_arg = norms_ptr;
-            let mut n_arg = mat_elems_i32;
-            let mut sx_arg = if tc { sx_ptr } else { 0u64 };
-            let mut args = [
-                arg_ptr(&mut x_arg),
-                arg_ptr(&mut norms_arg),
-                arg_ptr(&mut n_arg),
-                arg_ptr(&mut sx_arg),
-            ];
-            // SAFETY: `x`, `norms`, and optional `sx` reside within validated `work` bounds;
-            // arguments match `fire_cuda_muon_normalize`.
-            unsafe {
-                self.launch_cached_kernel(
-                    "fire_cuda_muon_normalize",
-                    CUDA_MUON_OPT_SRC,
-                    &[],
-                    [size_blocks, 1, 1],
-                    [BLOCK_1D, 1, 1],
-                    0,
-                    &mut args,
-                )?;
-            }
-            launches += 1;
-        }
+        launches += self.launch_muon_pre_loop(
+            x_ptr,
+            sums_ptr,
+            norms_ptr,
+            sx_ptr,
+            rows_i32,
+            cols_i32,
+            batch_u32,
+            size_vec4_blocks,
+            use_bf16,
+        )?;
 
         let (ta_gram, tb_gram) = if p.rows <= p.cols {
             (CUBLAS_OP_T, CUBLAS_OP_N)
@@ -1375,7 +497,8 @@ impl CudaContext {
             (CUBLAS_OP_N, CUBLAS_OP_T)
         };
 
-        // Chunked Newton-Schulz orthogonalization loop.
+        // Chunked Polar Express / Newton-Schulz loop under a single stream + cuBLAS lock hold.
+        let mut session = MuonLoopSession::enter(self, tc, use_bf16, p.chunk == 1)?;
         for start in (0..p.steps).step_by(p.chunk) {
             let end = p.steps.min(start + p.chunk);
             let g_ptr = if p.compact { y_ptr } else { external_ptr };
@@ -1405,13 +528,20 @@ impl CudaContext {
 
             if tc {
                 if start > 0 && p.chunk > 1 {
-                    launches += self.launch_muon_pack_half(x_ptr, sx_ptr, size)?;
+                    launches += session.pack_16(x_ptr, sx_ptr, size)?;
                 }
-                launches += self.muon_tc_gemm_col_major(
-                    sx_ptr, sx_ptr, g_ptr, d_i32, d_i32, l_i32, ta_gram, tb_gram, batch_i32,
-                )?;
+                launches += if start == 0 {
+                    session.gemm_tc_with_bf16_fallback(
+                        x_ptr, sx_ptr, g_ptr, d_i32, d_i32, l_i32, ta_gram, tb_gram, batch_i32,
+                        size,
+                    )?
+                } else {
+                    session.gemm_tc(
+                        sx_ptr, sx_ptr, g_ptr, d_i32, d_i32, l_i32, ta_gram, tb_gram, batch_i32,
+                    )?
+                };
             } else {
-                launches += self.muon_sgemm_strided_col_major(
+                launches += session.gemm_f32(
                     x_ptr, x_ptr, g_ptr, d_i32, d_i32, l_i32, ta_gram, tb_gram, batch_i32,
                 )?;
             }
@@ -1420,8 +550,8 @@ impl CudaContext {
             for j in start..end {
                 if tc {
                     let sg_ptr = if s2_ptr != 0 { s2_ptr } else { sm_ptr };
-                    launches += self.launch_muon_pack_half(g_ptr, sg_ptr, small)?;
-                    launches += self.muon_tc_gemm_col_major(
+                    launches += session.pack_16(g_ptr, sg_ptr, small)?;
+                    launches += session.gemm_tc(
                         sg_ptr,
                         sg_ptr,
                         m_ptr,
@@ -1433,7 +563,7 @@ impl CudaContext {
                         batch_i32,
                     )?;
                 } else {
-                    launches += self.muon_sgemm_strided_col_major(
+                    launches += session.gemm_f32(
                         g_ptr,
                         g_ptr,
                         m_ptr,
@@ -1457,7 +587,7 @@ impl CudaContext {
                 };
                 let poly_sm_out = if fuse_sm { sm_ptr } else { 0u64 };
                 let write_m = i32::from(!fuse_sm);
-                launches += self.launch_muon_polynomial(
+                launches += session.poly_16(
                     m_ptr,
                     g_ptr,
                     d_i32,
@@ -1474,7 +604,7 @@ impl CudaContext {
                     transform_ptr = m_ptr;
                 } else if tc_full {
                     if j + 1 < end {
-                        launches += self.muon_tc_gemm_col_major(
+                        launches += session.gemm_tc(
                             sm_ptr,
                             s2_ptr,
                             tmp_ptr,
@@ -1485,8 +615,8 @@ impl CudaContext {
                             CUBLAS_OP_N,
                             batch_i32,
                         )?;
-                        launches += self.launch_muon_pack_half(tmp_ptr, s2_ptr, small)?;
-                        launches += self.muon_tc_gemm_col_major(
+                        launches += session.pack_16(tmp_ptr, s2_ptr, small)?;
+                        launches += session.gemm_tc(
                             s2_ptr,
                             sm_ptr,
                             g_ptr,
@@ -1499,8 +629,8 @@ impl CudaContext {
                         )?;
                     }
                     if j > start {
-                        launches += self.launch_muon_pack_half(acc_ptr, s2_ptr, small)?;
-                        launches += self.muon_tc_gemm_col_major(
+                        launches += session.pack_16(acc_ptr, s2_ptr, small)?;
+                        launches += session.gemm_tc(
                             sm_ptr,
                             s2_ptr,
                             tmp_ptr,
@@ -1516,7 +646,7 @@ impl CudaContext {
                     transform_ptr = acc_ptr;
                 } else {
                     if j > start {
-                        launches += self.muon_sgemm_strided_col_major(
+                        launches += session.gemm_f32(
                             m_ptr,
                             acc_ptr,
                             tmp_ptr,
@@ -1531,7 +661,7 @@ impl CudaContext {
                     }
                     transform_ptr = acc_ptr;
                     if j + 1 < end {
-                        launches += self.muon_sgemm_strided_col_major(
+                        launches += session.gemm_f32(
                             m_ptr,
                             g_ptr,
                             tmp_ptr,
@@ -1542,7 +672,7 @@ impl CudaContext {
                             CUBLAS_OP_N,
                             batch_i32,
                         )?;
-                        launches += self.muon_sgemm_strided_col_major(
+                        launches += session.gemm_f32(
                             tmp_ptr,
                             m_ptr,
                             g_ptr,
@@ -1559,10 +689,10 @@ impl CudaContext {
 
             if tc {
                 if p.chunk > 1 && !(tc_full && end - start == 1) {
-                    launches += self.launch_muon_pack_half(transform_ptr, sm_ptr, small)?;
+                    launches += session.pack_16(transform_ptr, sm_ptr, small)?;
                 }
                 if p.rows <= p.cols {
-                    launches += self.muon_tc_gemm_col_major(
+                    launches += session.gemm_tc(
                         sx_ptr,
                         sm_ptr,
                         y_ptr,
@@ -1574,7 +704,7 @@ impl CudaContext {
                         batch_i32,
                     )?;
                 } else {
-                    launches += self.muon_tc_gemm_col_major(
+                    launches += session.gemm_tc(
                         sm_ptr,
                         sx_ptr,
                         y_ptr,
@@ -1587,7 +717,7 @@ impl CudaContext {
                     )?;
                 }
             } else if p.rows <= p.cols {
-                launches += self.muon_sgemm_strided_col_major(
+                launches += session.gemm_f32(
                     x_ptr,
                     transform_ptr,
                     y_ptr,
@@ -1599,7 +729,7 @@ impl CudaContext {
                     batch_i32,
                 )?;
             } else {
-                launches += self.muon_sgemm_strided_col_major(
+                launches += session.gemm_f32(
                     transform_ptr,
                     x_ptr,
                     y_ptr,
@@ -1618,117 +748,37 @@ impl CudaContext {
                 } else {
                     0u64
                 };
-                launches += self.launch_muon_residual(
+                launches += session.residual_16(
                     y_ptr,
                     x_ptr,
                     p.coeffs[start][0],
                     res_sx_out,
-                    size_blocks,
+                    size_vec4_blocks,
                 )?;
             }
             std::mem::swap(&mut x_ptr, &mut y_ptr);
         }
+        session.finish()?;
 
-        // Epilogue: re-normalize, track second moment along long axis, and apply cautious decay.
-        launches += self.launch_muon_norms_of(x_ptr, y_ptr, norms_ptr, batch, mat_elems)?;
-
-        let wide_i32 = i32::from(wide);
-        {
-            let mut x_arg = x_ptr;
-            let mut sums_arg = sums_ptr;
-            let mut norms_arg = norms_ptr;
-            let mut d_arg = d_i32;
-            let mut l_arg = l_i32;
-            let mut wide_arg = wide_i32;
-            let mut args = [
-                arg_ptr(&mut x_arg),
-                arg_ptr(&mut sums_arg),
-                arg_ptr(&mut norms_arg),
-                arg_ptr(&mut d_arg),
-                arg_ptr(&mut l_arg),
-                arg_ptr(&mut wide_arg),
-            ];
-            // SAFETY: `x`, `sums`, and `norms` reside within validated `work` bounds; arguments
-            // match `fire_cuda_muon_energy`.
-            unsafe {
-                self.launch_cached_kernel(
-                    "fire_cuda_muon_energy",
-                    CUDA_MUON_OPT_SRC,
-                    &[],
-                    [batch_l_u32, 1, 1],
-                    [BLOCK_1D, 1, 1],
-                    0,
-                    &mut args,
-                )?;
-            }
-            launches += 1;
-        }
-
-        {
-            let mut sums_arg = sums_ptr;
-            let mut v_arg = var_ptr;
-            let mut beta_arg = p.beta;
-            let mut d_arg = d_i32;
-            let mut l_arg = l_i32;
-            let mut args = [
-                arg_ptr(&mut sums_arg),
-                arg_ptr(&mut v_arg),
-                arg_ptr(&mut beta_arg),
-                arg_ptr(&mut d_arg),
-                arg_ptr(&mut l_arg),
-            ];
-            // SAFETY: `sums` resides within `work` and `v` points to validated `var` slice;
-            // arguments match `fire_cuda_muon_variance`.
-            unsafe {
-                self.launch_cached_kernel(
-                    "fire_cuda_muon_variance",
-                    CUDA_MUON_OPT_SRC,
-                    &[],
-                    [batch_u32, 1, 1],
-                    [BLOCK_1D, 1, 1],
-                    0,
-                    &mut args,
-                )?;
-            }
-            launches += 1;
-        }
-
-        {
-            let mut p_arg = weights_ptr;
-            let mut x_arg = x_ptr;
-            let mut f_arg = sums_ptr;
-            let mut norms_arg = norms_ptr;
-            let mut d_arg = d_i32;
-            let mut l_arg = l_i32;
-            let mut wide_arg = wide_i32;
-            let mut lr_arg = p.lr;
-            let mut wd_arg = p.wd;
-            let mut args = [
-                arg_ptr(&mut p_arg),
-                arg_ptr(&mut x_arg),
-                arg_ptr(&mut f_arg),
-                arg_ptr(&mut norms_arg),
-                arg_ptr(&mut d_arg),
-                arg_ptr(&mut l_arg),
-                arg_ptr(&mut wide_arg),
-                arg_ptr(&mut lr_arg),
-                arg_ptr(&mut wd_arg),
-            ];
-            // SAFETY: `p` points to validated `weights` slice and `x`/`f`/`norms` reside within
-            // validated `work` bounds; arguments match `fire_cuda_muon_update`.
-            unsafe {
-                self.launch_cached_kernel(
-                    "fire_cuda_muon_update",
-                    CUDA_MUON_OPT_SRC,
-                    &[],
-                    [size_blocks, 1, 1],
-                    [BLOCK_1D, 1, 1],
-                    0,
-                    &mut args,
-                )?;
-            }
-            launches += 1;
-        }
+        // Post-loop: coalesced axis reduction, L1-resident NorMuon variance EMA, and vec4 update.
+        launches += self.launch_muon_post_loop(
+            weights_ptr,
+            x_ptr,
+            sums_ptr,
+            var_ptr,
+            rows_i32,
+            cols_i32,
+            d_i32,
+            l_i32,
+            wide,
+            batch_rows_u32,
+            cols_tiles_u32,
+            batch_u32,
+            size_vec4_blocks,
+            p.beta,
+            p.lr,
+            p.wd,
+        )?;
 
         Ok(launches)
     }
@@ -1737,35 +787,24 @@ impl CudaContext {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::c_char;
+    use std::ffi::{c_char, c_int, c_void};
     use std::mem::{align_of, size_of};
     use std::ptr;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use crate::cuda::driver::{
-        CuDevicePtr, CuResult, CuStream, CublasHandle, CublasSymbols, LoadedCublas,
-        LoadedCudaDriver, CUDA_SUCCESS,
+        CuDevicePtr, CuResult, CuStream, CublasHandle, CublasOperation, CublasStatus,
+        CublasSymbols, LoadedCublas, LoadedCudaDriver, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT,
+        CUBLAS_GEMM_DEFAULT_TENSOR_OP, CUBLAS_STATUS_SUCCESS, CUDA_R_16BF, CUDA_R_16F, CUDA_R_32F,
+        CUDA_SUCCESS,
     };
     use crate::cuda::nvrtc::{
         NvrtcCompiler, NvrtcProgram, NvrtcResult, NvrtcSymbols, NVRTC_SUCCESS,
     };
     use crate::cuda::pool::mock_vram::mock_runtime_symbols;
 
-    const MUON_KERNEL_NAMES: [&str; 12] = [
-        "fire_cuda_muon_nesterov",
-        "fire_cuda_muon_partial_norm",
-        "fire_cuda_muon_finish_norm",
-        "fire_cuda_muon_equilibrate",
-        "fire_cuda_muon_normalize",
-        "fire_cuda_muon_polynomial",
-        "fire_cuda_muon_residual",
-        "fire_cuda_muon_energy",
-        "fire_cuda_muon_variance",
-        "fire_cuda_muon_update",
-        "fire_cuda_muon_pack_half",
-        "fire_cuda_muon_pack_half_vec4",
-    ];
+    const MUON_KERNEL_NAMES: [&str; 1] = ["fire_cuda_muon_nesterov"];
 
     const SAMPLE_COEFFS: [[f32; 3]; 5] = [
         [3.4445, -4.7750, 2.0315],
@@ -2072,8 +1111,8 @@ mod tests {
             || n <= 0
             || k <= 0
             || batch_count <= 0
-            || a_type != CUDA_R_16F
-            || b_type != CUDA_R_16F
+            || (a_type != CUDA_R_16F && a_type != CUDA_R_16BF)
+            || b_type != a_type
             || c_type != CUDA_R_32F
             || (compute_type != CUBLAS_COMPUTE_32F && compute_type != CUDA_R_32F)
             || (algo != CUBLAS_GEMM_DEFAULT_TENSOR_OP && algo != CUBLAS_GEMM_DEFAULT)
@@ -2129,6 +1168,7 @@ mod tests {
                 cublas_create: muon_mock_cublas_create,
                 cublas_destroy: muon_mock_cublas_destroy,
                 cublas_set_stream: with_set_stream.then_some(muon_mock_cublas_set_stream),
+                cublas_set_workspace: None,
                 cublas_sgemm: muon_mock_cublas_sgemm,
                 cublas_sgemm_strided_batched: with_strided_sb.then_some(muon_mock_cublas_sgemm_sb),
                 cublas_gemm_ex: None,

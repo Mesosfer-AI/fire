@@ -77,8 +77,8 @@ class Optimizer:
         for sid, sav_st in state_dict["state"].items():
             p = id_map.get(sid) if sid in id_map else (id_map.get(int(sid)) if isinstance(sid, str) and sid.isdigit() else None)
             if p is not None:
-                dev = str(p.device)
-                new_state[p] = {k: (v.detach().clone().to(device=dev) if isinstance(v, tcls) else copy.deepcopy(v)) for k, v in sav_st.items()}
+                dev, pdt = str(p.device), str(p.dtype)
+                new_state[p] = {k: (v.detach().clone().to(device=dev, dtype=pdt if (str(v.dtype) in _FLOAT_DTYPES and pdt in _FLOAT_DTYPES) else None) if isinstance(v, tcls) else copy.deepcopy(v)) for k, v in sav_st.items()}
         self.state = new_state
 
     def step(self, closure: Callable[[], Any] | None = None) -> Any: raise NotImplementedError

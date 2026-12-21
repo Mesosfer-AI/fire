@@ -10,7 +10,11 @@ use super::mock_runtime::{clone_vram, read_arg, write_vram};
 ///
 /// # Safety
 /// `params` must match the ABI of `kernel_name` as constructed by `CudaContext::launch_*`.
-pub(super) unsafe fn simulate_cuda_kernel(kernel_name: &str, params: *mut *mut c_void) {
+pub(super) unsafe fn simulate_cuda_kernel(
+    kernel_name: &str,
+    grid: [u32; 3],
+    params: *mut *mut c_void,
+) {
     if params.is_null() {
         return;
     }
@@ -1381,7 +1385,7 @@ pub(super) unsafe fn simulate_cuda_kernel(kernel_name: &str, params: *mut *mut c
             };
             if !handled {
                 // SAFETY: Same contract for Wave 2 (`P2`) CUDA kernels.
-                let _ = unsafe {
+                let p2_handled = unsafe {
                     super::flash_mock_tests::try_eval_mock_p2_kernel(
                         kernel_name,
                         params,
@@ -1389,6 +1393,16 @@ pub(super) unsafe fn simulate_cuda_kernel(kernel_name: &str, params: *mut *mut c
                         write_vram,
                     )
                 };
+                if !p2_handled {
+                    // SAFETY: Same contract for performance-v5 CUDA kernels.
+                    let _ = unsafe {
+                        super::mock_dispatch_perf::try_eval_mock_perf_kernel(
+                            kernel_name,
+                            grid,
+                            params,
+                        )
+                    };
+                }
             }
         }
     }

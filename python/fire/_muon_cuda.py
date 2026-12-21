@@ -99,10 +99,11 @@ class _MuonCudaEngine:
         self._coeff_buf = (c_float * (3 * len(self._coeff_rows)))(*(v for row in self._coeff_rows for v in row))
         self._groups: dict[int, dict[str, Any]] = {}
         self._work_caps: dict[str, int] = {}
+        self._workspaces: dict[str, Any] = {}
+        self._persist_work = os.environ.get("FIRE_MUON_PERSIST_WORK", "").strip() == "1"
 
         from . import nn_utils_ext
 
-        dev_caps: dict[str, int] = {}
         param_ids: set[int] = set()
         layouts: list[list[int]] = []
         opt_state = getattr(opt, "state", None)
@@ -118,7 +119,7 @@ class _MuonCudaEngine:
                 chunk = 3 if (mode == "gram" and l >= 2 * d) else 1
                 compact = (chunk == 1 or l >= 3 * d) and compact_allowed
                 tile, needed = muon_workspace_plan(b, r, c, chunk, compact=compact, tc_level=tc_level)
-                dev_caps[dev] = max(dev_caps.get(dev, 0), needed)
+                self._work_caps[dev] = max(self._work_caps.get(dev, 0), needed)
 
                 weights = self._stack(params)
                 for i, p in enumerate(params):
@@ -138,13 +139,15 @@ class _MuonCudaEngine:
                 param_ids.update(id(p) for p in params)
                 layouts.append([b, r, c, chunk, tile])
 
-        self._work_caps = dict(dev_caps)
-
         self.stats: dict[str, Any] = {
             "enabled": True, "param_ids": param_ids, "mode": mode, "tc": tc_level > 0, "tc_level": tc_level,
             "compact": any(e["compact"] for e in self._groups.values()), "calls": 0, "gram_calls": 0,
-            "fallbacks": 0, "layouts": layouts, "workspace_bytes": sum(cap * 4 for cap in dev_caps.values()),
+            "fallbacks": 0, "layouts": layouts, "workspace_bytes": sum(cap * 4 for cap in self._work_caps.values()),
         }
+
+    def release_workspace(self) -> None:
+        """Releases any lazily cached persistent per-device Muon workspaces."""
+        self._workspaces.clear()
 
     def _sync_buffer(self, state: MutableMapping[str, Any], key: str, buf: Any, dev: str, *, zero_missing: bool = False) -> None:
         existing = state.get(key)
@@ -164,10 +167,7 @@ class _MuonCudaEngine:
         with self._no_grad():
             for entry in self._groups.values():
                 p0 = entry["p0"]
-                st = opt_state.get(p0)
-                if st is None:
-                    st = {}
-                    opt_state[p0] = st
+                st = opt_state[p0] if p0 in opt_state else opt_state.setdefault(p0, {})
                 if isinstance(st, MutableMapping):
                     self._sync_buffer(st, "momentum_buffer", entry["mom"], entry["dev"], zero_missing=True)
                     self._sync_buffer(st, "second_momentum_buffer", entry["var"], entry["dev"], zero_missing=True)
@@ -179,8 +179,7 @@ class _MuonCudaEngine:
         return gs
 
     def _run_with_scaled_deferred_grads(self, params: Sequence[Any], gs: float, fn: Callable[[], Any]) -> Any:
-        if gs == 1.0:
-            return fn()
+        if gs == 1.0: return fn()
         deferred_ids = self.stats["param_ids"]
         saved: list[tuple[Any, Any]] = []
         try:
@@ -192,8 +191,7 @@ class _MuonCudaEngine:
                         p.grad = g * gs
             return fn()
         finally:
-            for p, g in saved:
-                p.grad = g
+            for p, g in saved: p.grad = g
 
     def reduce(self, group: dict[str, Any], world_size: int, orig_reduce: Callable[..., Any]) -> Any:
         params = group.get("params") or ()
@@ -225,8 +223,7 @@ class _MuonCudaEngine:
         self, group: dict[str, Any], info: Any, gather_list: Any, rank: int,
         orig_compute: Callable[..., Any], orig_reduce: Callable[..., Any] | None = None,
     ) -> Any:
-        is_fast = isinstance(info, dict) and bool(info.get("_fire_muon_fast"))
-        if not is_fast:
+        if not (isinstance(info, dict) and info.get("_fire_muon_fast")):
             return orig_compute(group, info, gather_list, rank)
         params = list(group["params"])
         gs = self._current_grad_scale()
@@ -242,9 +239,14 @@ class _MuonCudaEngine:
         eff_lr = float(group["lr"]) * (max(1.0, r / c) ** 0.5)
         mode_flags = (int(entry["compact"]) << 2) | int(self.tc_level)
         eff_chunk, tile = min(entry["chunk"], steps), entry["tile"]
-        weights, mom, var = entry["weights"], entry["mom"], entry["var"]
-        with self._no_grad():
-            work = self._empty((self._work_caps[entry["dev"]],), device=entry["dev"], dtype=self._f32_dt)
+        weights, mom, var, dev = entry["weights"], entry["mom"], entry["var"], entry["dev"]
+        raw_p = os.environ.get("FIRE_MUON_PERSIST_WORK")
+        persist = self._persist_work if raw_p is None else raw_p.strip() == "1"
+        work = self._workspaces.get(dev) if persist else (self._workspaces.pop(dev, None), None)[1]
+        if work is None:
+            with self._no_grad():
+                work = self._empty((self._work_caps[dev],), device=dev, dtype=self._f32_dt)
+            if persist: self._workspaces[dev] = work
         momentum, beta2, weight_decay = float(group["momentum"]), float(group["beta2"]), float(group["weight_decay"])
 
         for start in range(0, b, tile):

@@ -4,10 +4,12 @@
 
 pub mod async_rt;
 mod cublas;
+mod cublas_lt_fp8;
 pub mod cusolver;
 pub mod driver;
 pub mod introspect_nccl;
 pub mod kernels;
+pub mod kernels_adamw_vec;
 pub mod kernels_core_ext;
 pub mod kernels_flash_attn;
 pub mod kernels_flex_sparse;
@@ -67,10 +69,12 @@ use fire_alloc::MemoryStatsSnapshot;
 use fire_types::{FireError, FireResult};
 use libloading::Library;
 
+use crate::cuda::cublas_lt_fp8::{LtAlgoCacheKey, LtCachedPlan};
 use crate::cuda::driver::{
-    cu_check, driver_library_candidates, CuContext, CuDevice, CuFunction, CuModule, CuStream,
-    CublasHandle, FnCuDeviceGet, FnCuDeviceGetCount, FnCuDeviceGetName, FnCuDeviceTotalMemV1,
-    FnCuDeviceTotalMemV2, FnCuDriverGetVersion, FnCuInit, TotalMemFn, CUDA_SUCCESS,
+    cu_check, cublas_check, driver_library_candidates, CuContext, CuDevice, CuDevicePtr,
+    CuFunction, CuModule, CuStream, CublasHandle, CublasLtHandle, FnCuDeviceGet,
+    FnCuDeviceGetCount, FnCuDeviceGetName, FnCuDeviceTotalMemV1, FnCuDeviceTotalMemV2,
+    FnCuDriverGetVersion, FnCuInit, TotalMemFn, CUBLAS_STATUS_SUCCESS, CUDA_SUCCESS,
     CU_CTX_SCHED_AUTO, CU_STREAM_DEFAULT,
 };
 use crate::cuda::pool::CudaRuntimeHandle;
@@ -389,7 +393,7 @@ struct LoadedModule {
     function: CuFunction,
 }
 
-type FastModuleKey = (usize, usize, usize, usize);
+type FastModuleKey = (usize, usize, usize, usize, u64);
 
 const MAX_FAST_MODULES: usize = 256;
 
@@ -397,18 +401,168 @@ struct FastModuleEntry {
     function: CuFunction,
     name: String,
     source: String,
+    options: Vec<String>,
 }
 
-struct CublasState {
-    lib: LoadedCublas,
-    handle: CublasHandle,
+/// Number of 8-byte slots in [`Fp8AmaxRing`] (2 KiB ring, 1 async memset per 256 FP8 quant ops).
+pub(crate) const FP8_AMAX_RING_SLOTS: usize = 256;
+
+/// Reusable 256-slot zeroed device ring for FP8 dynamic `amax` reductions on the default stream.
+pub(crate) struct Fp8AmaxRing {
+    pub(crate) buf: Option<Arc<CudaBuffer>>,
+    pub(crate) next_slot: usize,
 }
 
-// SAFETY: `CublasHandle` access is strictly serialized via `Mutex<CublasState>`.
+impl Fp8AmaxRing {
+    pub(crate) const fn new() -> Self {
+        Self {
+            buf: None,
+            next_slot: 0,
+        }
+    }
+}
+
+/// Resolves persistent cuBLAS/cuBLASLt workspace byte size from optional
+/// `FIRE_CUDA_CUBLAS_WORKSPACE_MIB` override (`0` disables) or live device heuristics
+/// (`32 MiB` on `sm_80+` / `> 16 GiB`, `8 MiB` on `sm_75`, `0` on mock drivers).
+pub(crate) fn resolve_cublas_workspace_bytes(
+    env_mib: Option<&str>,
+    total_mem_bytes: usize,
+    compute_capability: (i32, i32),
+    is_live_driver: bool,
+) -> usize {
+    if let Some(bytes) = env_mib
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .and_then(|mib| mib.checked_mul(1024 * 1024))
+    {
+        return bytes;
+    }
+    if !is_live_driver {
+        return 0;
+    }
+    const SIXTEEN_GIB: usize = 16 * 1024 * 1024 * 1024;
+    if compute_capability >= (8, 0) || total_mem_bytes > SIXTEEN_GIB {
+        32 * 1024 * 1024
+    } else if compute_capability >= (7, 5) {
+        8 * 1024 * 1024
+    } else {
+        0
+    }
+}
+
+pub(crate) struct CublasState {
+    // Field drop order: destroy cached cuBLASLt plans before `lib` (`LoadedCublas`) unloads.
+    pub(crate) lt_algo_cache: HashMap<LtAlgoCacheKey, LtCachedPlan>,
+    pub(crate) lib: LoadedCublas,
+    pub(crate) handle: CublasHandle,
+    pub(crate) runtime: Arc<CudaRuntimeHandle>,
+    pub(crate) last_stream: Option<(u64, CuStream)>,
+    pub(crate) workspace: Option<(CuDevicePtr, usize)>,
+    pub(crate) lt_handle: Option<CublasLtHandle>,
+    pub(crate) lt_scale_buf: Option<CuDevicePtr>,
+    workspace_attached: bool,
+    pub(crate) default_stream_pending: bool,
+}
+
+// SAFETY: `CublasHandle`, `CublasLtHandle`, and cached `CuStream` access are strictly serialized
+// via `Mutex<CublasState>`.
 unsafe impl Send for CublasState {}
+
+impl CublasState {
+    pub(crate) fn ensure_stream(
+        &mut self,
+        default_stream: CuStream,
+        stream_id: u64,
+        launch_stream: CuStream,
+        is_capturing: bool,
+    ) -> FireResult<()> {
+        let driver = &self.runtime.driver;
+        if let Some(set_stream) = self.lib.symbols.cublas_set_stream {
+            // Drain pending async default-stream cuBLAS/cuBLASLt work before switching to or
+            // running on a non-default stream that shares `self.workspace`.
+            if !is_capturing
+                && stream_id != 0
+                && self.default_stream_pending
+                && !default_stream.is_null()
+                && default_stream != launch_stream
+            {
+                // SAFETY: Context is bound and `default_stream` is owned by `self.runtime`.
+                let st = unsafe { (driver.symbols.cu_stream_synchronize)(default_stream) };
+                cu_check(st, "cuStreamSynchronize")?;
+                self.default_stream_pending = false;
+            }
+            if self.last_stream != Some((stream_id, launch_stream)) {
+                // SAFETY: Valid cuBLAS handle and live `CUstream` on bound CUDA context.
+                let st = unsafe { set_stream(self.handle, launch_stream) };
+                cublas_check(st, "cublasSetStream_v2")?;
+                self.last_stream = Some((stream_id, launch_stream));
+                // `cublasSetStream_v2` resets any previously bound workspace pointer on the handle.
+                self.workspace_attached = false;
+            }
+        } else if !is_capturing {
+            if !launch_stream.is_null() {
+                // SAFETY: Context is bound and `launch_stream` is live; drain before stream-0 cuBLAS.
+                let st = unsafe { (driver.symbols.cu_stream_synchronize)(launch_stream) };
+                cu_check(st, "cuStreamSynchronize")?;
+                if launch_stream == default_stream {
+                    self.default_stream_pending = false;
+                }
+            }
+            if self.default_stream_pending
+                && !default_stream.is_null()
+                && default_stream != launch_stream
+            {
+                // SAFETY: Context is bound and `default_stream` is owned by `self.runtime`.
+                let st = unsafe { (driver.symbols.cu_stream_synchronize)(default_stream) };
+                cu_check(st, "cuStreamSynchronize")?;
+                self.default_stream_pending = false;
+            }
+        }
+        if !self.workspace_attached && !is_capturing {
+            self.attach_workspace(false);
+        }
+        if stream_id == 0 && !is_capturing && self.lib.symbols.cublas_set_stream.is_some() {
+            self.default_stream_pending = true;
+        }
+        Ok(())
+    }
+
+    fn attach_workspace(&mut self, allow_free_on_fail: bool) {
+        self.workspace_attached = true;
+        if let (Some(set_ws), Some((ptr, bytes))) =
+            (self.lib.symbols.cublas_set_workspace, self.workspace)
+        {
+            if ptr != 0 && bytes > 0 {
+                // SAFETY: Valid cuBLAS handle and raw device workspace on bound CUDA context.
+                let st = unsafe { set_ws(self.handle, ptr as usize as *mut c_void, bytes) };
+                if st != CUBLAS_STATUS_SUCCESS && allow_free_on_fail && self.lt_handle.is_none() {
+                    // SAFETY: `ptr` was allocated via raw `cu_mem_alloc` on this context during init.
+                    unsafe {
+                        let _ = (self.runtime.driver.symbols.cu_mem_free)(ptr);
+                    }
+                    self.workspace = None;
+                }
+            }
+        }
+    }
+}
 
 impl Drop for CublasState {
     fn drop(&mut self) {
+        // Teardown order: bind context, clear cached cuBLASLt plans (destroying layouts &
+        // descriptors while `lt_handle` and `LoadedCublas` are live), destroy cuBLASLt & cuBLAS
+        // handles, re-bind context, then free raw device workspace and scale staging memory
+        // without locking `CudaRuntimeHandle::stream`.
+        let _ = self.runtime.bind_context();
+        self.lt_algo_cache.clear();
+        if let (Some(lt), Some(lt_h)) = (self.lib.lt_symbols, self.lt_handle.take()) {
+            if !lt_h.is_null() {
+                // SAFETY: `lt_h` was created by `cublasLtCreate` and is destroyed once here.
+                unsafe {
+                    let _ = (lt.cublas_lt_destroy)(lt_h);
+                }
+            }
+        }
         if !self.handle.is_null() {
             // SAFETY: `self.handle` was created by `cublasCreate_v2` and is destroyed once here.
             unsafe {
@@ -416,26 +570,47 @@ impl Drop for CublasState {
             }
             self.handle = ptr::null_mut();
         }
+        let _ = self.runtime.bind_context();
+        if let Some((ptr, _)) = self.workspace.take() {
+            if ptr != 0 {
+                // SAFETY: `ptr` was allocated via raw `cu_mem_alloc` on this context.
+                unsafe {
+                    let _ = (self.runtime.driver.symbols.cu_mem_free)(ptr);
+                }
+            }
+        }
+        if let Some(ptr) = self.lt_scale_buf.take() {
+            if ptr != 0 {
+                // SAFETY: `ptr` was allocated via raw `cu_mem_alloc` on this context.
+                unsafe {
+                    let _ = (self.runtime.driver.symbols.cu_mem_free)(ptr);
+                }
+            }
+        }
     }
 }
 
 /// Thread-safe CUDA device execution context owning the shared [`CudaRuntimeHandle`],
 /// [`CudaSlabPool`] VRAM allocator, NVRTC PTX cache, loaded `CUmodule`s, and optional cuBLAS handle.
 ///
-/// Lock order invariant: always acquire `handle.stream` BEFORE `modules`, `ptx_cache`, or `cublas`.
+/// Lock order invariant: always acquire `handle.stream` BEFORE `modules`, `ptx_cache`, or `cublas`;
+/// never acquire `handle.stream` while holding `fp8_amax_ring`.
 pub struct CudaContext {
     ordinal: usize,
     device_name: String,
     driver_version: Option<i32>,
     total_mem_bytes: usize,
     compute_capability: (i32, i32),
-    handle: Arc<CudaRuntimeHandle>,
-    pool: Arc<CudaSlabPool>,
-    nvrtc: Option<NvrtcCompiler>,
-    ptx_cache: Mutex<PtxCache>,
+    has_cublas_lt: bool,
+    // Field drop order: tear down cuBLAS, amax ring, and loaded modules before `pool` and `handle`.
+    cublas: Option<Mutex<CublasState>>,
+    pub(crate) fp8_amax_ring: Mutex<Fp8AmaxRing>,
     modules: Mutex<HashMap<(u64, String), LoadedModule>>,
     fast_modules: Mutex<HashMap<FastModuleKey, FastModuleEntry>>,
-    cublas: Option<Mutex<CublasState>>,
+    ptx_cache: Mutex<PtxCache>,
+    nvrtc: Option<NvrtcCompiler>,
+    pool: Arc<CudaSlabPool>,
+    handle: Arc<CudaRuntimeHandle>,
     bf16_gemm_ex_unsupported: std::sync::atomic::AtomicBool,
 }
 
@@ -580,18 +755,99 @@ impl CudaContext {
 
         let handle = CudaRuntimeHandle::new(ordinal, driver, context, stream);
 
+        let compute_capability = crate::cuda::cuda_get_device_properties(ordinal)
+            .ok()
+            .map(|p| (p.major, p.minor))
+            .unwrap_or((0, 0));
+
+        let effective_cc = if compute_capability == (0, 0)
+            && device_name.split_whitespace().any(|word| word == "T4")
+        {
+            (7, 5)
+        } else {
+            compute_capability
+        };
+
+        let ws_env = std::env::var("FIRE_CUDA_CUBLAS_WORKSPACE_MIB").ok();
+        let ws_bytes = resolve_cublas_workspace_bytes(
+            ws_env.as_deref(),
+            total_mem_bytes,
+            effective_cc,
+            handle.driver.is_live_library(),
+        );
+
+        let mut has_cublas_lt = false;
         let cublas = cublas_lib.and_then(|lib| {
             let mut cublas_handle: CublasHandle = ptr::null_mut();
             // SAFETY: Valid cuBLAS library and output handle pointer on active CUDA context.
             let st = unsafe { (lib.symbols.cublas_create)(&mut cublas_handle) };
-            if st == crate::cuda::driver::CUBLAS_STATUS_SUCCESS && !cublas_handle.is_null() {
-                Some(Mutex::new(CublasState {
-                    lib,
-                    handle: cublas_handle,
-                }))
+            if st != CUBLAS_STATUS_SUCCESS || cublas_handle.is_null() {
+                return None;
+            }
+            let lt_handle = lib.lt_symbols.and_then(|lt| {
+                let mut raw_lt: CublasLtHandle = ptr::null_mut();
+                // SAFETY: Valid cuBLASLt library and output handle slot on active CUDA context.
+                let lt_st = unsafe { (lt.cublas_lt_create)(&mut raw_lt) };
+                if lt_st == CUBLAS_STATUS_SUCCESS && !raw_lt.is_null() {
+                    Some(raw_lt)
+                } else {
+                    None
+                }
+            });
+            has_cublas_lt = lt_handle.is_some();
+            let lt_scale_buf = if lt_handle.is_some() {
+                let mut ptr: CuDevicePtr = 0;
+                // SAFETY: Active CUDA context is bound; raw 32-byte allocation bypasses slab pool.
+                let res = unsafe { (handle.driver.symbols.cu_mem_alloc)(&mut ptr, 32) };
+                if res == CUDA_SUCCESS && ptr != 0 {
+                    Some(ptr)
+                } else {
+                    None
+                }
             } else {
                 None
-            }
+            };
+            let workspace = if ws_bytes > 0
+                && (lib.symbols.cublas_set_workspace.is_some() || lt_handle.is_some())
+            {
+                let mut ptr: CuDevicePtr = 0;
+                // SAFETY: Active CUDA context is bound; raw `cu_mem_alloc` bypasses slab pool.
+                let res = unsafe { (handle.driver.symbols.cu_mem_alloc)(&mut ptr, ws_bytes) };
+                if res == CUDA_SUCCESS && ptr != 0 {
+                    Some((ptr, ws_bytes))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let last_stream = if let Some(set_stream) = lib.symbols.cublas_set_stream {
+                if !stream.is_null() {
+                    // Bind default stream BEFORE initial `cublasSetWorkspace` so the workspace
+                    // stays attached on the default execution path.
+                    // SAFETY: Valid cuBLAS handle and live default `CUstream` on active context.
+                    let st = unsafe { set_stream(cublas_handle, stream) };
+                    (st == CUBLAS_STATUS_SUCCESS).then_some((0u64, stream))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let mut state = CublasState {
+                lt_algo_cache: HashMap::new(),
+                lib,
+                handle: cublas_handle,
+                runtime: Arc::clone(&handle),
+                last_stream,
+                workspace,
+                lt_handle,
+                lt_scale_buf,
+                workspace_attached: false,
+                default_stream_pending: false,
+            };
+            state.attach_workspace(true);
+            Some(Mutex::new(state))
         });
 
         let fingerprint = format!(
@@ -605,18 +861,6 @@ impl CudaContext {
             None => PtxCache::new(fingerprint),
         };
 
-        let compute_capability = crate::cuda::cuda_get_device_properties(ordinal)
-            .ok()
-            .map(|p| (p.major, p.minor))
-            .unwrap_or((0, 0));
-
-        let effective_cc = if compute_capability == (0, 0)
-            && device_name.split_whitespace().any(|word| word == "T4")
-        {
-            (7, 5)
-        } else {
-            compute_capability
-        };
         let pool = CudaSlabPool::for_device(Arc::clone(&handle), total_mem_bytes, effective_cc);
 
         Ok(Arc::new(Self {
@@ -625,13 +869,15 @@ impl CudaContext {
             driver_version,
             total_mem_bytes,
             compute_capability,
-            handle,
-            pool,
-            nvrtc,
-            ptx_cache: Mutex::new(ptx_cache),
+            has_cublas_lt,
+            cublas,
+            fp8_amax_ring: Mutex::new(Fp8AmaxRing::new()),
             modules: Mutex::new(HashMap::new()),
             fast_modules: Mutex::new(HashMap::new()),
-            cublas,
+            ptx_cache: Mutex::new(ptx_cache),
+            nvrtc,
+            pool,
+            handle,
             bf16_gemm_ex_unsupported: std::sync::atomic::AtomicBool::new(false),
         }))
     }
@@ -773,6 +1019,12 @@ impl CudaContext {
 
     /// Frees all idle cached VRAM slabs back to the CUDA Driver.
     pub fn empty_cache(&self) {
+        let old_ring = {
+            let mut ring = self.fp8_amax_ring.lock().unwrap_or_else(|e| e.into_inner());
+            ring.next_slot = 0;
+            ring.buf.take()
+        };
+        drop(old_ring);
         self.pool.empty_cache();
     }
 
@@ -899,17 +1151,28 @@ impl CudaContext {
 
         self.handle.bind_context()?;
 
-        let use_fast = options.is_empty() && !kernel_name.contains("fused");
+        let use_fast = !kernel_name.contains("fused");
+        let opt_hash = if options.is_empty() {
+            0
+        } else {
+            nvrtc::fnv1a_64_parts(options)
+        };
         let fast_key: FastModuleKey = (
             kernel_name.as_ptr() as usize,
             kernel_name.len(),
             source.as_ptr() as usize,
             source.len(),
+            opt_hash,
         );
         let fast_hit = if use_fast {
             let fast = self.fast_modules.lock().unwrap_or_else(|e| e.into_inner());
             fast.get(&fast_key)
-                .filter(|e| e.name == kernel_name && e.source == source)
+                .filter(|e| {
+                    e.name == kernel_name
+                        && e.source == source
+                        && e.options.len() == options.len()
+                        && e.options.iter().zip(options.iter()).all(|(a, b)| a == b)
+                })
                 .map(|e| e.function)
         } else {
             None
@@ -922,7 +1185,7 @@ impl CudaContext {
             // PTX cache key without disabling the hot module lookup.
             static SOFT_FP16: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let mut control;
-            let options = if *SOFT_FP16.get_or_init(|| {
+            let compile_options = if *SOFT_FP16.get_or_init(|| {
                 soft_fp16_requested(std::env::var_os("FIRE_CUDA_NATIVE_FP16").as_deref())
             }) {
                 control = options.to_vec();
@@ -933,7 +1196,7 @@ impl CudaContext {
             };
             let ptx_hash = {
                 let cache = self.ptx_cache.lock().unwrap_or_else(|e| e.into_inner());
-                cache.cache_key(kernel_name, source, options)
+                cache.cache_key(kernel_name, source, compile_options)
             };
             let mod_key = (ptx_hash, kernel_name.to_string());
 
@@ -947,14 +1210,18 @@ impl CudaContext {
                 })?;
                 let mut cache = self.ptx_cache.lock().unwrap_or_else(|e| e.into_inner());
                 let (ptx, _compile_us, mut tier) =
-                    cache.get_or_compile(compiler, kernel_name, source, options)?;
+                    cache.get_or_compile(compiler, kernel_name, source, compile_options)?;
 
                 let loaded = match self.load_module_and_function(&ptx, kernel_name) {
                     Ok(m) => m,
                     Err(_) if tier == PtxCacheHit::Disk => {
                         // Corrupt or incompatible persisted `.ptx` on disk: evict, recompile atomically, and retry.
-                        let (fresh_ptx, _, fresh_tier) =
-                            cache.recompile_and_store(compiler, kernel_name, source, options)?;
+                        let (fresh_ptx, _, fresh_tier) = cache.recompile_and_store(
+                            compiler,
+                            kernel_name,
+                            source,
+                            compile_options,
+                        )?;
                         tier = fresh_tier;
                         self.load_module_and_function(&fresh_ptx, kernel_name)?
                     }
@@ -976,6 +1243,7 @@ impl CudaContext {
                             function: func,
                             name: kernel_name.to_string(),
                             source: source.to_string(),
+                            options: options.iter().map(|s| (*s).to_string()).collect(),
                         },
                     );
                 }
@@ -1053,6 +1321,14 @@ impl Drop for CudaContext {
             // Drop cuBLAS handle while CUDA context is bound and stream is synchronized.
             let _ = self.cublas.take();
         }
+        // Return cached FP8 amax ring slab to `self.pool` outside `stream_guard` and
+        // `fp8_amax_ring` lock before `empty_cache()` frees idle slabs.
+        let ring_buf = {
+            let mut ring = self.fp8_amax_ring.lock().unwrap_or_else(|e| e.into_inner());
+            ring.next_slot = 0;
+            ring.buf.take()
+        };
+        drop(ring_buf);
         // Release idle pooled VRAM slabs while `self.handle` keeps context & stream alive.
         // Live `CudaBuffer`s still hold `Arc<CudaSlabPool>` -> `Arc<CudaRuntimeHandle>`, so
         // `cuStreamDestroy_v2` / `cuCtxDestroy_v2` defer until the very last buffer drops.

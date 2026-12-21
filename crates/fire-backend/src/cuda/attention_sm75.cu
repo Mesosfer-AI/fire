@@ -1,4 +1,4 @@
-// NVRTC SM75+ (FP16) / SM80+ (BF16), BHTD 16-bit inputs, D=128. Only whole 32-row tiles.
+// NVRTC SM75+ (FP16) / SM80+ (BF16), BHTD/BTHD 16-bit inputs, D=128. Only whole 32-row tiles.
 // Each warp produces a 16x8 score block, then a 16x32 gradient block.
 // MMA fragment layout: lane 4*r+c owns columns 2*c:{2*c+1}, rows r,r+8.
 typedef unsigned short HalfBits;
@@ -15,6 +15,10 @@ __device__ __forceinline__ float load16(HalfBits x) { return fire_f16_to_f32(x);
 __device__ __forceinline__ HalfBits store16(float x) { return fire_f32_to_f16(x); }
 #define FIRE_DS_LO_SCALE 32768.f
 #define FIRE_DS_INV_LO_SCALE (1.f / 32768.f)
+#endif
+
+#if defined(FIRE_ATTN_REUSE) && !defined(FIRE_DQ_TILES)
+#error "FIRE_ATTN_REUSE requires FIRE_DQ_TILES"
 #endif
 
 __device__ __forceinline__ unsigned pair16(HalfBits a, HalfBits b) {
@@ -49,11 +53,21 @@ __device__ __forceinline__ int swizzle(int row, int col) {
     return row*128 + (col ^ ((row & 7)*8));
 }
 
-__device__ __forceinline__ void stage(HalfBits* dst, const HalfBits* src) {
+__device__ __forceinline__ Index head_setup(
+    const HalfBits*& ptr, Index b_idx, Index h_x, Index H_x, Index bh_x, int length, bool bthd) {
+    if (bthd) {
+        ptr += (b_idx * (Index)length * H_x + h_x) * 128;
+        return H_x * 128;
+    }
+    ptr += bh_x * (Index)length * 128;
+    return 128;
+}
+
+__device__ __forceinline__ void stage(HalfBits* dst, const HalfBits* src, Index rs) {
     int col = (threadIdx.x%16)*8;
     #pragma unroll
     for (int row=threadIdx.x/16; row<32; row+=16) {
-        const HalfBits* in=src+row*128+col;
+        const HalfBits* in=src+(Index)row*rs+col;
         HalfBits* out=dst+swizzle(row,col);
         if (((Index)src & 15)==0) {
             unsigned a,b,c,d;
@@ -94,14 +108,17 @@ __device__ __forceinline__ void matrix2(const HalfBits* ptr, unsigned& a, unsign
 }
 
 // Same reduction order as P3's four nonzero warp sums for a 128-element row.
-__device__ __forceinline__ void row_delta(float* delta, const HalfBits* go, const HalfBits* out) {
+__device__ __forceinline__ void row_delta(
+    float* delta, const HalfBits* go, const HalfBits* out, Index go_rs, Index out_rs) {
     int lane=threadIdx.x%32;
     for (int r=threadIdx.x/32; r<32; r+=8) {
+        Index go_row=(Index)r*go_rs;
+        Index out_row=(Index)r*out_rs;
         float parts[4];
         #pragma unroll
         for (int j=0; j<4; ++j) {
-            int i=r*128+j*32+lane;
-            parts[j]=fire_p2_warp_sum(load16(go[i])*load16(out[i]));
+            int d=j*32+lane;
+            parts[j]=fire_p2_warp_sum(load16(go[go_row+d])*load16(out[out_row+d]));
         }
         if (lane==0) delta[r]=(parts[0]+parts[2])+(parts[1]+parts[3]);
     }
@@ -111,9 +128,15 @@ __device__ __forceinline__ void row_delta(float* delta, const HalfBits* go, cons
 // Delta depends only on the query row. Compute it once, preserving the
 // reference reduction order, before the independent K/V CTAs consume it.
 extern "C" __global__ void fire_attention_sm75_delta(
-    const HalfBits* go, const HalfBits* out, float* delta) {
-    Index base = (Index)blockIdx.x * 32;
-    row_delta(delta + base, go + base*128, out + base*128);
+    const HalfBits* go, const HalfBits* out, float* delta,
+    unsigned heads, int length, unsigned bthd_mask) {
+    Index bh = blockIdx.y;
+    Index qi = (Index)blockIdx.x * 32;
+    Index b_idx = bh / heads;
+    Index h_idx = bh % heads;
+    Index go_rs = head_setup(go, b_idx, h_idx, heads, bh, length, (bthd_mask & 8u) != 0);
+    Index out_rs = head_setup(out, b_idx, h_idx, heads, bh, length, (bthd_mask & 16u) != 0);
+    row_delta(delta + bh * (Index)length + qi, go + qi * go_rs, out + qi * out_rs, go_rs, out_rs);
 }
 #endif
 
@@ -121,13 +144,23 @@ extern "C" __global__ void fire_attention_sm75_delta(
 struct __align__(16) SharedTile {
     HalfBits q[32*128], k[32*128], go[32*128];
     // Five 16-byte vectors per row rotate successive rows through all 8 groups.
-    HalfBits high[32*40], low[32*40], p[32*40];
+    HalfBits high[32*40];
+#ifndef FIRE_BF16
+    HalfBits low[32*40];
+#endif
+    HalfBits p[32*40];
     float delta[32];
 };
 static_assert(sizeof(SharedTile)<=32768, "SM75 shared memory budget");
 
-// Four dS values per lane in m16n8k8 operand order, high then residual.
-struct __align__(16) DsFragment { unsigned h0,h1,l0,l1; };
+// Four dS values per lane in m16n8k8 operand order (single BF16 or FP16 high+residual).
+#ifdef FIRE_BF16
+struct __align__(8) DsFragment { unsigned h0, h1; };
+static_assert(sizeof(DsFragment) == 8, "BF16 DsFragment must be 8 bytes");
+#else
+struct __align__(16) DsFragment { unsigned h0, h1, l0, l1; };
+static_assert(sizeof(DsFragment) == 16, "FP16 DsFragment must be 16 bytes");
+#endif
 
 extern "C" __global__ __launch_bounds__(256,2) void fire_attention_sm75_bwd(
     const HalfBits* q, const HalfBits* k, const HalfBits* v, const HalfBits* go,
@@ -139,19 +172,27 @@ extern "C" __global__ __launch_bounds__(256,2) void fire_attention_sm75_bwd(
     const float* lse, const unsigned char* bias,
     float* dq, HalfBits* dk, HalfBits* dv, unsigned heads, int length,
     float scale, int mask, unsigned window, int bias_type,
-    Index stride_b, Index stride_h, Index stride_q, Index stride_k) {
+    Index stride_b, Index stride_h, Index stride_q, Index stride_k,
+    unsigned bthd_mask) {
     __shared__ SharedTile sm;
-    Index bh=blockIdx.y, off=bh*length*128;
-    if (bias) bias += ((bh/heads)*stride_b+(bh%heads)*stride_h)*
+    Index bh=blockIdx.y;
+    Index b_idx=bh/heads;
+    Index h_idx=bh%heads;
+    Index off=bh*(Index)length*128;
+    if (bias) bias += (b_idx*stride_b+h_idx*stride_h)*
                       (bias_type==0 ? 4 : 2);
-    q+=off; k+=off; v+=off; go+=off; lse+=bh*length;
+    Index q_rs=head_setup(q,b_idx,h_idx,heads,bh,length,(bthd_mask & 1u) != 0);
+    Index k_rs=head_setup(k,b_idx,h_idx,heads,bh,length,(bthd_mask & 2u) != 0);
+    Index v_rs=head_setup(v,b_idx,h_idx,heads,bh,length,(bthd_mask & 4u) != 0);
+    Index go_rs=head_setup(go,b_idx,h_idx,heads,bh,length,(bthd_mask & 8u) != 0);
+    lse+=bh*(Index)length;
 #ifdef FIRE_ATTN_REUSE
-    delta+=bh*length;
+    delta+=bh*(Index)length;
 #else
-    out+=off;
+    Index o_rs=head_setup(out,b_idx,h_idx,heads,bh,length,(bthd_mask & 16u) != 0);
 #endif
 #ifdef FIRE_DQ_TILES
-    DsFragment* tiles=reinterpret_cast<DsFragment*>(dq)+bh*length*length/4;
+    DsFragment* tiles=reinterpret_cast<DsFragment*>(dq)+bh*(Index)length*(Index)length/4;
 #else
     dq+=off;
 #endif
@@ -160,12 +201,15 @@ extern "C" __global__ __launch_bounds__(256,2) void fire_attention_sm75_bwd(
     int warp=threadIdx.x/32, r=(threadIdx.x%32)/4, c=(threadIdx.x%4)*2;
     int row=(warp/4)*16+r, col=(warp%4)*8;
     int lane8=threadIdx.x%8, lane16=threadIdx.x%16, row0=(warp/4)*16;
-    Frag high[4]={}, low[4]={}, val[4]={};
-    stage(sm.k,k+ki*128);
+    Frag high[4]={}, val[4]={};
+#ifndef FIRE_BF16
+    Frag low[4]={};
+#endif
+    stage(sm.k,k+(Index)ki*k_rs,k_rs);
 #ifdef FIRE_ATTN_REUSE
     // V is invariant across query tiles. Borrow the Q staging area until
     // every warp has loaded its 8x128 V fragment in MMA operand order.
-    stage(sm.q,v+ki*128);
+    stage(sm.q,v+(Index)ki*v_rs,v_rs);
     __syncthreads();
     unsigned vf[16];
     #pragma unroll
@@ -176,12 +220,12 @@ extern "C" __global__ __launch_bounds__(256,2) void fire_attention_sm75_bwd(
     int start=(mask==1 || mask==2) ? ki : 0;
     for (int qi=start; qi<length; qi+=32) {
         if (mask==2 && window && qi>ki && (unsigned)(qi-ki-31)>=window) break;
-        stage(sm.q,q+qi*128);
-        stage(sm.go,go+qi*128);
+        stage(sm.q,q+(Index)qi*q_rs,q_rs);
+        stage(sm.go,go+(Index)qi*go_rs,go_rs);
 #ifdef FIRE_ATTN_REUSE
         if (threadIdx.x<32) sm.delta[threadIdx.x]=delta[qi+threadIdx.x];
 #else
-        row_delta(sm.delta,go+qi*128,out+qi*128);
+        row_delta(sm.delta,go+(Index)qi*go_rs,out+(Index)qi*o_rs,go_rs,o_rs);
 #endif
         __syncthreads();
         Frag score={}, dp={};
@@ -199,11 +243,14 @@ extern "C" __global__ __launch_bounds__(256,2) void fire_attention_sm75_bwd(
 #ifdef FIRE_ATTN_REUSE
             mma8(dp,g0,g1,vf[j/8]);
 #else
-            mma8(dp,g0,g1,load2(v+(ki+col+r)*128+j+c));
+            mma8(dp,g0,g1,load2(v+(Index)(ki+col+r)*v_rs+j+c));
 #endif
         }
 #ifdef FIRE_DQ_TILES
-        HalfBits hi[4], lo[4];
+        HalfBits hi[4];
+#ifndef FIRE_BF16
+        HalfBits lo[4];
+#endif
 #endif
         #pragma unroll
         for (int j=0; j<4; ++j) {
@@ -211,7 +258,7 @@ extern "C" __global__ __launch_bounds__(256,2) void fire_attention_sm75_bwd(
             int u=qi+i, w=ki+t;
             float p=0.f;
             if (fire_p2_flash_unmasked(u,w,mask,window) && lse[u]!=fire_p2_neg_inf()) {
-                float b=bias ? fire_load_elem(bias,u*stride_q+w*stride_k,bias_type) : 0.f;
+                float b=bias ? fire_load_elem(bias,(Index)u*stride_q+(Index)w*stride_k,bias_type) : 0.f;
                 if (b!=fire_p2_neg_inf()) p=expf((__fmul_rn(score.x[j],scale)+b)-lse[u]);
             }
             int pos=t*40+i;
@@ -219,17 +266,26 @@ extern "C" __global__ __launch_bounds__(256,2) void fire_attention_sm75_bwd(
             float ds=p*(dp.x[j]-sm.delta[i]);
             HalfBits h=store16(ds);
             sm.high[pos]=h;
+#ifndef FIRE_BF16
             HalfBits l=store16((ds-load16(h))*FIRE_DS_LO_SCALE);
             sm.low[pos]=l;
+#endif
 #ifdef FIRE_DQ_TILES
             hi[j]=h;
+#ifndef FIRE_BF16
             lo[j]=l;
+#endif
 #endif
         }
 #ifdef FIRE_DQ_TILES
-        tiles[(qi*length+ki*32)/4+threadIdx.x] =
+#ifdef FIRE_BF16
+        tiles[((Index)qi*length+(Index)ki*32)/4+threadIdx.x] =
+            DsFragment{pair16(hi[0],hi[1]),pair16(hi[2],hi[3])};
+#else
+        tiles[((Index)qi*length+(Index)ki*32)/4+threadIdx.x] =
             DsFragment{pair16(hi[0],hi[1]),pair16(hi[2],hi[3]),
                        pair16(lo[0],lo[1]),pair16(lo[2],lo[3])};
+#endif
 #endif
         __syncthreads();
 #ifdef FIRE_ATTN_REUSE
@@ -238,16 +294,21 @@ extern "C" __global__ __launch_bounds__(256,2) void fire_attention_sm75_bwd(
         #pragma unroll
         for (int j=0; j<32; j+=8) {
             int a=(row0+lane16)*40+j;
-            unsigned h0,h1,l0,l1,p0,p1;
+            unsigned h0,h1,p0,p1;
             matrix2<false>(sm.high+a,h0,h1);
+#ifndef FIRE_BF16
+            unsigned l0,l1;
             matrix2<false>(sm.low+a,l0,l1);
+#endif
             matrix2<false>(sm.p+a,p0,p1);
             #pragma unroll
             for (int b=0; b<4; ++b) {
                 int ix=swizzle(j+lane8,col*4+b*8);
                 unsigned x=matrix1<true>(sm.q+ix);
                 mma8(high[b],h0,h1,x);
+#ifndef FIRE_BF16
                 mma8(low[b],l0,l1,x);
+#endif
                 mma8(val[b],p0,p1,matrix1<true>(sm.go+ix));
             }
         }
@@ -256,7 +317,10 @@ extern "C" __global__ __launch_bounds__(256,2) void fire_attention_sm75_bwd(
         #pragma unroll
         for (int b=0; b<4; ++b) {
 #ifndef FIRE_DQ_TILES
-            Frag qh={}, ql={};
+            Frag qh={};
+#ifndef FIRE_BF16
+            Frag ql={};
+#endif
 #endif
             int d=col*4+b*8;
             #pragma unroll
@@ -267,8 +331,10 @@ extern "C" __global__ __launch_bounds__(256,2) void fire_attention_sm75_bwd(
                 unsigned left,right;
                 matrix2<false>(sm.high+a,left,right);
                 mma8(high[b],left,right,x);
+#ifndef FIRE_BF16
                 matrix2<false>(sm.low+a,left,right);
                 mma8(low[b],left,right,x);
+#endif
                 matrix2<false>(sm.p+a,left,right);
                 mma8(val[b],left,right,matrix1<true>(sm.go+ix));
 #ifndef FIRE_DQ_TILES
@@ -276,15 +342,21 @@ extern "C" __global__ __launch_bounds__(256,2) void fire_attention_sm75_bwd(
                 unsigned y=matrix1<true>(sm.k+ix);
                 matrix2<true>(sm.high+at,left,right);
                 mma8(qh,left,right,y);
+#ifndef FIRE_BF16
                 matrix2<true>(sm.low+at,left,right);
                 mma8(ql,left,right,y);
+#endif
 #endif
             }
 #ifndef FIRE_DQ_TILES
             #pragma unroll
             for (int j=0; j<4; ++j) {
-                int ix=(qi+row+8*(j/2))*128+d+c+(j%2);
+                Index ix=(Index)(qi+row+8*(j/2))*128+d+c+(j%2);
+#ifdef FIRE_BF16
+                atomicAdd(dq+ix,scale*qh.x[j]);
+#else
                 atomicAdd(dq+ix,scale*(qh.x[j]+ql.x[j]*FIRE_DS_INV_LO_SCALE));
+#endif
             }
 #endif
         }
@@ -295,8 +367,12 @@ extern "C" __global__ __launch_bounds__(256,2) void fire_attention_sm75_bwd(
     for (int b=0; b<4; ++b) {
         #pragma unroll
         for (int j=0; j<4; ++j) {
-            int ix=(ki+row+8*(j/2))*128+col*4+8*b+c+(j%2);
+            Index ix=(Index)(ki+row+8*(j/2))*128+col*4+8*b+c+(j%2);
+#ifdef FIRE_BF16
+            dk[ix]=store16(scale*high[b].x[j]);
+#else
             dk[ix]=store16(scale*(high[b].x[j]+low[b].x[j]*FIRE_DS_INV_LO_SCALE));
+#endif
             dv[ix]=store16(val[b].x[j]);
         }
     }
@@ -307,29 +383,36 @@ extern "C" __global__ __launch_bounds__(256,2) void fire_attention_sm75_bwd(
 // masked-out tiles do not have initialized fragments in the workspace.
 extern "C" __global__ void fire_attention_sm75_dq(
     const DsFragment* tiles, const HalfBits* k, HalfBits* dq, int length,
-    float scale, int mask, unsigned window) {
+    float scale, int mask, unsigned window, unsigned heads, unsigned bthd_mask) {
     __shared__ __align__(16) HalfBits sk[32*128];
     Index bh=blockIdx.y;
+    Index b_idx=bh/heads;
+    Index h_idx=bh%heads;
     int qi=blockIdx.x*32;
-    tiles+=(bh*length+qi)*length/4;
-    k+=bh*length*128;
-    dq+=(bh*length+qi)*128;
+    tiles+=(bh*(Index)length+qi)*(Index)length/4;
+    Index k_rs=head_setup(k,b_idx,h_idx,heads,bh,length,(bthd_mask & 2u) != 0);
+    dq+=(bh*(Index)length+qi)*128;
     int warp=threadIdx.x/32, lane=threadIdx.x%32;
     int row=(warp/4)*16+lane/4, col=(warp%4)*32;
-    Frag high[4]={}, low[4]={};
+    Frag high[4]={};
+#ifndef FIRE_BF16
+    Frag low[4]={};
+#endif
     for (int ki=0; ki<length; ki+=32) {
         if ((mask==1 || mask==2) && ki>qi) break;
         if (mask==2 && window && qi>ki && (unsigned)(qi-ki-31)>=window) continue;
-        stage(sk,k+ki*128);
+        stage(sk,k+(Index)ki*k_rs,k_rs);
         __syncthreads();
         #pragma unroll
         for (int j=0; j<32; j+=8) {
-            DsFragment ds=tiles[ki*8+(warp/4)*128+j*4+lane];
+            DsFragment ds=tiles[(Index)ki*8+(warp/4)*128+j*4+lane];
             #pragma unroll
             for (int b=0; b<4; ++b) {
                 unsigned x=matrix1<true>(sk+swizzle(j+lane%8,col+b*8));
                 mma8(high[b],ds.h0,ds.h1,x);
+#ifndef FIRE_BF16
                 mma8(low[b],ds.l0,ds.l1,x);
+#endif
             }
         }
         __syncthreads();
@@ -339,17 +422,21 @@ extern "C" __global__ void fire_attention_sm75_dq(
         #pragma unroll
         for (int j=0; j<4; ++j) {
             int ix=(row+8*(j/2))*128+col+8*b+2*(lane%4)+(j%2);
+#ifdef FIRE_BF16
+            dq[ix]=store16(scale*high[b].x[j]);
+#else
             dq[ix]=store16(scale*(high[b].x[j]+low[b].x[j]*FIRE_DS_INV_LO_SCALE));
+#endif
         }
     }
 }
 #endif
 
-__device__ __forceinline__ void stage128(HalfBits* dst, const HalfBits* src) {
+__device__ __forceinline__ void stage128(HalfBits* dst, const HalfBits* src, Index rs) {
     int col = (threadIdx.x % 16) * 8;
     #pragma unroll
     for (int row = threadIdx.x / 16; row < 32; row += 8) {
-        const HalfBits* in = src + row * 128 + col;
+        const HalfBits* in = src + (Index)row * rs + col;
         HalfBits* out = dst + swizzle(row, col);
         if (((Index)src & 15) == 0) {
             unsigned a, b, c, d;
@@ -373,18 +460,20 @@ extern "C" __global__ __launch_bounds__(128, 2) void fire_attention_sm75_fwd(
     const HalfBits* q, const HalfBits* k, const HalfBits* v, const unsigned char* bias,
     HalfBits* out, float* lse, unsigned heads, unsigned kv_heads, int length,
     float scale, int mask, unsigned window, int bias_type,
-    Index stride_b, Index stride_h, Index stride_q, Index stride_k) {
+    Index stride_b, Index stride_h, Index stride_q, Index stride_k,
+    unsigned bthd_mask) {
     __shared__ __align__(16) HalfBits skv[32 * 128];
     Index bh = blockIdx.y;
     Index b_idx = bh / heads;
     Index h_idx = bh % heads;
     Index gqa_ratio = heads / kv_heads;
-    Index kv_bh = b_idx * kv_heads + (h_idx / gqa_ratio);
-    q += bh * length * 128;
-    out += bh * length * 128;
-    lse += bh * length;
-    k += kv_bh * length * 128;
-    v += kv_bh * length * 128;
+    Index kv_h = h_idx / gqa_ratio;
+    Index kv_bh = b_idx * kv_heads + kv_h;
+    Index q_rs = head_setup(q, b_idx, h_idx, heads, bh, length, (bthd_mask & 1u) != 0);
+    Index k_rs = head_setup(k, b_idx, kv_h, kv_heads, kv_bh, length, (bthd_mask & 2u) != 0);
+    Index v_rs = head_setup(v, b_idx, kv_h, kv_heads, kv_bh, length, (bthd_mask & 4u) != 0);
+    out += bh * (Index)length * 128;
+    lse += bh * (Index)length;
     if (bias) bias += (b_idx * stride_b + h_idx * stride_h) * (bias_type == 0 ? 4 : 2);
 
     int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -394,7 +483,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void fire_attention_sm75_fwd(
     bool active = (qi_w < length);
 
     unsigned qf[16][2];
-    stage128(skv, q + (Index)qi_cta * 128);
+    stage128(skv, q + (Index)qi_cta * q_rs, q_rs);
     __syncthreads();
     if (warp < 2) {
         #pragma unroll
@@ -403,7 +492,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void fire_attention_sm75_fwd(
     }
     __syncthreads();
     if (qi_cta + 32 < length) {
-        stage128(skv, q + (Index)(qi_cta + 32) * 128);
+        stage128(skv, q + (Index)(qi_cta + 32) * q_rs, q_rs);
         __syncthreads();
         if (warp >= 2) {
             #pragma unroll
@@ -424,7 +513,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void fire_attention_sm75_fwd(
     float l_prev[2] = {0.f, 0.f};
 
     for (int ki = start_k; ki < end_k; ki += 32) {
-        stage128(skv, k + (Index)ki * 128);
+        stage128(skv, k + (Index)ki * k_rs, k_rs);
         __syncthreads();
         bool warp_has_key = active
             && !((mask == 1 || mask == 2) && ki >= qi_w + 16)
@@ -510,7 +599,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void fire_attention_sm75_fwd(
             }
         }
         __syncthreads();
-        stage128(skv, v + (Index)ki * 128);
+        stage128(skv, v + (Index)ki * v_rs, v_rs);
         __syncthreads();
         if (warp_has_key) {
             #pragma unroll

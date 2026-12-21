@@ -61,6 +61,86 @@ impl GradNode for CrossEntropyExtBackward {
     }
 }
 
+fn softcap15_ce_backward_differentiable(
+    grad_output: &Tensor,
+    raw_x: &Tensor,
+    targets: &Tensor,
+    rows: usize,
+    vocab: usize,
+    opts: CrossEntropyOpts,
+) -> FireResult<Tensor> {
+    let orig_dims = raw_x.dims();
+    let orig_dtype = raw_x.dtype();
+    if rows == 0 || vocab == 0 {
+        return Tensor::zeros(orig_dims, orig_dtype, raw_x.device());
+    }
+
+    let logits = raw_x.to_dtype(DType::F32)?.reshape(&[rows, vocab])?;
+    let cap = crate::ops::scalar_const_like(15.0, &logits)?;
+    let y = logits.div(&cap)?.tanh()?;
+    let z = y.mul(&cap)?;
+    let probs = z.softmax(-1)?;
+
+    let (q, mask, valid_count) = no_grad(|| -> FireResult<(Tensor, Tensor, usize)> {
+        let dev = logits.device();
+        let tgt_vals = targets.to_i64_vec()?;
+        if tgt_vals.len() != rows {
+            return Err(FireError::ShapeMismatch(format!(
+                "softcap15_ce backward: targets len {} != rows {rows}",
+                tgt_vals.len()
+            )));
+        }
+        let eps = opts.label_smoothing;
+        let smooth_w = eps / (vocab as f32);
+        let target_w = 1.0f32 - eps;
+        let mut q_vals = vec![0.0f32; rows * vocab];
+        let mut mask_vals = vec![0.0f32; rows];
+        let mut valid_count = 0usize;
+        for (r, &t) in tgt_vals.iter().enumerate() {
+            if t == opts.ignore_index || t < 0 || (t as usize) >= vocab {
+                continue;
+            }
+            valid_count += 1;
+            mask_vals[r] = 1.0f32;
+            let base = r * vocab;
+            if smooth_w != 0.0 {
+                q_vals[base..base + vocab].fill(smooth_w);
+            }
+            q_vals[base + (t as usize)] += target_w;
+        }
+        let q_t = Tensor::from_f32(&q_vals, &[rows, vocab], dev)?;
+        let m_t = Tensor::from_f32(&mask_vals, &[rows, 1], dev)?;
+        Ok((q_t, m_t, valid_count))
+    })?;
+
+    let go_f32 = if grad_output.dtype() == DType::F32 {
+        grad_output.clone()
+    } else {
+        grad_output.to_dtype(DType::F32)?
+    };
+    let row_scale = match opts.reduction {
+        ReductionMode::None => go_f32.reshape(&[rows, 1])?.mul(&mask)?,
+        ReductionMode::Sum => go_f32.reshape(&[1, 1])?.mul(&mask)?,
+        ReductionMode::Mean => {
+            let inv_valid = Tensor::full(
+                &[1, 1],
+                1.0f32 / (valid_count.max(1) as f32),
+                logits.device(),
+            )?;
+            go_f32.reshape(&[1, 1])?.mul(&inv_valid)?.mul(&mask)?
+        }
+    };
+
+    let grad_sc = probs.sub(&q)?.mul(&row_scale)?;
+    let one = crate::ops::scalar_const_like(1.0, &y)?;
+    let dx = grad_sc.mul(&one.sub(&y.square()?)?)?.reshape(orig_dims)?;
+    if orig_dtype == DType::F32 {
+        Ok(dx)
+    } else {
+        dx.to_dtype(orig_dtype)
+    }
+}
+
 struct Softcap15CrossEntropyBackward {
     state: SavedSlot<(Tensor, SavedTensor, SavedTensor)>,
     rows: usize,
@@ -83,24 +163,69 @@ impl GradNode for Softcap15CrossEntropyBackward {
         let raw_x = saved_raw_x.check_and_get()?;
         let targets = saved_targets.check_and_get()?;
         if is_grad_enabled() {
-            let sc = raw_x.softcap15()?;
-            let sc_2d = sc.reshape(&[self.rows, self.vocab])?;
-            let grad_buf = Tensor::with_views(&[grad_output, &sc_2d, targets], |views| {
-                fire_backend::run_cross_entropy_ext_backward(
-                    views[0], views[1], views[2], self.opts,
-                )
-            })?;
-            let grad_sc = Tensor::from_storage_buffer(grad_buf, raw_x.shape().clone(), DType::F32);
-            let logits = raw_x.to_dtype(DType::F32)?;
-            let cap = crate::ops::scalar_const_like(15.0, &logits)?;
-            let y = logits.div(&cap)?.tanh()?;
-            let one = crate::ops::scalar_const_like(1.0, &y)?;
-            let dx = grad_sc.mul(&cap)?.mul(&one.sub(&y.square()?)?)?.div(&cap)?;
-            return Ok(vec![Some(dx.to_dtype(raw_x.dtype())?)]);
+            let dx = softcap15_ce_backward_differentiable(
+                grad_output,
+                raw_x,
+                targets,
+                self.rows,
+                self.vocab,
+                self.opts,
+            )?;
+            return Ok(vec![Some(dx)]);
         }
         let grad_buf = Tensor::with_views(&[grad_output, raw_x, targets], |views| {
             fire_backend::run_softcap15_ce_ext_backward_cuda(
                 views[0], views[1], views[2], self.opts, self.rows, self.vocab, 1.0,
+            )
+        })?;
+        let grad_raw = Tensor::from_storage_buffer(grad_buf, raw_x.shape().clone(), raw_x.dtype());
+        Ok(vec![Some(grad_raw)])
+    }
+
+    fn release_variables(&self) {
+        self.state.release();
+    }
+}
+
+type Softcap15CeLseSavedState = (Tensor, SavedTensor, SavedTensor, SavedTensor, SavedTensor);
+
+struct Softcap15CrossEntropyLseBackward {
+    state: SavedSlot<Softcap15CeLseSavedState>,
+    rows: usize,
+    vocab: usize,
+    opts: CrossEntropyOpts,
+}
+
+impl GradNode for Softcap15CrossEntropyLseBackward {
+    fn inputs(&self) -> Vec<Tensor> {
+        self.state
+            .with_ref(|(raw_x, _, _, _, _)| vec![raw_x.clone()])
+            .unwrap_or_default()
+    }
+
+    fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
+        let (raw_x_orig, saved_raw_x, saved_targets, saved_lse, saved_vc) = self.state.get()?;
+        if !raw_x_orig.requires_grad() {
+            return Ok(vec![None]);
+        }
+        let raw_x = saved_raw_x.check_and_get()?;
+        let targets = saved_targets.check_and_get()?;
+        if is_grad_enabled() {
+            let dx = softcap15_ce_backward_differentiable(
+                grad_output,
+                raw_x,
+                targets,
+                self.rows,
+                self.vocab,
+                self.opts,
+            )?;
+            return Ok(vec![Some(dx)]);
+        }
+        let lse = saved_lse.check_and_get()?;
+        let valid_count = saved_vc.check_and_get()?;
+        let grad_buf = Tensor::with_views(&[grad_output, raw_x, targets, lse, valid_count], |v| {
+            fire_backend::run_softcap15_ce_backward_lse_cuda(
+                v[0], v[1], v[2], v[3], v[4], self.opts, self.rows, self.vocab, 1.0,
             )
         })?;
         let grad_raw = Tensor::from_storage_buffer(grad_buf, raw_x.shape().clone(), raw_x.dtype());
@@ -158,6 +283,48 @@ impl GradNode for EmbeddingBackward {
             }
             Err(e) => return Err(e),
         };
+        let grad_weight = Tensor::from_storage_buffer(
+            grad_buf,
+            Shape::new(&[self.vocab_size, self.embed_dim]),
+            self.weight_dtype,
+        );
+        Ok(vec![Some(grad_weight)])
+    }
+
+    fn release_variables(&self) {
+        self.state.release();
+    }
+}
+
+struct EmbeddingCastBackward {
+    state: SavedSlot<(Tensor, SavedTensor)>,
+    vocab_size: usize,
+    embed_dim: usize,
+    weight_dtype: DType,
+}
+
+impl GradNode for EmbeddingCastBackward {
+    fn inputs(&self) -> Vec<Tensor> {
+        self.state
+            .with_ref(|(weight, _)| vec![weight.clone()])
+            .unwrap_or_default()
+    }
+
+    fn backward(&self, grad_output: &Tensor) -> FireResult<Vec<Option<Tensor>>> {
+        let (weight_orig, saved_indices) = self.state.get()?;
+        if !weight_orig.requires_grad() {
+            return Ok(vec![None]);
+        }
+        let indices = saved_indices.check_and_get()?;
+        let grad_buf = Tensor::with_views(&[grad_output, indices], |v| {
+            fire_backend::run_embedding_backward_typed(
+                v[0],
+                v[1],
+                self.vocab_size,
+                self.embed_dim,
+                self.weight_dtype,
+            )
+        })?;
         let grad_weight = Tensor::from_storage_buffer(
             grad_buf,
             Shape::new(&[self.vocab_size, self.embed_dim]),
@@ -422,6 +589,81 @@ impl Tensor {
         Ok(Self::from_buffer_with_grad(
             out_buf, out_shape, out_dtype, grad_fn,
         ))
+    }
+
+    /// Fused `cross_entropy(15 * tanh(self / 15), targets)` over `[N, V]` logits and `[N]` targets.
+    ///
+    /// On CUDA with FP16/BF16 logits, runs a fused forward kernel without materializing FP32 logits
+    /// and saves per-row LSE and valid-target count for single-pass backward.
+    pub fn softcap15_cross_entropy(
+        &self,
+        targets: &Tensor,
+        opts: CrossEntropyOpts,
+    ) -> FireResult<Self> {
+        validate_same_device("softcap15_cross_entropy", self, targets)?;
+        validate_float_dtype("softcap15_cross_entropy", self)?;
+        if !matches!(targets.dtype(), DType::I32 | DType::I64) {
+            return Err(FireError::DTypeMismatch(format!(
+                "softcap15_cross_entropy targets must be I32 or I64, got {}",
+                targets.dtype()
+            )));
+        }
+        if self.rank() != 2 || targets.rank() != 1 || self.dims()[0] != targets.dims()[0] {
+            return Err(FireError::ShapeMismatch(format!(
+                "softcap15_cross_entropy expects logits [N, V] and targets [N], got {} and {}",
+                self.shape(),
+                targets.shape()
+            )));
+        }
+        if !opts.label_smoothing.is_finite() || !(0.0..=1.0).contains(&opts.label_smoothing) {
+            return Err(FireError::InvalidArgument(format!(
+                "softcap15_cross_entropy label_smoothing must be in [0.0, 1.0], got {}",
+                opts.label_smoothing
+            )));
+        }
+
+        if matches!(self.device(), Device::Cuda(_))
+            && matches!(self.dtype(), DType::F16 | DType::BF16)
+        {
+            let rows = self.dims()[0];
+            let vocab = self.dims()[1];
+            let (loss_shape, loss_buf, lse_buf, vc_buf) =
+                Tensor::with_views(&[self, targets], |v| {
+                    fire_backend::run_softcap15_ce_forward_cuda(v[0], v[1], opts)
+                })?;
+            let grad_fn: Option<Arc<dyn GradNode>> = if is_grad_enabled() && self.requires_grad() {
+                let lse_t = Tensor::from_storage_buffer(lse_buf, Shape::new(&[rows]), DType::F32);
+                let vc_t = Tensor::from_storage_buffer(vc_buf, Shape::new(&[1]), DType::U64);
+                Some(Arc::new(Softcap15CrossEntropyLseBackward {
+                    state: SavedSlot::new((
+                        self.clone(),
+                        SavedTensor::save(self)?,
+                        SavedTensor::save(targets)?,
+                        SavedTensor::save(&lse_t)?,
+                        SavedTensor::save(&vc_t)?,
+                    )),
+                    rows,
+                    vocab,
+                    opts,
+                }))
+            } else {
+                drop((lse_buf, vc_buf));
+                None
+            };
+            return Ok(Self::from_buffer_with_grad(
+                loss_buf,
+                loss_shape,
+                DType::F32,
+                grad_fn,
+            ));
+        }
+
+        let x32 = self.to_dtype(DType::F32)?;
+        let cap = crate::ops::scalar_const_like(15.0, &x32)?;
+        x32.div(&cap)?
+            .tanh()?
+            .mul(&cap)?
+            .cross_entropy_ext(targets, opts)
     }
 
     /// Memory-saving chunked `Linear + CrossEntropy` over hidden states `self [N, D]`,
@@ -703,6 +945,62 @@ impl Tensor {
             grad_fn,
         ))
     }
+
+    /// Embedding table lookup with fused output dtype cast (`F32`/`F16`/`BF16`).
+    ///
+    /// On CUDA, writes lookup outputs directly in `out_dtype` and accumulates gradients directly
+    /// into `self.dtype()` without an extra cast pass.
+    pub fn embedding_cast(&self, indices: &Tensor, out_dtype: DType) -> FireResult<Self> {
+        validate_same_device("embedding_cast", self, indices)?;
+        validate_float_dtype("embedding_cast", self)?;
+        if !matches!(
+            out_dtype,
+            DType::F16 | DType::BF16 | DType::F32 | DType::F64
+        ) {
+            return Err(FireError::DTypeMismatch(format!(
+                "embedding_cast: out_dtype must be F16, BF16, F32, or F64, got {out_dtype}"
+            )));
+        }
+        if self.rank() != 2 {
+            return Err(FireError::ShapeMismatch(format!(
+                "embedding_cast weight must be 2D [V, D], got {}",
+                self.shape()
+            )));
+        }
+        if !matches!(indices.dtype(), DType::I32 | DType::I64) {
+            return Err(FireError::DTypeMismatch(format!(
+                "embedding_cast: indices must be I32 or I64, got {}",
+                indices.dtype()
+            )));
+        }
+        if out_dtype == self.dtype() {
+            return self.embedding(indices);
+        }
+
+        if matches!(self.device(), Device::Cuda(_))
+            && matches!(self.dtype(), DType::F32 | DType::F16 | DType::BF16)
+            && matches!(out_dtype, DType::F32 | DType::F16 | DType::BF16)
+        {
+            let (out_shape, out_buf) = Tensor::with_views(&[self, indices], |v| {
+                fire_backend::run_embedding_cast(v[0], v[1], out_dtype)
+            })?;
+            let grad_fn: Option<Arc<dyn GradNode>> = if is_grad_enabled() && self.requires_grad() {
+                Some(Arc::new(EmbeddingCastBackward {
+                    state: SavedSlot::new((self.clone(), SavedTensor::save(indices)?)),
+                    vocab_size: self.dims()[0],
+                    embed_dim: self.dims()[1],
+                    weight_dtype: self.dtype(),
+                }))
+            } else {
+                None
+            };
+            return Ok(Self::from_buffer_with_grad(
+                out_buf, out_shape, out_dtype, grad_fn,
+            ));
+        }
+
+        self.embedding(indices)?.to_dtype(out_dtype)
+    }
 }
 
 #[cfg(test)]
@@ -792,6 +1090,177 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    struct MockCudaGuard {
+        ordinal: usize,
+    }
+
+    impl MockCudaGuard {
+        fn install(ordinal: usize) -> FireResult<Self> {
+            let ctx = fire_backend::cuda::ops_dispatch::new_mock_cuda_context(ordinal)?;
+            let _ = fire_backend::cuda::ops_dispatch::install_test_cuda_context(ordinal, ctx);
+            Ok(Self { ordinal })
+        }
+    }
+
+    impl Drop for MockCudaGuard {
+        fn drop(&mut self) {
+            let _ = fire_backend::cuda::ops_dispatch::remove_test_cuda_context(self.ordinal);
+        }
+    }
+
+    #[test]
+    fn softcap15_ce_create_graph_second_order_and_embedding_cast_validation() -> FireResult<()> {
+        use fire_types::FireError;
+
+        use crate::autograd::grad_ext;
+
+        let _guard = MockCudaGuard::install(883)?;
+        let dev = Device::Cuda(883);
+        let data = [
+            1.5f32, -2.0, 3.0, 0.5, // row 0
+            -1.0, 4.0, 0.0, 2.0, // row 1 (ignored)
+            0.25, 1.0, -0.5, 2.5, // row 2
+        ];
+        let targets = Tensor::from_i64(&[2, -100, 3], &[3], dev)?;
+        let w_none = Tensor::from_f32(&[0.5, 1.5, -0.75], &[3], dev)?;
+        let g_weight = Tensor::from_f32(
+            &[
+                0.2, -0.4, 0.7, 0.1, // row 0
+                0.5, 0.5, 0.5, 0.5, // row 1
+                -0.3, 0.8, -0.2, 0.6, // row 2
+            ],
+            &[3, 4],
+            dev,
+        )?;
+
+        for red in [ReductionMode::Mean, ReductionMode::Sum, ReductionMode::None] {
+            let opts = CrossEntropyOpts {
+                ignore_index: -100,
+                reduction: red,
+                label_smoothing: 0.1,
+            };
+            // Reference 2nd-order derivative via fully differentiable eager ops.
+            let x_ref = Tensor::from_f32(&data, &[3, 4], dev)?
+                .to_dtype(DType::F16)?
+                .detach()
+                .with_requires_grad(true);
+            let logits_ref = x_ref.to_dtype(DType::F32)?;
+            let cap = Tensor::full(&[1], 15.0, dev)?;
+            let z_ref = logits_ref.div(&cap)?.tanh()?.mul(&cap)?;
+            let log_probs = z_ref.log_softmax(-1)?;
+            let q_ref = Tensor::from_f32(
+                &[
+                    0.025, 0.025, 0.925, 0.025, // row 0 target=2
+                    0.0, 0.0, 0.0, 0.0, // row 1 ignored
+                    0.025, 0.025, 0.025, 0.925, // row 2 target=3
+                ],
+                &[3, 4],
+                dev,
+            )?;
+            let row_loss = q_ref.mul(&log_probs)?.neg()?.sum_dim(1, false)?;
+            let loss_ref = match red {
+                ReductionMode::None => row_loss.mul(&w_none)?.sum_dims(&[], false)?,
+                ReductionMode::Sum => row_loss.sum_dims(&[], false)?,
+                ReductionMode::Mean => {
+                    let two = Tensor::full(&[], 2.0, dev)?;
+                    row_loss.sum_dims(&[], false)?.div(&two)?
+                }
+            };
+            let g1_ref = grad_ext(
+                &[loss_ref],
+                std::slice::from_ref(&x_ref),
+                None,
+                false,
+                true,
+                false,
+            )?[0]
+                .clone()
+                .expect("ref g1");
+            let g1_ref_loss = g1_ref
+                .to_dtype(DType::F32)?
+                .mul(&g_weight)?
+                .sum_dims(&[], false)?;
+            let g2_ref = grad_ext(
+                &[g1_ref_loss],
+                std::slice::from_ref(&x_ref),
+                None,
+                false,
+                false,
+                false,
+            )?[0]
+                .clone()
+                .expect("ref g2");
+            let g2_ref_v = g2_ref.to_f32_vec()?;
+
+            for use_lse in [false, true] {
+                let x = Tensor::from_f32(&data, &[3, 4], dev)?
+                    .to_dtype(DType::F16)?
+                    .detach()
+                    .with_requires_grad(true);
+                let raw_loss = if use_lse {
+                    x.softcap15_cross_entropy(&targets, opts)?
+                } else {
+                    x.softcap15()?.cross_entropy_ext(&targets, opts)?
+                };
+                let loss = if red == ReductionMode::None {
+                    raw_loss.mul(&w_none)?.sum_dims(&[], false)?
+                } else {
+                    raw_loss
+                };
+                let g1 = grad_ext(&[loss], std::slice::from_ref(&x), None, false, true, false)?[0]
+                    .clone()
+                    .expect("fused g1");
+                assert!(g1.requires_grad());
+                let g1_loss = g1
+                    .to_dtype(DType::F32)?
+                    .mul(&g_weight)?
+                    .sum_dims(&[], false)?;
+                let g2 = grad_ext(
+                    &[g1_loss],
+                    std::slice::from_ref(&x),
+                    None,
+                    false,
+                    false,
+                    false,
+                )?[0]
+                    .clone()
+                    .expect("fused g2");
+                let g2_v = g2.to_f32_vec()?;
+                assert_eq!(&g2_v[4..8], &[0.0, 0.0, 0.0, 0.0]);
+                for (i, (&a, &b)) in g2_v.iter().zip(&g2_ref_v).enumerate() {
+                    assert!(
+                        (a - b).abs() <= 3e-2,
+                        "red={red:?} lse={use_lse} idx={i}: got {a}, expected {b}"
+                    );
+                }
+            }
+        }
+
+        // Uniform embedding_cast out_dtype validation (including when out_dtype == self.dtype()).
+        let idx = Tensor::from_i64(&[0, 1], &[2], Device::Cpu)?;
+        let w_i32 = Tensor::from_i32(&[1, 2, 3, 4], &[2, 2], Device::Cpu)?;
+        assert!(matches!(
+            w_i32.embedding_cast(&idx, DType::I32),
+            Err(FireError::DTypeMismatch(_))
+        ));
+        let w_fp8 = Tensor::ones(&[2, 2], DType::F32, Device::Cpu)?.to_dtype(DType::F8E4M3Fn)?;
+        assert!(matches!(
+            w_fp8.embedding_cast(&idx, DType::F8E4M3Fn),
+            Err(FireError::DTypeMismatch(_))
+        ));
+        let w_f32 = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[2, 2], Device::Cpu)?;
+        assert!(matches!(
+            w_f32.embedding_cast(&idx, DType::I64),
+            Err(FireError::DTypeMismatch(_))
+        ));
+        let y_f64 = w_f32.embedding_cast(&idx, DType::F64)?;
+        assert_eq!(y_f64.dtype(), DType::F64);
+        let w_f64 = Tensor::from_f64(&[1.0, 2.0, 3.0, 4.0], &[2, 2], Device::Cpu)?;
+        let y_f64_same = w_f64.embedding_cast(&idx, DType::F64)?;
+        assert_eq!(y_f64_same.dtype(), DType::F64);
         Ok(())
     }
 }

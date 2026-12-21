@@ -45,16 +45,15 @@ def queue_post_backward_callback(cb: Callable[[], None]) -> None:
         stack[-1][1].append(cb)
 
 
-def _steal_cloned_handle(t: Tensor) -> int:
-    cloned = t.clone()
-    h = int(cloned._handle)
-    cloned._handle = 0
+def _dup_handle(handle: int) -> int:
+    h = int(_ffi.get_lib().fire_tensor_dup_handle(int(handle)))
+    if h == 0:
+        _ffi.raise_last_error("fire_tensor_dup_handle failed")
     return h
-
-
+def _steal_cloned_handle(t: Tensor) -> int: return _dup_handle(t.handle)
 def _clone_borrowed_handle(handle: int) -> Tensor:
     from .tensor import Tensor
-    return Tensor._from_handle(_ffi.get_lib().fire_tensor_clone(int(handle)))
+    return Tensor(_dup_handle(handle))
 
 
 class RemovableHandle:
@@ -223,12 +222,13 @@ class Function:
     def apply(cls, *args: Any, **kwargs: Any) -> Any:
         from .tensor import Tensor
 
-        ctx = FunctionCtx()
-        with memory.no_grad():
-            raw_out = cls.forward(ctx, *args, **kwargs)
+        ctx, grad_on = FunctionCtx(), memory.is_grad_enabled()
         tensor_positions = [i for i, a in enumerate(args) if isinstance(a, Tensor)]
         in_tensors = [args[i] for i in tensor_positions]
-        needs_grad = memory.is_grad_enabled() and any(t.requires_grad for t in in_tensors)
+        needs_grad = grad_on and any(t.requires_grad for t in in_tensors)
+        ctx.needs_input_grad = tuple(bool(grad_on and isinstance(a, Tensor) and a.requires_grad) for a in args)
+        with memory.no_grad():
+            raw_out = cls.forward(ctx, *args, **kwargs)
 
         if isinstance(raw_out, Tensor):
             out_is_single, out_items = True, [raw_out]

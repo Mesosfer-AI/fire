@@ -25,7 +25,7 @@ use crate::{BinaryOp, StorageBuffer, TensorView};
 #[path = "../softcap.rs"]
 mod softcap;
 
-const ADAMW_MULTI_ELEMS_PER_BLOCK: usize = (BLOCK_1D as usize) * 4;
+const ADAMW_MULTI_ELEMS_PER_BLOCK: usize = (BLOCK_1D as usize) * 8;
 const ADAMW_MULTI_MAX_BLOCKS: u64 = 65_535 * 1024;
 
 pub(crate) struct CudaAdamwF32MultiItem<'a> {
@@ -720,6 +720,20 @@ impl CudaContext {
             )));
         }
         let [mut param_ptr, mut grad_ptr, mut first_ptr, mut second_ptr] = ptrs;
+        let aligned16 = ((param_ptr | grad_ptr | first_ptr | second_ptr) & 15) == 0;
+        let vec: usize = if aligned16 && (param_dt | grad_dt | first_dt | second_dt) == 0 {
+            4
+        } else if aligned16
+            && matches!(param_dt, 1 | 2)
+            && matches!(first_dt, 1 | 2)
+            && matches!(second_dt, 1 | 2)
+            && matches!(grad_dt, 0..=2)
+        {
+            8
+        } else {
+            1
+        };
+        let grid = grid_1d_strided(numel.div_ceil(vec), OP)?;
         let mut n = checked_u64(numel, OP, "numel")?;
         let [mut decay, mut first_weight, mut second_weight, mut bias2, mut epsilon, mut negative_step_size] =
             coefficients;
@@ -747,7 +761,7 @@ impl CudaContext {
                 "fire_cuda_adamw_f32_step",
                 CUDA_NANOCHAT_ADAMW_F32_SRC,
                 &[],
-                grid_1d_strided(numel, OP)?,
+                grid,
                 [BLOCK_1D, 1, 1],
                 0,
                 &mut args,

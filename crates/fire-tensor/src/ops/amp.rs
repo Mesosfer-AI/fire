@@ -196,6 +196,119 @@ struct CudaUnscaleWork {
     read_only: bool,
 }
 
+struct CoalescedCudaSpan<'a> {
+    storage_id: u64,
+    storage: &'a Storage,
+    offset: usize,
+    numel: usize,
+    dtype: DType,
+    read_only: bool,
+}
+
+#[inline]
+fn tensor_byte_range(t: &Tensor) -> Option<(usize, usize)> {
+    if t.numel() == 0 {
+        return None;
+    }
+    let elem_bytes = t.dtype().byte_size();
+    let off = t.storage_offset();
+    let max_elem_off = t
+        .dims()
+        .iter()
+        .zip(t.strides().as_slice().iter())
+        .fold(0usize, |acc, (&d, &s)| {
+            acc.saturating_add((d - 1).saturating_mul(s))
+        });
+    let byte_start = off.saturating_mul(elem_bytes);
+    let byte_end = off
+        .saturating_add(max_elem_off)
+        .saturating_add(1)
+        .saturating_mul(elem_bytes);
+    Some((byte_start, byte_end))
+}
+
+#[inline]
+fn byte_ranges_overlap(ranges: &[(usize, usize)], range: (usize, usize)) -> bool {
+    ranges.iter().any(|&(a0, a1)| a0 < range.1 && range.0 < a1)
+}
+
+fn try_merge_cuda_span(
+    last: &mut CoalescedCudaSpan<'_>,
+    storage_id: u64,
+    read_only: bool,
+    dtype: DType,
+    offset: usize,
+    numel: usize,
+) -> bool {
+    if last.storage_id != storage_id || last.read_only != read_only || last.dtype != dtype {
+        return false;
+    }
+    let Some(last_end) = last.offset.checked_add(last.numel) else {
+        return false;
+    };
+    if !read_only {
+        if last_end == offset {
+            if let Some(merged_numel) = last.numel.checked_add(numel) {
+                last.numel = merged_numel;
+                return true;
+            }
+        }
+        return false;
+    }
+    if offset <= last_end {
+        if let Some(next_end) = offset.checked_add(numel) {
+            last.numel = last_end.max(next_end) - last.offset;
+            return true;
+        }
+    }
+    false
+}
+
+fn plan_cuda_unscale_groups(items: Vec<(Tensor, bool)>) -> Vec<Vec<(Tensor, bool)>> {
+    let mut groups: Vec<Vec<(Tensor, bool)>> = Vec::new();
+    let mut cur_group: Vec<(Tensor, bool)> = Vec::new();
+    let mut write_ranges: HashMap<u64, Vec<(usize, usize)>> = HashMap::new();
+    let mut read_ranges: HashMap<u64, Vec<(usize, usize)>> = HashMap::new();
+
+    for (g, read_only) in items {
+        let sid = g.storage_id();
+        let range = tensor_byte_range(&g);
+        let conflicts = match range {
+            None => false,
+            Some(r) => {
+                let hits_write = write_ranges
+                    .get(&sid)
+                    .is_some_and(|rs| byte_ranges_overlap(rs, r));
+                if read_only {
+                    hits_write
+                } else {
+                    let hits_read = read_ranges
+                        .get(&sid)
+                        .is_some_and(|rs| byte_ranges_overlap(rs, r));
+                    hits_write || hits_read
+                }
+            }
+        };
+        if conflicts && !cur_group.is_empty() {
+            groups.push(std::mem::take(&mut cur_group));
+            write_ranges.clear();
+            read_ranges.clear();
+        }
+        if let Some(r) = range {
+            if read_only {
+                read_ranges.entry(sid).or_default().push(r);
+            } else {
+                write_ranges.entry(sid).or_default().push(r);
+            }
+        }
+        cur_group.push((g, read_only));
+    }
+    if !cur_group.is_empty() {
+        groups.push(cur_group);
+    }
+    groups
+}
+
 fn run_cuda_unscale_group(
     group: &[(Tensor, bool)],
     inv_scale: f32,
@@ -225,35 +338,100 @@ fn run_cuda_unscale_group(
         }
     }
 
-    let mut lock_entries: BTreeMap<u64, UnscaleLockEntry<'_>> = BTreeMap::new();
+    // Coalesce adjacent contiguous views sharing `(storage_id, read_only, dtype)` (e.g. QKV
+    // weight gradient slices) into a single mutable span so they execute in one CUDA batch.
+    type CudaSpanKey = (u64, bool, u8);
+    type CudaSpanEntry<'a> = (&'a Storage, usize, usize, DType);
+    let mut grouped: BTreeMap<CudaSpanKey, Vec<CudaSpanEntry<'_>>> = BTreeMap::new();
     for item in &work_items {
+        let numel = item.work.numel();
+        if numel == 0 {
+            continue;
+        }
         let storage = item.work.storage();
-        let sid = storage.storage_id();
-        if !item.read_only {
-            if lock_entries
-                .insert(sid, UnscaleLockEntry::Write(storage))
-                .is_some()
-            {
-                return Err(FireError::BackendError(
-                    "Duplicate write storage lock in GradScaler CUDA batch".into(),
-                ));
+        let dtype = item.work.dtype();
+        grouped
+            .entry((storage.storage_id(), item.read_only, dtype as u8))
+            .or_default()
+            .push((storage, item.work.storage_offset(), numel, dtype));
+    }
+
+    let mut spans: Vec<CoalescedCudaSpan<'_>> = Vec::with_capacity(work_items.len());
+    for ((storage_id, read_only, _), mut entries) in grouped {
+        entries.sort_unstable_by_key(|&(_, off, _, _)| off);
+        for (storage, offset, numel, dtype) in entries {
+            if spans.last_mut().is_some_and(|last| {
+                try_merge_cuda_span(last, storage_id, read_only, dtype, offset, numel)
+            }) {
+                continue;
             }
-        } else {
-            match lock_entries.get(&sid) {
-                Some(UnscaleLockEntry::Write(_)) => {
-                    return Err(FireError::BackendError(
-                        "Read/write storage lock conflict in GradScaler CUDA batch".into(),
-                    ));
-                }
-                Some(UnscaleLockEntry::Read(_)) => {}
+            spans.push(CoalescedCudaSpan {
+                storage_id,
+                storage,
+                offset,
+                numel,
+                dtype,
+                read_only,
+            });
+        }
+    }
+
+    // Partition disjoint spans on the same storage that could not be coalesced (e.g. gapped
+    // mutable slices or disjoint mutable + read-only views) into borrow-compatible waves.
+    let mut waves: Vec<Vec<usize>> = Vec::new();
+    let mut wave_locks: Vec<HashMap<u64, bool>> = Vec::new();
+    for (idx, span) in spans.iter().enumerate() {
+        let placed = wave_locks
+            .iter_mut()
+            .enumerate()
+            .find_map(|(w_idx, locks)| match locks.get(&span.storage_id) {
                 None => {
-                    lock_entries.insert(sid, UnscaleLockEntry::Read(storage));
+                    locks.insert(span.storage_id, !span.read_only);
+                    Some(w_idx)
                 }
+                Some(&false) if span.read_only => Some(w_idx),
+                _ => None,
+            });
+        match placed {
+            Some(w_idx) => waves[w_idx].push(idx),
+            None => {
+                let mut locks = HashMap::new();
+                locks.insert(span.storage_id, !span.read_only);
+                wave_locks.push(locks);
+                waves.push(vec![idx]);
             }
         }
     }
 
-    let group_inf = {
+    let mut group_inf = false;
+    for wave in waves {
+        let mut lock_entries: BTreeMap<u64, UnscaleLockEntry<'_>> = BTreeMap::new();
+        for &span_idx in &wave {
+            let span = &spans[span_idx];
+            if !span.read_only {
+                if lock_entries
+                    .insert(span.storage_id, UnscaleLockEntry::Write(span.storage))
+                    .is_some()
+                {
+                    return Err(FireError::BackendError(
+                        "Duplicate write storage lock in GradScaler CUDA batch".into(),
+                    ));
+                }
+            } else {
+                match lock_entries.get(&span.storage_id) {
+                    Some(UnscaleLockEntry::Write(_)) => {
+                        return Err(FireError::BackendError(
+                            "Read/write storage lock conflict in GradScaler CUDA batch".into(),
+                        ));
+                    }
+                    Some(UnscaleLockEntry::Read(_)) => {}
+                    None => {
+                        lock_entries.insert(span.storage_id, UnscaleLockEntry::Read(span.storage));
+                    }
+                }
+            }
+        }
+
         let mut write_guards: HashMap<u64, RwLockWriteGuard<'_, StorageBuffer>> = HashMap::new();
         let mut read_guards: HashMap<u64, RwLockReadGuard<'_, StorageBuffer>> = HashMap::new();
         for (sid, entry) in lock_entries {
@@ -267,28 +445,25 @@ fn run_cuda_unscale_group(
             }
         }
 
-        let mut locked = Vec::with_capacity(work_items.len());
-        for item in &work_items {
-            let sid = item.work.storage_id();
-            let offset = item.work.storage_offset();
-            let numel = item.work.numel();
-            let dtype = item.work.dtype();
-            if !item.read_only {
-                let guard = write_guards.remove(&sid).ok_or_else(|| {
+        let mut locked = Vec::with_capacity(wave.len());
+        for &span_idx in &wave {
+            let span = &spans[span_idx];
+            if !span.read_only {
+                let guard = write_guards.remove(&span.storage_id).ok_or_else(|| {
                     FireError::BackendError("Missing write storage lock in GradScaler batch".into())
                 })?;
                 locked.push(LockedCudaUnscale::Mut {
                     guard,
-                    offset,
-                    numel,
-                    dtype,
+                    offset: span.offset,
+                    numel: span.numel,
+                    dtype: span.dtype,
                 });
             } else {
                 locked.push(LockedCudaUnscale::Ref {
-                    storage_id: sid,
-                    offset,
-                    numel,
-                    dtype,
+                    storage_id: span.storage_id,
+                    offset: span.offset,
+                    numel: span.numel,
+                    dtype: span.dtype,
                 });
             }
         }
@@ -330,8 +505,10 @@ fn run_cuda_unscale_group(
             }
         }
 
-        fire_backend::run_unscale_check_inf_cuda(&mut backend_items, inv_scale)?
-    };
+        if fire_backend::run_unscale_check_inf_cuda(&mut backend_items, inv_scale)? {
+            group_inf = true;
+        }
+    }
 
     for item in &work_items {
         if !item.read_only {
@@ -740,44 +917,10 @@ impl GradScaler {
         }
 
         for (_ord, items) in cuda_by_ord {
-            let mut cur_group: Vec<(Tensor, bool)> = Vec::new();
-            let mut write_ids: HashSet<u64> = HashSet::new();
-            let mut read_ids: HashSet<u64> = HashSet::new();
-
-            for (g, read_only) in items {
-                let sid = g.storage_id();
-                let conflicts = if read_only {
-                    write_ids.contains(&sid)
-                } else {
-                    write_ids.contains(&sid) || read_ids.contains(&sid)
-                };
-                if conflicts && !cur_group.is_empty() {
-                    if run_cuda_unscale_group(
-                        &cur_group,
-                        inv_scale as f32,
-                        &mut self.unscaled_grad_ids,
-                    )? {
-                        local_found_inf = true;
-                    }
-                    cur_group.clear();
-                    write_ids.clear();
-                    read_ids.clear();
+            for group in plan_cuda_unscale_groups(items) {
+                if run_cuda_unscale_group(&group, inv_scale as f32, &mut self.unscaled_grad_ids)? {
+                    local_found_inf = true;
                 }
-                if read_only {
-                    read_ids.insert(sid);
-                } else {
-                    write_ids.insert(sid);
-                }
-                cur_group.push((g, read_only));
-            }
-            if !cur_group.is_empty()
-                && run_cuda_unscale_group(
-                    &cur_group,
-                    inv_scale as f32,
-                    &mut self.unscaled_grad_ids,
-                )?
-            {
-                local_found_inf = true;
             }
         }
 
@@ -983,6 +1126,100 @@ mod tests {
         let after = p.grad().expect("grad").to_f32_vec()?;
         assert_eq!(after[0], 8.0);
         assert!(after[1].is_infinite());
+        Ok(())
+    }
+
+    struct MockCudaGuard {
+        ordinal: usize,
+    }
+
+    impl MockCudaGuard {
+        fn install(ordinal: usize) -> FireResult<Self> {
+            let ctx = fire_backend::cuda::ops_dispatch::new_mock_cuda_context(ordinal)?;
+            let _ = fire_backend::cuda::ops_dispatch::install_test_cuda_context(ordinal, ctx);
+            Ok(Self { ordinal })
+        }
+    }
+
+    impl Drop for MockCudaGuard {
+        fn drop(&mut self) {
+            let _ = fire_backend::cuda::ops_dispatch::remove_test_cuda_context(self.ordinal);
+        }
+    }
+
+    #[test]
+    fn grad_scaler_cuda_byte_interval_batching_disjoint_qkv_and_overlap() -> FireResult<()> {
+        let _guard = MockCudaGuard::install(884)?;
+        let dev = Device::Cuda(884);
+
+        let base_vals: Vec<f32> = (1..=24).map(|i| (i as f32) * 8.0).collect();
+        let shared = Tensor::from_f32(&base_vals, &[12, 2], dev)?;
+        let dw_q = shared.narrow(0, 0, 4)?;
+        let dw_k = shared.narrow(0, 4, 4)?;
+        let dw_v = shared.narrow(0, 8, 4)?;
+
+        // 1. Disjoint views sharing one storage_id plan into a single CUDA unscale group.
+        let planned = plan_cuda_unscale_groups(vec![
+            (dw_q.clone(), false),
+            (dw_k.clone(), false),
+            (dw_v.clone(), false),
+        ]);
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].len(), 3);
+
+        // Overlapping write views split into two sequential groups; overlapping reads stay in one.
+        let ov_a = shared.narrow(0, 0, 6)?;
+        let ov_b = shared.narrow(0, 4, 6)?;
+        assert_eq!(
+            plan_cuda_unscale_groups(vec![(ov_a.clone(), false), (ov_b.clone(), false)]).len(),
+            2
+        );
+        assert_eq!(
+            plan_cuda_unscale_groups(vec![(ov_a.clone(), false), (ov_b.clone(), true)]).len(),
+            2
+        );
+        assert_eq!(
+            plan_cuda_unscale_groups(vec![(ov_a, true), (ov_b, true)]).len(),
+            1
+        );
+        // Zero-numel view has no byte range.
+        let empty = Tensor::zeros(&[0, 2], DType::F32, dev)?;
+        assert!(tensor_byte_range(&empty).is_none());
+
+        // 2. End-to-end unscale on adjacent disjoint QKV weight gradient slices.
+        let mut scaler = GradScaler::new(GradScalerConfig {
+            init_scale: 8.0,
+            ..Default::default()
+        })?;
+        let p_q = Tensor::zeros(&[4, 2], DType::F32, dev)?.with_requires_grad(true);
+        let p_k = Tensor::zeros(&[4, 2], DType::F32, dev)?.with_requires_grad(true);
+        let p_v = Tensor::zeros(&[4, 2], DType::F32, dev)?.with_requires_grad(true);
+        p_q.set_grad(Some(dw_q));
+        p_k.set_grad(Some(dw_k));
+        p_v.set_grad(Some(dw_v));
+        let found_inf = scaler.unscale_grads_with_flags(&[p_q, p_k, p_v], None, false)?;
+        assert!(!found_inf);
+        let expected_all: Vec<f32> = (1..=24).map(|i| i as f32).collect();
+        assert_eq!(shared.to_f32_vec()?, expected_all);
+
+        // 3. Gapped disjoint slices leave the middle slice untouched; mixed write + read-only
+        //    on disjoint ranges of the same storage succeeds cleanly.
+        scaler.update();
+        let gapped = Tensor::from_f32(&base_vals, &[12, 2], dev)?;
+        let g0 = gapped.narrow(0, 0, 4)?;
+        let g2 = gapped.narrow(0, 8, 4)?;
+        let pg0 = Tensor::zeros(&[4, 2], DType::F32, dev)?.with_requires_grad(true);
+        let pg2 = Tensor::zeros(&[4, 2], DType::F32, dev)?.with_requires_grad(true);
+        pg0.set_grad(Some(g0));
+        pg2.set_grad(Some(g2));
+        let found_inf2 =
+            scaler.unscale_grads_with_flags(&[pg0, pg2], Some(&[false, true]), false)?;
+        assert!(!found_inf2);
+        let got = gapped.to_f32_vec()?;
+        let expected_first: Vec<f32> = (1..=8).map(|i| i as f32).collect();
+        assert_eq!(&got[0..8], &expected_first[..]);
+        assert_eq!(&got[8..16], &base_vals[8..16]);
+        assert_eq!(&got[16..24], &base_vals[16..24]);
         Ok(())
     }
 }
