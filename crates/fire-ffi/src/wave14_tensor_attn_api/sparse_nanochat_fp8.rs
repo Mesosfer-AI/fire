@@ -628,3 +628,84 @@ pub unsafe extern "C" fn fire_fp8_qkv_linear(
         Ok(hq)
     })
 }
+
+/// Applies fused dual `(Q, K)` half-split RoPE + unweighted RMSNorm + scale using a device-resident
+/// `cache_seqlens` (`[B]`, `I32`) offset cursor (`cache_seqlens == 0` delegates to
+/// `qk_rope_rms_norm`).
+///
+/// Writes the `K` output handle to `*out_k` and returns the `Q` handle (`0` on error).
+///
+/// # Safety
+/// `out_k` must be non-null, aligned, and writable for one `u64`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn fire_qk_rope_rms_norm_pos(
+    q: u64,
+    k: u64,
+    cos: u64,
+    sin: u64,
+    cache_seqlens: u64,
+    eps: f32,
+    scale_q: f32,
+    scale_k: f32,
+    conj: i32,
+    out_k: *mut u64,
+) -> u64 {
+    catch_handle(|| {
+        validate_out_ptr(out_k, 1, "out_k")?;
+        let tq = get_tensor(q)?;
+        let tk = get_tensor(k)?;
+        let tc = get_tensor(cos)?;
+        let ts = get_tensor(sin)?;
+        let (yq, yk) = if cache_seqlens == 0 {
+            tq.qk_rope_rms_norm(&tk, &tc, &ts, eps, scale_q, scale_k, conj != 0)?
+        } else {
+            let tpos = get_tensor(cache_seqlens)?;
+            tq.qk_rope_rms_norm_pos(&tk, &tc, &ts, &tpos, eps, scale_q, scale_k, conj != 0)?
+        };
+        let (hq, hk) = insert_tensor_pair(yq, yk)?;
+        // SAFETY: `out_k` was validated non-null, aligned, and non-wrapping above; caller
+        // guarantees it is writable for one `u64`.
+        unsafe { write_out_scalar(out_k, hk) };
+        Ok(hq)
+    })
+}
+
+/// Runs FA3-compatible KV-cache attention in `[B, T, H, D]` layout with optional in-place
+/// `k_new`/`v_new` append (`0` omits) at device-resident `cache_seqlens` (`[B]`, `I32`).
+///
+/// Pass `window_left < 0` for full causal attention and `has_scale == 0` for default `1/sqrt(D)`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn fire_flash_attn_with_kvcache(
+    q: u64,
+    k_cache: u64,
+    v_cache: u64,
+    k_new: u64,
+    v_new: u64,
+    cache_seqlens: u64,
+    causal: i32,
+    window_left: i64,
+    has_scale: i32,
+    scale: f32,
+) -> u64 {
+    catch_handle(|| {
+        let tq = get_tensor(q)?;
+        let tkc = get_tensor(k_cache)?;
+        let tvc = get_tensor(v_cache)?;
+        let tkn = get_opt_tensor(k_new)?;
+        let tvn = get_opt_tensor(v_new)?;
+        let tpos = get_tensor(cache_seqlens)?;
+        let scale_opt = if has_scale != 0 { Some(scale) } else { None };
+        insert_tensor(tq.flash_attn_with_kvcache(
+            &tkc,
+            &tvc,
+            tkn.as_ref(),
+            tvn.as_ref(),
+            &tpos,
+            causal != 0,
+            window_left,
+            scale_opt,
+        )?)
+    })
+}

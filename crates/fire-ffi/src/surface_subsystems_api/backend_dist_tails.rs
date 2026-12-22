@@ -313,6 +313,7 @@ pub unsafe extern "C" fn fire_device_memory_stats(
 pub extern "C" fn fire_device_empty_cache(device_kind: u32, ordinal: usize) -> c_int {
     catch_status(|| {
         let dev = decode_device_kind(device_kind, ordinal)?;
+        fire_tensor::clear_inference_weight_cache_for_device(dev);
         empty_cache(dev);
         Ok(())
     })

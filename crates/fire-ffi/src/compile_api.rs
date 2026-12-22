@@ -440,6 +440,7 @@ pub extern "C" fn fire_reset_peak_memory(device: i32) -> i32 {
 pub extern "C" fn fire_empty_cache(device: i32) -> i32 {
     catch_status(|| {
         let dev = decode_device(device)?;
+        fire_tensor::clear_inference_weight_cache_for_device(dev);
         empty_cache(dev);
         Ok(())
     })

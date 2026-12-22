@@ -1,5 +1,6 @@
 //! Power-of-2 bucketed CUDA VRAM slab pool (`CudaSlabPool`) and RAII device buffer (`CudaBuffer`).
 
+pub(crate) mod graph_capture;
 pub mod plan;
 #[cfg(test)]
 mod tests_plan_cache;
@@ -11,7 +12,7 @@ pub(crate) use tests_pool::mock_vram;
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use fire_alloc::{MemoryStatsSnapshot, MemoryTracker};
 use fire_types::{FireError, FireResult};
@@ -204,6 +205,7 @@ impl CudaSlabPool {
                 ptr: 0,
                 capacity: 0,
                 slot: None,
+                capture_pool: None,
                 pool: Arc::clone(self),
             });
         }
@@ -211,7 +213,7 @@ impl CudaSlabPool {
         if let Some(view) = slot.as_ref().and_then(|s| s.view(bytes)) {
             return Ok(view);
         }
-        let (ptr, cap, hit) = self.checkout_ptr(bytes)?;
+        let (ptr, cap, hit, capture_pool) = self.checkout_ptr(bytes)?;
         self.tracker.record_alloc(bytes, hit);
         Ok(CudaBuffer {
             ordinal: self.handle.ordinal,
@@ -219,6 +221,7 @@ impl CudaSlabPool {
             ptr,
             capacity: cap,
             slot,
+            capture_pool,
             pool: Arc::clone(self),
         })
     }
@@ -233,6 +236,7 @@ impl CudaSlabPool {
                 ptr: 0,
                 capacity: 0,
                 slot: None,
+                capture_pool: None,
                 pool: Arc::clone(self),
             });
         }
@@ -241,7 +245,7 @@ impl CudaSlabPool {
             self.memset_zero(view.ptr, bytes)?;
             return Ok(view);
         }
-        let (ptr, cap, hit) = self.checkout_ptr(bytes)?;
+        let (ptr, cap, hit, capture_pool) = self.checkout_ptr(bytes)?;
         if let Err(err) = self.memset_zero(ptr, bytes) {
             self.free_ptr_raw(ptr);
             return Err(err);
@@ -253,6 +257,7 @@ impl CudaSlabPool {
             ptr,
             capacity: cap,
             slot,
+            capture_pool,
             pool: Arc::clone(self),
         })
     }
@@ -268,10 +273,11 @@ impl CudaSlabPool {
                 ptr: 0,
                 capacity: 0,
                 slot: None,
+                capture_pool: None,
                 pool: Arc::clone(self),
             });
         }
-        let (ptr, cap, hit) = self.checkout_ptr(bytes)?;
+        let (ptr, cap, hit, capture_pool) = self.checkout_ptr(bytes)?;
         if let Err(err) = self.memset_zero(ptr, bytes) {
             self.free_ptr_raw(ptr);
             return Err(err);
@@ -283,6 +289,7 @@ impl CudaSlabPool {
             ptr,
             capacity: cap,
             slot: None,
+            capture_pool,
             pool: Arc::clone(self),
         })
     }
@@ -298,10 +305,11 @@ impl CudaSlabPool {
                 ptr: 0,
                 capacity: 0,
                 slot: None,
+                capture_pool: None,
                 pool: Arc::clone(self),
             });
         }
-        let (ptr, cap, hit) = self.checkout_ptr(bytes)?;
+        let (ptr, cap, hit, capture_pool) = self.checkout_ptr(bytes)?;
         if let Err(err) = self.write_htod(ptr, data) {
             self.free_ptr_raw(ptr);
             return Err(err);
@@ -313,6 +321,7 @@ impl CudaSlabPool {
             ptr,
             capacity: cap,
             slot: None,
+            capture_pool,
             pool: Arc::clone(self),
         })
     }
@@ -363,7 +372,15 @@ impl CudaSlabPool {
         cu_check(res, "cuCtxSynchronize")
     }
 
-    fn checkout_ptr(&self, bytes: usize) -> FireResult<(CuDevicePtr, usize, bool)> {
+    fn checkout_ptr(
+        self: &Arc<Self>,
+        bytes: usize,
+    ) -> FireResult<(
+        CuDevicePtr,
+        usize,
+        bool,
+        Option<Weak<graph_capture::GraphCapturePool>>,
+    )> {
         // Repeated training shapes (e.g. 3 MiB activations) otherwise waste
         // space in power-of-two buckets. Small allocations keep the old classes.
         const QUANTUM: usize = 256 * 1024;
@@ -378,6 +395,18 @@ impl CudaSlabPool {
             ))
         })?;
 
+        let cur = crate::cuda::async_rt::current_cuda_stream(self.handle.ordinal);
+        let cap_pool = if cur.is_capturing() {
+            graph_capture::current_capture_pool_weak(self.ordinal(), self)
+        } else {
+            None
+        };
+        if cur.is_capturing() {
+            if let Some(ptr) = graph_capture::try_checkout_idle(self.ordinal(), self, bucket) {
+                return Ok((ptr, bucket, true, cap_pool));
+            }
+        }
+
         let reused = {
             let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
             let popped = guard.get_mut(&bucket).and_then(Vec::pop);
@@ -387,7 +416,6 @@ impl CudaSlabPool {
             popped
         };
         if let Some(ptr) = reused {
-            let cur = crate::cuda::async_rt::current_cuda_stream(self.handle.ordinal);
             if !cur.is_default() && !cur.is_capturing() {
                 // Default-stream launches are asynchronous, so a recycled slab may still have
                 // pending work on `*self.handle.stream`. Sync the default stream before handing
@@ -396,7 +424,7 @@ impl CudaSlabPool {
                 self.handle.bind_context()?;
                 self.sync_stream_locked(*stream_guard)?;
             }
-            return Ok((ptr, bucket, true));
+            return Ok((ptr, bucket, true, cap_pool));
         }
 
         let allocate = |ptr: &mut CuDevicePtr| -> FireResult<_> {
@@ -408,7 +436,7 @@ impl CudaSlabPool {
         let mut dptr: CuDevicePtr = 0;
         let mut res = allocate(&mut dptr)?;
         const CUDA_ERROR_OUT_OF_MEMORY: i32 = 2;
-        if res == CUDA_ERROR_OUT_OF_MEMORY && self.training_reuse {
+        if res == CUDA_ERROR_OUT_OF_MEMORY && self.training_reuse && !cur.is_capturing() {
             // Release the stream lock before draining other idle size classes.
             self.empty_cache();
             res = allocate(&mut dptr)?;
@@ -419,7 +447,7 @@ impl CudaSlabPool {
                 "cuMemAlloc_v2 returned null device pointer (0)".into(),
             ));
         }
-        Ok((dptr, bucket, false))
+        Ok((dptr, bucket, false, cap_pool))
     }
 
     #[inline]
@@ -643,9 +671,24 @@ impl CudaSlabPool {
         self.sync_context_locked()
     }
 
-    fn recycle_ptr(&self, ptr: CuDevicePtr, logical_len: usize, cap: usize) {
+    fn recycle_ptr(
+        self: &Arc<Self>,
+        ptr: CuDevicePtr,
+        logical_len: usize,
+        cap: usize,
+        capture_pool: Option<&Weak<graph_capture::GraphCapturePool>>,
+    ) {
         if ptr == 0 || cap == 0 {
             self.tracker.record_free(logical_len, 0);
+            return;
+        }
+        if let Some(gp) = capture_pool.and_then(Weak::upgrade) {
+            gp.park_slab(ptr, logical_len, cap);
+            return;
+        }
+        if crate::cuda::async_rt::current_cuda_stream(self.handle.ordinal).is_capturing()
+            && graph_capture::try_park_slab(self.handle.ordinal, self, ptr, logical_len, cap)
+        {
             return;
         }
         let limit = if self.training_reuse {
@@ -717,6 +760,53 @@ impl CudaSlabPool {
         }
     }
 
+    pub(crate) fn reclaim_captured_slabs(&self, slabs: BTreeMap<usize, Vec<CuDevicePtr>>) {
+        let limit = if self.training_reuse {
+            1024
+        } else {
+            MAX_SLABS_PER_BUCKET
+        };
+        let incoming_bytes: usize = slabs.iter().fold(0usize, |acc, (&cap, ptrs)| {
+            acc.saturating_add(cap.saturating_mul(ptrs.len()))
+        });
+        let mut to_free: Vec<CuDevicePtr> = Vec::new();
+        {
+            let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+            let mut current_pooled = self
+                .tracker
+                .snapshot()
+                .reserved_pooled_bytes
+                .saturating_sub(incoming_bytes);
+            let mut freed_bytes = 0usize;
+            for (cap, ptrs) in slabs {
+                if cap == 0 {
+                    continue;
+                }
+                for ptr in ptrs {
+                    if ptr == 0 {
+                        continue;
+                    }
+                    let bucket_len = guard.get(&cap).map_or(0, Vec::len);
+                    if bucket_len < limit
+                        && current_pooled.saturating_add(cap) <= self.max_pooled_bytes
+                    {
+                        guard.entry(cap).or_default().push(ptr);
+                        current_pooled = current_pooled.saturating_add(cap);
+                    } else {
+                        to_free.push(ptr);
+                        freed_bytes = freed_bytes.saturating_add(cap);
+                    }
+                }
+            }
+            if freed_bytes > 0 {
+                self.tracker.record_pool_release(freed_bytes);
+            }
+        }
+        if !to_free.is_empty() {
+            self.free_ptrs_raw(&to_free);
+        }
+    }
+
     fn free_ptrs_raw(&self, ptrs: &[CuDevicePtr]) {
         if ptrs.iter().all(|&p| p == 0) {
             return;
@@ -763,6 +853,7 @@ impl fmt::Debug for CudaSlabPool {
 /// the owning CUDA context and stream stay valid until the final buffer drops.
 pub struct CudaBuffer {
     slot: Option<Arc<plan::Slot>>,
+    capture_pool: Option<Weak<graph_capture::GraphCapturePool>>,
     ordinal: usize,
     byte_len: usize,
     ptr: CuDevicePtr,
@@ -958,7 +1049,9 @@ impl Drop for CudaBuffer {
             return;
         }
         let ptr = std::mem::replace(&mut self.ptr, 0);
-        self.pool.recycle_ptr(ptr, self.byte_len, self.capacity);
+        let cap_pool = self.capture_pool.take();
+        self.pool
+            .recycle_ptr(ptr, self.byte_len, self.capacity, cap_pool.as_ref());
     }
 }
 

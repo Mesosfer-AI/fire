@@ -175,8 +175,15 @@ def qk_rope_rms_norm(
     scale_q: float | None = None,
     scale_k: float | None = None,
     conj: bool = False,
+    cache_seqlens: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Applies fused half-split RoPE + unweighted RMSNorm to `(q, k)` in a single CUDA launch."""
+    if cache_seqlens is not None:
+        from ._fused_decode import qk_rope_rms_norm_with_seqlens
+
+        return qk_rope_rms_norm_with_seqlens(
+            q, k, cos, sin, cache_seqlens, eps, scale=scale, scale_q=scale_q, scale_k=scale_k, conj=conj
+        )
     op = "qk_rope_rms_norm"
     qt = _check_tensor(q, "q", op)
     kt = _check_tensor(k, "k", op)
@@ -337,11 +344,14 @@ Tensor.fp8_quantize = fp8_quantize  # type: ignore[attr-defined]
 Tensor.fp8_linear = fp8_linear  # type: ignore[attr-defined]
 Tensor.fp8_qkv_linear = fp8_qkv_linear  # type: ignore[attr-defined]
 
+from ._fused_decode import flash_attn_with_kvcache
+
 __all__ = [
     "softcap_cross_entropy",
     "embedding_cast",
     "qkv_linear_fp32_grad",
     "qk_rope_rms_norm",
+    "flash_attn_with_kvcache",
     "fp8_quantize",
     "fp8_linear",
     "fp8_qkv_linear",

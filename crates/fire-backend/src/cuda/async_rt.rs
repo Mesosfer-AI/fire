@@ -22,8 +22,10 @@ use fire_types::{FireError, FireResult};
 
 use crate::cuda::driver::{
     CUevent, CUgraph, CUgraphExec, CUstream, CudaDriver, CU_EVENT_DEFAULT, CU_EVENT_DISABLE_TIMING,
-    CU_STREAM_CAPTURE_MODE_GLOBAL, CU_STREAM_NON_BLOCKING,
+    CU_STREAM_CAPTURE_MODE_RELAXED, CU_STREAM_NON_BLOCKING,
 };
+use crate::cuda::existing_cuda_context;
+use crate::cuda::pool::graph_capture::{begin_capture_pool, end_capture_pool, GraphCapturePool};
 use crate::cuda::pool::CudaRuntimeHandle;
 
 static NEXT_STREAM_ID: AtomicU64 = AtomicU64::new(1);
@@ -681,23 +683,33 @@ enum CudaGraphState {
         prev_tls_stream: Option<CudaStream>,
         driver: Option<Arc<CudaDriver>>,
         ctx_handle: Option<Arc<CudaRuntimeHandle>>,
+        capture_pool: Option<Arc<GraphCapturePool>>,
     },
     Captured {
         raw_graph: Option<CUgraph>,
         raw_exec: Option<CUgraphExec>,
         replay_stream: Option<CudaStream>,
+        extra_replay_streams: Vec<CudaStream>,
         driver: Option<Arc<CudaDriver>>,
         ctx_handle: Option<Arc<CudaRuntimeHandle>>,
+        capture_pool: Option<Arc<GraphCapturePool>>,
         replay_count: u64,
     },
 }
 
-fn finish_capture_stream(stream: &CudaStream, prev_tls_stream: Option<CudaStream>) {
+fn finish_capture_stream(
+    stream: &CudaStream,
+    prev_tls_stream: Option<CudaStream>,
+    capture_pool: Option<&Arc<GraphCapturePool>>,
+) {
     stream.set_capturing(false);
     if let Some(prev) = prev_tls_stream {
         if current_cuda_stream(stream.ordinal()) == *stream {
             let _ = set_current_cuda_stream(prev);
         }
+    }
+    if let Some(gp) = capture_pool {
+        end_capture_pool(stream.ordinal(), gp);
     }
 }
 
@@ -709,6 +721,7 @@ fn destroy_graph_state(state: CudaGraphState) {
             prev_tls_stream,
             driver,
             ctx_handle,
+            capture_pool,
             ..
         } => {
             if let Some(driver) = driver {
@@ -722,28 +735,55 @@ fn destroy_graph_state(state: CudaGraphState) {
                     let _ = unsafe { driver.graph_destroy(raw_graph) };
                 }
             }
-            finish_capture_stream(&stream, prev_tls_stream);
+            finish_capture_stream(&stream, prev_tls_stream, capture_pool.as_ref());
+            drop(capture_pool);
         }
         CudaGraphState::Captured {
             raw_graph,
             raw_exec,
-            driver: Some(driver),
+            replay_stream,
+            extra_replay_streams,
+            driver,
             ctx_handle,
+            capture_pool,
             ..
         } => {
-            if let Some(ref handle) = ctx_handle {
-                let _ = handle.bind_context();
+            if let Some(driver) = driver {
+                if let Some(ref handle) = ctx_handle {
+                    let stream_guard = handle.stream.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = handle.bind_context();
+                    if !(*stream_guard).is_null() {
+                        // SAFETY: Context is bound and `*stream_guard` is the live default stream;
+                        // drain pending replays before destroying handles and reclaiming slabs.
+                        let _ = unsafe { driver.stream_synchronize(*stream_guard) };
+                    }
+                    drop(stream_guard);
+                    if let Some(ref rs) = replay_stream {
+                        if !rs.is_default() && !rs.raw_handle().is_null() {
+                            // SAFETY: Context is bound and `rs` is alive across synchronization.
+                            let _ = unsafe { driver.stream_synchronize(rs.raw_handle()) };
+                        }
+                    }
+                    for s in &extra_replay_streams {
+                        if !s.is_default() && !s.raw_handle().is_null() {
+                            // SAFETY: Context is bound and `s` is kept alive by `extra_replay_streams`.
+                            let _ = unsafe { driver.stream_synchronize(s.raw_handle()) };
+                        }
+                    }
+                }
+                if let Some(exec) = raw_exec {
+                    // SAFETY: `exec` is owned exclusively by this state and destroyed once here.
+                    let _ = unsafe { driver.graph_exec_destroy(exec) };
+                }
+                if let Some(graph) = raw_graph {
+                    // SAFETY: `graph` is owned exclusively by this state and destroyed once here.
+                    let _ = unsafe { driver.graph_destroy(graph) };
+                }
             }
-            if let Some(exec) = raw_exec {
-                // SAFETY: `exec` is owned exclusively by this state and destroyed once here.
-                let _ = unsafe { driver.graph_exec_destroy(exec) };
-            }
-            if let Some(graph) = raw_graph {
-                // SAFETY: `graph` is owned exclusively by this state and destroyed once here.
-                let _ = unsafe { driver.graph_destroy(graph) };
-            }
+            drop(extra_replay_streams);
+            drop(replay_stream);
+            drop(capture_pool);
         }
-        CudaGraphState::Captured { driver: None, .. } => {}
     }
 }
 
@@ -755,6 +795,8 @@ pub struct CudaGraph {
     ordinal: usize,
     state: Mutex<CudaGraphState>,
     driver_override: Option<Arc<CudaDriver>>,
+    #[cfg(test)]
+    ctx_handle_override: Option<Arc<CudaRuntimeHandle>>,
 }
 
 // SAFETY: All interior state transitions and raw `CUgraph`/`CUgraphExec` handles are strictly
@@ -771,6 +813,8 @@ impl CudaGraph {
             ordinal,
             state: Mutex::new(CudaGraphState::Idle),
             driver_override: None,
+            #[cfg(test)]
+            ctx_handle_override: None,
         }
     }
 
@@ -780,6 +824,18 @@ impl CudaGraph {
             ordinal,
             state: Mutex::new(CudaGraphState::Idle),
             driver_override: Some(driver),
+            ctx_handle_override: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_handle(ordinal: usize, handle: Arc<CudaRuntimeHandle>) -> Self {
+        let driver = Arc::clone(&handle.driver);
+        Self {
+            ordinal,
+            state: Mutex::new(CudaGraphState::Idle),
+            driver_override: Some(driver),
+            ctx_handle_override: Some(handle),
         }
     }
 
@@ -812,7 +868,11 @@ impl CudaGraph {
 
         let driver_and_ctx: Option<(Arc<CudaDriver>, Option<Arc<CudaRuntimeHandle>>)> =
             if let Some(ref drv) = self.driver_override {
-                Some((Arc::clone(drv), None))
+                #[cfg(test)]
+                let handle = self.ctx_handle_override.clone();
+                #[cfg(not(test))]
+                let handle = None;
+                Some((Arc::clone(drv), handle))
             } else {
                 live_cuda_handle(self.ordinal).map(|h| (Arc::clone(&h.driver), Some(h)))
             };
@@ -852,7 +912,7 @@ impl CudaGraph {
             unsafe {
                 driver.stream_begin_capture(
                     capture_stream.raw_handle(),
-                    CU_STREAM_CAPTURE_MODE_GLOBAL,
+                    CU_STREAM_CAPTURE_MODE_RELAXED,
                 )?;
             }
 
@@ -862,6 +922,8 @@ impl CudaGraph {
                 None
             };
             capture_stream.set_capturing(true);
+            let capture_pool = existing_cuda_context(self.ordinal)
+                .map(|ctx| begin_capture_pool(self.ordinal, Arc::clone(&ctx.pool)));
 
             *guard = CudaGraphState::Capturing {
                 stream_id: capture_stream.stream_id(),
@@ -869,6 +931,7 @@ impl CudaGraph {
                 prev_tls_stream,
                 driver: Some(driver),
                 ctx_handle,
+                capture_pool,
             };
         } else {
             let (capture_stream, prev_tls_stream) = match stream {
@@ -884,12 +947,15 @@ impl CudaGraph {
                 }
             };
             capture_stream.set_capturing(true);
+            let capture_pool = existing_cuda_context(self.ordinal)
+                .map(|ctx| begin_capture_pool(self.ordinal, Arc::clone(&ctx.pool)));
             *guard = CudaGraphState::Capturing {
                 stream_id: capture_stream.stream_id(),
                 stream: capture_stream,
                 prev_tls_stream,
                 driver: None,
                 ctx_handle: None,
+                capture_pool,
             };
         }
 
@@ -912,6 +978,7 @@ impl CudaGraph {
             prev_tls_stream,
             driver,
             ctx_handle,
+            capture_pool,
             ..
         } = current
         else {
@@ -939,24 +1006,28 @@ impl CudaGraph {
                 };
                 Ok((raw_graph, raw_exec))
             })();
-            finish_capture_stream(&stream, prev_tls_stream);
+            finish_capture_stream(&stream, prev_tls_stream, capture_pool.as_ref());
             let (raw_graph, raw_exec) = capture_res?;
             *guard = CudaGraphState::Captured {
                 raw_graph: Some(raw_graph),
                 raw_exec: Some(raw_exec),
                 replay_stream: Some(stream),
+                extra_replay_streams: Vec::new(),
                 driver: Some(driver),
                 ctx_handle,
+                capture_pool,
                 replay_count: 0,
             };
         } else {
-            finish_capture_stream(&stream, prev_tls_stream);
+            finish_capture_stream(&stream, prev_tls_stream, capture_pool.as_ref());
             *guard = CudaGraphState::Captured {
                 raw_graph: None,
                 raw_exec: None,
                 replay_stream: Some(stream),
+                extra_replay_streams: Vec::new(),
                 driver: None,
                 ctx_handle: None,
+                capture_pool,
                 replay_count: 0,
             };
         }
@@ -978,26 +1049,52 @@ impl CudaGraph {
             CudaGraphState::Captured {
                 raw_exec,
                 replay_stream,
+                extra_replay_streams,
                 driver,
                 ctx_handle,
                 replay_count,
                 ..
             } => {
                 if let (Some(driver), Some(exec)) = (driver.as_ref(), *raw_exec) {
-                    if let Some(ref handle) = ctx_handle {
-                        handle.bind_context()?;
-                    }
                     let cur = current_cuda_stream(self.ordinal);
-                    let launch_stream = if !cur.is_default() && !cur.raw_handle().is_null() {
-                        cur.raw_handle()
-                    } else {
-                        replay_stream
+                    if !cur.is_default() && !cur.raw_handle().is_null() {
+                        if let Some(ref handle) = ctx_handle {
+                            handle.bind_context()?;
+                        }
+                        // SAFETY: Context is bound above, `exec` is owned by `self.state` (locked),
+                        // and `cur.raw_handle()` is kept live by `cur` across launch.
+                        unsafe { driver.graph_launch(exec, cur.raw_handle())? };
+                        let cur_id = cur.stream_id();
+                        let same_as_cap = replay_stream
                             .as_ref()
-                            .map_or(ptr::null_mut(), CudaStream::raw_handle)
-                    };
-                    // SAFETY: Context is bound above, `exec` is owned by `self.state` (locked),
-                    // and `launch_stream` is kept live by `cur` or `replay_stream` across launch.
-                    unsafe { driver.graph_launch(exec, launch_stream)? };
+                            .is_some_and(|rs| rs.stream_id() == cur_id);
+                        if !same_as_cap
+                            && !extra_replay_streams.iter().any(|s| s.stream_id() == cur_id)
+                        {
+                            extra_replay_streams.push(cur);
+                        }
+                    } else if let Some(ref handle) = ctx_handle {
+                        let stream_guard = handle.stream.lock().unwrap_or_else(|e| e.into_inner());
+                        handle.bind_context()?;
+                        let fallback_stream = replay_stream
+                            .as_ref()
+                            .map_or(ptr::null_mut(), CudaStream::raw_handle);
+                        let launch_stream = if !(*stream_guard).is_null() {
+                            *stream_guard
+                        } else {
+                            fallback_stream
+                        };
+                        // SAFETY: Context is bound above, `exec` is owned by `self.state` (locked),
+                        // and `launch_stream` is kept live by `stream_guard` or `replay_stream`.
+                        unsafe { driver.graph_launch(exec, launch_stream)? };
+                    } else {
+                        let launch_stream = replay_stream
+                            .as_ref()
+                            .map_or(ptr::null_mut(), CudaStream::raw_handle);
+                        // SAFETY: `exec` is owned by `self.state` (locked) and `launch_stream` is
+                        // null or kept live by `replay_stream` across launch.
+                        unsafe { driver.graph_launch(exec, launch_stream)? };
+                    }
                 }
                 *replay_count = replay_count.saturating_add(1);
                 Ok(())

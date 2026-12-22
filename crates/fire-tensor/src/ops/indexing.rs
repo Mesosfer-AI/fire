@@ -583,6 +583,21 @@ impl Tensor {
         };
         let raw = if self.device() == Device::Meta {
             Tensor::zeros(index.dims(), self.dtype(), Device::Meta)?
+        } else if matches!(self.device(), Device::Cuda(_)) {
+            if index.numel() == 0 {
+                Tensor::zeros(index.dims(), self.dtype(), self.device())?
+            } else {
+                let mut src_aligned = self.clone();
+                for (k, (&i_sz, &s_sz)) in index.dims().iter().zip(self.dims()).enumerate() {
+                    if k != d && i_sz < s_sz {
+                        src_aligned = src_aligned.narrow(k as isize, 0, i_sz)?;
+                    }
+                }
+                let buf = Tensor::with_two_views(&src_aligned, index, |vx, vi| {
+                    fire_backend::run_gather17_gpu(vx, d, vi)
+                })?;
+                Tensor::from_storage_buffer(buf, index.shape().clone(), self.dtype())
+            }
         } else {
             crate::record_host_fallback(self.device());
             let idx_vals = index.to_index_usize_vec(self.dims()[d], "gather")?;
@@ -651,6 +666,11 @@ impl Tensor {
         if self.device() == Device::Meta || out_dims.contains(&0) {
             return Tensor::zeros(&out_dims, DType::I32, self.device());
         }
+        if matches!(self.device(), Device::Cuda(_)) {
+            let (out_shape, _vals_buf, idxs_buf) =
+                self.with_view(|v| fire_backend::run_topk_cuda(v, k, d, largest, true))?;
+            return Ok(Tensor::from_storage_buffer(idxs_buf, out_shape, DType::I32));
+        }
         crate::record_host_fallback(self.device());
         let sb = self.to_bytes()?;
         let (outer, inner): (usize, usize) = (
@@ -683,7 +703,6 @@ impl Tensor {
         largest: bool,
         sorted: bool,
     ) -> FireResult<(Tensor, Tensor)> {
-        let _ = sorted;
         let Some(d) = self.shape().resolve_dim_or_scalar(dim)? else {
             if k > 1 {
                 return Err(FireError::OutOfBounds(format!(
@@ -699,6 +718,17 @@ impl Tensor {
                 Tensor::zeros(&[], DType::I32, self.device())?,
             ));
         };
+        if matches!(self.device(), Device::Cuda(_)) {
+            let (out_shape, vals_buf, idxs_buf) =
+                self.with_view(|v| fire_backend::run_topk_cuda(v, k, d, largest, sorted))?;
+            let idxs = Tensor::from_storage_buffer(idxs_buf, out_shape.clone(), DType::I32);
+            if is_grad_enabled() && self.requires_grad() && self.dtype().is_floating_point() {
+                drop(vals_buf);
+                return Ok((self.gather(d as isize, &idxs)?, idxs));
+            }
+            let vals = Tensor::from_storage_buffer(vals_buf, out_shape, self.dtype());
+            return Ok((vals, idxs));
+        }
         let idxs = self.topk_indices(k, d, largest)?;
         Ok((self.gather(d as isize, &idxs)?, idxs))
     }

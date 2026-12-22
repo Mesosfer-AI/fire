@@ -3,10 +3,12 @@
 //! conv/pool/pad, fused backwards, extended cross-entropy, tiled GQA/window SDPA, CUDA probe).
 
 mod conv_pool;
+mod decode_sampling;
 mod norm_loss_attn;
 mod reduce_linalg;
 
 pub use conv_pool::*;
+pub use decode_sampling::*;
 pub use norm_loss_attn::*;
 pub use reduce_linalg::*;
 

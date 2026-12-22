@@ -68,6 +68,13 @@ impl CudaContext {
                 "{OP}: batch ({batch}) and num_heads ({num_heads}) must be <= 65535"
             )));
         }
+        if bias.is_none() {
+            if let Some(dec_res) =
+                self.try_run_strided_decode_sdpa(q, k, v, score_mod_code, scale, window_size)?
+            {
+                return Ok(dec_res);
+            }
+        }
         let (q_ref, q_off_sz) = self.ensure_contig_p2(q, OP, "q")?;
         let (k_ref, k_off_sz) = self.ensure_contig_p2(k, OP, "k")?;
         let (v_ref, v_off_sz) = self.ensure_contig_p2(v, OP, "v")?;
@@ -412,6 +419,13 @@ impl CudaContext {
             self.try_run_tc_attn_fwd_sm75(q, k, v, bias, score_mod_code, scale, window_size)?
         {
             return Ok(tc_res);
+        }
+        if bias.is_none() {
+            if let Some(dec_res) =
+                self.try_run_strided_decode_sdpa(q, k, v, score_mod_code, scale, window_size)?
+            {
+                return Ok(dec_res);
+            }
         }
 
         let (q_ref, q_off_sz) = self.ensure_contig_p2(q, OP, "q")?;

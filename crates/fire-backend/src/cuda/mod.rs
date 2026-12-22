@@ -55,8 +55,10 @@ pub use kernels_flex_sparse::{
 };
 pub use kernels_moe_dtype17::wave13_cuda_kernel_catalog;
 pub use nvrtc::{NvrtcCompiler, NvrtcSymbols, PtxCache, PtxCacheHit};
-pub use ops_dispatch::FlexAttentionCudaParams;
-pub use ops_dispatch::{cuda_context_for_ordinal, existing_cuda_context, existing_cuda_contexts};
+pub use ops_dispatch::{
+    cuda_context_for_ordinal, existing_cuda_context, existing_cuda_contexts,
+    FlexAttentionCudaParams, MultinomialRngInput,
+};
 pub use pool::{CudaBuffer, CudaSlabPool};
 
 use std::collections::HashMap;

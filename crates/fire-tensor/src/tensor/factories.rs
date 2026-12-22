@@ -803,6 +803,41 @@ impl Tensor {
             let buf = StorageBuffer::alloc_zeroed(Device::Meta, byte_len)?;
             return Ok(Self::from_storage_buffer(buf, out_shape, DType::I32));
         }
+        if matches!(self.device(), Device::Cuda(_)) {
+            let rows = match self.dims() {
+                [_] => 1usize,
+                [b, _] => *b,
+                _ => unreachable!("multinomial shape validated above"),
+            };
+            let total_samples = rows.checked_mul(num_samples).ok_or_else(|| {
+                FireError::InvalidArgument("multinomial(): output size overflow".into())
+            })?;
+            let (shape, buf) = if replacement || num_samples == 1 {
+                let mut uniforms = Vec::with_capacity(total_samples);
+                for _ in 0..total_samples {
+                    uniforms.push(rng.next_uniform_f32(0.0, 1.0));
+                }
+                self.with_view(|v| {
+                    fire_backend::run_multinomial_cuda(
+                        v,
+                        num_samples,
+                        replacement,
+                        fire_backend::MultinomialRngInput::Uniforms(&uniforms),
+                    )
+                })?
+            } else {
+                let seed = rng.next_u64();
+                self.with_view(|v| {
+                    fire_backend::run_multinomial_cuda(
+                        v,
+                        num_samples,
+                        replacement,
+                        fire_backend::MultinomialRngInput::Seed(seed),
+                    )
+                })?
+            };
+            return Ok(Self::from_storage_buffer(buf, shape, DType::I32));
+        }
 
         crate::record_host_fallback(self.device());
         let weights = self.to_f64_vec()?;

@@ -42,6 +42,7 @@ mod unary;
 
 pub use compare::CompareOp;
 pub use grouped_mm::{grouped_mm, scaled_grouped_mm};
+pub use linalg::{clear_inference_weight_cache, clear_inference_weight_cache_for_device};
 pub use longtail_ops::{ger, hardshrink, matrix_sqrth, msort, renorm};
 
 use fire_types::{DType, Device, FireError, FireResult};

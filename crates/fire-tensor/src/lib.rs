@@ -37,7 +37,7 @@ pub use ops::longtail_ops::{
     AssertCloseResult,
 };
 pub use ops::surface_math_reduce::broadcast_shapes;
-pub use ops::CompareOp;
+pub use ops::{clear_inference_weight_cache, clear_inference_weight_cache_for_device, CompareOp};
 pub use storage::Storage;
 pub use tensor::{Tensor, UntypedStorageInfo};
 
