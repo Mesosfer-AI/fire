@@ -1,12 +1,16 @@
-<p align="left">
+<div align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/fire-logo-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="assets/fire-logo-light.svg">
-    <img alt="Fire" src="assets/fire-logo-light.svg" height="72">
+    <img alt="Fire" src="assets/fire-logo-light.svg" height="120">
   </picture>
-</p>
 
-![Status: Private Beta v0.2.0-beta.5](https://img.shields.io/badge/status-private%20beta%20%28v0.2.0--beta.5%29-blue)
+  <p>
+    <img alt="Status: Private Beta v0.2.0-beta.5" src="https://img.shields.io/badge/status-private%20beta%20%28v0.2.0--beta.5%29-blue">
+  </p>
+</div>
+
+---
 
 > [!NOTE]
 > **Private Beta (`v0.2.0-beta.5` / Research Preview):** Fire is an active research deep learning engine in Private Beta for CUDA (`sm_75+`, verified on Tesla T4 `sm_75` and NVIDIA L4 `sm_89`), OpenCL 3.0 iGPU, and CPU testing. APIs and kernel internals may still evolve before `v1.0`. See the [Private Beta onboarding guide](docs/private-beta.md) to get started.
