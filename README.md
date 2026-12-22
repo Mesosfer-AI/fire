@@ -142,8 +142,8 @@ Measured on Google Colab Pro NVIDIA L4 on identical real ClimbMix full training 
 | Inference decode, `B=1 / 4 / 16` | 42 / 133 / 400 tok/s | **66 / 265 / 993 tok/s** | PyTorch 1.56–2.48x faster |
 | Startup (no compile warmup) | **< 1.5 s** | 47–83 s Inductor compile | Fire |
 
-> [!WARNING]
-> **Known gap:** Single-request KV-cache autoregressive inference decode (`B=1..16`) is still slower than PyTorch `torch.compile` and uses small host-side sampling fallbacks during stochastic token generation (`train_cpu_fallback_ops == 0` during training).
+> [!NOTE]
+> The inference decode row above reflects the historical `v0.2.0-beta.2` baseline before the KV-cache decode fast path. Current `main` adds native CUDA `F.flash_attn_with_kvcache` (Split-K Flash-Decoding), device-cursor `F.qk_rope_rms_norm(..., cache_seqlens=...)`, automatic low-precision inference weight caching, `CUDAGraph` capture-pool replay, and native CUDA `topk` / `multinomial` (`cpu_fallback_ops == 0`); updated T4/L4 decode throughput numbers are `unmeasured` pending a live GPU benchmark rerun.
 
 ### Training-Step Micro-Benchmark vs PyTorch Eager (`v0.2.0-beta.1`)
 

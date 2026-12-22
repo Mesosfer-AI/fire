@@ -104,6 +104,7 @@ impl Slot {
             capacity: self.capacity,
             pool: arena.pool.clone(),
             slot: Some(self.clone()),
+            capture_pool: None,
         })
     }
 }
@@ -152,7 +153,7 @@ pub fn training_plan(command: i32) -> FireResult<[usize; 6]> {
                 pool.empty_cache();
                 // Allocate outside the capture hook. Physical storage is tracked
                 // once, even while many disjoint logical views are checked out.
-                let (ptr, capacity, hit) = pool.checkout_ptr(p.bytes)?;
+                let (ptr, capacity, hit, capture_pool) = pool.checkout_ptr(p.bytes)?;
                 pool.tracker.record_alloc(p.bytes, hit);
                 let arena = Arc::new(CudaBuffer {
                     ordinal: pool.ordinal(),
@@ -161,6 +162,7 @@ pub fn training_plan(command: i32) -> FireResult<[usize; 6]> {
                     capacity,
                     pool: pool.clone(),
                     slot: None,
+                    capture_pool,
                 });
                 for slot in &mut p.slots {
                     *slot = Arc::new(Slot {

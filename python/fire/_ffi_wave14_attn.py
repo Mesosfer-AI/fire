@@ -1,4 +1,4 @@
-"""Wave 14 Tensor, Attention, Sobol & Sparse C-ABI ctypes signatures (54 `fire_w14_*` + 7 fused v2 / FP8 symbols)."""
+"""Wave 14 Tensor, Attention, Sobol & Sparse C-ABI ctypes signatures (54 `fire_w14_*` + 9 fused/decode symbols)."""
 
 from __future__ import annotations
 
@@ -81,15 +81,25 @@ _SPECS: tuple[tuple[str, list[Any], Any], ...] = (
     ("fire_fp8_qkv_linear", [_U, _U, _U, _U, _PU, _PU], _U),
 )
 
-WAVE14_ATTN_SYMBOLS: tuple[str, ...] = tuple(name for name, _, _ in _SPECS)
+_DECODE_SPECS: tuple[tuple[str, list[Any], Any], ...] = (
+    ("fire_qk_rope_rms_norm_pos", [_U, _U, _U, _U, _U, _F, _F, _F, _I, _PU], _U),
+    ("fire_flash_attn_with_kvcache", [_U, _U, _U, _U, _U, _U, _I, _I64, _I, _F], _U),
+)
+
+WAVE14_ATTN_SYMBOLS: tuple[str, ...] = tuple(name for name, _, _ in (*_SPECS, *_DECODE_SPECS))
 
 
 def configure_wave14_attn(lib: CDLL) -> None:
-    """Configures fail-fast ctypes argtypes/restype for Wave 14 attention/sparse and fused v2 C-ABI symbols."""
+    """Configures ctypes argtypes/restype for Wave 14 attention/sparse, fused v2, and KV-decode symbols."""
     for name, argtypes, restype in _SPECS:
         fn = getattr(lib, name)
         fn.argtypes = argtypes
         fn.restype = restype
+    for name, argtypes, restype in _DECODE_SPECS:
+        fn = getattr(lib, name, None)
+        if fn is not None:
+            fn.argtypes = argtypes
+            fn.restype = restype
 
 
 __all__ = ["WAVE14_ATTN_SYMBOLS", "configure_wave14_attn"]

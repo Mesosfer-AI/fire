@@ -494,11 +494,17 @@ impl Tensor {
         recast_bwd: bool,
     ) -> FireResult<Self> {
         let act_dt = self.dtype();
-        let (low_w, wt) = no_grad(|| -> FireResult<(Tensor, Tensor)> {
-            let low_w = weight.to_dtype(act_dt)?;
-            let wt = low_w.transpose(0, 1)?;
-            Ok((low_w, wt))
-        })?;
+        let grad_on = is_grad_enabled();
+        let (low_w, wt) = if grad_on {
+            super::infer_weight_cache::purge_if_non_empty(weight.device());
+            no_grad(|| -> FireResult<(Tensor, Tensor)> {
+                let low_w = weight.to_dtype(act_dt)?;
+                let wt = low_w.transpose(0, 1)?;
+                Ok((low_w, wt))
+            })?
+        } else {
+            super::infer_weight_cache::get_or_cast_single(weight, act_dt)?
+        };
         let (shape, buf) = if fp32_out {
             Tensor::with_two_views(
                 self,
@@ -509,7 +515,7 @@ impl Tensor {
             Tensor::with_two_views(self, &wt, fire_backend::run_matmul_nd)?
         };
         let grad_fn: Option<Arc<dyn GradNode>> =
-            if is_grad_enabled() && (self.requires_grad() || weight.requires_grad()) {
+            if grad_on && (self.requires_grad() || weight.requires_grad()) {
                 let saved_x = weight
                     .requires_grad()
                     .then(|| SavedTensor::save(self))
@@ -615,12 +621,47 @@ impl Tensor {
             })?;
 
         let act_dt = self.dtype();
+        let grad_on = is_grad_enabled();
         let src = if self.is_contiguous() {
             self.clone()
         } else {
             self.contiguous()?
         };
 
+        let make_shape = |out_d: usize| -> Shape {
+            let mut dims = Vec::with_capacity(leading.len() + 1);
+            dims.extend_from_slice(leading);
+            dims.push(out_d);
+            Shape::from(dims)
+        };
+        let q_shape = make_shape(dq);
+        let k_shape = make_shape(dk);
+        let v_shape = make_shape(dv);
+
+        if !grad_on {
+            let (low_w, wt) = super::infer_weight_cache::get_or_cast_qkv(
+                w_q,
+                w_k,
+                w_v,
+                (dq, dk, dv, d),
+                act_dt,
+                || try_concat_contiguous_qkv_weights(w_q, w_k, w_v, dq, dk, total, d),
+            )?;
+            let x_2d = src.reshape(&[rows, d])?;
+            let (qkv_shape, qkv_buf) =
+                Tensor::with_two_views(&x_2d, &wt, fire_backend::run_matmul_nd)?;
+            let qkv = Tensor::from_storage_buffer(qkv_buf, qkv_shape, act_dt);
+            let (q_buf, k_buf, v_buf) =
+                qkv.with_view(|v| fire_backend::run_qkv_split_last_dim_cuda(v, dq, dk, dv))?;
+            drop((qkv, wt, low_w, x_2d));
+            return Ok((
+                Self::from_storage_buffer(q_buf, q_shape, act_dt),
+                Self::from_storage_buffer(k_buf, k_shape, act_dt),
+                Self::from_storage_buffer(v_buf, v_shape, act_dt),
+            ));
+        }
+
+        super::infer_weight_cache::purge_if_non_empty(self.device());
         let (low_w, q_buf, k_buf, v_buf) = no_grad(|| -> FireResult<_> {
             let w_cat = try_concat_contiguous_qkv_weights(w_q, w_k, w_v, dq, dk, total, d)
                 .map(Ok)
@@ -638,20 +679,9 @@ impl Tensor {
             Ok((low_w, q_buf, k_buf, v_buf))
         })?;
 
-        let make_shape = |out_d: usize| -> Shape {
-            let mut dims = Vec::with_capacity(leading.len() + 1);
-            dims.extend_from_slice(leading);
-            dims.push(out_d);
-            Shape::from(dims)
-        };
-        let q_shape = make_shape(dq);
-        let k_shape = make_shape(dk);
-        let v_shape = make_shape(dv);
-
-        let grad_on = is_grad_enabled();
-        let q_req = grad_on && (src.requires_grad() || w_q.requires_grad());
-        let k_req = grad_on && (src.requires_grad() || w_k.requires_grad());
-        let v_req = grad_on && (src.requires_grad() || w_v.requires_grad());
+        let q_req = src.requires_grad() || w_q.requires_grad();
+        let k_req = src.requires_grad() || w_k.requires_grad();
+        let v_req = src.requires_grad() || w_v.requires_grad();
         if !(q_req || k_req || v_req) {
             drop(low_w);
             return Ok((

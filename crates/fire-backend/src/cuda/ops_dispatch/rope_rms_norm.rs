@@ -1,6 +1,7 @@
 //! Fused half-split RoPE + unweighted RMSNorm + scale forward/backward (single and dual QK)
 //! and 1-launch QKV last-dim split/pack CUDA kernels.
 
+mod qk_rope_pos;
 mod qk_rope_qkv_pack;
 mod single_rope_rms;
 #[cfg(test)]

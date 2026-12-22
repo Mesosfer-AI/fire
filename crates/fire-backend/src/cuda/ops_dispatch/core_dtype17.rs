@@ -4,8 +4,10 @@
 use fire_types::{DType, FireError, FireResult};
 
 use super::{
-    arg_ptr, checked_elem_bytes, checked_u32, checked_u64, grid_1d_block as grid_1d, BLOCK_1D,
+    arg_ptr, checked_elem_bytes, checked_u32, checked_u64, grid_1d_block as grid_1d, is_mock_cuda,
+    BLOCK_1D,
 };
+use crate::cuda::async_rt::current_cuda_stream;
 use crate::cuda::kernels_moe_dtype17::{cuda_wave13_dtype17_code, CUDA_WAVE13_RENORM_LP_SRC};
 use crate::cuda::pool::CudaBuffer;
 use crate::cuda::CudaContext;
@@ -676,7 +678,7 @@ impl CudaContext {
         let total = index.shape.checked_numel()?;
         let elem_bytes = x.dtype.byte_size();
         let out_bytes = checked_elem_bytes(total, elem_bytes, OP, "out")?;
-        let out = self.pool.alloc_zeroed(out_bytes)?;
+        let mut out = self.pool.alloc_zeroed(out_bytes)?;
         if total == 0 {
             return Ok(out);
         }
@@ -722,13 +724,60 @@ impl CudaContext {
                 &mut args,
             )?;
         }
-        let raw_flag = err_flag.read_to_host_bytes()?;
-        if raw_flag.len() >= 4
-            && u32::from_le_bytes([raw_flag[0], raw_flag[1], raw_flag[2], raw_flag[3]]) != 0
-        {
-            return Err(FireError::OutOfBounds(format!(
-                "{OP}: gather index out of bounds for dim {dim} size {src_dim}"
-            )));
+        let capturing = current_cuda_stream(self.ordinal).is_capturing();
+        if is_mock_cuda(self) && !capturing {
+            let x_bytes = x_buf.read_to_host_bytes()?;
+            let i_bytes = i_buf.read_to_host_bytes()?;
+            let mut out_host = vec![0u8; out_bytes];
+            for o in 0..outer {
+                for j in 0..idx_dim {
+                    for inn in 0..inner {
+                        let out_elem = (o * idx_dim + j) * inner + inn;
+                        let i_elem = i_off_sz + out_elem;
+                        let raw_idx = if idx_is_i64 != 0 {
+                            let s = i_elem * 8;
+                            i64::from_le_bytes([
+                                i_bytes[s],
+                                i_bytes[s + 1],
+                                i_bytes[s + 2],
+                                i_bytes[s + 3],
+                                i_bytes[s + 4],
+                                i_bytes[s + 5],
+                                i_bytes[s + 6],
+                                i_bytes[s + 7],
+                            ])
+                        } else {
+                            let s = i_elem * 4;
+                            i64::from(i32::from_le_bytes([
+                                i_bytes[s],
+                                i_bytes[s + 1],
+                                i_bytes[s + 2],
+                                i_bytes[s + 3],
+                            ]))
+                        };
+                        if raw_idx < 0 || (raw_idx as usize) >= src_dim {
+                            return Err(FireError::OutOfBounds(format!(
+                                "{OP}: gather index {raw_idx} out of bounds for dim {dim} size {src_dim}"
+                            )));
+                        }
+                        let src_elem = x_off_sz + (o * src_dim + (raw_idx as usize)) * inner + inn;
+                        let s0 = src_elem * elem_bytes;
+                        let d0 = out_elem * elem_bytes;
+                        out_host[d0..d0 + elem_bytes]
+                            .copy_from_slice(&x_bytes[s0..s0 + elem_bytes]);
+                    }
+                }
+            }
+            out.write_from_host_bytes(&out_host)?;
+        } else if !capturing {
+            let raw_flag = err_flag.read_to_host_bytes()?;
+            if raw_flag.len() >= 4
+                && u32::from_le_bytes([raw_flag[0], raw_flag[1], raw_flag[2], raw_flag[3]]) != 0
+            {
+                return Err(FireError::OutOfBounds(format!(
+                    "{OP}: gather index out of bounds for dim {dim} size {src_dim}"
+                )));
+            }
         }
         Ok(out)
     }
