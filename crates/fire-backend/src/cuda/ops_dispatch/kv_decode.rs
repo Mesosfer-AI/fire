@@ -931,7 +931,7 @@ impl CudaContext {
         if !matches!(q.dtype, DType::F32 | DType::F16 | DType::BF16)
             || k.dtype != q.dtype
             || v.dtype != q.dtype
-            || !matches!(score_mod_code, 0 | 1 | 2)
+            || !matches!(score_mod_code, 0..=2)
         {
             return Ok(None);
         }
@@ -1090,8 +1090,11 @@ mod tests {
     fn decode_f32(buf: &CudaBuffer) -> Vec<f32> {
         let bytes = buf.read_to_host_bytes().expect("read host bytes");
         bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(f32::from_le_bytes)
             .collect()
     }
 

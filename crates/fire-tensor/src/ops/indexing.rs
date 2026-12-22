@@ -594,7 +594,7 @@ impl Tensor {
                     }
                 }
                 let buf = Tensor::with_two_views(&src_aligned, index, |vx, vi| {
-                    fire_backend::run_gather17_gpu(vx, d, vi)
+                    fire_backend::dispatch_gpu_spatial_bwd::run_gather17_gpu(vx, d, vi)
                 })?;
                 Tensor::from_storage_buffer(buf, index.shape().clone(), self.dtype())
             }
