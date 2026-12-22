@@ -807,7 +807,12 @@ impl Tensor {
             let rows = match self.dims() {
                 [_] => 1usize,
                 [b, _] => *b,
-                _ => unreachable!("multinomial shape validated above"),
+                _ => {
+                    return Err(FireError::ShapeMismatch(format!(
+                        "multinomial() expects 1D or 2D weights, got shape {}",
+                        self.shape()
+                    )));
+                }
             };
             let total_samples = rows.checked_mul(num_samples).ok_or_else(|| {
                 FireError::InvalidArgument("multinomial(): output size overflow".into())

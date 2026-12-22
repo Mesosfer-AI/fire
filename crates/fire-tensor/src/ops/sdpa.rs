@@ -339,7 +339,12 @@ impl Tensor {
                         sin.narrow(0, row_b, 1)?.narrow(1, pos_b, t_dim)?,
                     )
                 }
-                _ => unreachable!("cos/sin rank validated above"),
+                _ => {
+                    return Err(FireError::ShapeMismatch(format!(
+                        "{OP}: incompatible cos/sin shape {}",
+                        cos.shape()
+                    )));
+                }
             };
             let q_b = self.narrow(0, b, 1)?;
             let k_b = k.narrow(0, b, 1)?;
