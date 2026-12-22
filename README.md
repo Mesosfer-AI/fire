@@ -1,4 +1,10 @@
-# Fire
+<p align="left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/fire-logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/fire-logo-light.svg">
+    <img alt="Fire" src="assets/fire-logo-light.svg" height="72">
+  </picture>
+</p>
 
 ![Status: Private Beta v0.2.0-beta.5](https://img.shields.io/badge/status-private%20beta%20%28v0.2.0--beta.5%29-blue)
 
