@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none">
+  <defs>
+    <linearGradient id="fire-icon-body" x1="126" y1="16" x2="126" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFE054"/>
+      <stop offset="46%" stop-color="#FF7A18"/>
+      <stop offset="100%" stop-color="#FF4545"/>
+    </linearGradient>
+    <linearGradient id="fire-icon-sheen" x1="132" y1="16" x2="108" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFF4B8" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#FF8A18" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="fire-icon-wedge" x1="132" y1="142" x2="206" y2="238" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF7A18"/>
+      <stop offset="55%" stop-color="#FF5238"/>
+      <stop offset="100%" stop-color="#EA3348"/>
+    </linearGradient>
+    <clipPath id="fire-icon-flame-clip">
+      <path d="M132 16 C150 42 174 68 182 96 C190 92 197 91 203 98 C213 116 216 138 213 160 C208 206 173 240 126 240 C78 240 42 204 42 154 C42 98 82 54 132 16 Z"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#fire-icon-flame-clip)">
+    <!-- Main flame crest, left spine, and middle tensor blade -->
+    <path d="M0 0 H256 V44 L98 128 V148 L256 64 V92 L98 176 V256 H0 Z" fill="url(#fire-icon-body)"/>
+    <!-- Subtle warm highlight strictly inside the upper flame crest (never crossing Channel 1) -->
+    <path d="M132 16 C150 42 174 68 182 83.3 L98 128 C100 84 114 48 132 16 Z" fill="url(#fire-icon-sheen)"/>
+    <!-- Lower-right ember wedge completing the flame silhouette and negative-space F -->
+    <path d="M124 182.2 L256 112 V256 H124 Z" fill="url(#fire-icon-wedge)"/>
+  </g>
+</svg>
