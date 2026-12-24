@@ -327,7 +327,7 @@ for _sub_name, _sub_mod in (
 for _dt_name, _dt_val in types_surface.DTYPE_EXPORTS.items():
     setattr(_this_mod, _dt_name, _dt_val)
 
-__version__ = "0.2.0"
+__version__ = "0.2.0b6"
 
 __all__ = [
     "__version__", "FireError", "Generator", "Tensor", "Parameter", "Buffer",

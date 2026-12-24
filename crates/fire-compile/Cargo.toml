@@ -3,6 +3,10 @@ name = "fire-compile"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Fast SSA graph compiler, pointwise operator fusion, and linear-scan static liveness memory planner"
 
 [dependencies]

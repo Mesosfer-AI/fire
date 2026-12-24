@@ -20,28 +20,31 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.0-beta.6"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Mesosfer-AI/fire"
+readme = "README.md"
+keywords = ["deep-learning", "pytorch", "cuda", "tensor", "autograd"]
+categories = ["science", "mathematics"]
 
 [workspace.dependencies]
 libloading = "0.8"
 serde_json = "1.0"
 smallvec = "1.16"
-fire-types = { path = "crates/fire-types", version = "0.2.0" }
-fire-alloc = { path = "crates/fire-alloc", version = "0.2.0" }
-fire-backend = { path = "crates/fire-backend", version = "0.2.0" }
-fire-tensor = { path = "crates/fire-tensor", version = "0.2.0" }
-fire-compile = { path = "crates/fire-compile", version = "0.2.0" }
-fire-nn = { path = "crates/fire-nn", version = "0.2.0" }
-fire-optim = { path = "crates/fire-optim", version = "0.2.0" }
-fire-data = { path = "crates/fire-data", version = "0.2.0" }
-fire-distributed = { path = "crates/fire-distributed", version = "0.2.0" }
-fire-distributions = { path = "crates/fire-distributions", version = "0.2.0" }
-fire-sparse = { path = "crates/fire-sparse", version = "0.2.0" }
-fire-export = { path = "crates/fire-export", version = "0.2.0" }
-fire-func = { path = "crates/fire-func", version = "0.2.0" }
+fire-types = { path = "crates/fire-types", version = "0.2.0-beta.6" }
+fire-alloc = { path = "crates/fire-alloc", version = "0.2.0-beta.6" }
+fire-backend = { path = "crates/fire-backend", version = "0.2.0-beta.6" }
+fire-tensor = { path = "crates/fire-tensor", version = "0.2.0-beta.6" }
+fire-compile = { path = "crates/fire-compile", version = "0.2.0-beta.6" }
+fire-nn = { path = "crates/fire-nn", version = "0.2.0-beta.6" }
+fire-optim = { path = "crates/fire-optim", version = "0.2.0-beta.6" }
+fire-data = { path = "crates/fire-data", version = "0.2.0-beta.6" }
+fire-distributed = { path = "crates/fire-distributed", version = "0.2.0-beta.6" }
+fire-distributions = { path = "crates/fire-distributions", version = "0.2.0-beta.6" }
+fire-sparse = { path = "crates/fire-sparse", version = "0.2.0-beta.6" }
+fire-export = { path = "crates/fire-export", version = "0.2.0-beta.6" }
+fire-func = { path = "crates/fire-func", version = "0.2.0-beta.6" }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

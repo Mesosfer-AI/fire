@@ -1,9 +1,17 @@
 [package]
-name = "fire"
+name = "fire-ml"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Fire — fast-compiling, memory-efficient deep learning framework in Rust"
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Fire - fast-compiling, memory-efficient deep learning framework in Rust"
+
+[lib]
+name = "fire"
+path = "src/lib.rs"
 
 [dependencies]
 fire-alloc.workspace = true

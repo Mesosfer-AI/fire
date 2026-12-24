@@ -1,0 +1,363 @@
+name: Release Packaging (PyPI manylinux & crates.io)
+
+on:
+  pull_request:
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - 'crates/*/Cargo.toml'
+      - pyproject.toml
+      - setup.py
+      - MANIFEST.in
+      - scripts/publish_crates.py
+      - .github/workflows/publish.yml
+  workflow_dispatch:
+    inputs:
+      build_macos:
+        description: Build Apple Silicon macOS CPU wheel (macosx_11_0_arm64)
+        type: boolean
+        default: true
+      publish_testpypi:
+        description: Publish wheels & sdist to TestPyPI via OIDC Trusted Publisher
+        type: boolean
+        default: false
+      publish_pypi:
+        description: Publish wheels & sdist to PyPI via OIDC Trusted Publisher
+        type: boolean
+        default: false
+      publish_crates_io:
+        description: Publish publishable workspace crates topologically to crates.io
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  sdist-and-crates-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Fetch exact revision (including SHA-256 repositories)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FETCH_REF: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.sha }}
+        run: |
+          format=sha1
+          if [[ ${#GITHUB_SHA} == 64 ]]; then format=sha256; fi
+          git init --object-format="$format" .
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::$auth"
+          git -c "http.extraheader=AUTHORIZATION: basic $auth" -c protocol.version=2 fetch --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$FETCH_REF"
+          git checkout --detach FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install Python build and validation tools
+        run: python -m pip install --upgrade pip build "twine>=6.1.0"
+      - name: Validate workspace crate metadata and publish order
+        run: python scripts/publish_crates.py --check-order
+      - name: Verify crate archives
+        run: python scripts/publish_crates.py --verify-package
+      - name: Build sdist and check metadata
+        run: |
+          python -m build --sdist --outdir dist
+          python -m twine check --strict dist/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  wheel-manylinux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - name: Fetch exact revision (including SHA-256 repositories)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FETCH_REF: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.sha }}
+        run: |
+          format=sha1
+          if [[ ${#GITHUB_SHA} == 64 ]]; then format=sha256; fi
+          git init --object-format="$format" .
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::$auth"
+          git -c "http.extraheader=AUTHORIZATION: basic $auth" -c protocol.version=2 fetch --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$FETCH_REF"
+          git checkout --detach FETCH_HEAD
+      - name: Build and repair manylinux_2_28_x86_64 wheel
+        shell: bash
+        run: |
+          mkdir -p dist
+          docker run --rm \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            -v "$PWD:/io" \
+            -w /io \
+            quay.io/pypa/manylinux_2_28_x86_64 \
+            bash -euxo pipefail -c '
+              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+              export PATH="$HOME/.cargo/bin:$PATH"
+              /opt/python/cp311-cp311/bin/python -m pip wheel --no-deps -w /tmp/raw_whl .
+              auditwheel show /tmp/raw_whl/*.whl
+              auditwheel repair --plat manylinux_2_28_x86_64 --only-plat /tmp/raw_whl/*.whl -w /io/dist
+              rm -rf /io/build /io/python/fire_ml.egg-info
+              chown -R "$HOST_UID:$HOST_GID" /io/dist
+              chown -R "$HOST_UID:$HOST_GID" /io/target || true
+            '
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Verify manylinux wheel tag and metadata
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip "twine>=6.1.0"
+          shopt -s nullglob
+          manylinux_whls=(dist/*manylinux_2_28_x86_64.whl)
+          raw_whls=(dist/*-linux_x86_64.whl)
+          if [[ ${#manylinux_whls[@]} -ne 1 ]]; then
+            echo "Expected exactly one manylinux_2_28_x86_64 wheel, found: ${manylinux_whls[*]:-none}" >&2
+            exit 1
+          fi
+          if [[ ${#raw_whls[@]} -ne 0 ]]; then
+            echo "Unexpected raw linux_x86_64 wheel found: ${raw_whls[*]}" >&2
+            exit 1
+          fi
+          python -m twine check --strict dist/*.whl
+      - name: Test installed manylinux wheel
+        shell: bash
+        run: |
+          unset FIRE_FFI_LIB PYTHONPATH
+          python -m venv clean
+          clean/bin/python -m pip install --no-index --no-deps dist/*.whl
+          clean/bin/python -m pip check
+          clean/bin/python -I scripts/release_smoke.py
+          clean/bin/python -I scripts/release_recovery.py --steps 5000
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-manylinux
+          path: dist/*.whl
+          if-no-files-found: error
+
+  wheel-windows:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - name: Fetch exact revision (including SHA-256 repositories)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FETCH_REF: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.sha }}
+        run: |
+          format=sha1
+          if [[ ${#GITHUB_SHA} == 64 ]]; then format=sha256; fi
+          git init --object-format="$format" .
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::$auth"
+          git -c "http.extraheader=AUTHORIZATION: basic $auth" -c protocol.version=2 fetch --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$FETCH_REF"
+          git checkout --detach FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Build Windows wheel and check metadata
+        shell: bash
+        run: |
+          python -m pip wheel --no-deps -w dist .
+          shopt -s nullglob
+          win_whls=(dist/*-win_amd64.whl)
+          if [[ ${#win_whls[@]} -ne 1 ]]; then
+            echo "Expected exactly one win_amd64 wheel, found: ${win_whls[*]:-none}" >&2
+            exit 1
+          fi
+          python -m pip install --upgrade "twine>=6.1.0"
+          python -m twine check --strict dist/*.whl
+      - name: Test installed Windows wheel
+        shell: bash
+        run: |
+          unset FIRE_FFI_LIB PYTHONPATH
+          python -m venv clean
+          clean/Scripts/python.exe -m pip install --no-index --no-deps dist/*.whl
+          clean/Scripts/python.exe -m pip check
+          clean/Scripts/python.exe -I scripts/release_smoke.py
+          clean/Scripts/python.exe -I scripts/release_recovery.py --steps 5000
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: dist/*.whl
+          if-no-files-found: error
+
+  wheel-macos:
+    runs-on: macos-14
+    if: github.event_name != 'workflow_dispatch' || inputs.build_macos
+    timeout-minutes: 60
+    steps:
+      - name: Fetch exact revision (including SHA-256 repositories)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FETCH_REF: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.sha }}
+        run: |
+          format=sha1
+          if [[ ${#GITHUB_SHA} == 64 ]]; then format=sha256; fi
+          git init --object-format="$format" .
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::$auth"
+          git -c "http.extraheader=AUTHORIZATION: basic $auth" -c protocol.version=2 fetch --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$FETCH_REF"
+          git checkout --detach FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Build Apple Silicon macOS wheel and verify Mach-O tag
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          python -m pip wheel --no-deps --config-settings=--build-option=--plat-name=macosx_11_0_arm64 -w dist .
+          shopt -s nullglob
+          mac_whls=(dist/*-macosx_11_0_arm64.whl)
+          if [[ ${#mac_whls[@]} -ne 1 ]]; then
+            echo "Expected exactly one macosx_11_0_arm64 wheel, found: ${mac_whls[*]:-none}" >&2
+            exit 1
+          fi
+          mkdir -p /tmp/verify_dylib
+          python -c "import zipfile; z = zipfile.ZipFile('${mac_whls[0]}'); z.extract('fire/libfire_ffi.dylib', '/tmp/verify_dylib')"
+          lipo -archs /tmp/verify_dylib/fire/libfire_ffi.dylib | grep -qx "arm64"
+          vtool -show-build /tmp/verify_dylib/fire/libfire_ffi.dylib
+          python -m pip install --upgrade "twine>=6.1.0"
+          python -m twine check --strict dist/*.whl
+      - name: Test installed macOS wheel
+        shell: bash
+        run: |
+          unset FIRE_FFI_LIB PYTHONPATH
+          python -m venv clean
+          clean/bin/python -m pip install --no-index --no-deps dist/*.whl
+          clean/bin/python -m pip check
+          clean/bin/python -I scripts/release_smoke.py
+          clean/bin/python -I scripts/release_recovery.py --steps 5000
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos
+          path: dist/*.whl
+          if-no-files-found: error
+
+  bundle-dist:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: [sdist-and-crates-check, wheel-manylinux, wheel-windows, wheel-macos]
+    if: "!cancelled() && needs.sdist-and-crates-check.result == 'success' && needs.wheel-manylinux.result == 'success' && needs.wheel-windows.result == 'success' && (needs.wheel-macos.result == 'success' || needs.wheel-macos.result == 'skipped')"
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Check bundled packages and generate SHA-256 checksums
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip "twine>=6.1.0"
+          python -m twine check --strict dist/*
+          mkdir -p bundle
+          (cd dist && sha256sum *.whl *.tar.gz) > bundle/SHA256SUMS.txt
+          cat bundle/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pypi-packages
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pypi-checksums
+          path: bundle/SHA256SUMS.txt
+          if-no-files-found: error
+
+  publish-testpypi:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: bundle-dist
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_testpypi
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/fire-ml
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pypi-packages
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          packages-dir: dist/
+
+  publish-pypi:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: bundle-dist
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_pypi
+    environment:
+      name: pypi
+      url: https://pypi.org/p/fire-ml
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pypi-packages
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+
+  publish-crates-io:
+    runs-on: ubuntu-24.04
+    needs: sdist-and-crates-check
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_crates_io
+    environment:
+      name: crates-io
+      url: https://crates.io/crates/fire-ml
+    timeout-minutes: 180
+    steps:
+      - name: Verify CARGO_REGISTRY_TOKEN is configured
+        shell: bash
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [[ -z "$CARGO_REGISTRY_TOKEN" ]]; then
+            echo "ERROR: CARGO_REGISTRY_TOKEN secret must be configured in the crates-io environment" >&2
+            exit 1
+          fi
+      - name: Fetch exact revision (including SHA-256 repositories)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FETCH_REF: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.sha }}
+        run: |
+          format=sha1
+          if [[ ${#GITHUB_SHA} == 64 ]]; then format=sha256; fi
+          git init --object-format="$format" .
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::$auth"
+          git -c "http.extraheader=AUTHORIZATION: basic $auth" -c protocol.version=2 fetch --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$FETCH_REF"
+          git checkout --detach FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Publish workspace crates topologically to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: python scripts/publish_crates.py --publish

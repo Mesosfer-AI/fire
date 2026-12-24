@@ -3,6 +3,10 @@ name = "fire-nn"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Modular neural network layers, weight-only Int8 quantization, and Safetensors I/O"
 
 [dependencies]

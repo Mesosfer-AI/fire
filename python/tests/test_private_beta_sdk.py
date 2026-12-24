@@ -34,14 +34,61 @@ def _make_tensor(vals: list[float], shape: list[int] | None = None, *, requires_
     return t.detach().requires_grad_(requires_grad)
 
 
+def _cargo_semver_to_pep440(version: str) -> str:
+    match = re.fullmatch(r"(\d+\.\d+\.\d+)(?:-(alpha|beta|rc)\.(\d+))?", version)
+    if match is None:
+        raise ValueError(f"Unsupported Cargo SemVer version: {version!r}")
+    base, pre_kind, pre_num = match.groups()
+    if pre_kind is None:
+        return base
+    suffix = {"alpha": "a", "beta": "b", "rc": "rc"}[pre_kind]
+    return f"{base}{suffix}{pre_num}"
+
+
 class VersionConsistencyTests(unittest.TestCase):
     def test_wheel_version_matches_cargo_workspace(self) -> None:
         cargo = (REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8")
-        match = re.search(r'\[workspace\.package\][^\[]*?^version = "([^"]+)"', cargo, re.M | re.S)
+        pkg_sec = re.search(r"^\[workspace\.package\]\r?\n(.*?)(?=^\[|\Z)", cargo, re.M | re.S)
+        self.assertIsNotNone(pkg_sec, "[workspace.package] section missing from Cargo.toml")
+        match = re.search(r'^version = "([^"]+)"', pkg_sec.group(1), re.M)
         self.assertIsNotNone(match, "workspace.package.version missing from Cargo.toml")
-        self.assertEqual(fire.__version__, match.group(1))
-        pinned = set(re.findall(r'^fire-[a-z-]+ = \{ path = "[^"]+", version = "([^"]+)" \}', cargo, re.M))
-        self.assertEqual(pinned, {fire.__version__}, "workspace.dependencies fire-* pins drifted")
+        workspace_version = match.group(1)
+        self.assertEqual(_cargo_semver_to_pep440(workspace_version), fire.__version__)
+        pinned_list = re.findall(r'^fire-[a-z-]+ = \{ path = "[^"]+", version = "([^"]+)" \}', cargo, re.M)
+        self.assertEqual(len(pinned_list), 13, "expected 13 pinned fire-* workspace dependencies")
+        self.assertEqual(set(pinned_list), {workspace_version}, "workspace.dependencies fire-* pins drifted")
+
+        lock_text = (REPO_ROOT / "Cargo.lock").read_text(encoding="utf-8")
+        lock_entries = re.findall(
+            r'\[\[package\]\]\s*\r?\nname = "([^"]+)"\s*\r?\nversion = "([^"]+)"',
+            lock_text,
+        )
+        self.assertEqual(len(lock_entries), lock_text.count("[[package]]"))
+        lock_names = [name for name, _ in lock_entries]
+        self.assertEqual(lock_names, sorted(lock_names), "Cargo.lock [[package]] entries must be sorted alphabetically")
+        self.assertNotIn("fire", lock_names, "Legacy package 'fire' must be renamed to 'fire-ml' in Cargo.lock")
+        fire_entries = [(name, ver) for name, ver in lock_entries if name.startswith("fire-")]
+        expected_workspace_crates = {
+            "fire-alloc",
+            "fire-backend",
+            "fire-cli",
+            "fire-compile",
+            "fire-data",
+            "fire-distributed",
+            "fire-distributions",
+            "fire-export",
+            "fire-ffi",
+            "fire-func",
+            "fire-ml",
+            "fire-nn",
+            "fire-optim",
+            "fire-sparse",
+            "fire-tensor",
+            "fire-types",
+        }
+        self.assertEqual(len(fire_entries), len(expected_workspace_crates))
+        self.assertEqual({name for name, _ in fire_entries}, expected_workspace_crates)
+        self.assertEqual({ver for _, ver in fire_entries}, {workspace_version})
 
 
 class CudaLibHintsTests(unittest.TestCase):
