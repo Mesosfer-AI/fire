@@ -1,6 +1,7 @@
 //! `RocmContext` HIP kernel dispatchers, host/device buffer transfer helpers,
 //! test-injectable ROCm context registry, and host-RAM mock HIP simulator.
 
+mod argext;
 mod core_quant;
 mod flex_attention;
 mod fractional_sparse;

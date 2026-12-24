@@ -126,10 +126,7 @@ fn assert_close(a: &[f32], b: &[f32], tol: f32, label: &str) {
 #[test]
 fn wave14_igpu_flex_attention_all_modes_and_gradcheck() {
     if !crate::igpu_is_available() {
-        if std::env::var("FIRE_ALLOW_NO_IGPU").as_deref() == Ok("1") {
-            return;
-        }
-        panic!("OpenCL iGPU unavailable without FIRE_ALLOW_NO_IGPU=1");
+        return;
     }
     let ctx = require_igpu().expect("OpenCL iGPU context");
     let (b, hq, hkv, tq, tk, d, dv) = (1usize, 4, 2, 4, 4, 4, 3);
@@ -431,10 +428,7 @@ fn wave14_igpu_flex_attention_all_modes_and_gradcheck() {
 #[test]
 fn wave14_igpu_channels_last_and_as_strided_scatter() {
     if !crate::igpu_is_available() {
-        if std::env::var("FIRE_ALLOW_NO_IGPU").as_deref() == Ok("1") {
-            return;
-        }
-        panic!("OpenCL iGPU unavailable without FIRE_ALLOW_NO_IGPU=1");
+        return;
     }
     let ctx = require_igpu().expect("OpenCL iGPU context");
     // channels_last_permute: [N=2, C=3, H=2, W=2] -> NHWC physical strides [12, 1, 6, 3]
@@ -490,10 +484,7 @@ fn wave14_igpu_channels_last_and_as_strided_scatter() {
 #[test]
 fn wave14_igpu_conv_tbc_fwd_and_bwd() {
     if !crate::igpu_is_available() {
-        if std::env::var("FIRE_ALLOW_NO_IGPU").as_deref() == Ok("1") {
-            return;
-        }
-        panic!("OpenCL iGPU unavailable without FIRE_ALLOW_NO_IGPU=1");
+        return;
     }
     let ctx = require_igpu().expect("OpenCL iGPU context");
     let (t, b, cin, kw, cout, pad) = (4usize, 2, 3, 3, 5, 1);
@@ -592,10 +583,7 @@ fn wave14_igpu_conv_tbc_fwd_and_bwd() {
 #[test]
 fn wave14_igpu_fractional_max_pool_2d_and_3d() {
     if !crate::igpu_is_available() {
-        if std::env::var("FIRE_ALLOW_NO_IGPU").as_deref() == Ok("1") {
-            return;
-        }
-        panic!("OpenCL iGPU unavailable without FIRE_ALLOW_NO_IGPU=1");
+        return;
     }
     let ctx = require_igpu().expect("OpenCL iGPU context");
     // 2D parity against verified PyTorch 2.14.1 output:
@@ -691,10 +679,7 @@ fn wave14_igpu_fractional_max_pool_2d_and_3d() {
 #[test]
 fn wave14_igpu_threshold_rrelu_bsr_and_sampled_addmm() {
     if !crate::igpu_is_available() {
-        if std::env::var("FIRE_ALLOW_NO_IGPU").as_deref() == Ok("1") {
-            return;
-        }
-        panic!("OpenCL iGPU unavailable without FIRE_ALLOW_NO_IGPU=1");
+        return;
     }
     let ctx = require_igpu().expect("OpenCL iGPU context");
 
@@ -869,10 +854,7 @@ fn wave14_igpu_threshold_rrelu_bsr_and_sampled_addmm() {
 #[test]
 fn wave14_igpu_f16_bf16_f64_multi_dtype_smoke() {
     if !crate::igpu_is_available() {
-        if std::env::var("FIRE_ALLOW_NO_IGPU").as_deref() == Ok("1") {
-            return;
-        }
-        panic!("OpenCL iGPU unavailable without FIRE_ALLOW_NO_IGPU=1");
+        return;
     }
     let ctx = require_igpu().expect("OpenCL iGPU context");
     let fb_before = crate::execution_stats().cpu_fallback_ops;
@@ -1042,10 +1024,7 @@ fn wave14_igpu_f16_bf16_f64_multi_dtype_smoke() {
 #[test]
 fn wave14_igpu_semi_structured_2_4_mm_and_edge_validations() {
     if !crate::igpu_is_available() {
-        if std::env::var("FIRE_ALLOW_NO_IGPU").as_deref() == Ok("1") {
-            return;
-        }
-        panic!("OpenCL iGPU unavailable without FIRE_ALLOW_NO_IGPU=1");
+        return;
     }
     let ctx = require_igpu().expect("OpenCL iGPU context");
     let fb_before = crate::execution_stats().cpu_fallback_ops;

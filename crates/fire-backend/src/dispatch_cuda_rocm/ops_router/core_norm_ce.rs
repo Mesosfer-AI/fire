@@ -294,6 +294,12 @@ pub(crate) fn run_cuda_or_rocm_argmax(
             record_cuda_op(ord);
             Ok((shape, StorageBuffer::Cuda(out)))
         }
+        Device::Rocm(ord) => {
+            let ctx = rocm_dispatch_context(ord)?;
+            let (shape, out) = ctx.run_argext_rocm(x, dim, keepdim, false)?;
+            record_rocm_op(ord);
+            Ok((shape, StorageBuffer::Rocm(out)))
+        }
         dev => run_discrete_gpu_host_fallback_shaped(dev, || {
             let hx = host_copy_buffer(x)?;
             cpu::reduce::run_argmax(cpu_pool(), rebind_view(x, &hx), dim, keepdim)

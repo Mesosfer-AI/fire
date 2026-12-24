@@ -701,8 +701,8 @@ mod tests {
 
     #[test]
     fn unified_cuda_and_rocm_wave13_dispatch_incurs_zero_fallback() {
-        let cuda_ord = 918usize;
-        let rocm_ord = 919usize;
+        let cuda_ord = 988usize;
+        let rocm_ord = 989usize;
         let _cuda_guard = MockCudaContextGuard::install(
             cuda_ord,
             new_mock_cuda_context(cuda_ord).expect("mock cuda"),

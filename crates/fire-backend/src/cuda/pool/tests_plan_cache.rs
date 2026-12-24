@@ -95,8 +95,16 @@ fn cuda_buffer_async_host_transfers_with_async_and_sync_fallback_drivers() {
 }
 
 #[test]
-fn resolve_cuda_pool_config_autosizes_sm75_plus_and_honors_overrides() {
+fn resolve_cuda_pool_config_autosizes_sm70_plus_and_honors_overrides() {
     const MIB: usize = 1024 * 1024;
+    assert_eq!(
+        resolve_cuda_pool_config(None, 16_384 * MIB, (7, 0), true),
+        (12_288 * MIB, true)
+    );
+    assert_eq!(
+        resolve_cuda_pool_config(None, 32_768 * MIB, (7, 0), true),
+        (24_576 * MIB, true)
+    );
     assert_eq!(
         resolve_cuda_pool_config(None, 15_360 * MIB, (7, 5), true),
         (11_520 * MIB, true)
@@ -114,7 +122,7 @@ fn resolve_cuda_pool_config_autosizes_sm75_plus_and_honors_overrides() {
         (32_768 * MIB, true)
     );
     assert_eq!(
-        resolve_cuda_pool_config(None, 16_384 * MIB, (7, 0), true),
+        resolve_cuda_pool_config(None, 16_384 * MIB, (6, 1), true),
         (DEFAULT_MAX_CUDA_POOLED_BYTES, false)
     );
     assert_eq!(
@@ -367,4 +375,116 @@ fn memset_zero_and_copy_dtod_sync_policy_across_stream_modes() {
     assert_eq!(LAST_DTOD_STREAM.load(Ordering::Relaxed), cap_raw);
     assert_eq!(POLICY_SYNCS.load(Ordering::Relaxed), s2);
     graph.capture_end().unwrap();
+}
+
+#[test]
+fn slab_pool_oom_recovers_outside_capture_even_without_training_reuse() {
+    use super::mock_vram::{mock_async_symbols, MOCK_ASYNC_TEST_LOCK};
+    use crate::cuda::async_rt::{
+        current_cuda_stream, set_current_cuda_stream, CudaGraph, CudaStream,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let _test_guard = MOCK_ASYNC_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    static FORCE_OOM_ONCE: AtomicBool = AtomicBool::new(false);
+    static ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static FREE_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static SYNCS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "system" fn oom_alloc(
+        dptr: *mut CuDevicePtr,
+        bytesize: usize,
+    ) -> crate::cuda::driver::CuResult {
+        ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        if FORCE_OOM_ONCE.swap(false, Ordering::Relaxed) {
+            return 2;
+        }
+        // SAFETY: Forwarding to mock device alloc.
+        unsafe { (mock_vram::mock_runtime_symbols().cu_mem_alloc)(dptr, bytesize) }
+    }
+    unsafe extern "system" fn track_free(ptr: CuDevicePtr) -> crate::cuda::driver::CuResult {
+        FREE_CALLS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: Forwarding to mock device free.
+        unsafe { (mock_vram::mock_runtime_symbols().cu_mem_free)(ptr) }
+    }
+    unsafe extern "system" fn count_sync(st: CuStream) -> crate::cuda::driver::CuResult {
+        SYNCS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: Forwarding to mock stream sync.
+        unsafe { (mock_vram::mock_runtime_symbols().cu_stream_synchronize)(st) }
+    }
+
+    FORCE_OOM_ONCE.store(false, Ordering::Relaxed);
+
+    let mut r_syms = mock_vram::mock_runtime_symbols();
+    r_syms.cu_mem_alloc = oom_alloc;
+    r_syms.cu_mem_free = track_free;
+    r_syms.cu_stream_synchronize = count_sync;
+    let drv = Arc::new(LoadedCudaDriver::from_symbols_with_async(
+        r_syms,
+        mock_async_symbols(),
+    ));
+    let handle = CudaRuntimeHandle::new(
+        0,
+        Arc::clone(&drv),
+        0xCA66usize as CuContext,
+        0x5666usize as CuStream,
+    );
+
+    struct RestoreStream(CudaStream);
+    impl Drop for RestoreStream {
+        fn drop(&mut self) {
+            let _ = set_current_cuda_stream(self.0.clone());
+        }
+    }
+    let _restore = RestoreStream(set_current_cuda_stream(CudaStream::default_for(0)));
+
+    let pool = CudaSlabPool::configured(handle, 4096, false);
+
+    // 1) Outside capture (`training_reuse == false`): OOM drains idle slabs and retries.
+    let cached = pool.alloc_uninit(512).unwrap();
+    let cached_ptr = cached.device_ptr();
+    assert!(is_live_ptr(cached_ptr));
+    drop(cached);
+    assert_eq!(pool.stats().reserved_pooled_bytes, 512);
+
+    FORCE_OOM_ONCE.store(true, Ordering::Relaxed);
+    let allocs_before = ALLOC_CALLS.load(Ordering::Relaxed);
+    let frees_before = FREE_CALLS.load(Ordering::Relaxed);
+    let syncs_before = SYNCS.load(Ordering::Relaxed);
+    let recovered = pool.alloc_uninit(1024).unwrap();
+    assert_eq!(ALLOC_CALLS.load(Ordering::Relaxed), allocs_before + 2);
+    assert_eq!(FREE_CALLS.load(Ordering::Relaxed), frees_before + 1);
+    assert_eq!(SYNCS.load(Ordering::Relaxed), syncs_before + 1);
+    assert!(!is_live_ptr(cached_ptr));
+    assert!(is_live_ptr(recovered.device_ptr()));
+    assert_eq!(pool.stats().reserved_pooled_bytes, 0);
+
+    // Park an idle slab before entering CUDA Graph capture.
+    let idle_ptr = recovered.device_ptr();
+    drop(recovered);
+    assert_eq!(pool.stats().reserved_pooled_bytes, 1024);
+
+    // 2) Inside capture: OOM must NOT drain idle slabs or retry `cuMemAlloc_v2`.
+    let graph = CudaGraph::new_with_driver(0, Arc::clone(&drv));
+    graph.capture_begin(None).unwrap();
+    assert!(current_cuda_stream(0).is_capturing());
+    FORCE_OOM_ONCE.store(true, Ordering::Relaxed);
+    let allocs_before_cap = ALLOC_CALLS.load(Ordering::Relaxed);
+    let frees_before_cap = FREE_CALLS.load(Ordering::Relaxed);
+    let syncs_before_cap = SYNCS.load(Ordering::Relaxed);
+    let cap_oom = pool.alloc_uninit(2048);
+    let allocs_after_cap = ALLOC_CALLS.load(Ordering::Relaxed);
+    let frees_after_cap = FREE_CALLS.load(Ordering::Relaxed);
+    let syncs_after_cap = SYNCS.load(Ordering::Relaxed);
+    graph.capture_end().unwrap();
+
+    assert!(cap_oom.is_err());
+    assert_eq!(allocs_after_cap, allocs_before_cap + 1);
+    assert_eq!(frees_after_cap, frees_before_cap);
+    assert_eq!(syncs_after_cap, syncs_before_cap);
+    assert!(is_live_ptr(idle_ptr));
+    assert_eq!(pool.stats().reserved_pooled_bytes, 1024);
 }

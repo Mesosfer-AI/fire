@@ -29,7 +29,7 @@ const MAX_SLABS_PER_BUCKET: usize = 64;
 const DEFAULT_MAX_CUDA_POOLED_BYTES: usize = 512 * 1024 * 1024;
 
 /// Resolves `(max_pooled_bytes, training_reuse)` for [`CudaSlabPool`] from an explicit
-/// `FIRE_CUDA_TRAIN_CACHE_MIB` override or live SM75+ VRAM auto-sizing.
+/// `FIRE_CUDA_TRAIN_CACHE_MIB` override or live SM70+ VRAM auto-sizing.
 pub(crate) fn resolve_cuda_pool_config(
     env_mib: Option<&str>,
     total_mem_bytes: usize,
@@ -42,10 +42,9 @@ pub(crate) fn resolve_cuda_pool_config(
     {
         return (bytes, bytes > 0);
     }
-    let sm75_plus =
-        compute_capability.0 > 7 || (compute_capability.0 == 7 && compute_capability.1 >= 5);
+    let sm70_plus = compute_capability.0 >= 7;
     const MIN_AUTO_VRAM: usize = 2 * 1024 * 1024 * 1024;
-    if is_live_driver && sm75_plus && total_mem_bytes >= MIN_AUTO_VRAM {
+    if is_live_driver && sm70_plus && total_mem_bytes >= MIN_AUTO_VRAM {
         const ALIGN: usize = 64 * 1024 * 1024;
         const MAX_AUTO: usize = 32 * 1024 * 1024 * 1024;
         let target = ((total_mem_bytes / 4).saturating_mul(3) / ALIGN) * ALIGN;
@@ -436,7 +435,7 @@ impl CudaSlabPool {
         let mut dptr: CuDevicePtr = 0;
         let mut res = allocate(&mut dptr)?;
         const CUDA_ERROR_OUT_OF_MEMORY: i32 = 2;
-        if res == CUDA_ERROR_OUT_OF_MEMORY && self.training_reuse && !cur.is_capturing() {
+        if res == CUDA_ERROR_OUT_OF_MEMORY && !cur.is_capturing() {
             // Release the stream lock before draining other idle size classes.
             self.empty_cache();
             res = allocate(&mut dptr)?;
