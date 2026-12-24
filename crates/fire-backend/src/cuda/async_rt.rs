@@ -1344,16 +1344,18 @@ mod tests {
         STREAM_PRIORITY_CREATE_CALLS, STREAM_WAIT_EVENT_CALLS,
     };
 
+    const SW_ORD: usize = usize::MAX - 2;
+
     #[test]
     fn software_stream_tls_restore_and_isolation() {
-        let def0 = current_cuda_stream(0);
+        let def0 = current_cuda_stream(SW_ORD);
         assert!(def0.is_default());
         assert_eq!(def0.stream_id(), 0);
-        assert_eq!(def0.ordinal(), 0);
+        assert_eq!(def0.ordinal(), SW_ORD);
         assert_eq!(def0.priority(), 0);
 
-        let s1 = CudaStream::new(0, -1).expect("new stream s1");
-        let s2 = CudaStream::new(0, 0).expect("new stream s2");
+        let s1 = CudaStream::new(SW_ORD, -1).expect("new stream s1");
+        let s2 = CudaStream::new(SW_ORD, 0).expect("new stream s2");
         assert!(!s1.is_default());
         assert_ne!(s1.stream_id(), 0);
         assert_ne!(s1.stream_id(), s2.stream_id());
@@ -1364,26 +1366,26 @@ mod tests {
 
         let prev = set_current_cuda_stream(s1.clone());
         assert_eq!(prev, def0);
-        assert_eq!(current_cuda_stream(0), s1);
-        // Ordinal 1 remains independent on default stream.
-        assert!(current_cuda_stream(1).is_default());
+        assert_eq!(current_cuda_stream(SW_ORD), s1);
+        // Ordinal SW_ORD + 1 remains independent on default stream.
+        assert!(current_cuda_stream(SW_ORD + 1).is_default());
 
         // Worker thread sees its own default stream.
-        let worker_default = std::thread::spawn(|| current_cuda_stream(0).is_default())
+        let worker_default = std::thread::spawn(|| current_cuda_stream(SW_ORD).is_default())
             .join()
             .expect("join worker");
         assert!(worker_default);
 
         let restored = set_current_cuda_stream(prev);
         assert_eq!(restored, s1);
-        assert_eq!(current_cuda_stream(0), def0);
+        assert_eq!(current_cuda_stream(SW_ORD), def0);
     }
 
     #[test]
     fn software_event_recording_query_and_timing_validation() {
-        let start = CudaEvent::new(0, true).expect("start event");
-        let end = CudaEvent::new(0, true).expect("end event");
-        let no_timing = CudaEvent::new(0, false).expect("no-timing event");
+        let start = CudaEvent::new(SW_ORD, true).expect("start event");
+        let end = CudaEvent::new(SW_ORD, true).expect("end event");
+        let no_timing = CudaEvent::new(SW_ORD, false).expect("no-timing event");
 
         assert!(start.enable_timing());
         assert!(!no_timing.enable_timing());
@@ -1419,8 +1421,8 @@ mod tests {
 
     #[test]
     fn software_graph_state_machine_lifecycle() {
-        let graph = CudaGraph::new(0);
-        assert_eq!(graph.ordinal(), 0);
+        let graph = CudaGraph::new(SW_ORD);
+        assert_eq!(graph.ordinal(), SW_ORD);
         assert!(!graph.is_capturing());
         assert!(!graph.is_captured());
         assert_eq!(graph.replay_count(), 0);
@@ -1432,7 +1434,7 @@ mod tests {
         ));
         assert!(matches!(graph.replay(), Err(FireError::InvalidArgument(_))));
 
-        let stream = CudaStream::new(0, 0).expect("stream");
+        let stream = CudaStream::new(SW_ORD, 0).expect("stream");
         graph.capture_begin(Some(&stream)).expect("capture_begin");
         assert!(graph.is_capturing());
         assert!(!graph.is_captured());

@@ -8,10 +8,11 @@ use crate::dispatch_cuda_rocm::{
     run_cuda_or_rocm_matmul, run_cuda_outer, run_cuda_reduce_dims, run_discrete_gpu_host_fallback,
     run_discrete_gpu_host_fallback_shaped, run_discrete_gpu_host_fallback_shaped_pair,
 };
+use crate::rocm::ops_dispatch::rocm_dispatch_context;
 use crate::{
     cpu, cuda, ensure_same_device, host_copy_buffer, meta, rebind_view, record_cpu_op,
-    record_cuda_op, record_fallback_op, record_igpu_op, record_meta_op, require_igpu, ReduceOp,
-    StorageBuffer, TensorView,
+    record_cuda_op, record_fallback_op, record_igpu_op, record_meta_op, record_rocm_op,
+    require_igpu, ReduceOp, StorageBuffer, TensorView,
 };
 /// Dispatches elementwise `clamp(x, min, max)`.
 pub fn run_clamp(
@@ -342,10 +343,12 @@ pub fn run_argmin(
             record_cuda_op(ord);
             Ok((shape, StorageBuffer::Cuda(out)))
         }
-        dev @ Device::Rocm(_) => run_discrete_gpu_host_fallback_shaped(dev, || {
-            let hx = host_copy_buffer(x)?;
-            cpu::reduce::run_argmin(crate::cpu_pool(), rebind_view(x, &hx), dim, keepdim)
-        }),
+        Device::Rocm(ord) => {
+            let ctx = rocm_dispatch_context(ord)?;
+            let (shape, out) = ctx.run_argext_rocm(x, dim, keepdim, true)?;
+            record_rocm_op(ord);
+            Ok((shape, StorageBuffer::Rocm(out)))
+        }
     }
 }
 
