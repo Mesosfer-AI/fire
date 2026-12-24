@@ -44,7 +44,7 @@ Fire is structured as a 16-crate Cargo workspace (`846` domain-partitioned Rust 
 
 ## Quick Install & Private Beta Onboarding
 
-Prebuilt wheels target **Linux x64** (`manylinux_2_28_x86_64` / Ubuntu 22.04+), **Windows x64** (`win_amd64`), and **Apple Silicon macOS CPU** (`macosx_11_0_arm64`) with **Python >= 3.10**. Fire automatically discovers CUDA 12/13 shared libraries (`libnvrtc` + builtins, `libcublas` + `libcublasLt`, `libcusolver`, `libcuda`) from system toolkits and pip-installed `nvidia-*` packages without manual `LD_LIBRARY_PATH` configuration.
+Prebuilt wheels target **Linux x64** (`manylinux_2_28_x86_64` / Ubuntu 22.04+) and **Windows x64** (`win_amd64`) by default, with optional **Apple Silicon macOS CPU** (`macosx_11_0_arm64`, via `build_macos=true` in `publish.yml` or source builds), for **Python >= 3.10**. Fire automatically discovers CUDA 12/13 shared libraries (`libnvrtc` + builtins, `libcublas` + `libcublasLt`, `libcusolver`, `libcuda`) from system toolkits and pip-installed `nvidia-*` packages without manual `LD_LIBRARY_PATH` configuration.
 
 Leave `FIRE_FFI_LIB` and `PYTHONPATH` unset when installing a wheel (and keep `fire-ml` in a separate venv from Google's `fire` CLI `pip install fire`):
 

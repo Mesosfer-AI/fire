@@ -12,8 +12,9 @@ Linux `pip wheel` builds produce host-specific Ubuntu 22.04+ wheels
 (`glibc >= 2.35`) with no `manylinux` tag, whereas the multi-platform release
 workflow ([`../.github/workflows/publish.yml`](../.github/workflows/publish.yml))
 builds PEP 600 `manylinux_2_28_x86_64` (`auditwheel`, `glibc >= 2.28`),
-`win_amd64`, `macosx_11_0_arm64` (Apple Silicon CPU), and `sdist` (`0.2.0b6`)
-artifacts for PyPI (`pip install --pre fire-ml`), alongside Rust `crates.io`
+`win_amd64`, and `sdist` (`0.2.0b6`) by default (plus optional Apple Silicon
+`macosx_11_0_arm64` CPU wheels via `build_macos=true`) for PyPI
+(`pip install --pre fire-ml`), alongside Rust `crates.io`
 packaging (`cargo add fire-ml@0.2.0-beta.6`, imported in Rust as `use fire::*;`).
 
 See the [Private Beta onboarding guide](private-beta.md) for the tester
@@ -182,8 +183,8 @@ and install with
 [Wheel CI](../.github/workflows/wheel.yml) builds and tests on pushes to `main`
 and manual `workflow_dispatch`, while
 [Release Publishing](../.github/workflows/publish.yml) builds and publishes
-multi-platform PyPI wheels (`manylinux_2_28_x86_64`, `win_amd64`,
-`macosx_11_0_arm64`), `sdist`, and the `fire-ml` Rust crate on `crates.io`. To
+multi-platform PyPI wheels (`manylinux_2_28_x86_64`, `win_amd64`, and optional
+`macosx_11_0_arm64` via `build_macos=true`), `sdist`, and the `fire-ml` Rust crate on `crates.io`. To
 test additional GPUs, dispatch `wheel.yml` from the default branch with the
 GPU option enabled. The six jobs require trusted self-hosted Linux x64 runners
 labelled with one GPU model (`T4`, `L4`, `A100`) and one CUDA label (`cuda-12`,

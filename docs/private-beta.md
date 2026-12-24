@@ -9,7 +9,7 @@ report.
 
 | Dimension | Supported in `v0.2.0-beta.6` |
 |---|---|
-| **Operating Systems** | Ubuntu 22.04+ x86_64 (`glibc >= 2.35` GitHub wheels; `manylinux_2_28_x86_64` `glibc >= 2.28` on PyPI), Windows 10/11 x64, macOS 11+ Apple Silicon (CPU on PyPI) |
+| **Operating Systems** | Ubuntu 22.04+ x86_64 (`glibc >= 2.35` GitHub wheels; `manylinux_2_28_x86_64` `glibc >= 2.28` on PyPI), Windows 10/11 x64, plus optional macOS 11+ Apple Silicon CPU (`build_macos=true` or source build) |
 | **Python** | `>= 3.10` (`py3-none` ABI; zero required Python dependencies for `fire-ml`) |
 | **NVIDIA GPUs (CUDA)** | Compute capability `sm_70+` (Tesla V100, T4, RTX 20/30/40/50 series, L4, A10, A100, H100) |
 | **CUDA Runtime** | CUDA 12 or CUDA 13 — either system CUDA Toolkit or pip-installed NVIDIA runtime wheels (e.g., `nvidia-cuda-nvrtc-cu12` and `nvidia-cublas-cu12`); auto-discovered with no manual `LD_LIBRARY_PATH` |
@@ -157,8 +157,9 @@ with `cpu_fallback_ops == 0`. See [recovery.md](recovery.md) for details.
 - **Wheel portability & public packaging:** The GitHub Pre-Release Linux wheel
   is built on Ubuntu 22.04 (`glibc >= 2.35`) and does not carry a `manylinux`
   tag. The public packaging pipeline (`.github/workflows/publish.yml`) builds
-  PEP 600 `manylinux_2_28_x86_64` (`glibc >= 2.28`), `win_amd64`, and Apple
-  Silicon `macosx_11_0_arm64` CPU wheels (`0.2.0b6`) for PyPI. Older distros or
+  PEP 600 `manylinux_2_28_x86_64` (`glibc >= 2.28`), `win_amd64`, and `sdist`
+  (`0.2.0b6`) by default for PyPI, with optional Apple Silicon
+  `macosx_11_0_arm64` CPU wheels (`build_macos=true`). Older distros or
   musl Linux can also build from source (`cargo` + `python -m pip wheel --no-deps -w dist .`).
 - **Single-GPU focus:** This Private Beta validates single-GPU CUDA (`sm_70+`),
   OpenCL 3.0 iGPU, and CPU execution. Multi-GPU distributed training

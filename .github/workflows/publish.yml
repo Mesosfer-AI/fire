@@ -14,9 +14,9 @@ on:
   workflow_dispatch:
     inputs:
       build_macos:
-        description: Build Apple Silicon macOS CPU wheel (macosx_11_0_arm64)
+        description: Build optional Apple Silicon macOS CPU wheel (macosx_11_0_arm64)
         type: boolean
-        default: true
+        default: false
       publish_testpypi:
         description: Publish wheels & sdist to TestPyPI via OIDC Trusted Publisher
         type: boolean
@@ -193,7 +193,7 @@ jobs:
 
   wheel-macos:
     runs-on: macos-15
-    if: github.event_name != 'workflow_dispatch' || inputs.build_macos
+    if: github.event_name == 'workflow_dispatch' && inputs.build_macos
     timeout-minutes: 60
     steps:
       - name: Fetch exact revision (including SHA-256 repositories)
