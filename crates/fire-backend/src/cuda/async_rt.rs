@@ -61,9 +61,23 @@ fn live_pinned_handle() -> Option<Arc<CudaRuntimeHandle>> {
     live_cuda_handle(0)
 }
 
-// ============================================================================
+fn ensure_driver(
+    a: &Arc<CudaDriver>,
+    b: Option<&Arc<CudaDriver>>,
+    same_ctx: bool,
+    op: &str,
+) -> FireResult<()> {
+    if same_ctx
+        && b.is_some_and(|d| Arc::ptr_eq(a, d) || (a.is_live_library() && d.is_live_library()))
+    {
+        return Ok(());
+    }
+    Err(FireError::InvalidArgument(format!(
+        "{op} cannot mix distinct CUDA driver instances"
+    )))
+}
+
 // CudaStream & Thread-Local Current Stream
-// ============================================================================
 
 struct CudaStreamInner {
     id: u64,
@@ -274,34 +288,47 @@ impl CudaStream {
 
     /// Enqueues a device-side dependency making future work on `self` wait for `event`.
     pub fn wait_event(&self, event: &CudaEvent) -> FireResult<()> {
-        let Some(raw_event) = event.inner.raw else {
+        let ev = &event.inner;
+        let Some(raw_event) = ev.raw else {
             return Ok(());
         };
+        let op = "CudaStream::wait_event";
         if let Some(ref driver) = self.inner.driver {
+            let same_ctx = self.inner.ctx_handle.is_some() == ev.ctx_handle.is_some();
+            ensure_driver(driver, ev.driver.as_ref(), same_ctx, op)?;
             if let Some(ref handle) = self.inner.ctx_handle {
                 handle.bind_context()?;
             }
-            // SAFETY: `self`'s context is bound above; `self.raw_handle()` is owned by `self` and
-            // `raw_event` is owned by `event`, both alive for this call.
+            // SAFETY: `self`'s context is bound above; `self.raw_handle()` and `raw_event` are
+            // alive on compatible drivers for this call.
             return unsafe { driver.stream_wait_event(self.raw_handle(), raw_event, 0) };
         }
         if self.inner.is_default {
-            if let Some(handle) = live_cuda_handle(self.inner.ordinal) {
-                handle.bind_context()?;
-                // SAFETY: `self.inner.ordinal`'s live context is bound above (never `event`'s
-                // context); null denotes default stream 0 and `raw_event` is kept alive by `event`.
-                return unsafe {
-                    handle
-                        .driver
-                        .stream_wait_event(ptr::null_mut(), raw_event, 0)
+            let live_ev =
+                ev.ctx_handle.is_some() && ev.driver.as_ref().is_some_and(|d| d.is_live_library());
+            if !live_ev {
+                if ev.ordinal != self.inner.ordinal {
+                    return Err(FireError::DeviceMismatch(format!(
+                        "{op} device mismatch: stream cuda:{} vs event cuda:{}",
+                        self.inner.ordinal, ev.ordinal
+                    )));
+                }
+                if let Some(ref handle) = ev.ctx_handle {
+                    handle.bind_context()?;
+                }
+                return match ev.driver {
+                    // SAFETY: Mock event on matching ordinal; null denotes default stream 0.
+                    Some(ref d) => unsafe { d.stream_wait_event(ptr::null_mut(), raw_event, 0) },
+                    None => Ok(()),
                 };
             }
-            if event.inner.ctx_handle.is_none() && event.inner.ordinal == self.inner.ordinal {
-                if let Some(ref driver) = event.inner.driver {
-                    // SAFETY: Mock driver test on matching ordinal with no live context handle;
-                    // null denotes default stream 0 and `raw_event` is owned by `event`.
-                    return unsafe { driver.stream_wait_event(ptr::null_mut(), raw_event, 0) };
-                }
+            if let Some(handle) = live_cuda_handle(self.inner.ordinal) {
+                let drv = &handle.driver;
+                ensure_driver(drv, ev.driver.as_ref(), true, op)?;
+                handle.bind_context()?;
+                // SAFETY: `self.inner.ordinal`'s live context is bound above; null denotes default
+                // stream 0 and `raw_event` is alive on a compatible live driver.
+                return unsafe { drv.stream_wait_event(ptr::null_mut(), raw_event, 0) };
             }
         }
         Ok(())
@@ -385,9 +412,7 @@ pub fn set_current_cuda_stream(stream: CudaStream) -> CudaStream {
         .unwrap_or_else(|_| CudaStream::default_for(ordinal))
 }
 
-// ============================================================================
 // CudaEvent
-// ============================================================================
 
 struct CudaEventInner {
     id: u64,
@@ -528,28 +553,28 @@ impl CudaEvent {
             }
         }
         if let (Some(driver), Some(raw_event)) = (&self.inner.driver, self.inner.raw) {
+            let held_stream;
+            let target = match stream {
+                Some(s) => s,
+                None => {
+                    held_stream = current_cuda_stream(self.inner.ordinal);
+                    &held_stream
+                }
+            };
+            if !target.inner.is_default {
+                let st = &target.inner;
+                let same_ctx = self.inner.ctx_handle.is_some() == st.ctx_handle.is_some();
+                ensure_driver(driver, st.driver.as_ref(), same_ctx, "CudaEvent::record")?;
+            }
             if let Some(ref handle) = self.inner.ctx_handle {
                 handle.bind_context()?;
             }
-            let held_stream;
-            let raw_stream = match stream {
-                Some(s) => s.raw_handle(),
-                None => {
-                    held_stream = current_cuda_stream(self.inner.ordinal);
-                    held_stream.raw_handle()
-                }
-            };
-            // SAFETY: Event context is bound above; `raw_event` is owned by `self` and `raw_stream`
-            // is either null (default stream 0) or kept live by `stream`/`held_stream` on the same
-            // ordinal.
-            unsafe { driver.event_record(raw_event, raw_stream)? };
+            // SAFETY: Event context is bound above; `raw_event` is owned by `self` and
+            // `target.raw_handle()` is null (default stream 0) or alive on a compatible driver.
+            unsafe { driver.event_record(raw_event, target.raw_handle())? };
         }
-        let mut guard = self
-            .inner
-            .recorded
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        *guard = Some(Instant::now());
+        let rec = &self.inner.recorded;
+        *rec.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         Ok(())
     }
 
@@ -606,11 +631,8 @@ impl CudaEvent {
         }
 
         // Acquire locks sequentially (never nested) to make AB/BA deadlocks impossible.
-        let start_ts = *self
-            .inner
-            .recorded
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let rec = &self.inner.recorded;
+        let start_ts = *rec.lock().unwrap_or_else(|e| e.into_inner());
         let end_ts = *end.inner.recorded.lock().unwrap_or_else(|e| e.into_inner());
 
         let (Some(start_instant), Some(end_instant)) = (start_ts, end_ts) else {
@@ -626,14 +648,23 @@ impl CudaEvent {
             )));
         }
 
+        let op = "CudaEvent::elapsed_time";
+        if self.inner.raw.is_some() != end.inner.raw.is_some() {
+            return Err(FireError::InvalidArgument(format!(
+                "{op} cannot mix distinct CUDA driver instances"
+            )));
+        }
         if let (Some(driver), Some(raw_start), Some(raw_end)) =
             (&self.inner.driver, self.inner.raw, end.inner.raw)
         {
+            let ev = &end.inner;
+            let same_ctx = self.inner.ctx_handle.is_some() == ev.ctx_handle.is_some();
+            ensure_driver(driver, ev.driver.as_ref(), same_ctx, op)?;
             if let Some(ref handle) = self.inner.ctx_handle {
                 handle.bind_context()?;
             }
-            // SAFETY: Both events belong to the same ordinal/context (bound above) and are kept
-            // live by `&self` and `end`.
+            // SAFETY: Both events belong to the same ordinal and compatible driver/context
+            // (bound above) and are kept live by `&self` and `end`.
             let ms = unsafe { driver.event_elapsed_time(raw_start, raw_end)? };
             return Ok(f64::from(ms));
         }
@@ -671,9 +702,7 @@ impl fmt::Debug for CudaEvent {
     }
 }
 
-// ============================================================================
 // CudaGraph
-// ============================================================================
 
 enum CudaGraphState {
     Idle,
@@ -904,6 +933,12 @@ impl CudaGraph {
                 }
             };
 
+            if !created_dedicated {
+                let cap = &capture_stream.inner;
+                let op = "CudaGraph::capture_begin";
+                ensure_driver(&driver, cap.driver.as_ref(), true, op)?;
+            }
+
             if let Some(ref handle) = ctx_handle {
                 handle.bind_context()?;
             }
@@ -1058,6 +1093,8 @@ impl CudaGraph {
                 if let (Some(driver), Some(exec)) = (driver.as_ref(), *raw_exec) {
                     let cur = current_cuda_stream(self.ordinal);
                     if !cur.is_default() && !cur.raw_handle().is_null() {
+                        let op = "CudaGraph::replay";
+                        ensure_driver(driver, cur.inner.driver.as_ref(), true, op)?;
                         if let Some(ref handle) = ctx_handle {
                             handle.bind_context()?;
                         }
@@ -1174,9 +1211,7 @@ impl fmt::Debug for CudaGraph {
     }
 }
 
-// ============================================================================
 // Driver-Pinned Host Allocation Helpers (`cuMemAllocHost_v2` / `cuMemFreeHost`)
-// ============================================================================
 
 struct CudaPinnedDeleterCtx {
     ptr: *mut c_void,
@@ -1531,28 +1566,39 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let drv = mock_driver_with_async();
+        let is_bad_arg = |r: FireResult<()>| matches!(r, Err(FireError::InvalidArgument(_)));
+        let is_dev_mis = |r: FireResult<()>| matches!(r, Err(FireError::DeviceMismatch(_)));
 
         // Cross-ordinal validation on `CudaEvent::record` and `CudaGraph::capture_begin`.
         let ev0 = CudaEvent::new_with_driver(0, false, Arc::clone(&drv)).expect("ev0");
         let st1 = CudaStream::new_with_driver(1, 0, Arc::clone(&drv)).expect("st1");
-        assert!(matches!(
-            ev0.record(Some(&st1)),
-            Err(FireError::DeviceMismatch(_))
-        ));
         let graph0 = CudaGraph::new_with_driver(0, Arc::clone(&drv));
-        assert!(matches!(
-            graph0.capture_begin(Some(&st1)),
-            Err(FireError::DeviceMismatch(_))
-        ));
+        assert!(is_dev_mis(ev0.record(Some(&st1))));
+        assert!(is_dev_mis(graph0.capture_begin(Some(&st1))));
 
-        // Default stream wait_event on matching ordinal works cleanly.
-        let def0 = CudaStream::default_for(0);
+        // Default stream wait_event on matching ordinal works cleanly; cross-ordinal rejects.
         let sw_before = STREAM_WAIT_EVENT_CALLS.load(Ordering::Relaxed);
-        def0.wait_event(&ev0).expect("default stream wait_event");
+        CudaStream::default_for(0)
+            .wait_event(&ev0)
+            .expect("default stream wait_event");
         assert_eq!(
             STREAM_WAIT_EVENT_CALLS.load(Ordering::Relaxed),
             sw_before + 1
         );
+        assert!(is_dev_mis(CudaStream::default_for(1).wait_event(&ev0)));
+
+        // Distinct mock drivers cannot mix across wait_event, record, elapsed_time, or capture.
+        let drv2 = mock_driver_with_async();
+        let st0 = CudaStream::new_with_driver(0, 0, Arc::clone(&drv)).expect("st0");
+        let st0_b = CudaStream::new_with_driver(0, 0, Arc::clone(&drv2)).expect("st0_b");
+        let ev_a = CudaEvent::new_with_driver(0, true, Arc::clone(&drv)).expect("ev_a");
+        let ev_b = CudaEvent::new_with_driver(0, true, Arc::clone(&drv2)).expect("ev_b");
+        ev_a.record(None).expect("ev_a record");
+        ev_b.record(None).expect("ev_b record");
+        assert!(is_bad_arg(st0.wait_event(&ev_b)));
+        assert!(is_bad_arg(ev_b.record(Some(&st0))));
+        assert!(is_bad_arg(ev_a.elapsed_time(&ev_b).map(|_| ())));
+        assert!(is_bad_arg(graph0.capture_begin(Some(&st0_b))));
 
         // `capture_begin(None)` on default stream 0 allocates dedicated capture stream, installs
         // it into TLS with `is_capturing() == true`, and restores default stream on `capture_end`,
@@ -1563,35 +1609,26 @@ mod tests {
         // 1) Restore on `capture_end()`.
         graph0.capture_begin(None).expect("capture_begin(None) 1");
         let cap1 = current_cuda_stream(0);
-        assert!(!cap1.is_default());
-        assert!(!cap1.raw_handle().is_null());
-        assert!(cap1.is_capturing());
+        assert!(!cap1.is_default() && !cap1.raw_handle().is_null() && cap1.is_capturing());
         graph0.capture_end().expect("capture_end 1");
-        assert!(!cap1.is_capturing());
-        assert!(current_cuda_stream(0).is_default());
+        assert!(!cap1.is_capturing() && current_cuda_stream(0).is_default());
 
         // 2) Restore on `reset()` while actively capturing.
         graph0.capture_begin(None).expect("capture_begin(None) 2");
         let cap2 = current_cuda_stream(0);
-        assert!(!cap2.is_default());
-        assert!(cap2.is_capturing());
+        assert!(!cap2.is_default() && cap2.is_capturing());
         graph0.reset();
-        assert!(!cap2.is_capturing());
-        assert!(current_cuda_stream(0).is_default());
+        assert!(!cap2.is_capturing() && current_cuda_stream(0).is_default());
 
         // 3) Restore on `Drop` while actively capturing.
         let cap3 = {
             let scoped_graph = CudaGraph::new_with_driver(0, Arc::clone(&drv));
-            scoped_graph
-                .capture_begin(None)
-                .expect("capture_begin(None) 3");
+            scoped_graph.capture_begin(None).expect("capture_begin 3");
             let cap = current_cuda_stream(0);
-            assert!(!cap.is_default());
-            assert!(cap.is_capturing());
+            assert!(!cap.is_default() && cap.is_capturing());
             cap
         };
-        assert!(!cap3.is_capturing());
-        assert!(current_cuda_stream(0).is_default());
+        assert!(!cap3.is_capturing() && current_cuda_stream(0).is_default());
 
         let _ = set_current_cuda_stream(prev);
     }

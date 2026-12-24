@@ -25,6 +25,15 @@ static NEXT_VRAM_ADDR: AtomicU64 = AtomicU64::new(0x4000_0000);
 static NEXT_HANDLE: AtomicUsize = AtomicUsize::new(0x8000);
 static LAUNCH_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+thread_local! {
+    static THREAD_LAUNCH_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn record_mock_launch() {
+    LAUNCH_COUNT.fetch_add(1, Ordering::Relaxed);
+    let _ = THREAD_LAUNCH_COUNT.try_with(|c| c.set(c.get().wrapping_add(1)));
+}
+
 fn vram_table() -> &'static Mutex<HashMap<CuDevicePtr, Vec<u8>>> {
     static TABLE: OnceLock<Mutex<HashMap<CuDevicePtr, Vec<u8>>>> = OnceLock::new();
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -37,6 +46,12 @@ fn func_table() -> &'static Mutex<HashMap<usize, String>> {
 
 pub(super) fn launch_count() -> usize {
     LAUNCH_COUNT.load(Ordering::Relaxed)
+}
+
+pub(super) fn thread_launch_count() -> usize {
+    THREAD_LAUNCH_COUNT
+        .try_with(std::cell::Cell::get)
+        .unwrap_or(0)
 }
 
 /// Reads a typed argument from CUDA `kernel_params[index]`.
@@ -351,7 +366,7 @@ unsafe extern "system" fn mock_cu_launch_kernel(
     {
         return 1;
     }
-    LAUNCH_COUNT.fetch_add(1, Ordering::Relaxed);
+    record_mock_launch();
     let kname = func_table()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -747,7 +762,7 @@ fn eval_mock_cublas_gemm_cm(
     if ok.is_none() || !write_vram_at(c_ptr, &c_buf) {
         return 7;
     }
-    LAUNCH_COUNT.fetch_add(1, Ordering::Relaxed);
+    record_mock_launch();
     CUBLAS_STATUS_SUCCESS
 }
 
