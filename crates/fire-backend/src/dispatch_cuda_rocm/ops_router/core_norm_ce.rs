@@ -287,10 +287,18 @@ pub(crate) fn run_cuda_or_rocm_argmax(
     dim: usize,
     keepdim: bool,
 ) -> FireResult<(Shape, StorageBuffer)> {
-    run_discrete_gpu_host_fallback_shaped(x.device(), || {
-        let hx = host_copy_buffer(x)?;
-        cpu::reduce::run_argmax(cpu_pool(), rebind_view(x, &hx), dim, keepdim)
-    })
+    match x.device() {
+        Device::Cuda(ord) => {
+            let ctx = cuda::cuda_context_for_ordinal(ord)?;
+            let (shape, out) = ctx.run_argext_cuda(x, dim, keepdim, false)?;
+            record_cuda_op(ord);
+            Ok((shape, StorageBuffer::Cuda(out)))
+        }
+        dev => run_discrete_gpu_host_fallback_shaped(dev, || {
+            let hx = host_copy_buffer(x)?;
+            cpu::reduce::run_argmax(cpu_pool(), rebind_view(x, &hx), dim, keepdim)
+        }),
+    }
 }
 
 pub(crate) fn run_cuda_or_rocm_softmax(

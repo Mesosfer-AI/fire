@@ -336,12 +336,16 @@ pub fn run_argmin(
             record_meta_op();
             Ok((shape.clone(), meta::empty_output(&shape, DType::I32)))
         }
-        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
-            run_discrete_gpu_host_fallback_shaped(dev, || {
-                let hx = host_copy_buffer(x)?;
-                cpu::reduce::run_argmin(crate::cpu_pool(), rebind_view(x, &hx), dim, keepdim)
-            })
+        Device::Cuda(ord) => {
+            let ctx = cuda::cuda_context_for_ordinal(ord)?;
+            let (shape, out) = ctx.run_argext_cuda(x, dim, keepdim, true)?;
+            record_cuda_op(ord);
+            Ok((shape, StorageBuffer::Cuda(out)))
         }
+        dev @ Device::Rocm(_) => run_discrete_gpu_host_fallback_shaped(dev, || {
+            let hx = host_copy_buffer(x)?;
+            cpu::reduce::run_argmin(crate::cpu_pool(), rebind_view(x, &hx), dim, keepdim)
+        }),
     }
 }
 

@@ -4,7 +4,7 @@
 #[path = "kv_decode_kernels.rs"]
 mod kv_decode_kernels;
 
-use fire_types::{DType, FireError, FireResult, Shape, Strides};
+use fire_types::{DType, FireError, FireResult};
 
 use self::kv_decode_kernels::{CUDA_KV_CACHE_WRITE_SRC, CUDA_KV_DECODE_ATTN_SRC};
 use super::mock_math::{load_float_elem, store_float_elem, write_f32_le};
@@ -16,7 +16,7 @@ use crate::cuda::async_rt::current_cuda_stream;
 use crate::cuda::kernels_nanochat::cuda_nanochat_float_dtype_code;
 use crate::cuda::pool::CudaBuffer;
 use crate::cuda::CudaContext;
-use crate::{StorageBuffer, TensorView};
+use crate::TensorView;
 
 const BLOCK_DECODE: u32 = 128;
 const BLOCK_COMBINE: u32 = 32;
@@ -25,7 +25,7 @@ const DECODE_MIN_K_PER_SPLIT: usize = 64;
 const DECODE_MAX_SPLITS: usize = 32;
 
 #[inline]
-fn read_i32_le(buf: &[u8], idx: usize) -> i32 {
+pub(super) fn read_i32_le(buf: &[u8], idx: usize) -> i32 {
     let s = idx.saturating_mul(4);
     buf.get(s..s + 4)
         .map_or(0, |b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -548,8 +548,8 @@ impl CudaContext {
 
     /// Native CUDA `flash_attn_with_kvcache`: optionally writes `k_new`/`v_new` (`[B, T_q, H_kv, D]`)
     /// into `k_cache`/`v_cache` (`[B, T_max, H_kv, D]`) at device `cache_seqlens[b]` and executes
-    /// Split-K Flash-Decoding (`T_q == 1`), SM75 Tensor-Core prefill (`T_q == T_max`, `D == 128`),
-    /// or general device-cursor KV prefill (`T_q > 1`) with zero host synchronization.
+    /// Split-K Flash-Decoding (`T_q == 1`), 3-tier FlashAttention prefill (`T_q >= 2` from pos 0),
+    /// or general device-cursor KV prefill (`T_q > 1`) with zero CPU fallback.
     #[allow(clippy::too_many_arguments)]
     pub fn run_flash_attn_with_kvcache(
         &self,
@@ -730,73 +730,19 @@ impl CudaContext {
             return Ok(out);
         }
 
-        if has_new
-            && t_q == t_max
-            && d_dim == 128
-            && t_q >= 32
-            && t_q.is_multiple_of(32)
-            && matches!(q.dtype, DType::F16 | DType::BF16)
-            && q.is_contiguous()
-            && k_cache.is_contiguous()
-            && v_cache.is_contiguous()
-            && !current_cuda_stream(self.ordinal).is_capturing()
-        {
-            let pos_bytes = pos_buf.read_to_host_bytes()?;
-            let pos_all_zero =
-                (0..b_dim).all(|b| read_i32_le(&pos_bytes, cache_seqlens.offset + b * pos_s0) == 0);
-            if pos_all_zero {
-                let q_bhtd_sh = Shape::try_new(&[b_dim, h_q, t_q, 128])?;
-                let q_bhtd_st = Strides::new(&[t_q * h_q * 128, 128, h_q * 128, 1]);
-                let kv_bhtd_sh = Shape::try_new(&[b_dim, h_kv, t_q, 128])?;
-                let kv_bhtd_st = Strides::new(&[t_q * h_kv * 128, 128, h_kv * 128, 1]);
-                let q_bhtd = TensorView {
-                    buf: q.buf,
-                    shape: &q_bhtd_sh,
-                    strides: &q_bhtd_st,
-                    offset: q.offset,
-                    dtype: q.dtype,
-                };
-                let k_bhtd = TensorView {
-                    buf: k_cache.buf,
-                    shape: &kv_bhtd_sh,
-                    strides: &kv_bhtd_st,
-                    offset: k_cache.offset,
-                    dtype: k_cache.dtype,
-                };
-                let v_bhtd = TensorView {
-                    buf: v_cache.buf,
-                    shape: &kv_bhtd_sh,
-                    strides: &kv_bhtd_st,
-                    offset: v_cache.offset,
-                    dtype: v_cache.dtype,
-                };
-                let score_mod_code: u32 = if !causal {
-                    0
-                } else if window_tokens > 0 {
-                    2
-                } else {
-                    1
-                };
-                if let Some((out_bhtd, _lse)) = self.try_run_tc_attn_fwd_sm75(
-                    q_bhtd,
-                    k_bhtd,
-                    v_bhtd,
-                    None,
-                    score_mod_code,
-                    scale,
-                    window_tokens as usize,
-                )? {
-                    let out_sb = StorageBuffer::Cuda(out_bhtd);
-                    let out_bthd_sh = Shape::try_new(&[b_dim, t_q, h_q, 128])?;
-                    let out_bthd_st = Strides::new(&[h_q * t_q * 128, 128, t_q * 128, 1]);
-                    return self.run_contiguous_copy(TensorView {
-                        buf: &out_sb,
-                        shape: &out_bthd_sh,
-                        strides: &out_bthd_st,
-                        offset: 0,
-                        dtype: q.dtype,
-                    });
-                }
+        if t_q <= t_max {
+            if let Some(out) = self.try_run_kv_prefill_fast(
+                q,
+                k_new,
+                v_new,
+                cache_seqlens,
+                pos_buf,
+                pos_s0,
+                causal,
+                window_tokens,
+                scale,
+            )? {
+                return Ok(out);
             }
         }
 
@@ -1040,7 +986,7 @@ impl CudaContext {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use fire_types::{DType, FireError, FireResult, Shape, Strides};
 
     use super::kv_decode_kernels::{CUDA_KV_CACHE_WRITE_SRC, CUDA_KV_DECODE_ATTN_SRC};
@@ -1049,7 +995,7 @@ mod tests {
     use crate::cuda::CudaContext;
     use crate::{StorageBuffer, TensorView};
 
-    fn tv<'a>(
+    pub(in crate::cuda::ops_dispatch) fn tv<'a>(
         buf: &'a StorageBuffer,
         shape: &'a Shape,
         strides: &'a Strides,
@@ -1065,7 +1011,7 @@ mod tests {
         }
     }
 
-    fn det_f32(len: usize, seed: u64, scale: f32) -> Vec<f32> {
+    pub(in crate::cuda::ops_dispatch) fn det_f32(len: usize, seed: u64, scale: f32) -> Vec<f32> {
         let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
         (0..len)
             .map(|_| {
@@ -1082,7 +1028,10 @@ mod tests {
         Ok(StorageBuffer::Cuda(ctx.alloc_from_bytes(&bytes)?))
     }
 
-    fn alloc_i32(ctx: &CudaContext, vals: &[i32]) -> FireResult<StorageBuffer> {
+    pub(in crate::cuda::ops_dispatch) fn alloc_i32(
+        ctx: &CudaContext,
+        vals: &[i32],
+    ) -> FireResult<StorageBuffer> {
         let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
         Ok(StorageBuffer::Cuda(ctx.alloc_from_bytes(&bytes)?))
     }
@@ -1098,7 +1047,12 @@ mod tests {
             .collect()
     }
 
-    fn assert_close(label: &str, got: &[f32], exp: &[f32], atol: f32) {
+    pub(in crate::cuda::ops_dispatch) fn assert_close(
+        label: &str,
+        got: &[f32],
+        exp: &[f32],
+        atol: f32,
+    ) {
         assert_eq!(got.len(), exp.len(), "{label}: len mismatch");
         for (i, (&a, &e)) in got.iter().zip(exp.iter()).enumerate() {
             let diff = (a - e).abs();
@@ -1110,7 +1064,7 @@ mod tests {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn cpu_bthd_kv_attn_ref(
+    pub(in crate::cuda::ops_dispatch) fn cpu_bthd_kv_attn_ref(
         q: &[f32],
         k_cache: &[f32],
         v_cache: &[f32],

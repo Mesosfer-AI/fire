@@ -585,13 +585,13 @@ fn sigmoid_gated_add_bf16_f16_f32_partial_and_higher_order_mock_cuda() -> FireRe
     let v_only = Tensor::from_f32(&v_raw, &[3, 4], dev)?.with_requires_grad(true);
     let ve_no = Tensor::from_f32(&ve_raw, &[3, 4], dev)?;
     let g_no = Tensor::from_f32(&g_raw, &[3], dev)?;
-    let launches_before = fire_backend::cuda::ops_dispatch::mock_cuda_launch_count();
+    let launches_before = fire_backend::cuda::ops_dispatch::mock_cuda_thread_launch_count();
     let y_vo = v_only.sigmoid_gated_add(&ve_no, &g_no, scale)?;
-    let launches_after_fwd = fire_backend::cuda::ops_dispatch::mock_cuda_launch_count();
+    let launches_after_fwd = fire_backend::cuda::ops_dispatch::mock_cuda_thread_launch_count();
     assert!(launches_after_fwd > launches_before);
     y_vo.backward_with_grad(Tensor::from_f32(&go_raw, &[3, 4], dev)?)?;
     assert_eq!(
-        fire_backend::cuda::ops_dispatch::mock_cuda_launch_count(),
+        fire_backend::cuda::ops_dispatch::mock_cuda_thread_launch_count(),
         launches_after_fwd
     );
     assert_close(

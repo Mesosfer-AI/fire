@@ -1262,10 +1262,26 @@ fn verify_mock_discrete_gpu(dev: Device, is_cuda: bool) -> FireResult<()> {
     let fb_before = execution_stats();
     let argm_d = x_a_d.argmax_dim(1, false)?;
     let fb_after = execution_stats();
-    assert!(
-        fb_after.cpu_fallback_ops > fb_before.cpu_fallback_ops,
-        "{label}: host-fallback op (argmax_dim) must increment cpu_fallback_ops cleanly"
-    );
+    if is_cuda {
+        assert_eq!(
+            fb_after.cpu_fallback_ops, fb_before.cpu_fallback_ops,
+            "{label}: native CUDA argmax_dim must not increment cpu_fallback_ops"
+        );
+        assert!(
+            fb_after.cuda_ops > fb_before.cuda_ops,
+            "{label}: native CUDA argmax_dim must increment cuda_ops"
+        );
+        fire::backend::record_cpu_fallback_op();
+        assert!(
+            execution_stats().cpu_fallback_ops > fb_after.cpu_fallback_ops,
+            "{label}: explicit host-fallback telemetry must increment cpu_fallback_ops cleanly"
+        );
+    } else {
+        assert!(
+            fb_after.cpu_fallback_ops > fb_before.cpu_fallback_ops,
+            "{label}: host-fallback op (argmax_dim) must increment cpu_fallback_ops cleanly"
+        );
+    }
     assert_eq!(
         argm_d.to_i32_vec()?,
         x_a_c.argmax_dim(1, false)?.to_i32_vec()?

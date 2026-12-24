@@ -204,6 +204,45 @@ class TestKvDecodeAndSampling(unittest.TestCase):
             if not replacement:
                 self.assertEqual(len(set(row0)), n_samp)
 
+    def test_cuda_graph_alias_and_argmax_argmin_edges(self) -> None:
+        self.assertIs(fire.cuda.cuda_graph, fire.cuda.graph)
+        self.assertTrue(callable(fire.cuda.cuda_graph))
+        self.assertTrue(hasattr(fire.cuda, "CUDAGraph"))
+
+        rows = [
+            [3.0, -2.0, 5.0, -2.0, 5.0],
+            [-4.0, -4.0, -0.0, 0.0, -1.0],
+            [1.0, float("inf"), float("nan"), -float("inf"), float("nan")],
+            [float("nan"), 10.0, -10.0, float("nan"), 0.0],
+        ]
+        expected_max = [2, 2, 2, 0]
+        expected_min = [1, 0, 2, 0]
+        expected_max_kd = [[i] for i in expected_max]
+        expected_min_kd = [[i] for i in expected_min]
+
+        def _verify(x: fire.Tensor, *, check_zero_fallback: bool = False) -> None:
+            if check_zero_fallback:
+                fire.reset_execution_stats()
+            max_flat = fire.argmax(x, dim=-1, keepdim=False)
+            max_kd = fire.argmax(x, dim=-1, keepdim=True)
+            min_flat = fire.argmin(x, dim=-1, keepdim=False)
+            min_kd = fire.argmin(x, dim=-1, keepdim=True)
+            if check_zero_fallback:
+                self.assertEqual(fire.execution_stats()["cpu_fallback_ops"], 0)
+            self.assertEqual(tuple(max_flat.shape), (4,))
+            self.assertEqual(tuple(max_kd.shape), (4, 1))
+            self.assertEqual(tuple(min_flat.shape), (4,))
+            self.assertEqual(tuple(min_kd.shape), (4, 1))
+            self.assertEqual(max_flat.cpu().tolist(), expected_max)
+            self.assertEqual(max_kd.cpu().tolist(), expected_max_kd)
+            self.assertEqual(min_flat.cpu().tolist(), expected_min)
+            self.assertEqual(min_kd.cpu().tolist(), expected_min_kd)
+
+        x_cpu = fire.tensor(rows, dtype=fire.float32)
+        _verify(x_cpu)
+        if fire.cuda_is_available():
+            _verify(x_cpu.to("cuda"), check_zero_fallback=True)
+
 
 if __name__ == "__main__":
     unittest.main()

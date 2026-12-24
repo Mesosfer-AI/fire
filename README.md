@@ -120,11 +120,11 @@ optimizer.load_state_dict(ckpt["optimizer"])
 scaler.load_state_dict(ckpt["scaler"])
 ```
 
-## Verified GPU Benchmarks (NanoChat D12, 286.3M params, `T=512`, Zero `FIRE_*` Env Vars)
+## Verified GPU Benchmarks (NanoChat D12, 286.3M params, Zero `FIRE_*` Env Vars)
 
 ### NVIDIA L4 (`sm_89`, 24 GB, CUDA 13.0 / cuBLAS 13.1) — `v0.2.0-beta.5` vs PyTorch `torch.compile`
 
-Measured on Google Colab Pro NVIDIA L4 on identical real ClimbMix full training steps (forward + backward + Muon/AdamW optimizer), fresh child process per config, `0` required `FIRE_*` env vars, and `cpu_fallback_ops == 0`. PyTorch `2.14.1+cu130` runs `torch.compile` + Triton (`47.0 s` Inductor warmup vs `1.45 s` Fire cold warmup):
+Measured on Google Colab Pro NVIDIA L4 on identical real ClimbMix full training steps (`T=512`, forward + backward + Muon/AdamW optimizer), fresh child process per config, `0` required `FIRE_*` env vars, and `cpu_fallback_ops == 0`. PyTorch `2.14.1+cu130` runs `torch.compile` + Triton (`47.0 s` Inductor warmup vs `1.45 s` Fire cold warmup):
 
 | Mode & Batch (`tokens/step`) | Fire `v0.2.0-beta.5` | PyTorch `torch.compile` | Peak Active VRAM (Fire) | Speedup vs `torch.compile` |
 |---|---:|---:|---:|---|
@@ -138,6 +138,28 @@ Measured on Google Colab Pro NVIDIA L4 on identical real ClimbMix full training 
 | `FP8` `B=32` (`16,384`) | **417.92 ms** (`39,204 tok/s`) | unmeasured | **8,557 MiB** (`-1,089 MiB`) | **2.35x** vs `v0.2.0-beta.3` L4 |
 
 - **100-step ClimbMix convergence soak (`B=16`, `819,200` tokens):** FP8 completes in `25.07 s` (`32,677 tok/s`) vs BF16 `26.91 s` (`30,446 tok/s`), with `|loss_step100_delta| = 0.0013` (`6.1949` vs `6.1962`), `0.0 MiB` VRAM drift, `0` NaN, and `0` training CPU fallbacks.
+
+### Tesla V100-PCIE-32GB (`sm_70`, 32 GB HBM2, CUDA 12.6) — KV-Cache Decode & Sampling vs PyTorch `torch.compile`
+
+Measured on Ubuntu 24.04.5 LTS (`CUDA 12.6`, Driver `560.35.05`, `Mesosfer-AI/fire@6803776` vs `PyTorch 2.7.1+cu126` `torch.compile(..., dynamic=False)`, fresh child OS process per config, `0` required `FIRE_*` env vars, `torch_absent=True`, `fire.topk(..., 1)` for greedy decoding at `6803776` with `cpu_fallback_ops == 0`, cross-framework logits `cos = 0.9999999` / `top1_match = 1.000`). Full dual-baseline report, component micro-profile, and reproduction commands: [`report/benchmarks/v100_32gb_kv_decode_fire_vs_pytorch.md`](report/benchmarks/v100_32gb_kv_decode_fire_vs_pytorch.md).
+
+| Workload (`FP16`, `d12`) | Fire Decode (`tok/s`) | Best PyTorch `torch.compile` | Fire Speedup | Fire Cold Warmup | `cpu_fallback_ops` |
+|---|---:|---:|---:|---:|---:|
+| Suite A (`greedy`, `T=512`, `B=1`) | **482.9 tok/s** (`2.07 ms`) | 227.4 tok/s (`static_fullgraph`) | **2.12x** | **0.143 s** | **0** |
+| Suite A (`greedy`, `T=512`, `B=4`) | **1,573.4 tok/s** (`2.54 ms`) | 769.8 tok/s (`static_fullgraph`) | **2.04x** | **0.159 s** | **0** |
+| Suite A (`greedy`, `T=512`, `B=16`) | **4,440.6 tok/s** (`3.60 ms`) | 1,029.3 tok/s (`static_fullgraph`) | **4.31x** | **0.153 s** | **0** |
+| Suite B (`greedy`, `T=2048`, `B=1`) | **423.8 tok/s** (`2.36 ms`) | 156.5 tok/s (`static_fullgraph`) | **2.71x** | **0.142 s** | **0** |
+| Suite B (`greedy`, `T=2048`, `B=4`) | **994.4 tok/s** (`4.02 ms`) | 224.4 tok/s (`static_fullgraph`) | **4.43x** | **0.189 s** | **0** |
+| Suite B (`greedy`, `T=2048`, `B=16`) | **1,895.1 tok/s** (`8.44 ms`) | 672.1 tok/s (`upstream_sliced`) | **2.82x** | **0.340 s** | **0** |
+| Suite B (`greedy`, `T=2048`, `B=32`) | **3,678.5 tok/s** (`8.70 ms`) | 1,481.3 tok/s (`upstream_sliced`) | **2.48x** | **0.558 s** | **0** |
+| Suite B (`greedy`, `T=2048`, `B=64`) | **6,161.5 tok/s** (`10.39 ms`) | 2,823.7 tok/s (`upstream_sliced`) | **2.18x** | **1.037 s** | **0** |
+| Suite B (`topk50`, `T=2048`, `B=1`) | **388.2 tok/s** (`2.58 ms`) | 153.3 tok/s (`static_fullgraph`) | **2.53x** | **0.149 s** | **0** |
+| Suite B (`topk50`, `T=2048`, `B=4`) | **951.2 tok/s** (`4.21 ms`) | 234.5 tok/s (`static_fullgraph`) | **4.06x** | **0.190 s** | **0** |
+| Suite B (`topk50`, `T=2048`, `B=16`) | **1,886.7 tok/s** (`8.48 ms`) | 566.3 tok/s (`upstream_sliced`) | **3.33x** | **0.352 s** | **0** |
+| Suite B (`topk50`, `T=2048`, `B=32`) | **3,591.8 tok/s** (`8.91 ms`) | 1,177.8 tok/s (`upstream_sliced`) | **3.05x** | **0.582 s** | **0** |
+| Suite B (`topk50`, `T=2048`, `B=64`) | **6,009.4 tok/s** (`10.65 ms`) | 1,965.0 tok/s (`upstream_sliced`) | **3.06x** | **1.045 s** | **0** |
+
+- **Volta `sm_70` prefill/VRAM tradeoffs (`6803776`) & post-benchmark fixes:** At `6803776`, warm prefill was `1.17x–6.32x` slower than PyTorch (`1.17x–3.00x` in Suite A, `1.75x–6.32x` in Suite B) because Volta (`sm_70`) skipped `sm_75+` Tensor-Core FlashAttention into scalar `fire_cuda_kv_prefill_fwd`, and projecting all `T=512` prompt tokens through `lm_head` alongside FP32 master weights pushed `B=64` active VRAM to `16,595.4 MiB` (vs `6,547.4 MiB` on `upstream_sliced` PyTorch). Follow-up remediation landed afterward (`fire.cuda.cuda_graph` alias, 1-pass native CUDA `argmax`/`argmin`, `t_q <= t_max` + Volta `P3` Tensor-Core prefill cascade, `GPT.forward(..., last_logits_only=True)`, and live-GPU test fixes); updated post-remediation V100 prefill/VRAM numbers are `unmeasured` pending a live rerun.
 
 ### Tesla T4 (`sm_75`, 16 GB, CUDA 13.0) — Pretrain Soak (`v0.2.0-beta.3+`) & End-to-End Comparison (`v0.2.0-beta.2`)
 
@@ -153,7 +175,7 @@ Measured on Google Colab Pro NVIDIA L4 on identical real ClimbMix full training 
 | Startup (no compile warmup) | **< 1.5 s** | 47–83 s Inductor compile | Fire |
 
 > [!NOTE]
-> The inference decode row above reflects the historical `v0.2.0-beta.2` baseline before the KV-cache decode fast path. Current `main` adds native CUDA `F.flash_attn_with_kvcache` (Split-K Flash-Decoding), device-cursor `F.qk_rope_rms_norm(..., cache_seqlens=...)`, automatic low-precision inference weight caching, `CUDAGraph` capture-pool replay, and native CUDA `topk` / `multinomial` (`cpu_fallback_ops == 0`); updated T4/L4 decode throughput numbers are `unmeasured` pending a live GPU benchmark rerun.
+> The inference decode row above reflects the historical `v0.2.0-beta.2` baseline before the KV-cache decode fast path. See the verified Tesla V100-PCIE-32GB (`sm_70`) KV-cache decode & sampling benchmark above (**`2.04x–4.43x`** faster than `PyTorch + torch.compile`, `0.14–1.05 s` warmup, `cpu_fallback_ops == 0`) powered at `6803776` by native CUDA `F.flash_attn_with_kvcache` (Split-K Flash-Decoding), device-cursor `F.qk_rope_rms_norm(..., cache_seqlens=...)`, automatic low-precision inference weight caching, `CUDAGraph` capture-pool replay, and native CUDA `topk` / `multinomial` (with 1-pass native CUDA `argmax` / `argmin` and `t_q <= t_max` + Volta `P3` prefill added in the follow-up remediation). Updated T4/L4 decode throughput numbers remain `unmeasured` pending a live T4/L4 GPU rerun.
 
 ### Training-Step Micro-Benchmark vs PyTorch Eager (`v0.2.0-beta.1`)
 

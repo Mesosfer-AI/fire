@@ -249,6 +249,7 @@ cuda: ModuleType = _build_device_module(
         "default_stream": gpu_async.default_stream,
         "set_stream": gpu_async.cuda_set_stream,
         "graph": gpu_async.cuda_graph,
+        "cuda_graph": gpu_async.cuda_graph,
         "cusolver_available": gpu_async.cusolver_available,
         "training_plan": gpu_async.cuda_training_plan,
         "TrainingPlan": gpu_async.CudaTrainingPlan,

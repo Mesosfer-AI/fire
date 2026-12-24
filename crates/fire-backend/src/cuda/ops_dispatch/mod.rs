@@ -1,6 +1,7 @@
 //! CUDA context registry, shared launch validation helpers, and modular `CudaContext`
 //! kernel dispatchers organized by functional domain.
 
+mod argext;
 mod core_dtype17;
 mod core_quant;
 #[cfg(test)]
@@ -15,6 +16,7 @@ mod fp8_quant;
 mod fractional_sparse;
 mod grad_scaler;
 pub mod kv_decode;
+mod kv_decode_prefill;
 mod mock_dispatch_ext;
 mod mock_dispatch_perf;
 pub(crate) mod mock_math;
@@ -217,6 +219,12 @@ pub fn create_mock_cuda_context_for_test(ordinal: usize) -> FireResult<Arc<CudaC
 /// runtime (diagnostic counter for tests).
 pub fn mock_cuda_launch_count() -> usize {
     mock_runtime::launch_count()
+}
+
+/// Returns the cumulative number of kernel and cuBLAS launches executed by the built-in mock CUDA
+/// runtime on the calling thread (race-free diagnostic counter for parallel tests).
+pub fn mock_cuda_thread_launch_count() -> usize {
+    mock_runtime::thread_launch_count()
 }
 
 impl CudaBuffer {
