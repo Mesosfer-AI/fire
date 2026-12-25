@@ -1,6 +1,6 @@
 # AGENTS.md — Fire Engineering & Agent Guidelines
 
-Fire (`Mesosfer-AI/fire`) is a standalone, fast-compiling, memory-efficient deep learning engine built as a 16-crate Rust Cargo workspace (`Cargo.toml`) with a zero-dependency `ctypes` Python SDK (`fire-ml`). It implements PyTorch-compatible tensor, autograd, `nn`, `optim`, AMP, distributed, and compiler semantics.
+Fire (`Mesosfer-AI/fire`) is a standalone, fast-compiling, memory-efficient deep learning engine built as a 16-crate Rust Cargo workspace (`Cargo.toml`) with a zero-dependency `ctypes` Python SDK (`fire-ai`). It implements PyTorch-compatible tensor, autograd, `nn`, `optim`, AMP, distributed, and compiler semantics.
 
 Runtime backends load dynamically via `libloading` with zero compile-time toolkit lock-in: CUDA 12/13 (dynamic `sm_XX` NVRTC kernels + cuBLAS/cublasLt), ROCm (HIPRTC), OpenCL 3.0 iGPU, and CPU.
 
@@ -8,7 +8,7 @@ Runtime backends load dynamically via `libloading` with zero compile-time toolki
 
 1. **Out-of-the-Box Speed & VRAM Efficiency**: Beat `PyTorch + torch.compile` in end-to-end training step latency, cold/warm startup time, and peak device VRAM with zero required `FIRE_*` tuning environment variables and `cpu_fallback_ops == 0` on GPU workloads.
 2. **100% Numerical Stability & Determinism**: Preserve FP32 master weights and optimizer moments, intact `GradScaler` overflow detection and recovery, and bit-exact cross-process `safetensors` checkpoint replay.
-3. **Zero-Dependency Portability**: Ship self-contained `cdylib` wheels (`fire-ml`) with automatic runtime toolkit and shared-library discovery across supported Linux and Windows targets.
+3. **Zero-Dependency Portability**: Ship self-contained `cdylib` wheels (`fire-ai`) with automatic runtime toolkit and shared-library discovery across supported Linux and Windows targets.
 
 ## Pre-Implementation Alignment Gate (`/grill-me` Rule)
 

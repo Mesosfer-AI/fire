@@ -66,9 +66,11 @@ class VersionConsistencyTests(unittest.TestCase):
         self.assertEqual(len(lock_entries), lock_text.count("[[package]]"))
         lock_names = [name for name, _ in lock_entries]
         self.assertEqual(lock_names, sorted(lock_names), "Cargo.lock [[package]] entries must be sorted alphabetically")
-        self.assertNotIn("fire", lock_names, "Legacy package 'fire' must be renamed to 'fire-ml' in Cargo.lock")
+        self.assertNotIn("fire", lock_names, "Legacy package 'fire' must be renamed to 'fire-ai' in Cargo.lock")
+        self.assertNotIn("fire-ml", lock_names, "Package 'fire-ml' must be renamed to 'fire-ai' in Cargo.lock")
         fire_entries = [(name, ver) for name, ver in lock_entries if name.startswith("fire-")]
         expected_workspace_crates = {
+            "fire-ai",
             "fire-alloc",
             "fire-backend",
             "fire-cli",
@@ -79,7 +81,6 @@ class VersionConsistencyTests(unittest.TestCase):
             "fire-export",
             "fire-ffi",
             "fire-func",
-            "fire-ml",
             "fire-nn",
             "fire-optim",
             "fire-sparse",

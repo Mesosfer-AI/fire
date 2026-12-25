@@ -10,7 +10,7 @@ report.
 | Dimension | Supported in `v0.2.0-beta.6` |
 |---|---|
 | **Operating Systems** | Ubuntu 22.04+ x86_64 (`glibc >= 2.35` GitHub wheels; `manylinux_2_28_x86_64` `glibc >= 2.28` on PyPI), Windows 10/11 x64, plus optional macOS 11+ Apple Silicon CPU (`build_macos=true` or source build) |
-| **Python** | `>= 3.10` (`py3-none` ABI; zero required Python dependencies for `fire-ml`) |
+| **Python** | `>= 3.10` (`py3-none` ABI; zero required Python dependencies for `fire-ai`) |
 | **NVIDIA GPUs (CUDA)** | Compute capability `sm_70+` (Tesla V100, T4, RTX 20/30/40/50 series, L4, A10, A100, H100) |
 | **CUDA Runtime** | CUDA 12 or CUDA 13 — either system CUDA Toolkit or pip-installed NVIDIA runtime wheels (e.g., `nvidia-cuda-nvrtc-cu12` and `nvidia-cublas-cu12`); auto-discovered with no manual `LD_LIBRARY_PATH` |
 | **Other Backends** | Native CPU and OpenCL 3.0 iGPU |
@@ -26,21 +26,22 @@ multi-CUDA hosts.
 ## Installation (Prebuilt Wheels)
 
 Always install into a clean virtual environment with `FIRE_FFI_LIB` and
-`PYTHONPATH` unset, and keep `fire-ml` isolated from Google's `fire` CLI
+`PYTHONPATH` unset, and keep `fire-ai` isolated from Google's `fire` CLI
 (`pip install fire`) or any other package exposing a top-level `fire` module.
 
-The initial `v0.2.0-beta.6` GitHub Pre-Release wheels (built from `main@f42caa0`)
-carry version `0.2.0` (`dist/fire_ml-0.2.0-*.whl`), while local source builds and
-`.github/workflows/publish.yml` / PyPI wheels from this branch carry PEP 440
-`0.2.0b6` (`dist/fire_ml-0.2.0b6-*.whl`). Both install with the same clean-venv
-flow below.
+The initial `v0.2.0-beta.6` GitHub Pre-Release wheels (built from `main@f42caa0`
+before the PyPI distribution rename) carry name/version `fire_ml-0.2.0`
+(`dist/fire_ml-0.2.0-*.whl`, paired with their bundled `release_smoke.py`),
+while local source builds and `.github/workflows/publish.yml` / PyPI wheels
+carry PEP 440 `fire-ai` `0.2.0b6` (`dist/fire_ai-0.2.0b6-*.whl`). Both install
+with the same clean-venv flow below.
 
 ### Ubuntu 22.04+ x86_64 (GitHub / Local Wheel)
 
 ```bash
 unset FIRE_FFI_LIB PYTHONPATH
 python3 -m venv .venv
-.venv/bin/python -m pip install --no-index --no-deps dist/fire_ml-*.whl
+.venv/bin/python -m pip install --no-index --no-deps dist/fire_*.whl
 .venv/bin/python -m pip check
 ```
 
@@ -57,7 +58,7 @@ install CUDA 12 runtime libraries into the same venv (auto-discovered by Fire):
 Remove-Item Env:FIRE_FFI_LIB -ErrorAction SilentlyContinue
 Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
 python -m venv .venv
-.venv\Scripts\python.exe -m pip install --no-index --no-deps (Get-Item dist\fire_ml-*.whl).FullName
+.venv\Scripts\python.exe -m pip install --no-index --no-deps (Get-Item dist\fire_*.whl).FullName
 .venv\Scripts\python.exe -m pip check
 ```
 
@@ -76,13 +77,13 @@ environment:
 ```bash
 unset FIRE_FFI_LIB PYTHONPATH
 python3 -m venv .venv
-.venv/bin/python -m pip install --pre fire-ml
+.venv/bin/python -m pip install --pre fire-ai
 # Optional if no system CUDA Toolkit is installed:
 .venv/bin/python -m pip install nvidia-cuda-nvrtc-cu12 nvidia-cublas-cu12
 .venv/bin/python -m pip check
 ```
 
-> **Warning — separate venv from Google's `fire` CLI:** Keep `fire-ml` in a
+> **Warning — separate venv from Google's `fire` CLI:** Keep `fire-ai` in a
 > dedicated virtual environment separate from Google's `fire` CLI
 > (`pip install fire`). Both packages expose a top-level `import fire` module
 > and will conflict if installed together.
@@ -203,7 +204,7 @@ Supported targets:
 
 5-minute onboarding test:
 1. Create a fresh venv (with FIRE_FFI_LIB and PYTHONPATH unset) and install the
-   platform wheel from the beta release bundle (or `pip install --pre fire-ml` once published).
+   platform wheel from the beta release bundle (or `pip install --pre fire-ai` once published).
 2. Run: python -I scripts/release_smoke.py
 3. Install numpy and run: python -I scripts/release_gpu.py --out gpu.json
 4. (Optional) Run: python -I scripts/release_recovery.py --device cuda --steps 5000

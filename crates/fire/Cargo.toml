@@ -1,5 +1,5 @@
 [package]
-name = "fire-ml"
+name = "fire-ai"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

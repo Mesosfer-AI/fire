@@ -10,7 +10,7 @@ except ModuleNotFoundError:
 
 ROOT = Path(__file__).resolve().parent.parent
 MAX_CRATE_BYTES = 10 * 1024 * 1024
-USER_AGENT = "fire-ml-release-script (https://github.com/Mesosfer-AI/fire)"
+USER_AGENT = "fire-ai-release-script (https://github.com/Mesosfer-AI/fire)"
 _KW_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,19}$")
 _TOK = re.compile(r'"(?:\\.|[^"\\])*"|\'[^\']*\'|#.*')
 _INLINE_KV = re.compile(r'([A-Za-z0-9_.-]+)\s*=\s*("(?:\\.|[^"\\])*"|\'[^\']*\'|\[[^\]]*\]|[^,}]+)')

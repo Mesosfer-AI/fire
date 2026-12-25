@@ -13,7 +13,7 @@ def main():
     import fire
     from fire import _ffi
 
-    dist = metadata.distribution("fire-ml")
+    dist = metadata.distribution("fire-ai")
     native = Path(_ffi.get_lib()._name).resolve()
     expected = Path(fire.__file__).resolve().parent / _ffi._default_lib_name()
     if (native != expected or Path(sys.prefix).resolve() not in native.parents

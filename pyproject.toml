@@ -3,7 +3,7 @@ requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "fire-ml"
+name = "fire-ai"
 dynamic = ["version"]
 description = "Fast-compiling, memory-efficient deep learning framework in Rust with Python bindings"
 readme = "README.md"
