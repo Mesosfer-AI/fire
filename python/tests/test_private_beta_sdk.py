@@ -91,6 +91,73 @@ class VersionConsistencyTests(unittest.TestCase):
         self.assertEqual({name for name, _ in fire_entries}, expected_workspace_crates)
         self.assertEqual({ver for _, ver in fire_entries}, {workspace_version})
 
+    def test_publish_workflow_guards_against_transitive_skipped_ancestors(self) -> None:
+        workflow_text = (REPO_ROOT / ".github" / "workflows" / "publish.yml").read_text(encoding="utf-8")
+        jobs_match = re.search(r"^jobs:\s*\r?\n(.*)\Z", workflow_text, re.M | re.S)
+        self.assertIsNotNone(jobs_match, "jobs: section missing from .github/workflows/publish.yml")
+        jobs: dict[str, tuple[list[str], str]] = {}
+        current_job: str | None = None
+        in_needs_list = False
+        for line in jobs_match.group(1).splitlines():
+            if re.match(r"^[^\s#]", line):
+                break
+            job_hdr = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)
+            if job_hdr:
+                current_job = job_hdr.group(1)
+                jobs[current_job] = ([], "")
+                in_needs_list = False
+                continue
+            if current_job is None:
+                continue
+            if re.match(r"^    [A-Za-z0-9_-]+:", line):
+                in_needs_list = False
+            needs_inline = re.match(r"^    needs:\s*\[([^\]]*)\]\s*$", line)
+            if needs_inline:
+                jobs[current_job] = ([n.strip() for n in needs_inline.group(1).split(",") if n.strip()], jobs[current_job][1])
+                continue
+            needs_scalar = re.match(r"^    needs:\s*([A-Za-z0-9_-]+)\s*$", line)
+            if needs_scalar:
+                jobs[current_job] = ([needs_scalar.group(1)], jobs[current_job][1])
+                continue
+            if re.match(r"^    needs:\s*$", line):
+                in_needs_list = True
+                continue
+            if in_needs_list:
+                item = re.match(r"^      -\s*([A-Za-z0-9_-]+)\s*$", line)
+                if item:
+                    jobs[current_job][0].append(item.group(1))
+                continue
+            if_match = re.match(r"^    if:\s*(.+?)\s*$", line)
+            if if_match:
+                jobs[current_job] = (jobs[current_job][0], if_match.group(1).strip().strip('"'))
+
+        self.assertIn("wheel-macos", jobs)
+        self.assertIn("inputs.build_macos", jobs["wheel-macos"][1])
+
+        downstream: set[str] = set()
+        frontier = {"wheel-macos"}
+        while frontier:
+            nxt: set[str] = set()
+            for name, (deps, _) in jobs.items():
+                if name not in downstream and any(dep in frontier for dep in deps):
+                    downstream.add(name)
+                    nxt.add(name)
+            frontier = nxt
+
+        self.assertTrue({"bundle-dist", "publish-testpypi", "publish-pypi"}.issubset(downstream))
+        for job_name in sorted(downstream):
+            cond = jobs[job_name][1]
+            self.assertIn("always()", cond, f"{job_name} must include always() for optional wheel-macos ancestor")
+            self.assertIn("!cancelled()", cond, f"{job_name} must include !cancelled()")
+        for pub_job, input_key in (
+            ("publish-testpypi", "inputs.publish_testpypi"),
+            ("publish-pypi", "inputs.publish_pypi"),
+        ):
+            cond = jobs[pub_job][1]
+            self.assertIn("needs.bundle-dist.result == 'success'", cond)
+            self.assertIn("github.event_name == 'workflow_dispatch'", cond)
+            self.assertIn(input_key, cond)
+
 
 class CudaLibHintsTests(unittest.TestCase):
     def test_configure_cuda_lib_hints_discovers_site_dirs_and_windows_dlls(self) -> None:

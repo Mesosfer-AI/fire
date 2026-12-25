@@ -250,7 +250,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     needs: [sdist-and-crates-check, wheel-manylinux, wheel-windows, wheel-macos]
-    if: "!cancelled() && needs.sdist-and-crates-check.result == 'success' && needs.wheel-manylinux.result == 'success' && needs.wheel-windows.result == 'success' && (needs.wheel-macos.result == 'success' || needs.wheel-macos.result == 'skipped')"
+    if: "always() && !cancelled() && needs.sdist-and-crates-check.result == 'success' && needs.wheel-manylinux.result == 'success' && needs.wheel-windows.result == 'success' && (needs.wheel-macos.result == 'success' || needs.wheel-macos.result == 'skipped')"
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -285,7 +285,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     needs: bundle-dist
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_testpypi
+    if: "always() && !cancelled() && needs.bundle-dist.result == 'success' && github.event_name == 'workflow_dispatch' && inputs.publish_testpypi"
     environment:
       name: testpypi
       url: https://test.pypi.org/p/fire-ai
@@ -306,7 +306,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     needs: bundle-dist
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_pypi
+    if: "always() && !cancelled() && needs.bundle-dist.result == 'success' && github.event_name == 'workflow_dispatch' && inputs.publish_pypi"
     environment:
       name: pypi
       url: https://pypi.org/p/fire-ai
