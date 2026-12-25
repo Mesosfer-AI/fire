@@ -3,6 +3,10 @@ name = "fire-optim"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Memory-efficient fused optimizers (AdamW, blockwise AdamW8bit, SGD) and LR schedulers"
 
 [dependencies]

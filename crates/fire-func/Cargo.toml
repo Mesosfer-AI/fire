@@ -3,6 +3,10 @@ name = "fire-func"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Composable functional transformations (jvp, vjp, grad, vmap, jacrev, jacfwd, hessian, functional_call) for Fire"
 
 [dependencies]

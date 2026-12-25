@@ -3,6 +3,10 @@ name = "fire-export"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Hierarchical profiler with Chrome trace export, ExportedProgram dynamic-shape runtime, and zero-dep ONNX ModelProto wire exporter"
 
 [dependencies]

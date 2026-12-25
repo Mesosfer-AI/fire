@@ -1,3 +1,14 @@
-include Cargo.toml Cargo.lock .cargo/config.toml LICENSE LICENSE-APACHE
-recursive-include crates Cargo.toml *.rs *.cu
+include Cargo.toml Cargo.lock .cargo/config.toml LICENSE LICENSE-APACHE README.md pyproject.toml setup.py
+recursive-include crates *.rs *.toml *.cu
+recursive-include python/fire *.py
 recursive-exclude python/fire *.dll *.so *.dylib
+prune target
+prune dist
+prune build
+prune .migration
+prune report
+prune media
+prune benchmark
+prune assets
+prune .fire_cache
+global-exclude *.py[cod] __pycache__

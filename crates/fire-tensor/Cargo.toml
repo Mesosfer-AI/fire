@@ -3,6 +3,10 @@ name = "fire-tensor"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Zero-copy strided Tensor views, storage versioning, reverse-mode autograd, and activation checkpointing"
 
 [dependencies]

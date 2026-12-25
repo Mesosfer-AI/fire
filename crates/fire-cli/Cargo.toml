@@ -3,6 +3,8 @@ name = "fire-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+publish = false
 description = "CLI and HTTP JSON parity verification server for the Fire Rust migration pipeline"
 
 [dependencies]

@@ -1,25 +1,25 @@
 <div align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/fire-logo-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/fire-logo-light.svg">
-    <img alt="Fire" src="assets/fire-logo-light.svg" height="120">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Mesosfer-AI/fire/main/assets/fire-logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/Mesosfer-AI/fire/main/assets/fire-logo-light.svg">
+    <img alt="Fire" src="https://raw.githubusercontent.com/Mesosfer-AI/fire/main/assets/fire-logo-light.svg" height="120">
   </picture>
 
   <p>
-    <img alt="Status: Private Beta v0.2.0-beta.5" src="https://img.shields.io/badge/status-private%20beta%20%28v0.2.0--beta.5%29-blue">
+    <img alt="Status: Private Beta v0.2.0-beta.6" src="https://img.shields.io/badge/status-private%20beta%20%28v0.2.0--beta.6%29-blue">
   </p>
 </div>
 
 ---
 
 > [!NOTE]
-> **Private Beta (`v0.2.0-beta.5` / Research Preview):** Fire is an active research deep learning engine in Private Beta for CUDA (`sm_75+`, verified on Tesla T4 `sm_75` and NVIDIA L4 `sm_89`), OpenCL 3.0 iGPU, and CPU testing. APIs and kernel internals may still evolve before `v1.0`. See the [Private Beta onboarding guide](docs/private-beta.md) to get started.
+> **Private Beta (`v0.2.0-beta.6` / Research Preview):** Fire is an active research deep learning engine in Private Beta for CUDA (`sm_70+`, verified on Tesla V100 `sm_70`, Tesla T4 `sm_75`, and NVIDIA L4 `sm_89`), OpenCL 3.0 iGPU, and CPU testing. APIs and kernel internals may still evolve before `v1.0`. See the [Private Beta onboarding guide](https://github.com/Mesosfer-AI/fire/blob/main/docs/private-beta.md) to get started.
 
-**Fire** is a fast-compiling, memory-efficient deep learning framework written in Rust with a PyTorch-compatible Python SDK and native CPU, CUDA 12/13, ROCm, and OpenCL 3.0 iGPU backends.
+**Fire** is a fast-compiling, memory-efficient deep learning framework written in Rust with a PyTorch-compatible Python SDK (`fire-ai`, imported as `import fire`) and native CPU, CUDA 12/13, ROCm, and OpenCL 3.0 iGPU backends.
 
-- [Private Beta (`v0.2.0-beta.5`) Onboarding Guide](docs/private-beta.md) — supported hardware matrix, prebuilt wheel install, and tester verification checklist.
-- [Python Wheel & API Guide](docs/python-release.md) — wheel builds, native `AdamW` / `GradScaler` APIs, CUDA 12/13 auto-discovery, and GPU regression probes.
-- [Checkpoint Recovery Guide](docs/recovery.md) — bit-exact cross-process checkpoint recovery and D12 stability tests.
+- [Private Beta (`v0.2.0-beta.6`) Onboarding Guide](https://github.com/Mesosfer-AI/fire/blob/main/docs/private-beta.md) — supported hardware matrix (`sm_70+`), prebuilt wheel install, and tester verification checklist.
+- [Python Wheel & API Guide](https://github.com/Mesosfer-AI/fire/blob/main/docs/python-release.md) — `manylinux_2_28` / Windows / macOS wheel builds, PyPI & `crates.io` packaging, native `AdamW` / `GradScaler` / KV-cache decode APIs, CUDA 12/13 auto-discovery, and GPU regression probes.
+- [Checkpoint Recovery Guide](https://github.com/Mesosfer-AI/fire/blob/main/docs/recovery.md) — bit-exact cross-process checkpoint recovery and D12 stability tests.
 
 ## Architecture
 
@@ -38,20 +38,23 @@ Fire is structured as a 16-crate Cargo workspace (`846` domain-partitioned Rust 
 - **`fire-sparse`**: Sparse formats (`COO`, `CSR`, `CSC`, `BSR`, `BSC`, `2:4` semi-structured, differentiable `SpMM` / `SDDMM`) and jagged `NestedTensor` (including varlen SDPA).
 - **`fire-func`**: Composable functional transforms (`jvp`, `vjp`, `grad`, `vmap`, `jacrev`, `jacfwd`, `hessian`, `functional_call`).
 - **`fire-export`**: Hierarchical profiler (Chrome trace JSON), dynamic-shape `ExportedProgram`, and zero-dependency ONNX `ModelProto` exporter.
-- **`fire-ffi`** & `python/fire`: Panic-safe C-ABI shared library (`cdylib`) and zero-dependency `ctypes` Python package (`fire-ml`).
+- **`fire-ffi`** & `python/fire`: Panic-safe C-ABI shared library (`cdylib`) and zero-dependency `ctypes` Python package (`fire-ai`).
 - **`fire-cli`**: `#![forbid(unsafe_code)]` CLI and multi-threaded HTTP/1.1 JSON parity server (`eval` and `serve`).
-- **`fire`**: Umbrella crate re-exporting all workspace layers and curated `prelude`.
+- **`fire-ai`** (`crates/fire`, imported in Rust as `use fire::*;`): Umbrella crate re-exporting all workspace layers and curated `prelude`.
 
 ## Quick Install & Private Beta Onboarding
 
-Prebuilt wheels target **Ubuntu 22.04+ x64** (`glibc >= 2.35`) and **Windows x64** with **Python >= 3.10**. Fire automatically discovers CUDA 12/13 shared libraries (`libnvrtc` + builtins, `libcublas` + `libcublasLt`, `libcusolver`, `libcuda`) from system toolkits and pip-installed `nvidia-*` packages without manual `LD_LIBRARY_PATH` configuration.
+Prebuilt wheels target **Linux x64** (`manylinux_2_28_x86_64` / Ubuntu 22.04+) and **Windows x64** (`win_amd64`) by default, with optional **Apple Silicon macOS CPU** (`macosx_11_0_arm64`, via `build_macos=true` in `publish.yml` or source builds), for **Python >= 3.10**. Fire automatically discovers CUDA 12/13 shared libraries (`libnvrtc` + builtins, `libcublas` + `libcublasLt`, `libcusolver`, `libcuda`) from system toolkits and pip-installed `nvidia-*` packages without manual `LD_LIBRARY_PATH` configuration.
 
-Leave `FIRE_FFI_LIB` and `PYTHONPATH` unset when installing a wheel:
+Leave `FIRE_FFI_LIB` and `PYTHONPATH` unset when installing a wheel (and keep `fire-ai` in a separate venv from Google's `fire` CLI `pip install fire`):
 
 ```bash
-# Ubuntu 22.04+ x64
+# PyPI pre-release (once published)
 python3 -m venv .venv
-.venv/bin/python -m pip install --no-index --no-deps dist/fire_ml-0.2.0-py3-none-linux_x86_64.whl
+.venv/bin/python -m pip install --pre fire-ai
+
+# Or install a downloaded / locally built Linux wheel
+.venv/bin/python -m pip install --no-index --no-deps dist/fire_ai-0.2.0b6-py3-none-*.whl
 .venv/bin/python -I scripts/release_smoke.py
 .venv/bin/python -m pip install numpy
 .venv/bin/python -I scripts/release_gpu.py --out gpu.json
@@ -60,13 +63,13 @@ python3 -m venv .venv
 ```powershell
 # Windows x64 (PowerShell)
 python -m venv .venv
-.venv\Scripts\python.exe -m pip install --no-index --no-deps dist\fire_ml-0.2.0-py3-none-win_amd64.whl
+.venv\Scripts\python.exe -m pip install --no-index --no-deps dist\fire_ai-0.2.0b6-py3-none-win_amd64.whl
 .venv\Scripts\python.exe -I scripts\release_smoke.py
 .venv\Scripts\python.exe -m pip install numpy
 .venv\Scripts\python.exe -I scripts\release_gpu.py --out gpu.json
 ```
 
-See [docs/private-beta.md](docs/private-beta.md) for the complete onboarding checklist, expected `gpu.json` output, and known beta scope.
+See [docs/private-beta.md](https://github.com/Mesosfer-AI/fire/blob/main/docs/private-beta.md) for the complete onboarding checklist, expected `gpu.json` output, and known beta scope.
 
 ## Building the Workspace
 
@@ -219,7 +222,7 @@ python scripts/traffic_diff.py live-compare \
 ## GitHub Actions CI & Wheel Workflows
 
 - **`.github/workflows/ci.yml`** (manual `workflow_dispatch`): verifies `cargo fmt`, `cargo clippy -- -D warnings`, `cargo test --workspace`, Python parity tests, and frozen SHA-256 `traffic_diff.py` verify + concurrent `live-compare` suites on Ubuntu (including OpenCL ICD via `pocl`) and Windows MSVC.
-- **`.github/workflows/wheel.yml`** (pushes to `main` and manual `workflow_dispatch`): builds and tests isolated `fire-ml` wheels on `ubuntu-22.04` and `windows-2022` (`release_smoke.py` and 5,000-step `release_recovery.py`), plus an optional self-hosted CUDA 12/13 GPU matrix (`T4`, `L4`, `A100`) running `release_gpu.py` and CUDA `release_recovery.py`.
+- **`.github/workflows/wheel.yml`** (pushes to `main` and manual `workflow_dispatch`): builds and tests isolated `fire-ai` wheels on `ubuntu-22.04` and `windows-2022` (`release_smoke.py` and 5,000-step `release_recovery.py`), plus an optional self-hosted CUDA 12/13 GPU matrix (`T4`, `L4`, `A100`) running `release_gpu.py` and CUDA `release_recovery.py`.
 - **`.github/workflows/benchmark.yml`** (manual `workflow_dispatch`): runs on a 16 GB RAM `ubuntu-latest` runner with `g++`/`lld`/`ninja` to measure `torch.compile(backend="inductor")` vs `fire.compile`, Linux OS peak RSS (`VmHWM`), and optional clean + 3x incremental PyTorch C++ source build vs Fire Cargo release build, publishing the report to GitHub Step Summary and uploading `report/banchmark pytorch vs fire/` as an artifact.
 
 ## Contributing
