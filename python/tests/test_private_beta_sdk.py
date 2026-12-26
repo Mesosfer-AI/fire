@@ -45,6 +45,97 @@ def _cargo_semver_to_pep440(version: str) -> str:
     return f"{base}{suffix}{pre_num}"
 
 
+def _extract_workflow_jobs(workflow_text: str) -> dict[str, str]:
+    jobs_match = re.search(r"^jobs:\s*(?:#.*)?\r?\n(.*)\Z", workflow_text, re.M | re.S)
+    if jobs_match is None:
+        return {}
+    jobs: dict[str, list[str]] = {}
+    current_job: str | None = None
+    for line in jobs_match.group(1).splitlines():
+        if re.match(r"^[^\s#]", line):
+            break
+        job_hdr = re.match(r"^  ([A-Za-z0-9_-]+):\s*(?:#.*)?$", line)
+        if job_hdr:
+            current_job = job_hdr.group(1)
+            jobs[current_job] = []
+            continue
+        if current_job is not None:
+            jobs[current_job].append(line)
+    return {name: "\n".join(lines) for name, lines in jobs.items()}
+
+
+def _extract_job_if_expr(job_body: str) -> str:
+    lines = job_body.splitlines()
+    for idx, line in enumerate(lines):
+        match = re.match(r"^    if:\s*(.*?)\s*$", line)
+        if match is None:
+            continue
+        rhs = match.group(1)
+        is_block = rhs == "" or bool(re.fullmatch(r"[|>][+-]?\d*(?:\s+#.*)?", rhs))
+        parts = [] if is_block else [re.sub(r"\s+#.*$", "", rhs)]
+        for sub in lines[idx + 1 :]:
+            if sub.strip() == "":
+                continue
+            if len(sub) - len(sub.lstrip(" ")) <= 4:
+                break
+            parts.append(re.sub(r"\s+#.*$", "", sub.strip()))
+        return " ".join(parts).strip().strip('"').strip("'")
+    return ""
+
+
+def _extract_run_blocks(workflow_text: str) -> list[str]:
+    lines = workflow_text.splitlines()
+    blocks: list[str] = []
+    i = 0
+    while i < len(lines):
+        match = re.match(r"^(\s*(?:-\s+)?)run:\s*(.*)$", lines[i])
+        if match is None:
+            i += 1
+            continue
+        key_indent = len(match.group(1))
+        rhs = match.group(2).strip()
+        is_block = bool(re.fullmatch(r"[|>][+-]?\d*(?:\s+#.*)?", rhs))
+        body: list[str] = [] if (is_block or rhs == "") else [rhs]
+        j = i + 1
+        while j < len(lines):
+            body_line = lines[j]
+            if body_line.strip() == "":
+                if is_block:
+                    body.append(body_line)
+                j += 1
+                continue
+            indent = len(body_line) - len(body_line.lstrip(" "))
+            if indent <= key_indent:
+                break
+            body.append(body_line)
+            j += 1
+        blocks.append("\n".join(body))
+        i = j
+    return blocks
+
+
+def _extract_job_steps(job_body: str) -> list[str]:
+    steps_match = re.search(r"^    steps:\s*(?:#.*)?\r?\n(.*)\Z", job_body, re.M | re.S)
+    if steps_match is None:
+        return []
+    steps: list[list[str]] = []
+    step_indent: int | None = None
+    for line in steps_match.group(1).splitlines():
+        if re.match(r"^    [A-Za-z0-9_-]", line):
+            break
+        item = re.match(r"^( *)-\s+", line)
+        if item is not None:
+            indent = len(item.group(1))
+            if step_indent is None and 4 <= indent <= 8:
+                step_indent = indent
+            if step_indent is not None and indent == step_indent:
+                steps.append([line])
+                continue
+        if steps:
+            steps[-1].append(line)
+    return ["\n".join(step) for step in steps]
+
+
 class VersionConsistencyTests(unittest.TestCase):
     def test_wheel_version_matches_cargo_workspace(self) -> None:
         cargo = (REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8")
@@ -157,6 +248,173 @@ class VersionConsistencyTests(unittest.TestCase):
             self.assertIn("needs.bundle-dist.result == 'success'", cond)
             self.assertIn("github.event_name == 'workflow_dispatch'", cond)
             self.assertIn(input_key, cond)
+
+    def test_github_workflows_enforce_security_audit_invariants(self) -> None:
+        workflows_dir = REPO_ROOT / ".github" / "workflows"
+        expected_workflows = ("benchmark.yml", "ci.yml", "publish.yml", "wheel.yml")
+        workflow_files = {
+            path.name: path.read_text(encoding="utf-8")
+            for path in sorted(list(workflows_dir.glob("*.yml")) + list(workflows_dir.glob("*.yaml")))
+        }
+        for wf_name in expected_workflows:
+            self.assertIn(wf_name, workflow_files, f"Missing expected workflow: {wf_name}")
+
+        sha_pin_re = re.compile(
+            r"""^['"]?[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*@[0-9a-f]{40}['"]?(?:\s+#.*)?$"""
+        )
+        allowed_extraheaders = {
+            "http.${GITHUB_SERVER_URL}/.extraheader=",
+            "http.$env:GITHUB_SERVER_URL/.extraheader=",
+        }
+
+        for wf_name, wf_text in workflow_files.items():
+            uses_values = [
+                match.group(1)
+                for line in wf_text.splitlines()
+                if (match := re.match(r"^\s*(?:-\s*)?uses:\s*(.+?)\s*$", line)) is not None
+            ]
+            self.assertGreaterEqual(len(uses_values), 1, f"{wf_name} must contain at least one uses: entry")
+            for uses_val in uses_values:
+                self.assertRegex(uses_val, sha_pin_re, f"{wf_name} has unpinned action: {uses_val}")
+
+            for run_block in _extract_run_blocks(wf_text):
+                self.assertIsNone(
+                    re.search(r"\$\{\{\s*(?:github\.event\.)?inputs\.", run_block),
+                    f"{wf_name} run: block must not interpolate inputs.*",
+                )
+
+            self.assertNotIn("http.extraheader=", wf_text, f"{wf_name} must not use unscoped http.extraheader=")
+            if ".extraheader" in wf_text:
+                self.assertTrue(
+                    any(hdr in wf_text for hdr in allowed_extraheaders),
+                    f"{wf_name} must scope .extraheader to GITHUB_SERVER_URL",
+                )
+                for hdr in re.findall(r"http\.[^\s\"'=]*\.extraheader=", wf_text):
+                    self.assertIn(hdr, allowed_extraheaders, f"{wf_name} has non-standard .extraheader scope: {hdr}")
+
+            wf_jobs = _extract_workflow_jobs(wf_text)
+            for jname, jbody in wf_jobs.items():
+                for step in _extract_job_steps(jbody):
+                    if "x-access-token:" in step:
+                        mask_pos = step.find("::add-mask::")
+                        fetch_pos = step.find("fetch ")
+                        self.assertNotEqual(mask_pos, -1, f"{wf_name}:{jname} checkout step missing ::add-mask::")
+                        self.assertNotEqual(fetch_pos, -1, f"{wf_name}:{jname} checkout step missing git fetch")
+                        self.assertLess(mask_pos, fetch_pos, f"{wf_name}:{jname} must mask token before git fetch")
+
+        bench_text = workflow_files["benchmark.yml"]
+        self.assertIn("PYTORCH_TAG: ${{ inputs.pytorch_tag }}", bench_text)
+        self.assertIn("^[A-Za-z0-9._/-]+$", bench_text, "benchmark.yml must validate PYTORCH_TAG")
+
+        publish_text = workflow_files["publish.yml"]
+        publish_jobs = _extract_workflow_jobs(publish_text)
+        default_branch_gate = "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)"
+        for job_name in ("publish-testpypi", "publish-pypi", "publish-crates-io"):
+            self.assertIn(job_name, publish_jobs, f"publish.yml missing {job_name} job")
+            cond = _extract_job_if_expr(publish_jobs[job_name])
+            self.assertNotIn("||", cond, f"{job_name} if: must not weaken gates with ||")
+            self.assertIn("github.event_name == 'workflow_dispatch'", cond, f"{job_name} missing workflow_dispatch gate")
+            self.assertIn(default_branch_gate, cond, f"{job_name} missing default-branch gate")
+
+        self.assertRegex(
+            publish_text,
+            r"quay\.io/pypa/manylinux_2_28_x86_64@sha256:[0-9a-f]{64}",
+            "publish.yml must pin manylinux_2_28_x86_64 image by sha256 digest",
+        )
+        self.assertNotIn("sh.rustup.rs", publish_text, "publish.yml must not download sh.rustup.rs")
+        self.assertIsNone(
+            re.search(r"\|\s*(?:ba)?sh\b", publish_text),
+            "publish.yml must not pipe remote script to sh/bash",
+        )
+        manylinux_body = publish_jobs["wheel-manylinux"]
+        self.assertIn("rustup-init", manylinux_body, "wheel-manylinux must install rustup via rustup-init")
+        self.assertIn("sha256sum -c", manylinux_body, "wheel-manylinux must verify rustup-init with sha256sum -c")
+
+        for build_job in ("sdist-and-crates-check", "wheel-manylinux", "wheel-windows", "wheel-macos"):
+            self.assertNotIn("twine", publish_jobs[build_job], f"{build_job} must not install or run twine")
+        bundle_body = publish_jobs["bundle-dist"]
+        pkg_upload_idx = bundle_body.find("name: pypi-packages")
+        twine_idx = bundle_body.find("twine check --strict")
+        self.assertIn("/tmp/twine-venv", bundle_body, "bundle-dist must isolate twine in /tmp/twine-venv")
+        self.assertNotEqual(pkg_upload_idx, -1)
+        self.assertNotEqual(twine_idx, -1)
+        self.assertLess(pkg_upload_idx, twine_idx, "bundle-dist must upload pypi-packages before running twine")
+
+        req_dir = REPO_ROOT / ".github" / "requirements"
+        for req_name in (
+            "wheel-build-hashed.txt",
+            "sdist-build-hashed.txt",
+            "cuda-smoke-linux-x86_64-hashed.txt",
+            "twine-linux-py311-hashed.txt",
+        ):
+            req_path = req_dir / req_name
+            self.assertTrue(req_path.is_file(), f"Missing hashed requirements file: {req_path}")
+            joined = re.sub(r"\\\r?\n", " ", req_path.read_text(encoding="utf-8"))
+            entries = [ln.strip() for ln in joined.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+            self.assertGreaterEqual(len(entries), 1, f"{req_name} must contain at least one pinned entry")
+            for entry in entries:
+                self.assertIn("==", entry, f"{req_name} entry missing exact == pin: {entry}")
+                self.assertRegex(entry, r"--hash=sha256:[0-9a-f]{64}", f"{req_name} entry missing sha256 hash: {entry}")
+
+        for wf_name in ("publish.yml", "wheel.yml"):
+            for run_block in _extract_run_blocks(workflow_files[wf_name]):
+                logical_block = re.sub(r"\\\r?\n", " ", run_block)
+                for cmd_line in logical_block.splitlines():
+                    stripped = cmd_line.strip()
+                    if not stripped or stripped.startswith("#"):
+                        continue
+                    if "pip install" in stripped:
+                        is_local_wheel = "--no-index --no-deps dist/*.whl" in stripped and "--find-links" not in stripped
+                        if not is_local_wheel:
+                            self.assertIn("--require-hashes", stripped, f"{wf_name} pip install missing --require-hashes: {stripped}")
+                            self.assertIn("--only-binary=:all:", stripped, f"{wf_name} pip install missing --only-binary=:all:: {stripped}")
+                    if "pip wheel" in stripped:
+                        self.assertIn("--no-build-isolation", stripped, f"{wf_name} pip wheel missing --no-build-isolation: {stripped}")
+                    if "python -m build" in stripped:
+                        self.assertIn("--no-isolation", stripped, f"{wf_name} python -m build missing --no-isolation: {stripped}")
+
+        wheel_text = workflow_files["wheel.yml"]
+        self.assertGreaterEqual(
+            wheel_text.count("${{ github.run_id }}-${{ github.run_attempt }}"),
+            3,
+            "wheel.yml must isolate runner workspace per run_id-run_attempt across download, workdir/upload, and cleanup",
+        )
+        wheel_jobs = _extract_workflow_jobs(wheel_text)
+        self.assertIn("cuda", wheel_jobs, "wheel.yml missing cuda job")
+        self.assertIn(default_branch_gate, _extract_job_if_expr(wheel_jobs["cuda"]))
+        cuda_steps = _extract_job_steps(wheel_jobs["cuda"])
+        has_always_cleanup = any(
+            re.search(
+                r"^\s*(?:-\s*)?if:\s*['\"]?(?:\$\{\{\s*)?always\(\)(?:\s*\}\})?['\"]?(?:\s+#.*)?$",
+                step,
+                re.M,
+            )
+            and "rm -rf" in step
+            for step in cuda_steps
+        )
+        self.assertTrue(has_always_cleanup, "wheel.yml cuda job must clean up workspace with rm -rf and if: always()")
+
+        for pub_job in ("publish-testpypi", "publish-pypi"):
+            pbody = publish_jobs[pub_job]
+            self.assertIn("pypi-checksums", pbody, f"{pub_job} must download pypi-checksums")
+            chk_idx = pbody.find("sha256sum -c")
+            pub_action_idx = pbody.find("pypa/gh-action-pypi-publish@")
+            self.assertNotEqual(chk_idx, -1, f"{pub_job} must verify pypi-checksums via sha256sum -c")
+            self.assertNotEqual(pub_action_idx, -1)
+            self.assertLess(chk_idx, pub_action_idx, f"{pub_job} must verify checksums before publishing")
+
+        crates_body = publish_jobs["publish-crates-io"]
+        before_steps = crates_body.split("steps:", 1)[0]
+        self.assertNotIn("CARGO_REGISTRY_TOKEN", before_steps, "publish-crates-io must not expose token at job-level env")
+        crates_steps = _extract_job_steps(crates_body)
+        test_steps = [s for s in crates_steps if "cargo test --locked" in s]
+        self.assertEqual(len(test_steps), 1, "publish-crates-io must have a cargo test --locked step")
+        self.assertNotIn("CARGO_REGISTRY_TOKEN", test_steps[0], "cargo test step must not receive CARGO_REGISTRY_TOKEN")
+        test_idx = crates_body.find("cargo test --locked")
+        pub_idx = crates_body.find("scripts/publish_crates.py --publish")
+        self.assertNotEqual(test_idx, -1, "publish-crates-io must run cargo test --locked")
+        self.assertNotEqual(pub_idx, -1, "publish-crates-io must run scripts/publish_crates.py --publish")
+        self.assertLess(test_idx, pub_idx, "publish-crates-io must run cargo test --locked before publishing")
 
 
 class CudaLibHintsTests(unittest.TestCase):

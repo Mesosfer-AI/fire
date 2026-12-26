@@ -27,9 +27,10 @@ jobs:
         run: |
           find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
           git init --object-format=sha256 .
-          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
           AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w 0)
-          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" \
+          echo "::add-mask::$AUTH"
+          git -c "http.${GITHUB_SERVER_URL}/.extraheader=AUTHORIZATION: basic ${AUTH}" \
               -c protocol.version=2 fetch --no-tags --depth=1 origin "$FETCH_REF"
           git checkout --detach FETCH_HEAD
 
@@ -39,14 +40,14 @@ jobs:
           sudo apt-get install -y --no-install-recommends ocl-icd-libopencl1 pocl-opencl-icd
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Setup Python 3.11
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
 
@@ -287,24 +288,25 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git config core.autocrlf false
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git remote add origin "https://github.com/$env:GITHUB_REPOSITORY.git"
+          git remote add origin "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY.git"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $auth = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("x-access-token:$env:GH_TOKEN"))
-          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" `
+          Write-Output "::add-mask::$auth"
+          git -c "http.$env:GITHUB_SERVER_URL/.extraheader=AUTHORIZATION: basic $auth" `
               -c protocol.version=2 fetch --no-tags --depth=1 origin "$env:FETCH_REF"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git checkout --detach FETCH_HEAD
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Setup Python 3.11
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
 
