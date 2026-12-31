@@ -1,17 +1,6 @@
 name: Release Packaging (PyPI manylinux & crates.io)
 
 on:
-  pull_request:
-    paths:
-      - Cargo.toml
-      - Cargo.lock
-      - 'crates/*/Cargo.toml'
-      - pyproject.toml
-      - setup.py
-      - MANIFEST.in
-      - scripts/publish_crates.py
-      - .github/workflows/publish.yml
-      - '.github/requirements/*.txt'
   workflow_dispatch:
     inputs:
       build_macos:
@@ -37,6 +26,7 @@ permissions:
 jobs:
   sdist-and-crates-check:
     runs-on: ubuntu-24.04
+    if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     timeout-minutes: 45
     steps:
       - name: Fetch exact revision (including SHA-256 repositories)
@@ -76,6 +66,7 @@ jobs:
 
   wheel-manylinux:
     runs-on: ubuntu-22.04
+    if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     timeout-minutes: 60
     steps:
       - name: Fetch exact revision (including SHA-256 repositories)
@@ -150,6 +141,7 @@ jobs:
 
   wheel-windows:
     runs-on: windows-2022
+    if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     timeout-minutes: 60
     steps:
       - name: Fetch exact revision (including SHA-256 repositories)
@@ -199,7 +191,7 @@ jobs:
 
   wheel-macos:
     runs-on: macos-15
-    if: github.event_name == 'workflow_dispatch' && inputs.build_macos
+    if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && inputs.build_macos
     timeout-minutes: 60
     steps:
       - name: Fetch exact revision (including SHA-256 repositories)
@@ -257,7 +249,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     needs: [sdist-and-crates-check, wheel-manylinux, wheel-windows, wheel-macos]
-    if: "always() && !cancelled() && needs.sdist-and-crates-check.result == 'success' && needs.wheel-manylinux.result == 'success' && needs.wheel-windows.result == 'success' && (needs.wheel-macos.result == 'success' || needs.wheel-macos.result == 'skipped')"
+    if: "always() && !cancelled() && github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && needs.sdist-and-crates-check.result == 'success' && needs.wheel-manylinux.result == 'success' && needs.wheel-windows.result == 'success' && (needs.wheel-macos.result == 'success' || needs.wheel-macos.result == 'skipped')"
     steps:
       - name: Fetch exact revision (including SHA-256 repositories)
         shell: bash

@@ -428,6 +428,20 @@ class VersionConsistencyTests(unittest.TestCase):
         self.assertRegex(ci_header, r"(?m)^concurrency:\s*$", "ci.yml must define concurrency group")
         self.assertIn("cancel-in-progress: true", ci_header, "ci.yml concurrency must cancel superseded PR runs")
 
+        pub_header = publish_text.split("\njobs:", 1)[0]
+        self.assertRegex(pub_header, r"(?m)^  workflow_dispatch:\s*$", "publish.yml must use workflow_dispatch")
+        self.assertIsNone(
+            re.search(r"(?m)^  (?:pull_request|push):\s*$", pub_header),
+            "publish.yml must be main-only workflow_dispatch without pull_request/push triggers",
+        )
+        for job_name, jbody in publish_jobs.items():
+            cond = _extract_job_if_expr(jbody)
+            self.assertIn(default_branch_gate, cond, f"publish.yml:{job_name} missing default-branch gate")
+            self.assertIn("github.event_name == 'workflow_dispatch'", cond, f"publish.yml:{job_name} missing workflow_dispatch gate")
+        for job_name, jbody in wheel_jobs.items():
+            cond = _extract_job_if_expr(jbody)
+            self.assertIn(default_branch_gate, cond, f"wheel.yml:{job_name} missing default-branch gate")
+
 
 class CudaLibHintsTests(unittest.TestCase):
     def test_configure_cuda_lib_hints_discovers_site_dirs_and_windows_dlls(self) -> None:

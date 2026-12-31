@@ -1100,19 +1100,19 @@ fn wave1_remediation_i64_precision_and_edge_cases() {
     bm.masked_fill_(&bm, 0.0).unwrap();
     assert_eq!(bm.to_bool_vec().unwrap(), vec![false, false, false]);
 
-    // 8g. bool_reduce_dim empty axis fallback telemetry on iGPU.
+    // 8g. bool_reduce_dim empty axis zero-fallback on iGPU.
     if igpu_is_available() {
         let empty_gpu = Tensor::zeros(&[2, 0], DType::Bool, Device::Igpu).unwrap();
         let fb_before_any = execution_stats().cpu_fallback_ops;
         let any_empty = empty_gpu.any_dim(1, false).unwrap();
         let fb_after_any = execution_stats().cpu_fallback_ops;
         assert_eq!(any_empty.to_bool_vec().unwrap(), vec![false, false]);
-        assert!(fb_after_any > fb_before_any);
+        assert_eq!(fb_after_any, fb_before_any);
 
         let fb_before_all = execution_stats().cpu_fallback_ops;
         let all_empty = empty_gpu.all_dim(1, false).unwrap();
         let fb_after_all = execution_stats().cpu_fallback_ops;
         assert_eq!(all_empty.to_bool_vec().unwrap(), vec![true, true]);
-        assert!(fb_after_all > fb_before_all);
+        assert_eq!(fb_after_all, fb_before_all);
     }
 }
