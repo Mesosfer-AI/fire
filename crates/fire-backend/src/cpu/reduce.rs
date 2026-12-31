@@ -819,16 +819,82 @@ pub(crate) fn run_var_ext(
     Ok((plan.out_shape, out))
 }
 
-/// Computes `min(dim)` returning `(shape, values, i32_indices)` with first-occurrence tie-break
-/// and NaN propagation matching PyTorch `Tensor.min(dim)`.
-pub(crate) fn run_min_dim(
+#[inline]
+fn f64_extremum_key(v: f64, is_min: bool) -> u64 {
+    let mut bits = v.to_bits();
+    let mag = bits & 0x7FFF_FFFF_FFFF_FFFF;
+    if mag > 0x7FF0_0000_0000_0000 {
+        return u64::MAX;
+    }
+    if mag == 0 {
+        bits = 0;
+    }
+    let ord = bits ^ ((bits >> 63).wrapping_neg() | (1u64 << 63));
+    ord ^ u64::from(is_min).wrapping_neg()
+}
+
+#[inline]
+fn read_le_arr<const N: usize>(raw: &[u8], elem_idx: usize) -> FireResult<[u8; N]> {
+    let start = elem_idx
+        .checked_mul(N)
+        .ok_or_else(|| FireError::OutOfBounds("extremum: byte offset overflow".into()))?;
+    let end = start
+        .checked_add(N)
+        .ok_or_else(|| FireError::OutOfBounds("extremum: byte end overflow".into()))?;
+    let sl = raw
+        .get(start..end)
+        .ok_or_else(|| FireError::OutOfBounds("extremum: source index out of bounds".into()))?;
+    let mut out = [0u8; N];
+    out.copy_from_slice(sl);
+    Ok(out)
+}
+
+#[inline]
+fn elem_extremum_key(raw: &[u8], idx: usize, dtype: DType, is_min: bool) -> FireResult<u64> {
+    let flip = u64::from(is_min).wrapping_neg();
+    let fk = |v: f32| f64_extremum_key(f64::from(v), is_min);
+    let sk = |v: i64| ((v as u64) ^ (1u64 << 63)) ^ flip;
+    Ok(match dtype {
+        DType::F32 => fk(f32::from_le_bytes(read_le_arr::<4>(raw, idx)?)),
+        DType::F16 => fk(DType::f16_bits_to_f32(u16::from_le_bytes(
+            read_le_arr::<2>(raw, idx)?,
+        ))),
+        DType::BF16 => fk(DType::bf16_bits_to_f32(u16::from_le_bytes(
+            read_le_arr::<2>(raw, idx)?,
+        ))),
+        DType::F64 => f64_extremum_key(f64::from_le_bytes(read_le_arr::<8>(raw, idx)?), is_min),
+        DType::F8E4M3Fn => fk(DType::f8e4m3fn_bits_to_f32(read_le_arr::<1>(raw, idx)?[0])),
+        DType::F8E5M2 => fk(DType::f8e5m2_bits_to_f32(read_le_arr::<1>(raw, idx)?[0])),
+        DType::I8 => sk(i64::from(read_le_arr::<1>(raw, idx)?[0] as i8)),
+        DType::I16 => sk(i64::from(i16::from_le_bytes(read_le_arr::<2>(raw, idx)?))),
+        DType::I32 => sk(i64::from(i32::from_le_bytes(read_le_arr::<4>(raw, idx)?))),
+        DType::I64 => sk(i64::from_le_bytes(read_le_arr::<8>(raw, idx)?)),
+        DType::U8 => u64::from(read_le_arr::<1>(raw, idx)?[0]) ^ flip,
+        DType::Bool => u64::from(read_le_arr::<1>(raw, idx)?[0] != 0) ^ flip,
+        DType::U16 => u64::from(u16::from_le_bytes(read_le_arr::<2>(raw, idx)?)) ^ flip,
+        DType::U32 => u64::from(u32::from_le_bytes(read_le_arr::<4>(raw, idx)?)) ^ flip,
+        DType::U64 => u64::from_le_bytes(read_le_arr::<8>(raw, idx)?) ^ flip,
+        DType::Complex64 | DType::Complex128 => {
+            return Err(FireError::DTypeMismatch(format!(
+                "extremum does not support complex dtype {dtype}"
+            )));
+        }
+    })
+}
+
+fn run_extremum_dim_cpu(
     pool: &Arc<CpuSlabPool>,
     x: TensorView<'_>,
     dim: usize,
     keepdim: bool,
+    is_min: bool,
 ) -> FireResult<(Shape, PooledCpuBuffer, PooledCpuBuffer)> {
-    if x.dtype != DType::I16 {
-        ensure_float_dtype(x.dtype, "min_dim")?;
+    let op = if is_min { "min" } else { "max" };
+    if x.dtype.is_complex() {
+        return Err(FireError::DTypeMismatch(format!(
+            "{op}_dim does not support complex dtype {}",
+            x.dtype
+        )));
     }
     let out_shape = reduce_output_shape(x.shape, dim, keepdim)?;
     let src_buf = require_cpu_buf(&x)?;
@@ -840,165 +906,70 @@ pub(crate) fn run_min_dim(
     let dim_stride = x.strides.as_slice()[dim];
 
     if reduce_len == 0 {
-        return Err(FireError::InvalidArgument(
-            "Cannot compute min over an empty dimension".into(),
-        ));
+        return Err(FireError::InvalidArgument(format!(
+            "Cannot compute {op} over an empty dimension"
+        )));
     }
+    i32::try_from(reduce_len - 1).map_err(|_| {
+        FireError::InvalidArgument(format!("{op}_dim axis {reduce_len} overflows I32"))
+    })?;
 
     let out_numel = out_shape.numel();
-    let mut vals = pool.alloc_zeroed(out_numel * x.dtype.byte_size())?;
+    let eb = x.dtype.byte_size();
+    let mut vals = pool.alloc_zeroed(out_numel * eb)?;
     let mut idxs = pool.alloc_zeroed(out_numel * DType::I32.byte_size())?;
     if out_numel == 0 {
         return Ok((out_shape, vals, idxs));
     }
 
     let src_bytes = src_buf.as_slice();
-    if x.dtype == DType::I16 {
-        let val_bytes = vals.as_mut_slice();
-        let idx_dst = idxs.as_i32_mut_slice();
-        for o in 0..outer {
-            for i in 0..inner {
-                let base = slice_base_offset(x.shape, x.strides, x.offset, dim, o, i);
-                let mut best_idx = 0usize;
-                let mut best_val = read_i16_at(src_bytes, base)?;
-                for k in 1..reduce_len {
-                    let v = read_i16_at(src_bytes, base + k * dim_stride)?;
-                    if v < best_val {
-                        best_val = v;
-                        best_idx = k;
-                    }
-                }
-                let out_idx = o * inner + i;
-                write_i16_at(val_bytes, out_idx, best_val)?;
-                idx_dst[out_idx] = best_idx as i32;
-            }
-        }
-        return Ok((out_shape, vals, idxs));
-    }
-
-    let src_f32 = try_as_f32_slice(src_buf, x.dtype);
+    let val_bytes = vals.as_mut_slice();
+    let idx_dst = idxs.as_i32_mut_slice();
 
     for o in 0..outer {
         for i in 0..inner {
             let base = slice_base_offset(x.shape, x.strides, x.offset, dim, o, i);
             let mut best_idx = 0usize;
-            let mut best_val = read_elem_f64(src_f32, src_bytes, x.dtype, base)?;
-            if !best_val.is_nan() {
-                for k in 1..reduce_len {
-                    let v = read_elem_f64(src_f32, src_bytes, x.dtype, base + k * dim_stride)?;
-                    if v.is_nan() {
-                        best_val = v;
-                        best_idx = k;
-                        break;
-                    }
-                    if v < best_val {
-                        best_val = v;
-                        best_idx = k;
-                    }
+            let mut best_key = elem_extremum_key(src_bytes, base, x.dtype, is_min)?;
+            for k in 1..reduce_len {
+                let ck = elem_extremum_key(src_bytes, base + k * dim_stride, x.dtype, is_min)?;
+                if ck > best_key {
+                    best_key = ck;
+                    best_idx = k;
                 }
             }
+            let win_elem = base + best_idx * dim_stride;
             let out_idx = o * inner + i;
-            if x.dtype == DType::F32 {
-                vals.as_f32_mut_slice()[out_idx] = best_val as f32;
-            } else {
-                write_f64_at(vals.as_mut_slice(), x.dtype, out_idx, best_val)?;
-            }
-            idxs.as_i32_mut_slice()[out_idx] = best_idx as i32;
+            let s0 = win_elem * eb;
+            let d0 = out_idx * eb;
+            val_bytes[d0..d0 + eb].copy_from_slice(&src_bytes[s0..s0 + eb]);
+            idx_dst[out_idx] = best_idx as i32;
         }
     }
 
     Ok((out_shape, vals, idxs))
 }
 
+/// Computes `min(dim)` returning `(shape, values, i32_indices)` with first-occurrence tie-break
+/// and NaN propagation matching PyTorch `Tensor.min(dim)` across all 15 non-complex dtypes.
+pub(crate) fn run_min_dim(
+    pool: &Arc<CpuSlabPool>,
+    x: TensorView<'_>,
+    dim: usize,
+    keepdim: bool,
+) -> FireResult<(Shape, PooledCpuBuffer, PooledCpuBuffer)> {
+    run_extremum_dim_cpu(pool, x, dim, keepdim, true)
+}
+
 /// Computes `max(dim)` returning `(shape, values, i32_indices)` with first-occurrence tie-break
-/// and NaN propagation matching PyTorch `Tensor.max(dim)`.
+/// and NaN propagation matching PyTorch `Tensor.max(dim)` across all 15 non-complex dtypes.
 pub(crate) fn run_max_dim(
     pool: &Arc<CpuSlabPool>,
     x: TensorView<'_>,
     dim: usize,
     keepdim: bool,
 ) -> FireResult<(Shape, PooledCpuBuffer, PooledCpuBuffer)> {
-    if x.dtype != DType::I16 {
-        ensure_float_dtype(x.dtype, "max_dim")?;
-    }
-    let out_shape = reduce_output_shape(x.shape, dim, keepdim)?;
-    let src_buf = require_cpu_buf(&x)?;
-
-    let dims = x.shape.dims();
-    let outer: usize = dims[..dim].iter().product();
-    let reduce_len = dims[dim];
-    let inner: usize = dims[dim + 1..].iter().product();
-    let dim_stride = x.strides.as_slice()[dim];
-
-    if reduce_len == 0 {
-        return Err(FireError::InvalidArgument(
-            "Cannot compute max over an empty dimension".into(),
-        ));
-    }
-
-    let out_numel = out_shape.numel();
-    let mut vals = pool.alloc_zeroed(out_numel * x.dtype.byte_size())?;
-    let mut idxs = pool.alloc_zeroed(out_numel * DType::I32.byte_size())?;
-    if out_numel == 0 {
-        return Ok((out_shape, vals, idxs));
-    }
-
-    let src_bytes = src_buf.as_slice();
-    if x.dtype == DType::I16 {
-        let val_bytes = vals.as_mut_slice();
-        let idx_dst = idxs.as_i32_mut_slice();
-        for o in 0..outer {
-            for i in 0..inner {
-                let base = slice_base_offset(x.shape, x.strides, x.offset, dim, o, i);
-                let mut best_idx = 0usize;
-                let mut best_val = read_i16_at(src_bytes, base)?;
-                for k in 1..reduce_len {
-                    let v = read_i16_at(src_bytes, base + k * dim_stride)?;
-                    if v > best_val {
-                        best_val = v;
-                        best_idx = k;
-                    }
-                }
-                let out_idx = o * inner + i;
-                write_i16_at(val_bytes, out_idx, best_val)?;
-                idx_dst[out_idx] = best_idx as i32;
-            }
-        }
-        return Ok((out_shape, vals, idxs));
-    }
-
-    let src_f32 = try_as_f32_slice(src_buf, x.dtype);
-
-    for o in 0..outer {
-        for i in 0..inner {
-            let base = slice_base_offset(x.shape, x.strides, x.offset, dim, o, i);
-            let mut best_idx = 0usize;
-            let mut best_val = read_elem_f64(src_f32, src_bytes, x.dtype, base)?;
-            if !best_val.is_nan() {
-                for k in 1..reduce_len {
-                    let v = read_elem_f64(src_f32, src_bytes, x.dtype, base + k * dim_stride)?;
-                    if v.is_nan() {
-                        best_val = v;
-                        best_idx = k;
-                        break;
-                    }
-                    if v > best_val {
-                        best_val = v;
-                        best_idx = k;
-                    }
-                }
-            }
-            let out_idx = o * inner + i;
-            if x.dtype == DType::F32 {
-                vals.as_f32_mut_slice()[out_idx] = best_val as f32;
-            } else {
-                write_f64_at(vals.as_mut_slice(), x.dtype, out_idx, best_val)?;
-            }
-            idxs.as_i32_mut_slice()[out_idx] = best_idx as i32;
-        }
-    }
-
-    Ok((out_shape, vals, idxs))
+    run_extremum_dim_cpu(pool, x, dim, keepdim, false)
 }
 
 /// Computes `argmin` along `dim`, producing a compact `DType::I32` index buffer with

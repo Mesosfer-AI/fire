@@ -725,3 +725,113 @@ fn fp8_quantize_and_scaled_mm_device_scales_cpu_mock_cuda_and_validation() -> Fi
     ));
     Ok(())
 }
+
+#[test]
+fn mock_cuda_v020b7_utility_ops_and_int_inplace_end_to_end() -> FireResult<()> {
+    let ord = 950usize;
+    let _guard = super::MockCudaGuard::install(ord)?;
+    let dev = Device::Cuda(ord);
+
+    let cb = fire_backend::execution_stats().cuda_ops;
+
+    // 1. max_all / min_all / max_dim / min_dim (+ backward & integer dtypes)
+    let x =
+        Tensor::from_f32(&[1.0, 5.0, 2.0, 4.0, -3.0, 5.0], &[2, 3], dev)?.with_requires_grad(true);
+    let mx_all = x.max_all()?;
+    let mn_all = x.min_all()?;
+    assert_eq!(mx_all.dims(), &[] as &[usize]);
+    assert_eq!(mn_all.dims(), &[] as &[usize]);
+    assert_eq!(mx_all.to_f32_vec()?, vec![5.0]);
+    assert_eq!(mn_all.to_f32_vec()?, vec![-3.0]);
+    mx_all.backward()?;
+    let gx = x.grad().expect("max_all grad").to_f32_vec()?;
+    assert_eq!(gx, vec![0.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
+
+    let xi = Tensor::from_i32(&[7, -2, 9, 4], &[2, 2], dev)?;
+    assert_eq!(xi.max_all()?.to_i32_vec()?, vec![9]);
+    assert_eq!(xi.min_all()?.to_i32_vec()?, vec![-2]);
+    let (mn_v, mn_i) = xi.min_dim(1, false)?;
+    assert_eq!(mn_v.to_i32_vec()?, vec![-2, 4]);
+    assert_eq!(mn_i.to_i32_vec()?, vec![1, 1]);
+
+    // 2. isin (exact i64 > 2^53)
+    let big = (1i64 << 55) + 3;
+    let elems = Tensor::from_i64(&[big, big + 1, 7], &[3], dev)?;
+    let test_e = Tensor::from_i64(&[big, 7], &[2], dev)?;
+    assert_eq!(
+        elems.isin(&test_e, false, false)?.to_bool_vec()?,
+        vec![true, false, true]
+    );
+
+    // 3. cumsum (+ backward & cumsum_)
+    let c_in = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[2, 2], dev)?.with_requires_grad(true);
+    let c_out = c_in.cumsum(1)?;
+    assert_eq!(c_out.to_f32_vec()?, vec![1.0, 3.0, 3.0, 7.0]);
+    c_out.sum_dims(&[], false)?.backward()?;
+    assert_eq!(
+        c_in.grad().expect("cumsum grad").to_f32_vec()?,
+        vec![2.0, 1.0, 2.0, 1.0]
+    );
+    let ci = Tensor::from_i32(&[1, 2, 3], &[3], dev)?;
+    ci.cumsum_(0)?;
+    assert_eq!(ci.to_i32_vec()?, vec![1, 3, 6]);
+
+    // 4. tril / triu (+ tril_ / triu_ & backward)
+    let m = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[2, 2], dev)?.with_requires_grad(true);
+    let ml = m.tril(0)?;
+    assert_eq!(ml.to_f32_vec()?, vec![1.0, 0.0, 3.0, 4.0]);
+    ml.sum_dims(&[], false)?.backward()?;
+    assert_eq!(
+        m.grad().expect("tril grad").to_f32_vec()?,
+        vec![1.0, 0.0, 1.0, 1.0]
+    );
+    let mu = Tensor::from_i32(&[1, 2, 3, 4], &[2, 2], dev)?;
+    mu.triu_(0)?;
+    assert_eq!(mu.to_i32_vec()?, vec![1, 2, 0, 4]);
+
+    // 5. any / all / any_tensor / all_tensor / any_dim / all_dim
+    let f = Tensor::from_f32(&[-0.0, 0.0, 0.0, 2.0], &[2, 2], dev)?;
+    assert!(f.any()?);
+    assert!(!f.all()?);
+    assert_eq!(f.any_tensor()?.to_bool_vec()?, vec![true]);
+    assert_eq!(f.all_tensor()?.to_bool_vec()?, vec![false]);
+    assert_eq!(f.any_dim(1, false)?.to_bool_vec()?, vec![false, true]);
+    assert_eq!(f.all_dim(1, false)?.to_bool_vec()?, vec![false, false]);
+
+    // 6. index_fill & index_fill_ (+ backward)
+    let src = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[2, 2], dev)?.with_requires_grad(true);
+    let idx = Tensor::from_i32(&[-1], &[1], dev)?;
+    let filled = src.index_fill(1, &idx, 9.0)?;
+    assert_eq!(filled.to_f32_vec()?, vec![1.0, 9.0, 3.0, 9.0]);
+    filled.sum_dims(&[], false)?.backward()?;
+    assert_eq!(
+        src.grad().expect("index_fill grad").to_f32_vec()?,
+        vec![1.0, 0.0, 1.0, 0.0]
+    );
+    let dst_ip = Tensor::from_i32(&[1, 2, 3, 4], &[2, 2], dev)?;
+    dst_ip.index_fill_(0, &idx, -7.0)?;
+    assert_eq!(dst_ip.to_i32_vec()?, vec![1, 2, -7, -7]);
+
+    // 7. i32 & exact i64 (> 2^53) scalar in-place add_/sub_/mul_ + 9-D dense tensor
+    let seqlens = Tensor::from_i32(&[4, 8], &[2], dev)?;
+    seqlens.add_scalar_i64_(3)?;
+    assert_eq!(seqlens.to_i32_vec()?, vec![7, 11]);
+    let big_t = Tensor::from_i64(&[1i64 << 55], &[1], dev)?;
+    big_t.add_scalar_i64_(1)?;
+    assert_eq!(big_t.to_i64_vec()?, vec![(1i64 << 55) + 1]);
+    big_t.sub_scalar_i64_(1)?;
+    assert_eq!(big_t.to_i64_vec()?, vec![1i64 << 55]);
+    let t9d = Tensor::from_i32(&[1, 2], &[1, 1, 1, 1, 1, 1, 1, 1, 2], dev)?;
+    t9d.add_scalar_i64_(5)?;
+    let step_0d = Tensor::from_i32(&[3], &[], dev)?;
+    t9d.add_(&step_0d, 2.0)?;
+    assert_eq!(t9d.to_i32_vec()?, vec![12, 13]);
+
+    let ca = fire_backend::execution_stats().cuda_ops;
+    assert!(
+        ca > cb + 15,
+        "expected native CUDA ops recorded, delta={}",
+        ca - cb
+    );
+    Ok(())
+}

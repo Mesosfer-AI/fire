@@ -115,6 +115,18 @@ pub extern "C" fn fire_op_reduce(op_code: i32, x: u64, dim: isize, keepdim: i32)
     })
 }
 
+/// Computes global maximum over all elements into a 0-D scalar tensor (`torch.max(x)`).
+#[no_mangle]
+pub extern "C" fn fire_op_max_all(x: u64) -> u64 {
+    catch_handle(|| insert_tensor(get_tensor(x)?.max_all()?))
+}
+
+/// Computes global minimum over all elements into a 0-D scalar tensor (`torch.min(x)`).
+#[no_mangle]
+pub extern "C" fn fire_op_min_all(x: u64) -> u64 {
+    catch_handle(|| insert_tensor(get_tensor(x)?.min_all()?))
+}
+
 /// Computes `argmax` along `dim`, returning an `I32` index tensor.
 #[no_mangle]
 pub extern "C" fn fire_op_argmax(x: u64, dim: isize, keepdim: i32) -> u64 {

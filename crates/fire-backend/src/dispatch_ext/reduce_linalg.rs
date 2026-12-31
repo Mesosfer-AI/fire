@@ -6,7 +6,7 @@ use super::is_igpu_native_float;
 use crate::dispatch_cuda_rocm::{
     is_discrete_gpu_native_float, run_cuda_addmm, run_cuda_lp_norm, run_cuda_matmul_nd,
     run_cuda_or_rocm_matmul, run_cuda_outer, run_cuda_reduce_dims, run_discrete_gpu_host_fallback,
-    run_discrete_gpu_host_fallback_shaped, run_discrete_gpu_host_fallback_shaped_pair,
+    run_discrete_gpu_host_fallback_shaped,
 };
 use crate::rocm::ops_dispatch::rocm_dispatch_context;
 use crate::{
@@ -186,14 +186,17 @@ pub fn run_var_ext(
     }
 }
 
-/// Dispatches `min(dim)` returning `(shape, values, i32_indices)`.
+/// Dispatches `min(dim)` returning `(shape, values, i32_indices)` across all 15 non-complex dtypes.
 pub fn run_min_dim(
     x: TensorView<'_>,
     dim: usize,
     keepdim: bool,
 ) -> FireResult<(Shape, StorageBuffer, StorageBuffer)> {
-    if x.dtype != DType::I16 {
-        cpu::ensure_float_dtype(x.dtype, "min_dim")?;
+    if x.dtype.is_complex() {
+        return Err(FireError::DTypeMismatch(format!(
+            "min_dim does not support complex dtype {}",
+            x.dtype
+        )));
     }
     match x.device() {
         Device::Cpu => {
@@ -203,7 +206,7 @@ pub fn run_min_dim(
         }
         Device::Igpu => {
             let ctx = require_igpu()?;
-            if is_igpu_native_float(x.dtype) || x.dtype == DType::I16 {
+            if is_igpu_native_float(x.dtype) || x.dtype.is_integer() || x.dtype == DType::Bool {
                 let (shape, vals, idxs, cu, hit) = ctx.run_min_dim(x, dim, keepdim)?;
                 record_igpu_op(cu, hit);
                 return Ok((shape, StorageBuffer::Igpu(vals), StorageBuffer::Igpu(idxs)));
@@ -232,23 +235,32 @@ pub fn run_min_dim(
                 meta::empty_output(&shape, DType::I32),
             ))
         }
-        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
-            run_discrete_gpu_host_fallback_shaped_pair(dev, || {
-                let hx = host_copy_buffer(x)?;
-                cpu::reduce::run_min_dim(crate::cpu_pool(), rebind_view(x, &hx), dim, keepdim)
-            })
+        Device::Cuda(ord) => {
+            let ctx = cuda::cuda_context_for_ordinal(ord)?;
+            let (shape, vals, idxs) = ctx.run_argext_val_cuda(x, dim, keepdim, true)?;
+            record_cuda_op(ord);
+            Ok((shape, StorageBuffer::Cuda(vals), StorageBuffer::Cuda(idxs)))
+        }
+        Device::Rocm(ord) => {
+            let ctx = rocm_dispatch_context(ord)?;
+            let (shape, vals, idxs) = ctx.run_argext_val_rocm(x, dim, keepdim, true)?;
+            record_rocm_op(ord);
+            Ok((shape, StorageBuffer::Rocm(vals), StorageBuffer::Rocm(idxs)))
         }
     }
 }
 
-/// Dispatches `max(dim)` returning `(shape, values, i32_indices)`.
+/// Dispatches `max(dim)` returning `(shape, values, i32_indices)` across all 15 non-complex dtypes.
 pub fn run_max_dim(
     x: TensorView<'_>,
     dim: usize,
     keepdim: bool,
 ) -> FireResult<(Shape, StorageBuffer, StorageBuffer)> {
-    if x.dtype != DType::I16 {
-        cpu::ensure_float_dtype(x.dtype, "max_dim")?;
+    if x.dtype.is_complex() {
+        return Err(FireError::DTypeMismatch(format!(
+            "max_dim does not support complex dtype {}",
+            x.dtype
+        )));
     }
     match x.device() {
         Device::Cpu => {
@@ -258,7 +270,7 @@ pub fn run_max_dim(
         }
         Device::Igpu => {
             let ctx = require_igpu()?;
-            if is_igpu_native_float(x.dtype) || x.dtype == DType::I16 {
+            if is_igpu_native_float(x.dtype) || x.dtype.is_integer() || x.dtype == DType::Bool {
                 let (shape, vals, idxs, cu, hit) = ctx.run_max_dim(x, dim, keepdim)?;
                 record_igpu_op(cu, hit);
                 return Ok((shape, StorageBuffer::Igpu(vals), StorageBuffer::Igpu(idxs)));
@@ -287,11 +299,17 @@ pub fn run_max_dim(
                 meta::empty_output(&shape, DType::I32),
             ))
         }
-        dev @ (Device::Cuda(_) | Device::Rocm(_)) => {
-            run_discrete_gpu_host_fallback_shaped_pair(dev, || {
-                let hx = host_copy_buffer(x)?;
-                cpu::reduce::run_max_dim(crate::cpu_pool(), rebind_view(x, &hx), dim, keepdim)
-            })
+        Device::Cuda(ord) => {
+            let ctx = cuda::cuda_context_for_ordinal(ord)?;
+            let (shape, vals, idxs) = ctx.run_argext_val_cuda(x, dim, keepdim, false)?;
+            record_cuda_op(ord);
+            Ok((shape, StorageBuffer::Cuda(vals), StorageBuffer::Cuda(idxs)))
+        }
+        Device::Rocm(ord) => {
+            let ctx = rocm_dispatch_context(ord)?;
+            let (shape, vals, idxs) = ctx.run_argext_val_rocm(x, dim, keepdim, false)?;
+            record_rocm_op(ord);
+            Ok((shape, StorageBuffer::Rocm(vals), StorageBuffer::Rocm(idxs)))
         }
     }
 }

@@ -32,15 +32,7 @@ class Tensor(_tensor_ext.TensorHpMixin):
         return cls(_ffi.check_handle(handle))
 
     @classmethod
-    def from_bytes(
-        cls,
-        data: bytes | bytearray | memoryview,
-        shape: Sequence[int],
-        *,
-        dtype: str = "f32",
-        device: str = "cpu",
-        requires_grad: bool = False,
-    ) -> Tensor:
+    def from_bytes(cls, data: bytes | bytearray | memoryview, shape: Sequence[int], *, dtype: str = "f32", device: str = "cpu", requires_grad: bool = False) -> Tensor:
         return from_bytes(data, shape, dtype=dtype, device=device, requires_grad=requires_grad)
 
     def __del__(self) -> None:
@@ -110,13 +102,7 @@ class Tensor(_tensor_ext.TensorHpMixin):
     def clone(self) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_tensor_clone(self._handle))
     def contiguous(self) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_tensor_contiguous(self._handle))
 
-    def to(
-        self,
-        device_or_dtype: str | None = None,
-        *,
-        device: str | None = None,
-        dtype: str | None = None,
-    ) -> Tensor:
+    def to(self, device_or_dtype: str | None = None, *, device: str | None = None, dtype: str | None = None) -> Tensor:
         return factories.tensor_to_impl(self, device_or_dtype, device=device, dtype=dtype)
 
     def view(self, *shape: Any) -> Tensor:
@@ -256,13 +242,20 @@ class Tensor(_tensor_ext.TensorHpMixin):
         from . import ops
         return ops.var(self, dim=dim, correction=correction, keepdim=keepdim, unbiased=unbiased)
 
-    def max(self, dim: int = -1, keepdim: bool = False) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_op_reduce(3, self._handle, int(dim), int(bool(keepdim))))
+    def max(self, dim: int | None = None, keepdim: bool = False) -> Tensor:
+        if dim is None:
+            out = Tensor._from_handle(_ffi.get_lib().fire_op_max_all(self._handle))
+            return out.reshape((1,) * self.ndim) if (keepdim and self.ndim > 0) else out
+        return Tensor._from_handle(_ffi.get_lib().fire_op_reduce(3, self._handle, int(dim), int(bool(keepdim))))
     def argmax(self, dim: int = -1, keepdim: bool = False) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_op_argmax(self._handle, int(dim), int(bool(keepdim))))
     def argmin(self, dim: int = -1, keepdim: bool = False) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_argmin(self._handle, int(dim), int(bool(keepdim))))
     def softmax(self, dim: int = -1) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_op_softmax(self._handle, int(dim), 0))
     def log_softmax(self, dim: int = -1) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_op_softmax(self._handle, int(dim), 1))
 
-    def min(self, dim: int, keepdim: bool = False) -> tuple[Tensor, Tensor]:
+    def min(self, dim: int | None = None, keepdim: bool = False) -> Any:
+        if dim is None:
+            out = Tensor._from_handle(_ffi.get_lib().fire_op_min_all(self._handle))
+            return out.reshape((1,) * self.ndim) if (keepdim and self.ndim > 0) else out
         idx_h = c_uint64(0)
         val_h = _ffi.check_handle(_ffi.get_lib().fire_min_dim(self._handle, int(dim), int(bool(keepdim)), byref(idx_h)))
         return (Tensor(val_h), Tensor(int(idx_h.value)))
@@ -433,10 +426,7 @@ class Tensor(_tensor_ext.TensorHpMixin):
     def __or__(self, other: Tensor) -> Tensor: return self.logical_or(other)
 
     def __repr__(self) -> str:
-        return (
-            f"fire.Tensor(shape={self.shape}, dtype='{self.dtype}', device='{self.device}', "
-            f"requires_grad={self.requires_grad})"
-        )
+        return f"fire.Tensor(shape={self.shape}, dtype='{self.dtype}', device='{self.device}', requires_grad={self.requires_grad})"
 
 
 __all__ = [

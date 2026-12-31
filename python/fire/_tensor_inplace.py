@@ -109,9 +109,14 @@ def attach_inplace_methods(Tensor: Any) -> None:
                 code="INVALID_ARGUMENT",
             )
 
-    # ------------------------------------------------------------------
-    # Binary In-Place (Tensor & Scalar)
-    # ------------------------------------------------------------------
+    def _int_scalar_inplace(self: Any, other: Any, alpha: float | int, fn_i64: Any, fn_f64: Any) -> None:
+        if str(self.dtype) in _ffi.INT_DTYPES and _ffi.is_exact_int(other) and _ffi.is_exact_int(alpha):
+            iv = int(other) * int(alpha)
+            if -_I64_SIGN_BIT <= iv < _I64_SIGN_BIT:
+                _ffi.check_status(fn_i64(self._handle, iv))
+                return
+        val = float(other) if alpha == 1 else float(other * alpha)
+        _ffi.check_status(fn_f64(self._handle, val))
 
     def _add_(self: Any, other: Any, *, alpha: float | int = 1) -> Any:
         a = _check_scalar(alpha, "alpha")
@@ -119,8 +124,7 @@ def attach_inplace_methods(Tensor: Any) -> None:
         if isinstance(other, Tensor):
             _ffi.check_status(lib.fire_tensor_add_inplace(self._handle, other._handle, a))
         elif _is_scalar(other):
-            val = float(other) if alpha == 1 else float(other * alpha)
-            _ffi.check_status(lib.fire_tensor_add_scalar_inplace(self._handle, val))
+            _int_scalar_inplace(self, other, alpha, lib.fire_tensor_add_scalar_i64_inplace, lib.fire_tensor_add_scalar_inplace)
         else:
             raise _ffi.FireError(f"add_(): unsupported operand type '{type(other).__name__}'", code="INVALID_ARGUMENT")
         return self
@@ -131,8 +135,7 @@ def attach_inplace_methods(Tensor: Any) -> None:
         if isinstance(other, Tensor):
             _ffi.check_status(lib.fire_tensor_sub_inplace(self._handle, other._handle, a))
         elif _is_scalar(other):
-            val = float(other) if alpha == 1 else float(other * alpha)
-            _ffi.check_status(lib.fire_tensor_sub_scalar_inplace(self._handle, val))
+            _int_scalar_inplace(self, other, alpha, lib.fire_tensor_sub_scalar_i64_inplace, lib.fire_tensor_sub_scalar_inplace)
         else:
             raise _ffi.FireError(f"sub_(): unsupported operand type '{type(other).__name__}'", code="INVALID_ARGUMENT")
         return self
@@ -142,7 +145,7 @@ def attach_inplace_methods(Tensor: Any) -> None:
         if isinstance(other, Tensor):
             _ffi.check_status(lib.fire_tensor_mul_inplace(self._handle, other._handle))
         elif _is_scalar(other):
-            _ffi.check_status(lib.fire_tensor_mul_scalar_inplace(self._handle, float(other)))
+            _int_scalar_inplace(self, other, 1, lib.fire_tensor_mul_scalar_i64_inplace, lib.fire_tensor_mul_scalar_inplace)
         else:
             raise _ffi.FireError(f"mul_(): unsupported operand type '{type(other).__name__}'", code="INVALID_ARGUMENT")
         return self
@@ -192,10 +195,6 @@ def attach_inplace_methods(Tensor: Any) -> None:
                 f"pow_(): unsupported exponent type '{type(exponent).__name__}'", code="INVALID_ARGUMENT"
             )
         return self
-
-    # ------------------------------------------------------------------
-    # Clamp In-Place
-    # ------------------------------------------------------------------
 
     def _clamp_tensor_inplace(self: Any, op: str, min: Any, max: Any) -> Any:
         for nm, bnd in (("min", min), ("max", max)):
@@ -251,10 +250,6 @@ def attach_inplace_methods(Tensor: Any) -> None:
         _ffi.check_status(_lib().fire_tensor_clamp_inplace(self._handle, 0, 0.0, 1, hi))
         return self
 
-    # ------------------------------------------------------------------
-    # Fused, Diagonal & Indexing In-Place
-    # ------------------------------------------------------------------
-
     def _addcmul_(self: Any, tensor1: Any, tensor2: Any, *, value: float | int = 1) -> Any:
         _require_tensor(tensor1, "addcmul_", "tensor1")
         _require_tensor(tensor2, "addcmul_", "tensor2")
@@ -299,10 +294,6 @@ def attach_inplace_methods(Tensor: Any) -> None:
             _lib().fire_tensor_index_put_inplace(self._handle, arr, n, values._handle, int(bool(accumulate)))
         )
         return self
-
-    # ------------------------------------------------------------------
-    # Stochastic In-Place Fills (kinds 0..=5)
-    # ------------------------------------------------------------------
 
     def _stochastic_(self: Any, kind_name: str, p1: float, p2: float, has_p2: int, generator: Any) -> Any:
         kind = _ffi_surface.STOCHASTIC_INPLACE_KINDS[kind_name]
@@ -379,10 +370,6 @@ def attach_inplace_methods(Tensor: Any) -> None:
             return _stochastic_(self, "random_", lo, 0.0, 0, generator)
         hi = float(_check_int(hi_val, "to"))
         return _stochastic_(self, "random_", lo, hi, 1, generator)
-
-    # ------------------------------------------------------------------
-    # In-Place Detach & Arithmetic Dunders
-    # ------------------------------------------------------------------
 
     def _detach_(self: Any) -> Any:
         lib = _ffi.get_lib()

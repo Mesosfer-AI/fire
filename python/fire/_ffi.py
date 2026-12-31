@@ -207,6 +207,8 @@ def _configure_signatures(lib: CDLL) -> CDLL:
         ("fire_tensor_fill_i64_inplace", [U, I64], I),
         ("fire_op_unary", [I, U], U),
         ("fire_op_reduce", [I, U, S, I], U),
+        ("fire_op_max_all", [U], U),
+        ("fire_op_min_all", [U], U),
         ("fire_op_layer_norm", [U, U, U, F], U),
         ("fire_op_sdpa", [U, U, U, I], U),
         ("fire_op_repeat_interleave", [U, Z, S], U),

@@ -1,13 +1,13 @@
-# Fire `v0.2.0-beta.6` Private Beta Invitation & Onboarding Guide
+# Fire `v0.2.0-beta.7` Private Beta Invitation & Onboarding Guide
 
-Welcome to the **Fire `v0.2.0-beta.6` Private Beta**. This guide covers the
+Welcome to the **Fire `v0.2.0-beta.7` Private Beta**. This guide covers the
 supported hardware/software matrix, prebuilt wheel installation, mandatory
 verification gates, known beta boundaries, and how to submit your onboarding
 report.
 
 ## Scope & Supported Matrix
 
-| Dimension | Supported in `v0.2.0-beta.6` |
+| Dimension | Supported in `v0.2.0-beta.7` |
 |---|---|
 | **Operating Systems** | Ubuntu 22.04+ x86_64 (`glibc >= 2.35` GitHub wheels; `manylinux_2_28_x86_64` `glibc >= 2.28` on PyPI), Windows 10/11 x64, plus optional macOS 11+ Apple Silicon CPU (`build_macos=true` or source build) |
 | **Python** | `>= 3.10` (`py3-none` ABI; zero required Python dependencies for `fire-ai`) |
@@ -29,12 +29,12 @@ Always install into a clean virtual environment with `FIRE_FFI_LIB` and
 `PYTHONPATH` unset, and keep `fire-ai` isolated from Google's `fire` CLI
 (`pip install fire`) or any other package exposing a top-level `fire` module.
 
-The initial `v0.2.0-beta.6` GitHub Pre-Release wheels (built from `main@f42caa0`
-before the PyPI distribution rename) carry name/version `fire_ml-0.2.0`
-(`dist/fire_ml-0.2.0-*.whl`, paired with their bundled `release_smoke.py`),
-while local source builds and `.github/workflows/publish.yml` / PyPI wheels
-carry PEP 440 `fire-ai` `0.2.0b6` (`dist/fire_ai-0.2.0b6-*.whl`). Both install
-with the same clean-venv flow below.
+Local source builds and `.github/workflows/publish.yml` / PyPI wheels
+carry PEP 440 `fire-ai` `0.2.0b7` (`dist/fire_ai-0.2.0b7-*.whl`), superseding
+`0.2.0b6` with native zero-fallback CUDA dispatchers for `max`/`min` reductions
+(including 0-arg scalar reductions), exact 15-dtype `isin`, `cumsum`/`cumprod`,
+`tril`/`triu`, `any`/`all`, `index_fill`/`index_fill_`, and integer in-place
+scalar ops. All wheels install with the same clean-venv flow below.
 
 ### Ubuntu 22.04+ x86_64 (GitHub / Local Wheel)
 
@@ -71,7 +71,7 @@ the pip CUDA runtime wheels into the same venv:
 
 ### PyPI Pre-Release (Once Published)
 
-Once `0.2.0b6` is published to PyPI, install directly into a fresh virtual
+Once `0.2.0b7` is published to PyPI, install directly into a fresh virtual
 environment:
 
 ```bash
@@ -159,12 +159,12 @@ with `cpu_fallback_ops == 0`. See [recovery.md](recovery.md) for details.
   is built on Ubuntu 22.04 (`glibc >= 2.35`) and does not carry a `manylinux`
   tag. The public packaging pipeline (`.github/workflows/publish.yml`) builds
   PEP 600 `manylinux_2_28_x86_64` (`glibc >= 2.28`), `win_amd64`, and `sdist`
-  (`0.2.0b6`) by default for PyPI, with optional Apple Silicon
+  (`0.2.0b7`) by default for PyPI, with optional Apple Silicon
   `macosx_11_0_arm64` CPU wheels (`build_macos=true`). Older distros or
   musl Linux can also build from source (`cargo` + `python -m pip wheel --no-deps -w dist .`).
 - **Single-GPU focus:** This Private Beta validates single-GPU CUDA (`sm_70+`),
   OpenCL 3.0 iGPU, and CPU execution. Multi-GPU distributed training
-  (`fire-distributed`) is outside the `v0.2.0-beta.6` beta gate.
+  (`fire-distributed`) is outside the `v0.2.0-beta.7` beta gate.
 - **GPU architecture coverage:** Full NanoChat `d12` benchmarks and release
   gates are verified across:
   - **Tesla V100-PCIE-32GB (`sm_70`, CUDA 12.6):** NanoChat `d12` KV-cache
@@ -183,7 +183,7 @@ with `cpu_fallback_ops == 0`. See [recovery.md](recovery.md) for details.
   Blackwell (`sm_100`/`sm_120`), and Windows x64 CUDA 12/13 is explicitly
   welcome.
 - **Platforms out of scope for this drop:** Prebuilt macOS MPS GPU and ROCm
-  wheels are not included in `v0.2.0-beta.6` (PyPI `macosx_11_0_arm64` wheels
+  wheels are not included in `v0.2.0-beta.7` (PyPI `macosx_11_0_arm64` wheels
   target Apple Silicon CPU execution).
 - **API stability:** Public Python and Rust APIs are stabilizing toward PyTorch
   parity, but minor breaking changes may still occur before `v1.0`.
@@ -191,7 +191,7 @@ with `cpu_fallback_ops == 0`. See [recovery.md](recovery.md) for details.
 ## Ready-to-Send Tester Invitation Snippet
 
 ```text
-You're invited to test Fire v0.2.0-beta.6 (Private Beta) — a fast-compiling,
+You're invited to test Fire v0.2.0-beta.7 (Private Beta) — a fast-compiling,
 memory-efficient Rust deep learning engine with a PyTorch-compatible Python SDK
 and native CUDA 12/13, OpenCL 3.0 iGPU, and CPU backends.
 

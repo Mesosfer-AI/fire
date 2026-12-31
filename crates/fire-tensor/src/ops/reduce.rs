@@ -518,31 +518,50 @@ impl Tensor {
         ))
     }
 
-    /// Computes maximum values along `dim` with NaN-propagating forward/backward parity.
+    /// Computes maximum values along `dim` with NaN-propagating forward/backward parity
+    /// across all 15 non-complex dtypes.
     pub fn max_dim(&self, dim: isize, keepdim: bool) -> FireResult<Self> {
-        if self.dtype() != DType::I16 {
-            validate_float_dtype("max_dim", self)?;
+        if self.dtype().is_complex() {
+            return Err(FireError::DTypeMismatch(format!(
+                "max_dim does not support complex dtype {}",
+                self.dtype()
+            )));
         }
         let d = self.shape().resolve_dim(dim)?;
         let (out_shape, val_buf, idx_buf) =
             self.with_view(|vx| fire_backend::run_max_dim(vx, d, keepdim))?;
         let indices = Self::from_storage_buffer(idx_buf, out_shape.clone(), DType::I32);
-        let grad_fn: Option<Arc<dyn GradNode>> = if is_grad_enabled() && self.requires_grad() {
-            Some(Arc::new(MinMaxDimBackward {
-                state: SavedSlot::new((self.clone(), SavedTensor::save(&indices)?)),
-                input_shape: self.shape().clone(),
-                dim: d,
-                keepdim,
-            }))
-        } else {
-            None
-        };
+        let grad_fn: Option<Arc<dyn GradNode>> =
+            if is_grad_enabled() && self.requires_grad() && self.dtype().is_floating_point() {
+                Some(Arc::new(MinMaxDimBackward {
+                    state: SavedSlot::new((self.clone(), SavedTensor::save(&indices)?)),
+                    input_shape: self.shape().clone(),
+                    dim: d,
+                    keepdim,
+                }))
+            } else {
+                None
+            };
         Ok(Self::from_buffer_with_grad(
             val_buf,
             out_shape,
             self.dtype(),
             grad_fn,
         ))
+    }
+
+    /// Computes global maximum over all elements into a 0-D scalar tensor (PyTorch `x.max()`).
+    pub fn max_all(&self) -> FireResult<Self> {
+        if self.dtype().is_complex() {
+            return Err(FireError::DTypeMismatch(format!(
+                "max does not support complex dtype {}",
+                self.dtype()
+            )));
+        }
+        if self.rank() == 0 {
+            return self.clone_tensor();
+        }
+        self.reshape(&[self.numel()])?.max_dim(0, false)
     }
 
     /// Returns indices (`DType::I32`) of maximum elements along `dim` (non-differentiable).
@@ -661,27 +680,46 @@ impl Tensor {
         ))
     }
 
-    /// Computes minimum values and `I32` argmin indices along `dim` (differentiable wrt values).
+    /// Computes minimum values and `I32` argmin indices along `dim` (differentiable wrt values)
+    /// across all 15 non-complex dtypes.
     pub fn min_dim(&self, dim: isize, keepdim: bool) -> FireResult<(Self, Self)> {
-        if self.dtype() != DType::I16 {
-            validate_float_dtype("min_dim", self)?;
+        if self.dtype().is_complex() {
+            return Err(FireError::DTypeMismatch(format!(
+                "min_dim does not support complex dtype {}",
+                self.dtype()
+            )));
         }
         let d = self.shape().resolve_dim(dim)?;
         let (out_shape, val_buf, idx_buf) =
             self.with_view(|vx| fire_backend::run_min_dim(vx, d, keepdim))?;
         let indices = Self::from_storage_buffer(idx_buf, out_shape.clone(), DType::I32);
-        let grad_fn: Option<Arc<dyn GradNode>> = if is_grad_enabled() && self.requires_grad() {
-            Some(Arc::new(MinMaxDimBackward {
-                state: SavedSlot::new((self.clone(), SavedTensor::save(&indices)?)),
-                input_shape: self.shape().clone(),
-                dim: d,
-                keepdim,
-            }))
-        } else {
-            None
-        };
+        let grad_fn: Option<Arc<dyn GradNode>> =
+            if is_grad_enabled() && self.requires_grad() && self.dtype().is_floating_point() {
+                Some(Arc::new(MinMaxDimBackward {
+                    state: SavedSlot::new((self.clone(), SavedTensor::save(&indices)?)),
+                    input_shape: self.shape().clone(),
+                    dim: d,
+                    keepdim,
+                }))
+            } else {
+                None
+            };
         let values = Self::from_buffer_with_grad(val_buf, out_shape, self.dtype(), grad_fn);
         Ok((values, indices))
+    }
+
+    /// Computes global minimum over all elements into a 0-D scalar tensor (PyTorch `x.min()`).
+    pub fn min_all(&self) -> FireResult<Self> {
+        if self.dtype().is_complex() {
+            return Err(FireError::DTypeMismatch(format!(
+                "min does not support complex dtype {}",
+                self.dtype()
+            )));
+        }
+        if self.rank() == 0 {
+            return self.clone_tensor();
+        }
+        Ok(self.reshape(&[self.numel()])?.min_dim(0, false)?.0)
     }
 
     /// Returns indices (`DType::I32`) of minimum elements along `dim` (non-differentiable).

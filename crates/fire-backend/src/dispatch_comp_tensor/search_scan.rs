@@ -14,8 +14,9 @@ use crate::igpu::kernels_comp_tensor::{
     is_igpu_native_scalar,
 };
 use crate::{
-    cpu_pool, ensure_same_device, host_copy_buffer, meta, rebind_view, record_cpu_op,
-    record_fallback_op, record_igpu_op, record_meta_op, require_igpu, StorageBuffer, TensorView,
+    cpu_pool, cuda, ensure_same_device, host_copy_buffer, meta, rebind_view, record_cpu_op,
+    record_cuda_op, record_fallback_op, record_igpu_op, record_meta_op, require_igpu,
+    StorageBuffer, TensorView,
 };
 /// Dispatches batched pairwise p-norm distance `[..., P, M] x [..., R, M] -> [..., P, R]`
 /// natively across CPU, OpenCL iGPU (`F32`/`F16`/`BF16`), and Meta.
@@ -353,7 +354,16 @@ pub fn run_isin(
             record_meta_op();
             Ok(meta::empty_output(elements.shape, DType::Bool))
         }
-        dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback(dev, || {
+        Device::Cuda(ord) => {
+            let out = cuda::cuda_context_for_ordinal(ord)?.run_isin_cuda(
+                elements,
+                test_elements,
+                invert,
+            )?;
+            record_cuda_op(ord);
+            Ok(StorageBuffer::Cuda(out))
+        }
+        dev @ Device::Rocm(_) => run_discrete_gpu_host_fallback(dev, || {
             let he = host_copy_buffer(elements)?;
             let ht = host_copy_buffer(test_elements)?;
             cpu_ops::run_isin(

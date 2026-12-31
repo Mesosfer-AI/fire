@@ -553,7 +553,13 @@ pub fn run_cumsum(x: TensorView<'_>, dim: usize) -> FireResult<StorageBuffer> {
             record_meta_op();
             Ok(meta::empty_output(x.shape, x.dtype))
         }
-        dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback(dev, || {
+        Device::Cuda(ord) => {
+            let out =
+                cuda::cuda_context_for_ordinal(ord)?.run_scan_axis_cuda(x, dim, false, false)?;
+            record_cuda_op(ord);
+            Ok(StorageBuffer::Cuda(out))
+        }
+        dev @ Device::Rocm(_) => run_discrete_gpu_host_fallback(dev, || {
             let hx = host_copy_buffer(x)?;
             cpu::scan_transform::run_cumsum(cpu_pool(), rebind_view(x, &hx), dim)
         }),
@@ -589,7 +595,13 @@ pub fn run_cumsum_backward(grad_out: TensorView<'_>, dim: usize) -> FireResult<S
             record_meta_op();
             Ok(meta::empty_output(grad_out.shape, grad_out.dtype))
         }
-        dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback(dev, || {
+        Device::Cuda(ord) => {
+            let out = cuda::cuda_context_for_ordinal(ord)?
+                .run_scan_axis_cuda(grad_out, dim, true, false)?;
+            record_cuda_op(ord);
+            Ok(StorageBuffer::Cuda(out))
+        }
+        dev @ Device::Rocm(_) => run_discrete_gpu_host_fallback(dev, || {
             let hg = host_copy_buffer(grad_out)?;
             cpu::scan_transform::run_cumsum_backward(cpu_pool(), rebind_view(grad_out, &hg), dim)
         }),
@@ -621,7 +633,13 @@ pub fn run_cumprod(x: TensorView<'_>, dim: usize) -> FireResult<StorageBuffer> {
             record_meta_op();
             Ok(meta::empty_output(x.shape, x.dtype))
         }
-        dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback(dev, || {
+        Device::Cuda(ord) => {
+            let out =
+                cuda::cuda_context_for_ordinal(ord)?.run_scan_axis_cuda(x, dim, false, true)?;
+            record_cuda_op(ord);
+            Ok(StorageBuffer::Cuda(out))
+        }
+        dev @ Device::Rocm(_) => run_discrete_gpu_host_fallback(dev, || {
             let hx = host_copy_buffer(x)?;
             cpu::scan_transform::run_cumprod(cpu_pool(), rebind_view(x, &hx), dim)
         }),

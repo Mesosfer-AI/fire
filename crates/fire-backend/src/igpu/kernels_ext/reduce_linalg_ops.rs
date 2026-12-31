@@ -388,8 +388,12 @@ impl IgpuContext {
         let len_u32 = to_u32(reduce_len, "min_dim len")?;
         let inner_u32 = to_u32(inner, "min_dim inner")?;
 
-        if x.dtype.is_integer() {
-            let int_code = int_dtype_code(x.dtype)?;
+        if x.dtype.is_integer() || x.dtype == fire_types::DType::Bool {
+            let int_code = if x.dtype == fire_types::DType::Bool {
+                1
+            } else {
+                int_dtype_code(x.dtype)?
+            };
             let (compile_us, hit) = self.launch_cached_kernel(
                 "argextremum_int",
                 REDUCE_INT_SRC,
@@ -467,8 +471,12 @@ impl IgpuContext {
         let len_u32 = to_u32(reduce_len, "max_dim len")?;
         let inner_u32 = to_u32(inner, "max_dim inner")?;
 
-        if x.dtype.is_integer() {
-            let int_code = int_dtype_code(x.dtype)?;
+        if x.dtype.is_integer() || x.dtype == fire_types::DType::Bool {
+            let int_code = if x.dtype == fire_types::DType::Bool {
+                1
+            } else {
+                int_dtype_code(x.dtype)?
+            };
             let (compile_us, hit) = self.launch_cached_kernel(
                 "argextremum_int",
                 REDUCE_INT_SRC,

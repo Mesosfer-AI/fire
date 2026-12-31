@@ -803,18 +803,33 @@ impl Tensor {
 
     /// Reduces truthiness across all elements with logical OR, returning a 0-D `Bool` tensor.
     pub fn any_tensor(&self) -> FireResult<Tensor> {
-        if self.device() == Device::Meta {
-            return Tensor::zeros(&[], DType::Bool, Device::Meta);
-        }
-        Tensor::from_bool(&[self.any()?], &[], self.device())
+        self.bool_reduce_all_tensor(false)
     }
 
     /// Reduces truthiness across all elements with logical AND, returning a 0-D `Bool` tensor.
     pub fn all_tensor(&self) -> FireResult<Tensor> {
+        self.bool_reduce_all_tensor(true)
+    }
+
+    fn bool_reduce_all_tensor(&self, is_all: bool) -> FireResult<Tensor> {
         if self.device() == Device::Meta {
             return Tensor::zeros(&[], DType::Bool, Device::Meta);
         }
-        Tensor::from_bool(&[self.all()?], &[], self.device())
+        if matches!(self.device(), Device::Cuda(_)) {
+            let (sh, buf) =
+                self.with_view(|vx| fire_backend::run_any_all_cuda(vx, None, false, is_all))?;
+            return Ok(Tensor::from_storage_buffer(buf, sh, DType::Bool));
+        }
+        if self.device() == Device::Igpu {
+            let (sh, buf) =
+                self.with_view(|vx| fire_backend::run_any_all_igpu(vx, None, false, is_all))?;
+            return Ok(Tensor::from_storage_buffer(buf, sh, DType::Bool));
+        }
+        Tensor::from_bool(
+            &[self.bool_reduce_scalar(is_all, if is_all { "all" } else { "any" })?],
+            &[],
+            self.device(),
+        )
     }
 
     fn bool_reduce_scalar(&self, is_all: bool, op: &str) -> FireResult<bool> {
@@ -825,6 +840,9 @@ impl Tensor {
         }
         if self.numel() == 0 {
             return Ok(is_all);
+        }
+        if matches!(self.device(), Device::Cuda(_) | Device::Igpu) {
+            return Ok(self.bool_reduce_all_tensor(is_all)?.to_bool_vec()?[0]);
         }
         crate::record_host_fallback(self.device());
         let vals = decode_to_bools(self)?;
@@ -866,6 +884,16 @@ impl Tensor {
         }
         if self.device() == Device::Meta {
             return Tensor::zeros(&out_dims, DType::Bool, Device::Meta);
+        }
+        if matches!(self.device(), Device::Cuda(_)) {
+            let (sh, buf) =
+                self.with_view(|vx| fire_backend::run_any_all_cuda(vx, Some(d), keepdim, is_all))?;
+            return Ok(Tensor::from_storage_buffer(buf, sh, DType::Bool));
+        }
+        if self.device() == Device::Igpu {
+            let (sh, buf) =
+                self.with_view(|vx| fire_backend::run_any_all_igpu(vx, Some(d), keepdim, is_all))?;
+            return Ok(Tensor::from_storage_buffer(buf, sh, DType::Bool));
         }
         let out_numel: usize = out_dims.iter().copied().product();
         if out_numel == 0 {

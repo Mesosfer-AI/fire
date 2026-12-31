@@ -81,6 +81,11 @@ def _configure_surface_ffi(lib: CDLL) -> None:
         "fire_tensor_mul_scalar_inplace", "fire_tensor_div_scalar_inplace",
         "fire_tensor_pow_scalar_inplace", "fire_nn_init_constant_inplace",
     ], [U, D], I)
+    reg([
+        "fire_tensor_add_scalar_i64_inplace",
+        "fire_tensor_sub_scalar_i64_inplace",
+        "fire_tensor_mul_scalar_i64_inplace",
+    ], [U, I64], I)
     reg(["fire_tensor_addcmul_inplace", "fire_tensor_addcdiv_inplace"], [U, U, U, D], I)
     reg(["fire_nn_init_uniform_inplace", "fire_nn_init_normal_inplace", "fire_nn_init_sparse_inplace"], [U, D, D, I, U], I)
     reg(["fire_nn_init_xavier_uniform_inplace", "fire_nn_init_xavier_normal_inplace", "fire_nn_init_orthogonal_inplace"], [U, D, I, U], I)

@@ -25,6 +25,13 @@ fn check_inplace_broadcast_shape_2(
     Ok(())
 }
 
+/// Returns `true` when `(lhs, rhs)` can run natively via CUDA integer broadcast or 1-D flattening.
+fn can_cuda_int_binary(lhs: &Tensor, rhs: &Tensor) -> bool {
+    lhs.rank() <= 8
+        || (lhs.is_dense_packed()
+            && (rhs.numel() == 1 || (rhs.is_dense_packed() && rhs.shape() == lhs.shape())))
+}
+
 impl Tensor {
     /// In-place scaled addition `self += alpha * other` (matching `torch.Tensor.add_`).
     pub fn add_(&self, other: &Tensor, alpha: f64) -> FireResult<Self> {
@@ -36,9 +43,19 @@ impl Tensor {
         if self.dtype().is_integer() {
             let a = validate_int_scalar_f64("add_", alpha, self.dtype())?;
             if let Device::Cuda(ord) = self.device() {
-                if self.rank() <= 8 {
+                if can_cuda_int_binary(self, other) {
                     return self.cuda_int_scaled_binary_inplace(other, a, BinaryOp::Add, ord);
                 }
+            }
+            if self.device() == Device::Igpu
+                && a == 1
+                && self.rank() <= 8
+                && matches!(
+                    self.dtype(),
+                    DType::I8 | DType::U8 | DType::I16 | DType::I32 | DType::I64
+                )
+            {
+                return self.igpu_int_binary_add_sub_inplace(other, false);
             }
             return self
                 .int_binary_inplace(other, "add_", |x, y| x.wrapping_add(a.wrapping_mul(y)));
@@ -57,17 +74,35 @@ impl Tensor {
         Ok(self.clone())
     }
 
+    /// In-place exact `i64` scalar addition `self += val` for integer tensors.
+    pub fn add_scalar_i64_(&self, val: i64) -> FireResult<Self> {
+        self.ensure_surface_inplace_allowed("add_")?;
+        if !self.dtype().is_integer() {
+            return self.add_scalar_(val as f64);
+        }
+        if let Device::Cuda(ord) = self.device() {
+            if self.rank() <= 8 || self.is_dense_packed() {
+                return self.cuda_int_scalar_binary_inplace(val, BinaryOp::Add, ord);
+            }
+        }
+        if self.device() == Device::Igpu
+            && self.rank() <= 8
+            && matches!(
+                self.dtype(),
+                DType::I8 | DType::U8 | DType::I16 | DType::I32 | DType::I64
+            )
+        {
+            return self.igpu_int_scalar_add_sub_inplace(val, false);
+        }
+        self.int_unary_inplace("add_", |x| x.wrapping_add(val))
+    }
+
     /// In-place scalar addition `self += val` (matching `torch.Tensor.add_(scalar)`).
     pub fn add_scalar_(&self, val: f64) -> FireResult<Self> {
         self.ensure_surface_inplace_allowed("add_")?;
         if self.dtype().is_integer() {
             let s = validate_int_scalar_f64("add_", val, self.dtype())?;
-            if let Device::Cuda(ord) = self.device() {
-                if self.rank() <= 8 {
-                    return self.cuda_int_scalar_binary_inplace(s, BinaryOp::Add, ord);
-                }
-            }
-            return self.int_unary_inplace("add_", |x| x.wrapping_add(s));
+            return self.add_scalar_i64_(s);
         }
         let out = no_grad(|| {
             let s = scalar_const_f64_like(val, self)?;
@@ -103,9 +138,19 @@ impl Tensor {
         if self.dtype().is_integer() {
             let a = validate_int_scalar_f64("sub_", alpha, self.dtype())?;
             if let Device::Cuda(ord) = self.device() {
-                if self.rank() <= 8 {
+                if can_cuda_int_binary(self, other) {
                     return self.cuda_int_scaled_binary_inplace(other, a, BinaryOp::Sub, ord);
                 }
+            }
+            if self.device() == Device::Igpu
+                && a == 1
+                && self.rank() <= 8
+                && matches!(
+                    self.dtype(),
+                    DType::I8 | DType::U8 | DType::I16 | DType::I32 | DType::I64
+                )
+            {
+                return self.igpu_int_binary_add_sub_inplace(other, true);
             }
             return self
                 .int_binary_inplace(other, "sub_", |x, y| x.wrapping_sub(a.wrapping_mul(y)));
@@ -124,17 +169,35 @@ impl Tensor {
         Ok(self.clone())
     }
 
+    /// In-place exact `i64` scalar subtraction `self -= val` for integer tensors.
+    pub fn sub_scalar_i64_(&self, val: i64) -> FireResult<Self> {
+        self.ensure_surface_inplace_allowed("sub_")?;
+        if !self.dtype().is_integer() {
+            return self.sub_scalar_(val as f64);
+        }
+        if let Device::Cuda(ord) = self.device() {
+            if self.rank() <= 8 || self.is_dense_packed() {
+                return self.cuda_int_scalar_binary_inplace(val, BinaryOp::Sub, ord);
+            }
+        }
+        if self.device() == Device::Igpu
+            && self.rank() <= 8
+            && matches!(
+                self.dtype(),
+                DType::I8 | DType::U8 | DType::I16 | DType::I32 | DType::I64
+            )
+        {
+            return self.igpu_int_scalar_add_sub_inplace(val, true);
+        }
+        self.int_unary_inplace("sub_", |x| x.wrapping_sub(val))
+    }
+
     /// In-place scalar subtraction `self -= val` (matching `torch.Tensor.sub_(scalar)`).
     pub fn sub_scalar_(&self, val: f64) -> FireResult<Self> {
         self.ensure_surface_inplace_allowed("sub_")?;
         if self.dtype().is_integer() {
             let s = validate_int_scalar_f64("sub_", val, self.dtype())?;
-            if let Device::Cuda(ord) = self.device() {
-                if self.rank() <= 8 {
-                    return self.cuda_int_scalar_binary_inplace(s, BinaryOp::Sub, ord);
-                }
-            }
-            return self.int_unary_inplace("sub_", |x| x.wrapping_sub(s));
+            return self.sub_scalar_i64_(s);
         }
         let out = no_grad(|| {
             let s = scalar_const_f64_like(val, self)?;
@@ -153,7 +216,7 @@ impl Tensor {
 
         if self.dtype().is_integer() {
             if let Device::Cuda(ord) = self.device() {
-                if self.rank() <= 8 {
+                if can_cuda_int_binary(self, other) {
                     return self.cuda_int_scaled_binary_inplace(other, 1, BinaryOp::Mul, ord);
                 }
             }
@@ -165,17 +228,26 @@ impl Tensor {
         Ok(self.clone())
     }
 
+    /// In-place exact `i64` scalar multiplication `self *= val` for integer tensors.
+    pub fn mul_scalar_i64_(&self, val: i64) -> FireResult<Self> {
+        self.ensure_surface_inplace_allowed("mul_")?;
+        if !self.dtype().is_integer() {
+            return self.mul_scalar_(val as f64);
+        }
+        if let Device::Cuda(ord) = self.device() {
+            if self.rank() <= 8 || self.is_dense_packed() {
+                return self.cuda_int_scalar_binary_inplace(val, BinaryOp::Mul, ord);
+            }
+        }
+        self.int_unary_inplace("mul_", |x| x.wrapping_mul(val))
+    }
+
     /// In-place scalar multiplication `self *= val` (matching `torch.Tensor.mul_(scalar)`).
     pub fn mul_scalar_(&self, val: f64) -> FireResult<Self> {
         self.ensure_surface_inplace_allowed("mul_")?;
         if self.dtype().is_integer() {
             let s = validate_int_scalar_f64("mul_", val, self.dtype())?;
-            if let Device::Cuda(ord) = self.device() {
-                if self.rank() <= 8 {
-                    return self.cuda_int_scalar_binary_inplace(s, BinaryOp::Mul, ord);
-                }
-            }
-            return self.int_unary_inplace("mul_", |x| x.wrapping_mul(s));
+            return self.mul_scalar_i64_(s);
         }
         let out = no_grad(|| {
             let s = scalar_const_f64_like(val, self)?;

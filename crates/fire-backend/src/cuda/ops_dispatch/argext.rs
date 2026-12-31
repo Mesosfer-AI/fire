@@ -15,11 +15,11 @@ use crate::TensorView;
 
 const _: () = assert!(BLOCK_1D == 256);
 
-/// Standalone zero-`#include` NVRTC CUDA C++ source for `fire_cuda_argext`
-/// (1-pass warp-shuffle + 8-warp shared-memory block reduction, 15 non-complex dtypes).
-pub(crate) const CUDA_ARGEXT_SRC: &str = concat!(
-    cuda_dtype_header_str!(),
-    r#"
+macro_rules! cuda_argext_helpers_str {
+    () => {
+        concat!(
+            cuda_dtype_header_str!(),
+            r#"
 __device__ __forceinline__ unsigned long long fire_argext_f64_to_u64(double d) {
     union { unsigned long long i; double f; } x; x.f = d; return x.i;
 }
@@ -73,6 +73,16 @@ __device__ __forceinline__ void fire_argext_warp_reduce(unsigned long long& k, i
         if (fire_argext_better(ok, oi, k, i)) { k = ok; i = oi; }
     }
 }
+"#
+        )
+    };
+}
+
+/// Standalone zero-`#include` NVRTC CUDA C++ source for `fire_cuda_argext`
+/// (1-pass warp-shuffle + 8-warp shared-memory block reduction, 15 non-complex dtypes).
+pub(crate) const CUDA_ARGEXT_SRC: &str = concat!(
+    cuda_argext_helpers_str!(),
+    r#"
 extern "C" __global__ void fire_cuda_argext(
     const unsigned char* __restrict__ src, int* __restrict__ out, unsigned long long src_off,
     unsigned long long outer, unsigned long long axis, unsigned long long inner, int dt, int is_min
@@ -97,6 +107,58 @@ extern "C" __global__ void fire_cuda_argext(
             best_idx = (lane < 8u) ? s_idxs[lane] : -1;
             fire_argext_warp_reduce(best_key, best_idx, 4);
             if (lane == 0u) out[slice] = best_idx;
+        }
+        __syncthreads();
+    }
+}
+"#
+);
+
+/// Standalone zero-`#include` NVRTC CUDA C++ source for `fire_cuda_argext_val`
+/// (1-pass `max_dim`/`min_dim` returning both winning element bytes and `I32` indices).
+pub(crate) const CUDA_ARGEXT_VAL_SRC: &str = concat!(
+    cuda_argext_helpers_str!(),
+    r#"
+extern "C" __global__ void fire_cuda_argext_val(
+    const unsigned char* __restrict__ src,
+    unsigned char* __restrict__ out_vals,
+    int* __restrict__ out_idxs,
+    unsigned long long src_off,
+    unsigned long long outer,
+    unsigned long long axis,
+    unsigned long long inner,
+    unsigned int elem_bytes,
+    int dt,
+    int is_min
+) {
+    __shared__ unsigned long long s_keys[8];
+    __shared__ int s_idxs[8];
+    unsigned long long total_slices = outer * inner;
+    unsigned int tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5u;
+    for (unsigned long long slice = (unsigned long long)blockIdx.x; slice < total_slices; slice += (unsigned long long)gridDim.x) {
+        unsigned long long o = slice / inner, i = slice - o * inner;
+        unsigned long long base = src_off + o * axis * inner + i, best_key = 0ULL;
+        int best_idx = -1;
+        for (unsigned long long k = (unsigned long long)tid; k < axis; k += 256ULL) {
+            unsigned long long ck = fire_argext_key_u64(src, base + k * inner, dt, is_min);
+            if (fire_argext_better(ck, (int)k, best_key, best_idx)) { best_key = ck; best_idx = (int)k; }
+        }
+        fire_argext_warp_reduce(best_key, best_idx, 16);
+        if (lane == 0u) { s_keys[warp] = best_key; s_idxs[warp] = best_idx; }
+        __syncthreads();
+        if (warp == 0u) {
+            best_key = (lane < 8u) ? s_keys[lane] : 0ULL;
+            best_idx = (lane < 8u) ? s_idxs[lane] : -1;
+            fire_argext_warp_reduce(best_key, best_idx, 4);
+            if (lane == 0u) {
+                out_idxs[slice] = best_idx;
+                unsigned long long eb = (unsigned long long)elem_bytes;
+                unsigned long long src_b = (base + (unsigned long long)best_idx * inner) * eb;
+                unsigned long long dst_b = slice * eb;
+                for (unsigned long long b = 0ULL; b < eb; ++b) {
+                    out_vals[dst_b + b] = src[src_b + b];
+                }
+            }
         }
         __syncthreads();
     }
@@ -188,6 +250,49 @@ fn simulate_argext_host(
     Ok(out)
 }
 
+fn simulate_argext_val_host(
+    raw: &[u8],
+    src_off: usize,
+    dims: [usize; 3],
+    dtype: DType,
+    is_min: bool,
+) -> FireResult<(Vec<u8>, Vec<u8>)> {
+    let [outer, axis, inner] = dims;
+    let eb = dtype.byte_size();
+    let req = outer
+        .checked_mul(axis)
+        .and_then(|v| v.checked_mul(inner))
+        .and_then(|v| src_off.checked_add(v))
+        .and_then(|v| v.checked_mul(eb))
+        .ok_or_else(|| FireError::OutOfBounds("argext_val: host simulation overflow".into()))?;
+    if raw.len() < req {
+        return Err(FireError::ShapeMismatch(format!(
+            "argext_val: len {} < {req}",
+            raw.len()
+        )));
+    }
+    let slices = outer.saturating_mul(inner);
+    let mut vals = Vec::with_capacity(slices.saturating_mul(eb));
+    let mut idxs = Vec::with_capacity(slices.saturating_mul(4));
+    for o in 0..outer {
+        for i in 0..inner {
+            let base = src_off + o * axis * inner + i;
+            let (mut best_key, mut best_idx) = (0u64, -1i32);
+            for k in 0..axis {
+                let ck = elem_argext_key_u64(raw, base + k * inner, dtype, is_min);
+                let ci = k as i32;
+                if best_idx < 0 || ck > best_key || (ck == best_key && ci < best_idx) {
+                    (best_key, best_idx) = (ck, ci);
+                }
+            }
+            let win = (base + (best_idx as usize) * inner) * eb;
+            vals.extend_from_slice(&raw[win..win + eb]);
+            idxs.extend_from_slice(&best_idx.to_le_bytes());
+        }
+    }
+    Ok((vals, idxs))
+}
+
 impl CudaContext {
     /// Runs `argmax` (`is_min == false`) or `argmin` (`is_min == true`) along `dim` natively on
     /// CUDA across all 15 non-complex dtypes, returning `(out_shape, i32_indices_buf)`.
@@ -276,6 +381,113 @@ impl CudaContext {
             out.write_from_host_bytes(&out_bytes)?;
         }
         Ok((out_shape, out))
+    }
+
+    /// Runs `max(dim)` (`is_min == false`) or `min(dim)` (`is_min == true`) in 1 pass natively on
+    /// CUDA across all 15 non-complex dtypes, returning `(out_shape, vals_buf, i32_indices_buf)`.
+    pub fn run_argext_val_cuda(
+        &self,
+        x: TensorView<'_>,
+        dim: usize,
+        keepdim: bool,
+        is_min: bool,
+    ) -> FireResult<(Shape, CudaBuffer, CudaBuffer)> {
+        const OP: &str = "CudaContext::run_argext_val_cuda";
+        let op = if is_min { "min" } else { "max" };
+        if x.dtype.is_complex() {
+            return Err(FireError::DTypeMismatch(format!(
+                "{OP}: unsupported complex {}",
+                x.dtype
+            )));
+        }
+        let mut dt_i32 = cuda_wave13_dtype17_code(x.dtype);
+        let _ = self.require_cuda_buf_p2(&x, OP, "x")?;
+        let out_shape = crate::cpu::reduce::reduce_output_shape(x.shape, dim, keepdim)?;
+        let dims = x.shape.dims();
+        let axis = dims[dim];
+        if axis == 0 {
+            return Err(FireError::InvalidArgument(format!(
+                "Cannot compute {op} over an empty dimension"
+            )));
+        }
+        i32::try_from(axis - 1).map_err(|_| {
+            FireError::InvalidArgument(format!("{OP}: {op} axis {axis} overflows I32"))
+        })?;
+        let out_numel = out_shape.checked_numel()?;
+        if out_numel == 0 {
+            return Ok((
+                out_shape,
+                self.pool.alloc_zeroed(0)?,
+                self.pool.alloc_zeroed(0)?,
+            ));
+        }
+
+        let (x_buf, x_off_sz) = self.ensure_contig_p2(x, OP, "x")?;
+        let prod = |s: &[usize]| -> FireResult<usize> {
+            s.iter()
+                .try_fold(1usize, |a, &d| a.checked_mul(d))
+                .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: dim overflow")))
+        };
+        let (outer, inner) = (prod(&dims[..dim])?, prod(&dims[dim + 1..])?);
+        let slices = outer
+            .checked_mul(inner)
+            .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: slice overflow")))?;
+
+        let eb = x.dtype.byte_size();
+        let mut out_vals = self
+            .pool
+            .alloc_uninit(checked_elem_bytes(out_numel, eb, OP, "out_vals")?)?;
+        let mut out_idxs = self
+            .pool
+            .alloc_uninit(checked_elem_bytes(out_numel, 4, OP, "out_idxs")?)?;
+        let mut sp = x_buf.device_ptr();
+        let mut vp = out_vals.device_ptr();
+        let mut ip = out_idxs.device_ptr();
+        let mut soff = checked_u64(x_off_sz, OP, "src_off")?;
+        let mut o_u64 = checked_u64(outer, OP, "outer")?;
+        let mut a_u64 = checked_u64(axis, OP, "axis")?;
+        let mut i_u64 = checked_u64(inner, OP, "inner")?;
+        let mut eb_u32 = checked_u32(eb, OP, "elem_bytes")?;
+        let mut min_i32 = i32::from(is_min);
+        let gx = checked_u32(slices.min(MAX_GRID_X), OP, "grid_x")?;
+        let mut args = [
+            arg_ptr(&mut sp),
+            arg_ptr(&mut vp),
+            arg_ptr(&mut ip),
+            arg_ptr(&mut soff),
+            arg_ptr(&mut o_u64),
+            arg_ptr(&mut a_u64),
+            arg_ptr(&mut i_u64),
+            arg_ptr(&mut eb_u32),
+            arg_ptr(&mut dt_i32),
+            arg_ptr(&mut min_i32),
+        ];
+        // SAFETY: `x_buf`, `out_vals`, and `out_idxs` belong to `self.pool` with validated
+        // capacities; `args` matches `fire_cuda_argext_val` in `CUDA_ARGEXT_VAL_SRC`.
+        unsafe {
+            self.launch_cached_kernel(
+                "fire_cuda_argext_val",
+                CUDA_ARGEXT_VAL_SRC,
+                &[],
+                [gx, 1, 1],
+                [BLOCK_1D, 1, 1],
+                0,
+                &mut args,
+            )?;
+        }
+        if is_mock_cuda(self) && !current_cuda_stream(self.ordinal).is_capturing() {
+            let src_bytes = x_buf.as_buf().read_to_host_bytes()?;
+            let (val_bytes, idx_bytes) = simulate_argext_val_host(
+                &src_bytes,
+                x_off_sz,
+                [outer, axis, inner],
+                x.dtype,
+                is_min,
+            )?;
+            out_vals.write_from_host_bytes(&val_bytes)?;
+            out_idxs.write_from_host_bytes(&idx_bytes)?;
+        }
+        Ok((out_shape, out_vals, out_idxs))
     }
 }
 
@@ -446,5 +658,262 @@ mod tests {
         let unavail =
             crate::dispatch_cuda_rocm::ensure_discrete_gpu_ready(Device::Cuda(usize::MAX));
         assert!(matches!(unavail, Err(FireError::BackendUnavailable(_))));
+    }
+
+    #[test]
+    fn run_max_min_dim_cuda_all_15_dtypes_nan_ties_and_zero_fallback() {
+        use super::CUDA_ARGEXT_VAL_SRC;
+        use crate::{run_max_dim, run_min_dim};
+
+        assert!(!CUDA_ARGEXT_VAL_SRC.contains("#include"));
+        assert!(!CUDA_ARGEXT_VAL_SRC.contains("fused"));
+        assert!(CUDA_ARGEXT_VAL_SRC.contains(r#"extern "C" __global__ void fire_cuda_argext_val("#));
+
+        let ord = 942usize;
+        let ctx = new_mock_cuda_context(ord).expect("mock cuda");
+        let _guard = MockCudaContextGuard::install(ord, ctx.clone());
+
+        let check_pair = |dt: DType,
+                          bytes: &[u8],
+                          dims: &[usize],
+                          dim: usize,
+                          exp_max: (&[u8], &[i32]),
+                          exp_min: (&[u8], &[i32])| {
+            let sh = Shape::new(dims);
+            let st = Strides::contiguous(&sh);
+            let buf = StorageBuffer::Cuda(ctx.alloc_from_bytes(bytes).expect("alloc"));
+            let v = tv(&buf, &sh, &st, dt);
+            let lb = mock_cuda_thread_launch_count();
+            let cb = execution_stats().cuda_ops;
+            let (s_mx, v_mx, i_mx) = run_max_dim(v, dim, false).expect("run_max_dim");
+            let (s_mn, v_mn, i_mn) = run_min_dim(v, dim, true).expect("run_min_dim");
+            let la = mock_cuda_thread_launch_count();
+            let ca = execution_stats().cuda_ops;
+            assert_eq!(la, lb + 2, "dtype={dt}: expected 2 CUDA launches");
+            assert!(ca >= cb + 2, "dtype={dt}: expected cuda_ops += 2");
+            assert_eq!(
+                v_mx.copy_to_host_bytes().expect("d2h"),
+                exp_max.0,
+                "max vals dtype={dt}"
+            );
+            assert_eq!(
+                i32s(&i_mx.copy_to_host_bytes().expect("d2h")),
+                exp_max.1,
+                "max idxs dtype={dt}"
+            );
+            assert_eq!(
+                v_mn.copy_to_host_bytes().expect("d2h"),
+                exp_min.0,
+                "min vals dtype={dt}"
+            );
+            assert_eq!(
+                i32s(&i_mn.copy_to_host_bytes().expect("d2h")),
+                exp_min.1,
+                "min idxs dtype={dt}"
+            );
+            assert_eq!(s_mx.rank() + 1, s_mn.rank());
+        };
+
+        let f32_in: Vec<u8> = [1.0f32, 9.5, -2.0, 9.5]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        check_pair(
+            DType::F32,
+            &f32_in,
+            &[4],
+            0,
+            (&9.5f32.to_le_bytes(), &[1]),
+            (&(-2.0f32).to_le_bytes(), &[2]),
+        );
+
+        let f16_in: Vec<u8> = [0.5f32, -2.0, 3.0]
+            .into_iter()
+            .flat_map(|v| DType::f32_to_f16_bits(v).to_le_bytes())
+            .collect();
+        check_pair(
+            DType::F16,
+            &f16_in,
+            &[3],
+            0,
+            (&DType::f32_to_f16_bits(3.0).to_le_bytes(), &[2]),
+            (&DType::f32_to_f16_bits(-2.0).to_le_bytes(), &[1]),
+        );
+
+        let bf16_in: Vec<u8> = [0.5f32, -2.0, 3.0]
+            .into_iter()
+            .flat_map(|v| DType::f32_to_bf16_bits(v).to_le_bytes())
+            .collect();
+        check_pair(
+            DType::BF16,
+            &bf16_in,
+            &[3],
+            0,
+            (&DType::f32_to_bf16_bits(3.0).to_le_bytes(), &[2]),
+            (&DType::f32_to_bf16_bits(-2.0).to_le_bytes(), &[1]),
+        );
+
+        let f64_in: Vec<u8> = [1.0f64, -9.0, 4.0]
+            .into_iter()
+            .flat_map(f64::to_le_bytes)
+            .collect();
+        check_pair(
+            DType::F64,
+            &f64_in,
+            &[3],
+            0,
+            (&4.0f64.to_le_bytes(), &[2]),
+            (&(-9.0f64).to_le_bytes(), &[1]),
+        );
+
+        let f8e4: Vec<u8> = [1.0f32, -4.0, 2.0]
+            .into_iter()
+            .map(DType::f32_to_f8e4m3fn_bits)
+            .collect();
+        check_pair(
+            DType::F8E4M3Fn,
+            &f8e4,
+            &[3],
+            0,
+            (&[DType::f32_to_f8e4m3fn_bits(2.0)], &[2]),
+            (&[DType::f32_to_f8e4m3fn_bits(-4.0)], &[1]),
+        );
+
+        let f8e5: Vec<u8> = [1.0f32, -4.0, 2.0]
+            .into_iter()
+            .map(DType::f32_to_f8e5m2_bits)
+            .collect();
+        check_pair(
+            DType::F8E5M2,
+            &f8e5,
+            &[3],
+            0,
+            (&[DType::f32_to_f8e5m2_bits(2.0)], &[2]),
+            (&[DType::f32_to_f8e5m2_bits(-4.0)], &[1]),
+        );
+
+        let i8_in: Vec<u8> = [-5i8, 12, -120].into_iter().map(|v| v as u8).collect();
+        check_pair(
+            DType::I8,
+            &i8_in,
+            &[3],
+            0,
+            (&[12u8], &[1]),
+            (&[(-120i8) as u8], &[2]),
+        );
+        check_pair(
+            DType::U8,
+            &[5u8, 250, 1],
+            &[3],
+            0,
+            (&[250u8], &[1]),
+            (&[1u8], &[2]),
+        );
+        check_pair(
+            DType::Bool,
+            &[0u8, 1, 1],
+            &[3],
+            0,
+            (&[1u8], &[1]),
+            (&[0u8], &[0]),
+        );
+
+        let i16_in: Vec<u8> = [-300i16, 1200, 1200]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        check_pair(
+            DType::I16,
+            &i16_in,
+            &[3],
+            0,
+            (&1200i16.to_le_bytes(), &[1]),
+            (&(-300i16).to_le_bytes(), &[0]),
+        );
+        let u16_in: Vec<u8> = [10u16, 65000, 3]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        check_pair(
+            DType::U16,
+            &u16_in,
+            &[3],
+            0,
+            (&65000u16.to_le_bytes(), &[1]),
+            (&3u16.to_le_bytes(), &[2]),
+        );
+
+        let i32_in: Vec<u8> = [i32::MIN, 42, i32::MAX]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        check_pair(
+            DType::I32,
+            &i32_in,
+            &[3],
+            0,
+            (&i32::MAX.to_le_bytes(), &[2]),
+            (&i32::MIN.to_le_bytes(), &[0]),
+        );
+        let u32_in: Vec<u8> = [u32::MAX, 0, 7]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        check_pair(
+            DType::U32,
+            &u32_in,
+            &[3],
+            0,
+            (&u32::MAX.to_le_bytes(), &[0]),
+            (&0u32.to_le_bytes(), &[1]),
+        );
+
+        let hi = (1i64 << 55) + 7;
+        let i64_in: Vec<u8> = [i64::MIN, hi, hi + 1]
+            .into_iter()
+            .flat_map(i64::to_le_bytes)
+            .collect();
+        check_pair(
+            DType::I64,
+            &i64_in,
+            &[3],
+            0,
+            (&(hi + 1).to_le_bytes(), &[2]),
+            (&i64::MIN.to_le_bytes(), &[0]),
+        );
+        let u64_in: Vec<u8> = [u64::MAX - 1, u64::MAX, 5]
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .collect();
+        check_pair(
+            DType::U64,
+            &u64_in,
+            &[3],
+            0,
+            (&u64::MAX.to_le_bytes(), &[1]),
+            (&5u64.to_le_bytes(), &[2]),
+        );
+
+        // NaN propagation wins both max and min with first NaN index.
+        let nan_in: Vec<u8> = [1.0f32, f32::NAN, 99.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let sh = Shape::new(&[3]);
+        let st = Strides::contiguous(&sh);
+        let nb = StorageBuffer::Cuda(ctx.alloc_from_bytes(&nan_in).expect("nan"));
+        let nv = tv(&nb, &sh, &st, DType::F32);
+        let (_, v_mx, i_mx) = run_max_dim(nv, 0, false).expect("nan max");
+        let (_, v_mn, i_mn) = run_min_dim(nv, 0, false).expect("nan min");
+        assert!(
+            f32::from_le_bytes(v_mx.copy_to_host_bytes().expect("d2h").try_into().unwrap())
+                .is_nan()
+        );
+        assert!(
+            f32::from_le_bytes(v_mn.copy_to_host_bytes().expect("d2h").try_into().unwrap())
+                .is_nan()
+        );
+        assert_eq!(i32s(&i_mx.copy_to_host_bytes().expect("d2h")), vec![1]);
+        assert_eq!(i32s(&i_mn.copy_to_host_bytes().expect("d2h")), vec![1]);
     }
 }

@@ -29,6 +29,7 @@ mod perf_v5_tests;
 mod reduce_scatter;
 mod rope_rms_norm;
 pub mod sampling;
+mod scan_index_pred;
 mod spatial_bwd;
 mod spatial_fft;
 mod strided_compare;

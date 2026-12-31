@@ -12,10 +12,10 @@ Linux `pip wheel` builds produce host-specific Ubuntu 22.04+ wheels
 (`glibc >= 2.35`) with no `manylinux` tag, whereas the multi-platform release
 workflow ([`../.github/workflows/publish.yml`](../.github/workflows/publish.yml))
 builds PEP 600 `manylinux_2_28_x86_64` (`auditwheel`, `glibc >= 2.28`),
-`win_amd64`, and `sdist` (`0.2.0b6`) by default (plus optional Apple Silicon
+`win_amd64`, and `sdist` (`0.2.0b7`) by default (plus optional Apple Silicon
 `macosx_11_0_arm64` CPU wheels via `build_macos=true`) for PyPI
 (`pip install --pre fire-ai`), alongside Rust `crates.io`
-packaging (`cargo add fire-ai@0.2.0-beta.6`, imported in Rust as `use fire::*;`).
+packaging (`cargo add fire-ai@0.2.0-beta.7`, imported in Rust as `use fire::*;`).
 
 See the [Private Beta onboarding guide](private-beta.md) for the tester
 matrix and onboarding checklist.
@@ -24,7 +24,7 @@ matrix and onboarding checklist.
 
 For published pre-releases, install from PyPI into a clean venv via
 `pip install --pre fire-ai`, or add the Rust crate with
-`cargo add fire-ai@0.2.0-beta.6` (imported in Rust as `use fire::*;`).
+`cargo add fire-ai@0.2.0-beta.7` (imported in Rust as `use fire::*;`).
 
 To build locally from the repository root, use a host Rust toolchain with Cargo,
 a native linker, and Python 3.10 or newer with pip. On Windows use the MSVC
@@ -35,14 +35,14 @@ machines. If installing a prebuilt wheel, skip the first command.
 ```bash
 python -m pip wheel --no-deps -w dist .
 python -m venv .venv
-.venv/bin/python -m pip install --no-index --no-deps dist/fire_ai-0.2.0b6-py3-none-linux_x86_64.whl
+.venv/bin/python -m pip install --no-index --no-deps dist/fire_ai-0.2.0b7-py3-none-linux_x86_64.whl
 .venv/bin/python -m pip check
 .venv/bin/python -I scripts/release_smoke.py
 ```
 
 ```powershell
 python -m venv .venv
-.venv\Scripts\python.exe -m pip install --no-index --no-deps dist\fire_ai-0.2.0b6-py3-none-win_amd64.whl
+.venv\Scripts\python.exe -m pip install --no-index --no-deps dist\fire_ai-0.2.0b7-py3-none-win_amd64.whl
 .venv\Scripts\python.exe -m pip check
 .venv\Scripts\python.exe -I scripts\release_smoke.py
 ```
@@ -178,7 +178,7 @@ LD_LIBRARY_PATH="$lib/cu13/lib:/usr/lib64-nvidia" \
 
 If a Linux container lacks `ensurepip`, run `python -m venv --without-pip .venv`
 and install with
-`python -m pip --python .venv/bin/python install --no-index --no-deps dist/fire_ai-0.2.0b6-py3-none-linux_x86_64.whl`.
+`python -m pip --python .venv/bin/python install --no-index --no-deps dist/fire_ai-0.2.0b7-py3-none-linux_x86_64.whl`.
 
 [Wheel CI](../.github/workflows/wheel.yml) builds and tests on pushes to `main`
 and manual `workflow_dispatch`, while
