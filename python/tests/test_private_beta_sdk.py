@@ -416,6 +416,18 @@ class VersionConsistencyTests(unittest.TestCase):
         self.assertNotEqual(pub_idx, -1, "publish-crates-io must run scripts/publish_crates.py --publish")
         self.assertLess(test_idx, pub_idx, "publish-crates-io must run cargo test --locked before publishing")
 
+        ci_header = workflow_files["ci.yml"].split("\njobs:", 1)[0]
+        self.assertRegex(ci_header, r"(?m)^  pull_request:\s*$", "ci.yml must trigger automatically on pull_request")
+        self.assertIn("branches: [main]", ci_header, "ci.yml pull_request trigger must target main")
+        self.assertIn("paths-ignore:", ci_header, "ci.yml pull_request trigger must define paths-ignore")
+        self.assertRegex(ci_header, r"(?m)^  workflow_dispatch:\s*$", "ci.yml must keep workflow_dispatch")
+        self.assertIsNone(
+            re.search(r"(?m)^  push:\s*$", ci_header),
+            "ci.yml must not duplicate post-merge push triggers alongside wheel.yml",
+        )
+        self.assertRegex(ci_header, r"(?m)^concurrency:\s*$", "ci.yml must define concurrency group")
+        self.assertIn("cancel-in-progress: true", ci_header, "ci.yml concurrency must cancel superseded PR runs")
+
 
 class CudaLibHintsTests(unittest.TestCase):
     def test_configure_cuda_lib_hints_discovers_site_dirs_and_windows_dlls(self) -> None:

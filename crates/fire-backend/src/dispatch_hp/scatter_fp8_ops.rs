@@ -509,7 +509,13 @@ pub fn run_index_fill(
             record_meta_op();
             Ok(meta::empty_output(x.shape, x.dtype))
         }
-        dev @ (Device::Cuda(_) | Device::Rocm(_)) => run_discrete_gpu_host_fallback(dev, || {
+        Device::Cuda(ord) => {
+            let out =
+                cuda::cuda_context_for_ordinal(ord)?.run_index_fill_cuda(x, dim, index, value)?;
+            record_cuda_op(ord);
+            Ok(StorageBuffer::Cuda(out))
+        }
+        dev @ Device::Rocm(_) => run_discrete_gpu_host_fallback(dev, || {
             let hx = host_copy_buffer(x)?;
             let hi = host_copy_buffer(index)?;
             cpu::scan_transform::run_index_fill(

@@ -468,6 +468,10 @@ impl Tensor {
             StorageBuffer::alloc_zeroed(Device::Meta, total_bytes)?
         } else if self.numel() == 0 {
             StorageBuffer::alloc_zeroed(device, 0)?
+        } else if matches!(device, Device::Cuda(_)) {
+            self.with_view(|vx| fire_backend::run_tril_triu_cuda(vx, diagonal, is_upper))?
+        } else if device == Device::Igpu && !dtype.is_complex() {
+            self.with_view(|vx| fire_backend::run_tril_triu_igpu(vx, diagonal, is_upper))?
         } else {
             crate::record_host_fallback(device);
             let mut bytes = self.to_bytes()?;

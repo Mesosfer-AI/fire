@@ -29,9 +29,13 @@ impl Tensor {
                 other.dtype()
             )));
         }
+        if self.dtype().is_integer() {
+            let _ = self.add_(other, f64::from(alpha))?;
+            return Ok(());
+        }
         if !self.dtype().is_floating_point() {
             return Err(FireError::DTypeMismatch(format!(
-                "add_scaled_ requires floating-point dtype, got {}",
+                "add_scaled_ requires floating-point or integer dtype, got {}",
                 self.dtype()
             )));
         }

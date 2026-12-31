@@ -2,7 +2,9 @@
 
 use fire_types::{Device, FireError, FireResult, Shape};
 
-use crate::{cuda, ensure_same_device, record_cuda_op, StorageBuffer, TensorView};
+use crate::{
+    cuda, ensure_same_device, record_cuda_op, BinaryOp, StorageBuffer, TensorView, UnaryOp,
+};
 
 pub use crate::cuda::MultinomialRngInput;
 
@@ -141,4 +143,93 @@ pub fn pin_cuda_capture_resource(
     resource: Box<dyn std::any::Any + Send + Sync>,
 ) -> bool {
     cuda::pool::graph_capture::pin_resource(ordinal, resource)
+}
+
+/// Runs `tril` (`upper == false`) or `triu` (`upper == true`) natively on CUDA across all 17 dtypes.
+pub fn run_tril_triu_cuda(
+    x: TensorView<'_>,
+    diagonal: isize,
+    upper: bool,
+) -> FireResult<StorageBuffer> {
+    let Device::Cuda(ordinal) = x.device() else {
+        return Err(FireError::DeviceMismatch(format!(
+            "run_tril_triu_cuda requires CUDA input, got {}",
+            x.device()
+        )));
+    };
+    let out = cuda::cuda_context_for_ordinal(ordinal)?.run_tril_triu_cuda(x, diagonal, upper)?;
+    record_cuda_op(ordinal);
+    Ok(StorageBuffer::Cuda(out))
+}
+
+/// Runs `any` (`is_all == false`) or `all` (`is_all == true`) natively on CUDA across all 17 dtypes.
+pub fn run_any_all_cuda(
+    x: TensorView<'_>,
+    dim: Option<usize>,
+    keepdim: bool,
+    is_all: bool,
+) -> FireResult<(Shape, StorageBuffer)> {
+    let Device::Cuda(ordinal) = x.device() else {
+        return Err(FireError::DeviceMismatch(format!(
+            "run_any_all_cuda requires CUDA input, got {}",
+            x.device()
+        )));
+    };
+    let (shape, out) =
+        cuda::cuda_context_for_ordinal(ordinal)?.run_any_all_cuda(x, dim, keepdim, is_all)?;
+    record_cuda_op(ordinal);
+    Ok((shape, StorageBuffer::Cuda(out)))
+}
+
+/// Runs broadcast integer binary (`Add`/`Sub`/`Mul`) natively on CUDA with telemetry recording.
+pub fn run_int_binary_cuda(
+    op: BinaryOp,
+    a: TensorView<'_>,
+    b: TensorView<'_>,
+    out_shape: &Shape,
+) -> FireResult<StorageBuffer> {
+    let Device::Cuda(ordinal) = a.device() else {
+        return Err(FireError::DeviceMismatch(format!(
+            "run_int_binary_cuda requires CUDA input, got {}",
+            a.device()
+        )));
+    };
+    ensure_same_device(a.device(), b.device(), "run_int_binary_cuda")?;
+    let out = cuda::cuda_context_for_ordinal(ordinal)?.run_binary_broadcast(op, a, b, out_shape)?;
+    record_cuda_op(ordinal);
+    Ok(StorageBuffer::Cuda(out))
+}
+
+/// Runs integer unary (`Abs`/`Neg`) natively on CUDA with telemetry recording.
+pub fn run_int_unary_cuda(op: UnaryOp, x: TensorView<'_>) -> FireResult<StorageBuffer> {
+    let Device::Cuda(ordinal) = x.device() else {
+        return Err(FireError::DeviceMismatch(format!(
+            "run_int_unary_cuda requires CUDA input, got {}",
+            x.device()
+        )));
+    };
+    let ctx = cuda::cuda_context_for_ordinal(ordinal)?;
+    let numel = x.shape.checked_numel()?;
+    if numel == 0 {
+        let out = ctx.alloc_zeroed(0)?;
+        record_cuda_op(ordinal);
+        return Ok(StorageBuffer::Cuda(out));
+    }
+    let byte_len = numel
+        .checked_mul(x.dtype.byte_size())
+        .ok_or_else(|| FireError::OutOfBounds("run_int_unary_cuda byte size overflow".into()))?;
+    let mut out = ctx.alloc_uninit(byte_len)?;
+    if x.is_contiguous() {
+        let StorageBuffer::Cuda(cb) = x.buf else {
+            return Err(FireError::DeviceMismatch(
+                "run_int_unary_cuda expected CUDA storage".into(),
+            ));
+        };
+        ctx.launch_unary(cb, &mut out, x.offset, numel, op, x.dtype)?;
+    } else {
+        let owned = ctx.run_contiguous_copy(x)?;
+        ctx.launch_unary(&owned, &mut out, 0, numel, op, x.dtype)?;
+    }
+    record_cuda_op(ordinal);
+    Ok(StorageBuffer::Cuda(out))
 }

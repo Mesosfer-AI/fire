@@ -22,7 +22,7 @@ mod round_clamp_bit_inplace;
 #[cfg(test)]
 mod tests;
 
-use fire_backend::{BinaryOp, StorageBuffer, UnaryOp};
+use fire_backend::{BinaryOp, UnaryOp};
 use fire_types::{DType, Device, FireError, FireResult, Shape};
 
 use crate::autograd::{is_grad_enabled, is_inference_mode, no_grad};
@@ -183,55 +183,31 @@ impl Tensor {
         &self,
         other: &Tensor,
         op: BinaryOp,
-        ord: usize,
+        _ord: usize,
     ) -> FireResult<Self> {
-        let ctx = fire_backend::cuda::cuda_context_for_ordinal(ord)?;
         let out_buf = Tensor::with_two_views(self, other, |va, vb| {
-            ctx.run_binary_broadcast(op, va, vb, self.shape())
+            fire_backend::run_int_binary_cuda(op, va, vb, self.shape())
         })?;
         Ok(Tensor::from_storage_buffer(
-            StorageBuffer::Cuda(out_buf),
+            out_buf,
             self.shape().clone(),
             self.dtype(),
         ))
     }
 
-    pub(super) fn cuda_int_unary_inplace(&self, op: UnaryOp, ord: usize) -> FireResult<Self> {
+    pub(super) fn cuda_int_unary_inplace(&self, op: UnaryOp, _ord: usize) -> FireResult<Self> {
         self.ensure_no_internal_overlap()?;
         if self.numel() == 0 {
             self.storage().bump_version();
             return Ok(self.clone());
         }
-        let ctx = fire_backend::cuda::cuda_context_for_ordinal(ord)?;
         let src = if self.is_dense_packed() {
             self.clone()
         } else {
             no_grad(|| self.contiguous())?
         };
-        let byte_len = checked_byte_len(src.numel(), src.dtype())?;
-        let mut out_buf = ctx.alloc_zeroed(byte_len)?;
-        src.storage().with_buffer(|sb| match sb {
-            StorageBuffer::Cuda(cb) => {
-                ctx.launch_unary(
-                    cb,
-                    &mut out_buf,
-                    src.storage_offset(),
-                    src.numel(),
-                    op,
-                    src.dtype(),
-                )?;
-                Ok(())
-            }
-            other => Err(FireError::DeviceMismatch(format!(
-                "cuda_int_unary_inplace expected Cuda storage, got {}",
-                other.device()
-            ))),
-        })?;
-        let out = Tensor::from_storage_buffer(
-            StorageBuffer::Cuda(out_buf),
-            self.shape().clone(),
-            self.dtype(),
-        );
+        let out_buf = src.with_view(|vx| fire_backend::run_int_unary_cuda(op, vx))?;
+        let out = Tensor::from_storage_buffer(out_buf, self.shape().clone(), self.dtype());
         self.copy_(&out)?;
         Ok(self.clone())
     }
@@ -247,9 +223,91 @@ impl Tensor {
             self.storage().bump_version();
             return Ok(self.clone());
         }
+        let out = if self.rank() <= 8 {
+            let scalar_shape: &[usize] = if self.rank() == 0 { &[] } else { &[1] };
+            let s_t = Tensor::full_i64(scalar_shape, scalar, self.dtype(), self.device())?;
+            no_grad(|| self.cuda_int_binary(&s_t, op, ord))?
+        } else {
+            let flat = no_grad(|| self.reshape(&[self.numel()]))?;
+            let s_t = Tensor::full_i64(&[1], scalar, self.dtype(), self.device())?;
+            no_grad(|| flat.cuda_int_binary(&s_t, op, ord)?.reshape(self.dims()))?
+        };
+        self.copy_(&out)?;
+        Ok(self.clone())
+    }
+
+    pub(super) fn igpu_int_scalar_add_sub_inplace(
+        &self,
+        scalar: i64,
+        is_sub: bool,
+    ) -> FireResult<Self> {
+        self.ensure_no_internal_overlap()?;
+        if self.numel() == 0 {
+            self.storage().bump_version();
+            return Ok(self.clone());
+        }
         let scalar_shape: &[usize] = if self.rank() == 0 { &[] } else { &[1] };
-        let s_t = Tensor::full_i64(scalar_shape, scalar, self.dtype(), self.device())?;
-        let out = no_grad(|| self.cuda_int_binary(&s_t, op, ord))?;
+        let out = no_grad(|| -> FireResult<Tensor> {
+            if self.dtype() == DType::I16 {
+                let s_t = Tensor::full_i64(scalar_shape, scalar, DType::I16, Device::Igpu)?;
+                let op = if is_sub { BinaryOp::Sub } else { BinaryOp::Add };
+                let buf = Tensor::with_two_views(self, &s_t, |va, vb| {
+                    fire_backend::run_binary(op, va, vb, self.shape())
+                })?;
+                return Ok(Tensor::from_storage_buffer(
+                    buf,
+                    self.shape().clone(),
+                    DType::I16,
+                ));
+            }
+            // Two's complement: `x.wrapping_add(s) == x.wrapping_sub(s.wrapping_neg())` for all `s`.
+            let eff_s = if is_sub {
+                scalar
+            } else {
+                scalar.wrapping_neg()
+            };
+            let s_t = Tensor::full_i64(scalar_shape, eff_s, self.dtype(), Device::Igpu)?;
+            let (sh, buf) = Tensor::with_two_views(self, &s_t, fire_backend::run_int_sub_wrap)?;
+            Ok(Tensor::from_storage_buffer(buf, sh, self.dtype()))
+        })?;
+        self.copy_(&out)?;
+        Ok(self.clone())
+    }
+
+    pub(super) fn igpu_int_binary_add_sub_inplace(
+        &self,
+        other: &Tensor,
+        is_sub: bool,
+    ) -> FireResult<Self> {
+        self.ensure_no_internal_overlap()?;
+        if self.numel() == 0 {
+            self.storage().bump_version();
+            return Ok(self.clone());
+        }
+        let out = no_grad(|| -> FireResult<Tensor> {
+            if self.dtype() == DType::I16 {
+                let op = if is_sub { BinaryOp::Sub } else { BinaryOp::Add };
+                let buf = Tensor::with_two_views(self, other, |va, vb| {
+                    fire_backend::run_binary(op, va, vb, self.shape())
+                })?;
+                return Ok(Tensor::from_storage_buffer(
+                    buf,
+                    self.shape().clone(),
+                    DType::I16,
+                ));
+            }
+            let rhs = if is_sub {
+                other.clone()
+            } else {
+                let z_shape: &[usize] = if other.rank() == 0 { &[] } else { &[1] };
+                let zero = Tensor::full_i64(z_shape, 0, other.dtype(), Device::Igpu)?;
+                let (sh, neg_buf) =
+                    Tensor::with_two_views(&zero, other, fire_backend::run_int_sub_wrap)?;
+                Tensor::from_storage_buffer(neg_buf, sh, other.dtype())
+            };
+            let (sh, buf) = Tensor::with_two_views(self, &rhs, fire_backend::run_int_sub_wrap)?;
+            Ok(Tensor::from_storage_buffer(buf, sh, self.dtype()))
+        })?;
         self.copy_(&out)?;
         Ok(self.clone())
     }
@@ -267,14 +325,30 @@ impl Tensor {
             return Ok(self.clone());
         }
         let out = no_grad(|| -> FireResult<Tensor> {
-            let rhs = if alpha == 1 {
-                other.clone()
+            let (lhs, rhs_raw, unflatten) = if self.rank() <= 8 {
+                (self.clone(), other.clone(), false)
             } else {
-                let scalar_shape: &[usize] = if other.rank() == 0 { &[] } else { &[1] };
-                let a_t = Tensor::full_i64(scalar_shape, alpha, self.dtype(), self.device())?;
-                other.cuda_int_binary(&a_t, BinaryOp::Mul, ord)?
+                let flat_self = self.reshape(&[self.numel()])?;
+                let flat_other = if other.numel() == 1 {
+                    other.reshape(&[1])?
+                } else {
+                    other.reshape(&[self.numel()])?
+                };
+                (flat_self, flat_other, true)
             };
-            self.cuda_int_binary(&rhs, op, ord)
+            let rhs = if alpha == 1 {
+                rhs_raw
+            } else {
+                let scalar_shape: &[usize] = if rhs_raw.rank() == 0 { &[] } else { &[1] };
+                let a_t = Tensor::full_i64(scalar_shape, alpha, self.dtype(), self.device())?;
+                rhs_raw.cuda_int_binary(&a_t, BinaryOp::Mul, ord)?
+            };
+            let res = lhs.cuda_int_binary(&rhs, op, ord)?;
+            if unflatten {
+                res.reshape(self.dims())
+            } else {
+                Ok(res)
+            }
         })?;
         self.copy_(&out)?;
         Ok(self.clone())

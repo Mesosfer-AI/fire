@@ -17,13 +17,15 @@ _TENSOR_CLS: type | None = None
 def _tcls() -> type: return _TENSOR_CLS or __import__(f"{__package__}.tensor", fromlist=["Tensor"]).Tensor
 def _is_0d_real(x: Any, tcls: type) -> bool: return isinstance(x, tcls) and x.ndim == 0 and str(x.device) != "meta"
 
-def _coerce_ip_tensor(val: Any, sdev: str, sdt: str, tcls: type, *, to_scalar: bool, cast: bool) -> Any:
+def _coerce_ip_tensor(val: Any, sdev: str, sdt: str, tcls: type, *, to_scalar: bool, cast: bool, cross_scalar: bool = False) -> Any:
     if not isinstance(val, tcls): return val
     is0 = _is_0d_real(val, tcls)
     if is0 and (to_scalar or str(val.device) != sdev):
-        return float(val.item()) if to_scalar else factories.full((), float(val.item()), dtype=sdt, device=sdev)
-    if cast and str(val.device) == sdev and str(val.dtype) != sdt and sdt in _FLOAT_DTYPES and str(val.dtype) in _CASTABLE:
-        return float(val.item()) if (is0 and to_scalar) else val.to(dtype=sdt)
+        if to_scalar or cross_scalar:
+            return int(val.item()) if (sdt in _INT_DTYPES and str(val.dtype) in _INT_DTYPES) else float(val.item())
+        return factories.full((), float(val.item()), dtype=sdt, device=sdev)
+    if cast and str(val.device) == sdev and str(val.dtype) != sdt and ((sdt in _FLOAT_DTYPES and str(val.dtype) in _CASTABLE) or (sdt in _INT_DTYPES and str(val.dtype) in _INT_DTYPES)):
+        return val.to(dtype=sdt)
     return val
 
 class Optimizer:
@@ -281,8 +283,8 @@ def attach_nanochat_dropin(fire_mod: Any, tensor_cls: Any) -> None:
                 if args: args = (_coerce_ip_tensor(args[0], sdev, sdt, tensor_cls, to_scalar=True, cast=True), *args[1:])
                 elif "weight" in kw: kw["weight"] = _coerce_ip_tensor(kw["weight"], sdev, sdt, tensor_cls, to_scalar=True, cast=True)
                 return orig_fn(self, other, *args, **kw)
-            other = _coerce_ip_tensor(other, sdev, sdt, tensor_cls, to_scalar=True, cast=(op_name != "div_" or kw.get("rounding_mode") is None))
-            if "alpha" in kw and _is_0d_real(kw["alpha"], tensor_cls): kw["alpha"] = float(kw["alpha"].item())
+            if "alpha" in kw and _is_0d_real(kw["alpha"], tensor_cls): kw["alpha"] = int(kw["alpha"].item()) if (sdt in _INT_DTYPES and str(kw["alpha"].dtype) in _INT_DTYPES) else float(kw["alpha"].item())
+            other = _coerce_ip_tensor(other, sdev, sdt, tensor_cls, to_scalar=(sdev == "igpu" and sdt in _INT_DTYPES and kw.get("alpha", 1) != 1), cast=(op_name != "div_" or kw.get("rounding_mode") is None), cross_scalar=True)
             return orig_fn(self, other, *args, **kw)
         return _im
     for ip in ("add_", "sub_", "mul_", "div_", "lerp_"): setattr(tensor_cls, ip, _wrap_ip(ip, getattr(tensor_cls, ip)))

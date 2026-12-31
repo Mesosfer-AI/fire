@@ -658,7 +658,7 @@ class FireWave1ParityTest(unittest.TestCase):
         bm_self.masked_fill_(bm_self, False)
         self.assertEqual(bm_self.tolist(), [False, False, False])
 
-        # iGPU zero-fallback on to("cpu", dtype=...) & empty-axis bool_reduce_dim fallback telemetry.
+        # iGPU zero-fallback on to("cpu", dtype=...) & empty-axis bool_reduce_dim.
         if fire.igpu_is_available():
             gpu_t = fire.tensor([1.0, 2.0, 3.0], device="igpu")
             fire.reset_execution_stats()
@@ -672,7 +672,7 @@ class FireWave1ParityTest(unittest.TestCase):
             fire.reset_execution_stats()
             self.assertEqual(empty_gpu.any(dim=1).tolist(), [False, False])
             self.assertEqual(empty_gpu.all(dim=1).tolist(), [True, True])
-            self.assertGreaterEqual(fire.execution_stats()["cpu_fallback_ops"], 2)
+            self.assertEqual(fire.execution_stats()["cpu_fallback_ops"], 0)
 
 
 if __name__ == "__main__":

@@ -203,7 +203,7 @@ fn check_index_bounds(
 }
 
 #[inline]
-fn encode_scalar_f64(val: f64, dtype: DType) -> ([u8; 16], usize) {
+pub(crate) fn encode_scalar_f64(val: f64, dtype: DType) -> ([u8; 16], usize) {
     let mut buf = [0u8; 16];
     match dtype {
         DType::F64 => buf[..8].copy_from_slice(&val.to_le_bytes()),

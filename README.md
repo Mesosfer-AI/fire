@@ -6,28 +6,28 @@
   </picture>
 
   <p>
-    <img alt="Status: Private Beta v0.2.0-beta.6" src="https://img.shields.io/badge/status-private%20beta%20%28v0.2.0--beta.6%29-blue">
+    <img alt="Status: Private Beta v0.2.0-beta.7" src="https://img.shields.io/badge/status-private%20beta%20%28v0.2.0--beta.7%29-blue">
   </p>
 </div>
 
 ---
 
 > [!NOTE]
-> **Private Beta (`v0.2.0-beta.6` / Research Preview):** Fire is an active research deep learning engine in Private Beta for CUDA (`sm_70+`, verified on Tesla V100 `sm_70`, Tesla T4 `sm_75`, and NVIDIA L4 `sm_89`), OpenCL 3.0 iGPU, and CPU testing. APIs and kernel internals may still evolve before `v1.0`. See the [Private Beta onboarding guide](https://github.com/Mesosfer-AI/fire/blob/main/docs/private-beta.md) to get started.
+> **Private Beta (`v0.2.0-beta.7` / Research Preview):** Fire is an active research deep learning engine in Private Beta for CUDA (`sm_70+`, verified on Tesla V100 `sm_70`, Tesla T4 `sm_75`, and NVIDIA L4 `sm_89`), OpenCL 3.0 iGPU, and CPU testing. APIs and kernel internals may still evolve before `v1.0`. See the [Private Beta onboarding guide](https://github.com/Mesosfer-AI/fire/blob/main/docs/private-beta.md) to get started.
 
 **Fire** is a fast-compiling, memory-efficient deep learning framework written in Rust with a PyTorch-compatible Python SDK (`fire-ai`, imported as `import fire`) and native CPU, CUDA 12/13, ROCm, and OpenCL 3.0 iGPU backends.
 
-- [Private Beta (`v0.2.0-beta.6`) Onboarding Guide](https://github.com/Mesosfer-AI/fire/blob/main/docs/private-beta.md) — supported hardware matrix (`sm_70+`), prebuilt wheel install, and tester verification checklist.
+- [Private Beta (`v0.2.0-beta.7`) Onboarding Guide](https://github.com/Mesosfer-AI/fire/blob/main/docs/private-beta.md) — supported hardware matrix (`sm_70+`), prebuilt wheel install, and tester verification checklist.
 - [Python Wheel & API Guide](https://github.com/Mesosfer-AI/fire/blob/main/docs/python-release.md) — `manylinux_2_28` / Windows / macOS wheel builds, PyPI & `crates.io` packaging, native `AdamW` / `GradScaler` / KV-cache decode APIs, CUDA 12/13 auto-discovery, and GPU regression probes.
 - [Checkpoint Recovery Guide](https://github.com/Mesosfer-AI/fire/blob/main/docs/recovery.md) — bit-exact cross-process checkpoint recovery and D12 stability tests.
 
 ## Architecture
 
-Fire is structured as a 16-crate Cargo workspace (`846` domain-partitioned Rust source files under `crates/*/src/**`, CI-enforced at `< 1,650` lines and `< 85,000` bytes by `crates/fire/tests/workspace_module_hygiene.rs`) with strict separation between metadata, memory pools, compute backends, autograd, graph compilation, high-level ML subsystems, and language bindings:
+Fire is structured as a 16-crate Cargo workspace (`858` domain-partitioned Rust source files under `crates/*/src/**`, CI-enforced at `< 1,650` lines and `< 85,000` bytes by `crates/fire/tests/workspace_module_hygiene.rs`) with strict separation between metadata, memory pools, compute backends, autograd, graph compilation, high-level ML subsystems, and language bindings:
 
 - **`fire-types`**: 17 scalar dtypes (`F32`, `F64`, `F16`, `BF16`, `F8E4M3Fn`, `F8E5M2`, `Complex64`, `Complex128`, `I8`, `I16`, `I32`, `I64`, `U8`, `U16`, `U32`, `U64`, `Bool`), stack-inline `Shape` / `Strides` (`SmallVec`), `Device`, `Generator`, and structured `FireError` codes.
 - **`fire-alloc`**: 64-byte aligned CPU slab pool (`CpuSlabPool`) and active/peak/reserved `MemoryTracker`.
-- **`fire-backend`**: 347 domain-partitioned Rust modules (enforced by `module_hygiene.rs`) across CPU, CUDA 12/13 (80 standalone NVRTC kernels + `cuBLAS` / cached CUDA 12 & 13 `cuBLASLt` FP8 + SRAM Tensor-Core FlashAttention-2 + fused dual-output `sm_89+` PTX FP8 quantize + batched multi-tensor FP32 `AdamW`, Tensor-Core `Muon`, & `GradScaler` + `CudaSlabPool` / `CudaTrainingPlan` + automatic CUDA shared-library discovery), ROCm (80 HIPRTC kernels), and OpenCL 3.0 iGPU (`libloading`, zero compile-time SDK lock-in, persistent binary/PTX caching, and explicit `BackendExecutionStats` provenance).
+- **`fire-backend`**: 358 domain-partitioned Rust modules (enforced by `module_hygiene.rs`) across CPU, CUDA 12/13 (80 standalone NVRTC kernels + `cuBLAS` / cached CUDA 12 & 13 `cuBLASLt` FP8 + SRAM Tensor-Core FlashAttention-2 + fused dual-output `sm_89+` PTX FP8 quantize + batched multi-tensor FP32 `AdamW`, Tensor-Core `Muon`, & `GradScaler` + `CudaSlabPool` / `CudaTrainingPlan` + automatic CUDA shared-library discovery), ROCm (80 HIPRTC kernels), and OpenCL 3.0 iGPU (`libloading`, zero compile-time SDK lock-in, persistent binary/PTX caching, and explicit `BackendExecutionStats` provenance).
 - **`fire-tensor`**: PyTorch-semantic `Tensor` with zero-copy `view` / `transpose` / `narrow` / `expand` (`stride=0`), `storage_offset`, shared storage aliasing, storage-free `WeakStorage` autograd edges, in-place mutation version counters, reverse-mode autograd, native differentiable `F.fp8_linear` / `F.fp8_qkv_linear` and fused transformer ops (`F.qk_rope_rms_norm`, `F.softcap15_cross_entropy`, `F.residual_rms_norm`, `F.relu2`, `F.embedding_cast`), `no_grad`, AMP (`autocast`, `GradScaler`), and activation checkpointing.
 - **`fire-compile`**: Static SSA graph builder (`GraphBuilder`), pointwise fusion pass, static liveness buffer-slot planner, and `CompiledGraph` / `CompiledTrainingGraph` runtime.
 - **`fire-nn`**: `Linear`, `Float8Linear`, quantized & adapter layers (`Int8Linear`, `Int4Linear`, `Nf4Linear`, `LoRALinear`, `DoRALinear`), `RMSNorm`, `LayerNorm`, `Embedding`, `CausalSelfAttention`, `GPT`, and zero-dependency Safetensors I/O.
@@ -54,7 +54,7 @@ python3 -m venv .venv
 .venv/bin/python -m pip install --pre fire-ai
 
 # Or install a downloaded / locally built Linux wheel
-.venv/bin/python -m pip install --no-index --no-deps dist/fire_ai-0.2.0b6-py3-none-*.whl
+.venv/bin/python -m pip install --no-index --no-deps dist/fire_ai-0.2.0b7-py3-none-*.whl
 .venv/bin/python -I scripts/release_smoke.py
 .venv/bin/python -m pip install numpy
 .venv/bin/python -I scripts/release_gpu.py --out gpu.json
@@ -63,7 +63,7 @@ python3 -m venv .venv
 ```powershell
 # Windows x64 (PowerShell)
 python -m venv .venv
-.venv\Scripts\python.exe -m pip install --no-index --no-deps dist\fire_ai-0.2.0b6-py3-none-win_amd64.whl
+.venv\Scripts\python.exe -m pip install --no-index --no-deps dist\fire_ai-0.2.0b7-py3-none-win_amd64.whl
 .venv\Scripts\python.exe -I scripts\release_smoke.py
 .venv\Scripts\python.exe -m pip install numpy
 .venv\Scripts\python.exe -I scripts\release_gpu.py --out gpu.json

@@ -103,8 +103,8 @@ def var(
     return Tensor._from_handle(_ffi.get_lib().fire_var_ext(x.handle, arr, n, corr, int(bool(keepdim))))
 
 
-def max(x: Tensor, dim: int = -1, keepdim: bool = False) -> Tensor: return _reduce("max", x, dim, keepdim)
-def min(x: Tensor, dim: int = -1, keepdim: bool = False) -> tuple[Tensor, Tensor]: return x.min(dim=dim, keepdim=keepdim)
+def max(x: Tensor, dim: int | None = None, keepdim: bool = False) -> Tensor: return x.max(dim=dim, keepdim=keepdim)
+def min(x: Tensor, dim: int | None = None, keepdim: bool = False) -> Any: return x.min(dim=dim, keepdim=keepdim)
 def argmax(x: Tensor, dim: int = -1, keepdim: bool = False) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_op_argmax(x.handle, int(dim), int(bool(keepdim))))
 def argmin(x: Tensor, dim: int = -1, keepdim: bool = False) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_argmin(x.handle, int(dim), int(bool(keepdim))))
 

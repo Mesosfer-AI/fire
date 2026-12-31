@@ -18,11 +18,11 @@ use crate::TensorView;
 const _: () = assert!(BLOCK_1D == 256);
 const MAX_GRID_X: usize = 65_535;
 
-/// Standalone zero-`#include` HIPRTC C++ source for `fire_hip_argext`
-/// (256-thread shared-memory binary tree reduction across all 15 non-complex dtypes).
-pub(crate) const HIP_ARGEXT_SRC: &str = concat!(
-    hip_dtype_header_str!(),
-    r#"
+macro_rules! hip_argext_helpers_str {
+    () => {
+        concat!(
+            hip_dtype_header_str!(),
+            r#"
 __device__ __forceinline__ unsigned long long fire_argext_f64_to_u64(double d) {
     union { unsigned long long i; double f; } x; x.f = d; return x.i;
 }
@@ -67,6 +67,16 @@ __device__ __forceinline__ unsigned long long fire_argext_key_u64(
 __device__ __forceinline__ int fire_argext_better(unsigned long long ck, int ci, unsigned long long bk, int bi) {
     return (ci >= 0) && (bi < 0 || ck > bk || (ck == bk && ci < bi));
 }
+"#
+        )
+    };
+}
+
+/// Standalone zero-`#include` HIPRTC C++ source for `fire_hip_argext`
+/// (256-thread shared-memory binary tree reduction across all 15 non-complex dtypes).
+pub(crate) const HIP_ARGEXT_SRC: &str = concat!(
+    hip_argext_helpers_str!(),
+    r#"
 extern "C" __global__ void fire_hip_argext(
     const unsigned char* __restrict__ src, int* __restrict__ out, unsigned long long src_off,
     unsigned long long outer, unsigned long long axis, unsigned long long inner, int dt, int is_min
@@ -98,6 +108,65 @@ extern "C" __global__ void fire_hip_argext(
             __syncthreads();
         }
         if (tid == 0u) out[slice] = s_idxs[0];
+        __syncthreads();
+    }
+}
+"#
+);
+
+/// Standalone zero-`#include` HIPRTC C++ source for `fire_hip_argext_val`
+/// (1-pass `max_dim`/`min_dim` returning winning element bytes and `I32` indices).
+pub(crate) const HIP_ARGEXT_VAL_SRC: &str = concat!(
+    hip_argext_helpers_str!(),
+    r#"
+extern "C" __global__ void fire_hip_argext_val(
+    const unsigned char* __restrict__ src,
+    unsigned char* __restrict__ out_vals,
+    int* __restrict__ out_idxs,
+    unsigned long long src_off,
+    unsigned long long outer,
+    unsigned long long axis,
+    unsigned long long inner,
+    unsigned int elem_bytes,
+    int dt,
+    int is_min
+) {
+    __shared__ unsigned long long s_keys[256];
+    __shared__ int s_idxs[256];
+    unsigned long long total_slices = outer * inner;
+    unsigned int tid = threadIdx.x;
+    for (unsigned long long slice = (unsigned long long)blockIdx.x; slice < total_slices; slice += (unsigned long long)gridDim.x) {
+        unsigned long long o = slice / inner, i = slice - o * inner;
+        unsigned long long base = src_off + o * axis * inner + i, best_key = 0ULL;
+        int best_idx = -1;
+        for (unsigned long long k = (unsigned long long)tid; k < axis; k += 256ULL) {
+            unsigned long long ck = fire_argext_key_u64(src, base + k * inner, dt, is_min);
+            if (fire_argext_better(ck, (int)k, best_key, best_idx)) { best_key = ck; best_idx = (int)k; }
+        }
+        s_keys[tid] = best_key;
+        s_idxs[tid] = best_idx;
+        __syncthreads();
+        for (unsigned int off = 128u; off > 0u; off >>= 1u) {
+            if (tid < off) {
+                unsigned long long ok = s_keys[tid + off];
+                int oi = s_idxs[tid + off];
+                if (fire_argext_better(ok, oi, s_keys[tid], s_idxs[tid])) {
+                    s_keys[tid] = ok;
+                    s_idxs[tid] = oi;
+                }
+            }
+            __syncthreads();
+        }
+        if (tid == 0u) {
+            int win_idx = s_idxs[0];
+            out_idxs[slice] = win_idx;
+            unsigned long long eb = (unsigned long long)elem_bytes;
+            unsigned long long src_b = (base + (unsigned long long)win_idx * inner) * eb;
+            unsigned long long dst_b = slice * eb;
+            for (unsigned long long b = 0ULL; b < eb; ++b) {
+                out_vals[dst_b + b] = src[src_b + b];
+            }
+        }
         __syncthreads();
     }
 }
@@ -186,6 +255,49 @@ fn simulate_argext_host(
         }
     }
     Ok(out)
+}
+
+fn simulate_argext_val_host(
+    raw: &[u8],
+    src_off: usize,
+    dims: [usize; 3],
+    dtype: DType,
+    is_min: bool,
+) -> FireResult<(Vec<u8>, Vec<u8>)> {
+    let [outer, axis, inner] = dims;
+    let eb = dtype.byte_size();
+    let req = outer
+        .checked_mul(axis)
+        .and_then(|v| v.checked_mul(inner))
+        .and_then(|v| src_off.checked_add(v))
+        .and_then(|v| v.checked_mul(eb))
+        .ok_or_else(|| FireError::OutOfBounds("argext_val: host simulation overflow".into()))?;
+    if raw.len() < req {
+        return Err(FireError::ShapeMismatch(format!(
+            "argext_val: len {} < {req}",
+            raw.len()
+        )));
+    }
+    let slices = outer.saturating_mul(inner);
+    let mut vals = Vec::with_capacity(slices.saturating_mul(eb));
+    let mut idxs = Vec::with_capacity(slices.saturating_mul(4));
+    for o in 0..outer {
+        for i in 0..inner {
+            let base = src_off + o * axis * inner + i;
+            let (mut best_key, mut best_idx) = (0u64, -1i32);
+            for k in 0..axis {
+                let ck = elem_argext_key_u64(raw, base + k * inner, dtype, is_min);
+                let ci = k as i32;
+                if best_idx < 0 || ck > best_key || (ck == best_key && ci < best_idx) {
+                    (best_key, best_idx) = (ck, ci);
+                }
+            }
+            let win = (base + (best_idx as usize) * inner) * eb;
+            vals.extend_from_slice(&raw[win..win + eb]);
+            idxs.extend_from_slice(&best_idx.to_le_bytes());
+        }
+    }
+    Ok((vals, idxs))
 }
 
 impl RocmContext {
@@ -278,6 +390,108 @@ impl RocmContext {
             out.write_from_host_bytes(&out_bytes)?;
         }
         Ok((out_shape, out))
+    }
+
+    /// Runs `max(dim)` (`is_min == false`) or `min(dim)` (`is_min == true`) in 1 pass natively on
+    /// ROCm across all 15 non-complex dtypes, returning `(out_shape, vals_buf, i32_indices_buf)`.
+    pub fn run_argext_val_rocm(
+        &self,
+        x: TensorView<'_>,
+        dim: usize,
+        keepdim: bool,
+        is_min: bool,
+    ) -> FireResult<(Shape, RocmBuffer, RocmBuffer)> {
+        const OP: &str = "RocmContext::run_argext_val_rocm";
+        let op = if is_min { "min" } else { "max" };
+        if x.dtype.is_complex() {
+            return Err(FireError::DTypeMismatch(format!(
+                "{OP}: unsupported complex {}",
+                x.dtype
+            )));
+        }
+        let mut dt_i32 = wave13_dtype17_code(x.dtype);
+        let _ = require_rocm_view_w13(self, &x, OP, "x")?;
+        let out_shape = crate::cpu::reduce::reduce_output_shape(x.shape, dim, keepdim)?;
+        let dims = x.shape.dims();
+        let axis = dims[dim];
+        if axis == 0 {
+            return Err(FireError::InvalidArgument(format!(
+                "Cannot compute {op} over an empty dimension"
+            )));
+        }
+        i32::try_from(axis - 1).map_err(|_| {
+            FireError::InvalidArgument(format!("{OP}: {op} axis {axis} overflows I32"))
+        })?;
+        let out_numel = out_shape.checked_numel()?;
+        if out_numel == 0 {
+            return Ok((out_shape, self.alloc_zeroed(0)?, self.alloc_zeroed(0)?));
+        }
+
+        let (x_buf, x_off_sz) = ensure_contiguous_rocm_w13(self, &x, OP, "x")?;
+        let prod = |s: &[usize]| -> FireResult<usize> {
+            s.iter()
+                .try_fold(1usize, |a, &d| a.checked_mul(d))
+                .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: dim overflow")))
+        };
+        let (outer, inner) = (prod(&dims[..dim])?, prod(&dims[dim + 1..])?);
+        let slices = outer
+            .checked_mul(inner)
+            .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: slice overflow")))?;
+
+        let eb = x.dtype.byte_size();
+        let out_vals = self.pool.alloc_uninit(checked_bytes(out_numel, eb, OP)?)?;
+        let out_idxs = self.pool.alloc_uninit(checked_bytes(out_numel, 4, OP)?)?;
+        let mut sp = x_buf.device_ptr();
+        let mut vp = out_vals.device_ptr();
+        let mut ip = out_idxs.device_ptr();
+        let mut soff = checked_u64(x_off_sz, OP, "src_off")?;
+        let mut o_u64 = checked_u64(outer, OP, "outer")?;
+        let mut a_u64 = checked_u64(axis, OP, "axis")?;
+        let mut i_u64 = checked_u64(inner, OP, "inner")?;
+        let mut eb_u32 = checked_u32(eb, OP, "elem_bytes")?;
+        let mut min_i32 = i32::from(is_min);
+        let gx = checked_u32(slices.min(MAX_GRID_X), OP, "grid_x")?;
+        let mut args = [
+            arg_ptr(&mut sp),
+            arg_ptr(&mut vp),
+            arg_ptr(&mut ip),
+            arg_ptr(&mut soff),
+            arg_ptr(&mut o_u64),
+            arg_ptr(&mut a_u64),
+            arg_ptr(&mut i_u64),
+            arg_ptr(&mut eb_u32),
+            arg_ptr(&mut dt_i32),
+            arg_ptr(&mut min_i32),
+        ];
+        // SAFETY: `x_buf`, `out_vals`, and `out_idxs` belong to `self.pool` with validated
+        // capacities; `args` matches `fire_hip_argext_val` in `HIP_ARGEXT_VAL_SRC`.
+        unsafe {
+            self.launch_cached_kernel(
+                "fire_hip_argext_val",
+                HIP_ARGEXT_VAL_SRC,
+                &[],
+                [gx, 1, 1],
+                [BLOCK_1D, 1, 1],
+                0,
+                &mut args,
+            )?;
+        }
+        let cur = current_rocm_stream(self.ordinal());
+        if is_mock_rocm(self)
+            && !is_rocm_capture_active(self.ordinal(), cur.stream_id(), cur.raw_handle())
+        {
+            let src_bytes = x_buf.as_buf().read_to_host_bytes()?;
+            let (val_bytes, idx_bytes) = simulate_argext_val_host(
+                &src_bytes,
+                x_off_sz,
+                [outer, axis, inner],
+                x.dtype,
+                is_min,
+            )?;
+            out_vals.write_from_host_bytes(&val_bytes)?;
+            out_idxs.write_from_host_bytes(&idx_bytes)?;
+        }
+        Ok((out_shape, out_vals, out_idxs))
     }
 }
 

@@ -50,6 +50,15 @@ pub extern "C" fn fire_tensor_add_scalar_inplace(t: u64, val: f64) -> c_int {
     })
 }
 
+/// In-place exact `i64` scalar addition `t += val` for integer tensors.
+#[no_mangle]
+pub extern "C" fn fire_tensor_add_scalar_i64_inplace(t: u64, val: i64) -> c_int {
+    catch_status(|| {
+        let _ = get_tensor(t)?.add_scalar_i64_(val)?;
+        Ok(())
+    })
+}
+
 /// In-place scaled subtraction `t -= alpha * other` (`torch.Tensor.sub_`).
 #[no_mangle]
 pub extern "C" fn fire_tensor_sub_inplace(t: u64, other: u64, alpha: f64) -> c_int {
@@ -70,6 +79,15 @@ pub extern "C" fn fire_tensor_sub_scalar_inplace(t: u64, val: f64) -> c_int {
     })
 }
 
+/// In-place exact `i64` scalar subtraction `t -= val` for integer tensors.
+#[no_mangle]
+pub extern "C" fn fire_tensor_sub_scalar_i64_inplace(t: u64, val: i64) -> c_int {
+    catch_status(|| {
+        let _ = get_tensor(t)?.sub_scalar_i64_(val)?;
+        Ok(())
+    })
+}
+
 /// In-place elementwise multiplication `t *= other` (`torch.Tensor.mul_`).
 #[no_mangle]
 pub extern "C" fn fire_tensor_mul_inplace(t: u64, other: u64) -> c_int {
@@ -86,6 +104,15 @@ pub extern "C" fn fire_tensor_mul_inplace(t: u64, other: u64) -> c_int {
 pub extern "C" fn fire_tensor_mul_scalar_inplace(t: u64, val: f64) -> c_int {
     catch_status(|| {
         let _ = get_tensor(t)?.mul_scalar_(val)?;
+        Ok(())
+    })
+}
+
+/// In-place exact `i64` scalar multiplication `t *= val` for integer tensors.
+#[no_mangle]
+pub extern "C" fn fire_tensor_mul_scalar_i64_inplace(t: u64, val: i64) -> c_int {
+    catch_status(|| {
+        let _ = get_tensor(t)?.mul_scalar_i64_(val)?;
         Ok(())
     })
 }
