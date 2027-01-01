@@ -78,7 +78,7 @@ pub(crate) const HIP_ARGEXT_SRC: &str = concat!(
     hip_argext_helpers_str!(),
     r#"
 extern "C" __global__ void fire_hip_argext(
-    const unsigned char* __restrict__ src, int* __restrict__ out, unsigned long long src_off,
+    const unsigned char* __restrict__ src, long long* __restrict__ out, unsigned long long src_off,
     unsigned long long outer, unsigned long long axis, unsigned long long inner, int dt, int is_min
 ) {
     __shared__ unsigned long long s_keys[256];
@@ -107,7 +107,7 @@ extern "C" __global__ void fire_hip_argext(
             }
             __syncthreads();
         }
-        if (tid == 0u) out[slice] = s_idxs[0];
+        if (tid == 0u) out[slice] = (long long)s_idxs[0];
         __syncthreads();
     }
 }
@@ -115,14 +115,14 @@ extern "C" __global__ void fire_hip_argext(
 );
 
 /// Standalone zero-`#include` HIPRTC C++ source for `fire_hip_argext_val`
-/// (1-pass `max_dim`/`min_dim` returning winning element bytes and `I32` indices).
+/// (1-pass `max_dim`/`min_dim` returning winning element bytes and `I64` indices).
 pub(crate) const HIP_ARGEXT_VAL_SRC: &str = concat!(
     hip_argext_helpers_str!(),
     r#"
 extern "C" __global__ void fire_hip_argext_val(
     const unsigned char* __restrict__ src,
     unsigned char* __restrict__ out_vals,
-    int* __restrict__ out_idxs,
+    long long* __restrict__ out_idxs,
     unsigned long long src_off,
     unsigned long long outer,
     unsigned long long axis,
@@ -159,7 +159,7 @@ extern "C" __global__ void fire_hip_argext_val(
         }
         if (tid == 0u) {
             int win_idx = s_idxs[0];
-            out_idxs[slice] = win_idx;
+            out_idxs[slice] = (long long)win_idx;
             unsigned long long eb = (unsigned long long)elem_bytes;
             unsigned long long src_b = (base + (unsigned long long)win_idx * inner) * eb;
             unsigned long long dst_b = slice * eb;
@@ -239,7 +239,7 @@ fn simulate_argext_host(
             raw.len()
         )));
     }
-    let mut out = Vec::with_capacity(outer.saturating_mul(inner).saturating_mul(4));
+    let mut out = Vec::with_capacity(outer.saturating_mul(inner).saturating_mul(8));
     for o in 0..outer {
         for i in 0..inner {
             let base = src_off + o * axis * inner + i;
@@ -251,7 +251,7 @@ fn simulate_argext_host(
                     (best_key, best_idx) = (ck, ci);
                 }
             }
-            out.extend_from_slice(&best_idx.to_le_bytes());
+            out.extend_from_slice(&i64::from(best_idx).to_le_bytes());
         }
     }
     Ok(out)
@@ -280,7 +280,7 @@ fn simulate_argext_val_host(
     }
     let slices = outer.saturating_mul(inner);
     let mut vals = Vec::with_capacity(slices.saturating_mul(eb));
-    let mut idxs = Vec::with_capacity(slices.saturating_mul(4));
+    let mut idxs = Vec::with_capacity(slices.saturating_mul(8));
     for o in 0..outer {
         for i in 0..inner {
             let base = src_off + o * axis * inner + i;
@@ -294,7 +294,7 @@ fn simulate_argext_val_host(
             }
             let win = (base + (best_idx as usize) * inner) * eb;
             vals.extend_from_slice(&raw[win..win + eb]);
-            idxs.extend_from_slice(&best_idx.to_le_bytes());
+            idxs.extend_from_slice(&i64::from(best_idx).to_le_bytes());
         }
     }
     Ok((vals, idxs))
@@ -302,7 +302,7 @@ fn simulate_argext_val_host(
 
 impl RocmContext {
     /// Runs `argmax` (`is_min == false`) or `argmin` (`is_min == true`) along `dim` natively on
-    /// ROCm across all 15 non-complex dtypes, returning `(out_shape, i32_indices_buf)`.
+    /// ROCm across all 15 non-complex dtypes, returning `(out_shape, i64_indices_buf)`.
     pub fn run_argext_rocm(
         &self,
         x: TensorView<'_>,
@@ -347,7 +347,7 @@ impl RocmContext {
             .checked_mul(inner)
             .ok_or_else(|| FireError::InvalidArgument(format!("{OP}: slice overflow")))?;
 
-        let out = self.pool.alloc_uninit(checked_bytes(out_numel, 4, OP)?)?;
+        let out = self.pool.alloc_uninit(checked_bytes(out_numel, 8, OP)?)?;
         let mut sp = x_buf.device_ptr();
         let mut op_ptr = out.device_ptr();
         let mut soff = checked_u64(x_off_sz, OP, "src_off")?;
@@ -367,7 +367,7 @@ impl RocmContext {
             arg_ptr(&mut min_i32),
         ];
         // SAFETY: `x_buf` and `out` belong to `self.pool` with validated capacities covering
-        // `x_off_sz + outer * axis * inner` inputs and `slices` `i32` outputs; `args` matches
+        // `x_off_sz + outer * axis * inner` inputs and `slices` `i64` outputs; `args` matches
         // `fire_hip_argext` in `HIP_ARGEXT_SRC`.
         unsafe {
             self.launch_cached_kernel(
@@ -393,7 +393,7 @@ impl RocmContext {
     }
 
     /// Runs `max(dim)` (`is_min == false`) or `min(dim)` (`is_min == true`) in 1 pass natively on
-    /// ROCm across all 15 non-complex dtypes, returning `(out_shape, vals_buf, i32_indices_buf)`.
+    /// ROCm across all 15 non-complex dtypes, returning `(out_shape, vals_buf, i64_indices_buf)`.
     pub fn run_argext_val_rocm(
         &self,
         x: TensorView<'_>,
@@ -440,7 +440,7 @@ impl RocmContext {
 
         let eb = x.dtype.byte_size();
         let out_vals = self.pool.alloc_uninit(checked_bytes(out_numel, eb, OP)?)?;
-        let out_idxs = self.pool.alloc_uninit(checked_bytes(out_numel, 4, OP)?)?;
+        let out_idxs = self.pool.alloc_uninit(checked_bytes(out_numel, 8, OP)?)?;
         let mut sp = x_buf.device_ptr();
         let mut vp = out_vals.device_ptr();
         let mut ip = out_idxs.device_ptr();
@@ -507,12 +507,12 @@ mod tests {
     use crate::rocm::RocmContext;
     use crate::{execution_stats, run_argmax, run_argmin, StorageBuffer, TensorView};
 
-    fn i32s(b: &[u8]) -> Vec<i32> {
-        b.as_chunks::<4>()
+    fn i64s(b: &[u8]) -> Vec<i64> {
+        b.as_chunks::<8>()
             .0
             .iter()
             .copied()
-            .map(i32::from_le_bytes)
+            .map(i64::from_le_bytes)
             .collect()
     }
 
@@ -531,7 +531,7 @@ mod tests {
         dt: DType,
         enc: impl Fn(T) -> [u8; N],
         vals: &[T],
-        (emax, emin): (i32, i32),
+        (emax, emin): (i64, i64),
     ) {
         let bytes: Vec<u8> = vals.iter().copied().flat_map(enc).collect();
         let (sh, st) = (Shape::new(&[vals.len()]), Strides::new(&[1]));
@@ -540,8 +540,8 @@ mod tests {
         let (s_mx, mx) = c.run_argext_rocm(v, 0, true, false).expect("mx");
         let (s_mn, mn) = c.run_argext_rocm(v, 0, false, true).expect("mn");
         assert_eq!((s_mx.dims(), s_mn.dims()), (&[1][..], &[][..]));
-        assert_eq!(i32s(&mx.read_to_host_bytes().expect("d2h")), vec![emax]);
-        assert_eq!(i32s(&mn.read_to_host_bytes().expect("d2h")), vec![emin]);
+        assert_eq!(i64s(&mx.read_to_host_bytes().expect("d2h")), vec![emax]);
+        assert_eq!(i64s(&mn.read_to_host_bytes().expect("d2h")), vec![emin]);
     }
 
     #[test]
@@ -651,8 +651,8 @@ mod tests {
         let (s_mx, mx) = c.run_argext_rocm(view, 1, true, false).expect("mx");
         let (s_mn, mn) = c.run_argext_rocm(view, 1, false, true).expect("mn");
         assert_eq!((s_mx.dims(), s_mn.dims()), (&[3, 1][..], &[3][..]));
-        assert_eq!(i32s(&mx.read_to_host_bytes().expect("d2h")), vec![1, 0, 1]);
-        assert_eq!(i32s(&mn.read_to_host_bytes().expect("d2h")), vec![0, 1, 0]);
+        assert_eq!(i64s(&mx.read_to_host_bytes().expect("d2h")), vec![1, 0, 1]);
+        assert_eq!(i64s(&mn.read_to_host_bytes().expect("d2h")), vec![0, 1, 0]);
 
         let (sz_sh, sz_st) = (Shape::new(&[0, 3]), Strides::new(&[3, 1]));
         let (s_empty, b_empty) = c
@@ -687,7 +687,7 @@ mod tests {
         let (sh, st) = (Shape::new(&[2, v]), Strides::new(&[v, 1]));
         let bv = StorageBuffer::Rocm(ctx.alloc_from_bytes(&bytes).expect("v"));
         let view = tv(&bv, &sh, &st, DType::F32);
-        let got = |b: &StorageBuffer| i32s(&b.copy_to_host_bytes().expect("d2h"));
+        let got = |b: &StorageBuffer| i64s(&b.copy_to_host_bytes().expect("d2h"));
 
         let before = execution_stats();
         let lt_before = mock_rocm_launch_count();
@@ -711,7 +711,7 @@ mod tests {
         let la = mock_rocm_launch_count();
         graph.capture_end().expect("end");
         set_current_rocm_stream(prev);
-        assert_eq!((cap_sh.dims(), cap_buf.len()), (&[2][..], 8));
+        assert_eq!((cap_sh.dims(), cap_buf.len()), (&[2][..], 16));
         assert!(la > lb);
         let unavail =
             crate::dispatch_cuda_rocm::ensure_discrete_gpu_ready(Device::Rocm(usize::MAX));

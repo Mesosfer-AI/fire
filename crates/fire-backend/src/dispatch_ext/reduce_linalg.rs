@@ -186,7 +186,7 @@ pub fn run_var_ext(
     }
 }
 
-/// Dispatches `min(dim)` returning `(shape, values, i32_indices)` across all 15 non-complex dtypes.
+/// Dispatches `min(dim)` returning `(shape, values, i64_indices)` across all 15 non-complex dtypes.
 pub fn run_min_dim(
     x: TensorView<'_>,
     dim: usize,
@@ -232,7 +232,7 @@ pub fn run_min_dim(
             Ok((
                 shape.clone(),
                 meta::empty_output(&shape, x.dtype),
-                meta::empty_output(&shape, DType::I32),
+                meta::empty_output(&shape, DType::I64),
             ))
         }
         Device::Cuda(ord) => {
@@ -250,7 +250,7 @@ pub fn run_min_dim(
     }
 }
 
-/// Dispatches `max(dim)` returning `(shape, values, i32_indices)` across all 15 non-complex dtypes.
+/// Dispatches `max(dim)` returning `(shape, values, i64_indices)` across all 15 non-complex dtypes.
 pub fn run_max_dim(
     x: TensorView<'_>,
     dim: usize,
@@ -296,7 +296,7 @@ pub fn run_max_dim(
             Ok((
                 shape.clone(),
                 meta::empty_output(&shape, x.dtype),
-                meta::empty_output(&shape, DType::I32),
+                meta::empty_output(&shape, DType::I64),
             ))
         }
         Device::Cuda(ord) => {
@@ -314,7 +314,7 @@ pub fn run_max_dim(
     }
 }
 
-/// Dispatches `argmin(dim)` returning compact `I32` indices.
+/// Dispatches `argmin(dim)` returning `I64` indices.
 pub fn run_argmin(
     x: TensorView<'_>,
     dim: usize,
@@ -353,7 +353,7 @@ pub fn run_argmin(
                 ));
             }
             record_meta_op();
-            Ok((shape.clone(), meta::empty_output(&shape, DType::I32)))
+            Ok((shape.clone(), meta::empty_output(&shape, DType::I64)))
         }
         Device::Cuda(ord) => {
             let ctx = cuda::cuda_context_for_ordinal(ord)?;

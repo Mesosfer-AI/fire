@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from collections import namedtuple
 from ctypes import byref, c_size_t, c_uint64
 from typing import Any, Sequence
+
+_ValuesIndices = namedtuple("values_indices", ("values", "indices"))
 
 from . import _ffi, _indexing, _tensor_ext, factories
 from .factories import (
@@ -242,23 +245,21 @@ class Tensor(_tensor_ext.TensorHpMixin):
         from . import ops
         return ops.var(self, dim=dim, correction=correction, keepdim=keepdim, unbiased=unbiased)
 
-    def max(self, dim: int | None = None, keepdim: bool = False) -> Tensor:
-        if dim is None:
-            out = Tensor._from_handle(_ffi.get_lib().fire_op_max_all(self._handle))
-            return out.reshape((1,) * self.ndim) if (keepdim and self.ndim > 0) else out
-        return Tensor._from_handle(_ffi.get_lib().fire_op_reduce(3, self._handle, int(dim), int(bool(keepdim))))
+    def max(self, dim: int | None = None, keepdim: bool = False) -> Any: return self._extremum(True, dim, keepdim)
+    def min(self, dim: int | None = None, keepdim: bool = False) -> Any: return self._extremum(False, dim, keepdim)
     def argmax(self, dim: int = -1, keepdim: bool = False) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_op_argmax(self._handle, int(dim), int(bool(keepdim))))
     def argmin(self, dim: int = -1, keepdim: bool = False) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_argmin(self._handle, int(dim), int(bool(keepdim))))
     def softmax(self, dim: int = -1) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_op_softmax(self._handle, int(dim), 0))
     def log_softmax(self, dim: int = -1) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_op_softmax(self._handle, int(dim), 1))
 
-    def min(self, dim: int | None = None, keepdim: bool = False) -> Any:
+    def _extremum(self, is_max: bool, dim: int | None, keepdim: bool) -> Any:
+        lib = _ffi.get_lib()
         if dim is None:
-            out = Tensor._from_handle(_ffi.get_lib().fire_op_min_all(self._handle))
+            out = Tensor._from_handle((lib.fire_op_max_all if is_max else lib.fire_op_min_all)(self._handle))
             return out.reshape((1,) * self.ndim) if (keepdim and self.ndim > 0) else out
         idx_h = c_uint64(0)
-        val_h = _ffi.check_handle(_ffi.get_lib().fire_min_dim(self._handle, int(dim), int(bool(keepdim)), byref(idx_h)))
-        return (Tensor(val_h), Tensor(int(idx_h.value)))
+        val_h = (lib.fire_max_dim if is_max else lib.fire_min_dim)(self._handle, int(dim), int(bool(keepdim)), byref(idx_h))
+        return _ValuesIndices(*_ffi.wrap_handles_safe((val_h, idx_h.value), Tensor._from_handle))
 
     def vector_norm(self, ord: float | str = 2.0, dim: int | Sequence[int] | None = None, keepdim: bool = False) -> Tensor:
         from . import ops

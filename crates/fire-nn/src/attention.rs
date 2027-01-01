@@ -914,16 +914,16 @@ impl GPT {
             for step in 0..max_new_tokens {
                 let seq = logits.dims()[1];
                 let last_logits = logits.narrow(1, seq - 1, 1)?.squeeze_dim(1)?;
-                let next_i32 = last_logits.argmax_dim(-1, true)?;
-                let next_out = if prompt_dtype == DType::I32 {
-                    next_i32.clone()
+                let next_tok = last_logits.argmax_dim(-1, true)?;
+                let next_out = if prompt_dtype == DType::I64 {
+                    next_tok.clone()
                 } else {
-                    next_i32.to_dtype(prompt_dtype)?
+                    next_tok.to_dtype(prompt_dtype)?
                 };
                 generated.push(next_out);
 
                 if step + 1 < max_new_tokens {
-                    logits = self.forward_logits(&next_i32, Some(&mut cache))?;
+                    logits = self.forward_logits(&next_tok, Some(&mut cache))?;
                 }
             }
 

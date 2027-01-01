@@ -436,7 +436,7 @@ fn masked_argext_impl(
     }
 }
 
-/// Returns `DType::I32` indices of masked maximum elements along `dim` (or flattened tensor when
+/// Returns `DType::I64` indices of masked maximum elements along `dim` (or flattened tensor when
 /// `dim` is `None`), matching `torch.masked.argmax`.
 pub fn masked_argmax(
     input: &Tensor,
@@ -447,7 +447,7 @@ pub fn masked_argmax(
     masked_argext_impl("masked_argmax", input, dim, keepdim, mask, true)
 }
 
-/// Returns `DType::I32` indices of masked minimum elements along `dim` (or flattened tensor when
+/// Returns `DType::I64` indices of masked minimum elements along `dim` (or flattened tensor when
 /// `dim` is `None`), matching `torch.masked.argmin`.
 pub fn masked_argmin(
     input: &Tensor,

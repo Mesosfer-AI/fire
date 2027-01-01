@@ -1500,11 +1500,11 @@ fn comp_masked_tensor_and_reductions_nan_isolation_and_gradcheck() -> FireResult
         cpu,
     )?;
     assert_eq!(
-        masked_argmax(&arg_x, Some(1), false, Some(&mask))?.to_i32_vec()?,
+        masked_argmax(&arg_x, Some(1), false, Some(&mask))?.to_i64_vec()?,
         vec![2, 2]
     );
     assert_eq!(
-        masked_argmin(&arg_x, Some(1), false, Some(&mask))?.to_i32_vec()?,
+        masked_argmin(&arg_x, Some(1), false, Some(&mask))?.to_i64_vec()?,
         vec![0, 1]
     );
 

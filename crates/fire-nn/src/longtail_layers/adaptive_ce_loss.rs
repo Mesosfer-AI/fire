@@ -674,7 +674,7 @@ impl AdaptiveLogSoftmaxWithLoss {
         no_grad(|| -> FireResult<Tensor> {
             let head_logits = self.head.forward(&input_2d)?;
             let head_arg = head_logits.argmax_dim(1, false)?;
-            let mut preds: Vec<i64> = head_arg.to_i32_vec()?.into_iter().map(i64::from).collect();
+            let mut preds: Vec<i64> = head_arg.to_i64_vec()?;
             let tail_rows: Vec<i64> = preds
                 .iter()
                 .enumerate()
@@ -685,7 +685,7 @@ impl AdaptiveLogSoftmaxWithLoss {
             }
             if tail_rows.len() == n {
                 let full_lp = self.full_log_prob_from_head(&input_2d, &head_logits)?;
-                let full_arg = full_lp.argmax_dim(1, false)?.to_dtype(DType::I64)?;
+                let full_arg = full_lp.argmax_dim(1, false)?;
                 return if unbatched {
                     full_arg.squeeze_dim(0)
                 } else {
@@ -696,12 +696,7 @@ impl AdaptiveLogSoftmaxWithLoss {
             let sub_in = input_2d.index_select(0, &rows_idx)?;
             let sub_head = head_logits.index_select(0, &rows_idx)?;
             let sub_lp = self.full_log_prob_from_head(&sub_in, &sub_head)?;
-            let sub_preds: Vec<i64> = sub_lp
-                .argmax_dim(1, false)?
-                .to_i32_vec()?
-                .into_iter()
-                .map(i64::from)
-                .collect();
+            let sub_preds = sub_lp.argmax_dim(1, false)?.to_i64_vec()?;
             for (&row_i, pred) in tail_rows.iter().zip(sub_preds) {
                 preds[row_i as usize] = pred;
             }

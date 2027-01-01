@@ -431,7 +431,7 @@ fn wave1_shape_and_indexing_backward_gradients() {
         .with_requires_grad(true);
     let (tv, ti) = tx.topk(2, 0, true, true).unwrap();
     assert_eq!(tv.to_f32_vec().unwrap(), vec![5.0, 3.0]);
-    assert_eq!(ti.to_i32_vec().unwrap(), vec![2, 0]);
+    assert_eq!(ti.to_i64_vec().unwrap(), vec![2, 0]);
     weighted_loss(&tv, &[10.0, 20.0]).backward().unwrap();
     assert_allclose(
         "topk_grad",
@@ -444,9 +444,9 @@ fn wave1_shape_and_indexing_backward_gradients() {
     tx.zero_grad();
     let (sv, si) = tx.sort(0, false).unwrap();
     assert_eq!(sv.to_f32_vec().unwrap(), vec![1.0, 2.0, 3.0, 5.0]);
-    assert_eq!(si.to_i32_vec().unwrap(), vec![1, 3, 0, 2]);
+    assert_eq!(si.to_i64_vec().unwrap(), vec![1, 3, 0, 2]);
     assert_eq!(
-        tx.argsort(0, false).unwrap().to_i32_vec().unwrap(),
+        tx.argsort(0, false).unwrap().to_i64_vec().unwrap(),
         vec![1, 3, 0, 2]
     );
     weighted_loss(&sv, &[1.0, 2.0, 3.0, 4.0])
@@ -585,7 +585,7 @@ fn wave1_dtypes_factories_comparisons_and_generator_replay() {
     let m1 = probs
         .multinomial(3, false, &mut g)
         .unwrap()
-        .to_i32_vec()
+        .to_i64_vec()
         .unwrap();
     assert_eq!(m1.len(), 3);
     // Without replacement: all drawn indices must be distinct and in 0..4.
@@ -610,7 +610,7 @@ fn wave1_dtypes_factories_comparisons_and_generator_replay() {
     let m2 = probs
         .multinomial(3, false, &mut g)
         .unwrap()
-        .to_i32_vec()
+        .to_i64_vec()
         .unwrap();
     assert_eq!(r1, r2);
     assert_eq!(ri1, ri2);
@@ -712,7 +712,7 @@ fn wave1_invalid_error_contracts_and_igpu_parity() {
         5e-5,
         5e-5,
     );
-    assert_eq!(ti_gpu.to_i32_vec().unwrap(), ti_cpu.to_i32_vec().unwrap());
+    assert_eq!(ti_gpu.to_i64_vec().unwrap(), ti_cpu.to_i64_vec().unwrap());
 
     let w = [1.0, 2.0, 3.0, 4.0];
     weighted_loss(&tv_cpu, &w).backward().unwrap();
@@ -994,7 +994,7 @@ fn wave1_remediation_i64_precision_and_edge_cases() {
     assert!(tv0.dims().is_empty());
     assert!(ti0.dims().is_empty());
     assert_eq!(tv0.item_f32().unwrap(), 3.5);
-    assert_eq!(ti0.to_i32_vec().unwrap(), vec![0]);
+    assert_eq!(ti0.to_i64_vec().unwrap(), vec![0]);
     let (sv0, si0) = s0.sort(0, false).unwrap();
     assert!(sv0.dims().is_empty());
     assert!(si0.dims().is_empty());

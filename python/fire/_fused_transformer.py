@@ -53,6 +53,9 @@ def linear_fp32_grad(
             f"linear_fp32_grad: incompatible shapes input={tuple(x.shape)} weight={tuple(w.shape)}",
             code="SHAPE_MISMATCH",
         )
+    cast = _autocast_input(x, w)
+    if cast is not x:  # Float8Linear rule: under autocast fp32_out promotes only f16 outputs
+        fp32_out, x = fp32_out and str(cast.dtype) == "f16", cast
     if _is_cuda(x) and _is_cuda(w) and str(x.device) == str(w.device) and str(x.dtype) in ("f16", "bf16") and str(w.dtype) == "f32":
         out = x.linear_fp32_grad(w, bool(fp32_out))
         if bias is not None:
@@ -263,13 +266,11 @@ def _iter_modules(root: Any) -> Iterator[Any]:
                 queue.append(child)
 
 def _fp32_weight_linear_forward(layer: Any, x: Tensor, *, fp32_out: bool) -> Tensor:
-    bias = getattr(layer, "bias", None)
-    if str(x.dtype) in ("f16", "bf16"):
-        return linear_fp32_grad(x, layer.weight, bias, fp32_out=fp32_out)
-    return _linear_general(x, layer.weight, bias, fp32_out=fp32_out)
+    # Its own fallback is _linear_general, so f32 inputs can reach the autocast fast path.
+    return linear_fp32_grad(x, layer.weight, getattr(layer, "bias", None), fp32_out=fp32_out)
 
 def install_fp32_linear_weights(module: Any, *, fp32_out_modules: Iterable[Any] = ()) -> int:
-    """Patches `nn.Linear` submodules with FP32 weights to route FP16/BF16 inputs through `linear_fp32_grad`."""
+    """Patches `nn.Linear` submodules with FP32 weights to route inputs through `linear_fp32_grad`."""
     from . import nn
 
     fp32_ids = {id(m) for m in fp32_out_modules}
@@ -285,6 +286,7 @@ def install_fp32_linear_weights(module: Any, *, fp32_out_modules: Iterable[Any] 
     return patched
 
 from ._fused_transformer_v2 import (
+    _autocast_input,
     embedding_cast, flash_attn_with_kvcache, fp8_linear, fp8_qkv_linear, fp8_quantize, qk_rope_rms_norm, qkv_linear_fp32_grad, softcap_cross_entropy,
 )
 

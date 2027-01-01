@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from ctypes import byref, c_uint64
-from typing import Iterator, Sequence
+from typing import Any, Iterator, Sequence
 
 from . import _ffi
 from .tensor import (
@@ -103,7 +103,7 @@ def var(
     return Tensor._from_handle(_ffi.get_lib().fire_var_ext(x.handle, arr, n, corr, int(bool(keepdim))))
 
 
-def max(x: Tensor, dim: int | None = None, keepdim: bool = False) -> Tensor: return x.max(dim=dim, keepdim=keepdim)
+def max(x: Tensor, dim: int | None = None, keepdim: bool = False) -> Any: return x.max(dim=dim, keepdim=keepdim)
 def min(x: Tensor, dim: int | None = None, keepdim: bool = False) -> Any: return x.min(dim=dim, keepdim=keepdim)
 def argmax(x: Tensor, dim: int = -1, keepdim: bool = False) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_op_argmax(x.handle, int(dim), int(bool(keepdim))))
 def argmin(x: Tensor, dim: int = -1, keepdim: bool = False) -> Tensor: return Tensor._from_handle(_ffi.get_lib().fire_argmin(x.handle, int(dim), int(bool(keepdim))))

@@ -363,7 +363,7 @@ class MixtureSameFamily(_ExtendedDist):
         p = self.mixture_distribution._param
         log_w = ops.log_softmax(p, dim=-1) if self.mixture_distribution._use_logits else (p / p.sum(dim=-1, keepdim=True)).log()
         tot = comp_lp + log_w
-        m = tot.max(dim=-1, keepdim=True)
+        m = tot.max(dim=-1, keepdim=True)[0]
         m_fin = m.isfinite()
         m_safe = ops.where(m_fin, m, zeros_like(m))
         out = m_safe.squeeze(-1) + (tot - m_safe).exp().sum(dim=-1).log()

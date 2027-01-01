@@ -752,7 +752,10 @@ fn mock_cuda_v020b7_utility_ops_and_int_inplace_end_to_end() -> FireResult<()> {
     assert_eq!(xi.min_all()?.to_i32_vec()?, vec![-2]);
     let (mn_v, mn_i) = xi.min_dim(1, false)?;
     assert_eq!(mn_v.to_i32_vec()?, vec![-2, 4]);
-    assert_eq!(mn_i.to_i32_vec()?, vec![1, 1]);
+    assert_eq!(mn_i.to_i64_vec()?, vec![1, 1]);
+    let (mx_v, mx_i) = xi.max_dim_with_indices(1, false)?;
+    assert_eq!(mx_v.to_i32_vec()?, vec![7, 9]);
+    assert_eq!(mx_i.to_i64_vec()?, vec![0, 0]);
 
     // 2. isin (exact i64 > 2^53)
     let big = (1i64 << 55) + 3;
@@ -826,6 +829,39 @@ fn mock_cuda_v020b7_utility_ops_and_int_inplace_end_to_end() -> FireResult<()> {
     let step_0d = Tensor::from_i32(&[3], &[], dev)?;
     t9d.add_(&step_0d, 2.0)?;
     assert_eq!(t9d.to_i32_vec()?, vec![12, 13]);
+
+    // 8. cross_entropy (fwd + bwd) with I64 targets uses native CUDA run_cross_entropy_ext
+    let ce_logits_cpu = Tensor::from_f32(&[1.0, 2.0, 0.5, -1.0, 0.25, 1.5], &[2, 3], Device::Cpu)?
+        .with_requires_grad(true);
+    let ce_targets_cpu = Tensor::from_i64(&[1, 2], &[2], Device::Cpu)?;
+    let ce_loss_cpu = ce_logits_cpu.cross_entropy(&ce_targets_cpu)?;
+    ce_loss_cpu.backward()?;
+    let ce_logits_cuda =
+        Tensor::from_f32(&[1.0, 2.0, 0.5, -1.0, 0.25, 1.5], &[2, 3], dev)?.with_requires_grad(true);
+    let ce_targets_cuda = Tensor::from_i64(&[1, 2], &[2], dev)?;
+    let ce_fb_before = fire_backend::execution_stats().cpu_fallback_ops;
+    let ce_cuda_before = fire_backend::execution_stats().cuda_ops;
+    let ce_loss_cuda = ce_logits_cuda.cross_entropy(&ce_targets_cuda)?;
+    ce_loss_cuda.backward()?;
+    assert_eq!(
+        fire_backend::execution_stats().cpu_fallback_ops,
+        ce_fb_before,
+        "cross_entropy with I64 targets must not trigger CPU fallback on CUDA"
+    );
+    assert!(
+        fire_backend::execution_stats().cuda_ops >= ce_cuda_before + 2,
+        "cross_entropy fwd+bwd with I64 targets must execute native CUDA ops"
+    );
+    assert!((ce_loss_cuda.to_f32_vec()?[0] - ce_loss_cpu.to_f32_vec()?[0]).abs() < 1e-5);
+    for (g_cu, g_cpu) in ce_logits_cuda
+        .grad()
+        .expect("ce cuda grad")
+        .to_f32_vec()?
+        .iter()
+        .zip(ce_logits_cpu.grad().expect("ce cpu grad").to_f32_vec()?)
+    {
+        assert!((g_cu - g_cpu).abs() < 1e-5);
+    }
 
     let ca = fire_backend::execution_stats().cuda_ops;
     assert!(

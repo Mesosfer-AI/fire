@@ -65,7 +65,10 @@ fn categorical_parity_gradcheck_and_zero_prob_entropy() -> FireResult<()> {
 
     // Sampling frequency check
     let mut rng = Generator::new(99);
-    let draws = cat.sample(&[5_000], &mut rng)?.to_i32_vec()?;
+    let draws = cat.sample(&[5_000], &mut rng)?;
+    assert_eq!(draws.dtype(), DType::I64);
+    assert_eq!(cat.mode()?.dtype(), DType::I64);
+    let draws = draws.to_i64_vec()?;
     let c2 = draws.iter().filter(|&&v| v == 2).count() as f64 / 5_000.0;
     assert!((c2 - 0.5).abs() < 0.03);
 

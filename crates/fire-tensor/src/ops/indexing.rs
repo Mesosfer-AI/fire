@@ -143,8 +143,8 @@ fn topk_lanes<T: Copy>(
     k: usize,
     largest: bool,
     cmp_asc: fn(&T, &T) -> Ordering,
-) -> Vec<i32> {
-    let mut idx = vec![0i32; outer * k * inner];
+) -> Vec<i64> {
+    let mut idx = vec![0i64; outer * k * inner];
     let mut lane = Vec::with_capacity(axis);
     for o in 0..outer {
         for i in 0..inner {
@@ -159,7 +159,7 @@ fn topk_lanes<T: Copy>(
                 ord.then_with(|| ia.cmp(ib))
             });
             for (j, &(_, a)) in lane.iter().take(k).enumerate() {
-                idx[(o * k + j) * inner + i] = a as i32;
+                idx[(o * k + j) * inner + i] = a as i64;
             }
         }
     }
@@ -664,12 +664,12 @@ impl Tensor {
         let mut out_dims = self.dims().to_vec();
         out_dims[d] = k;
         if self.device() == Device::Meta || out_dims.contains(&0) {
-            return Tensor::zeros(&out_dims, DType::I32, self.device());
+            return Tensor::zeros(&out_dims, DType::I64, self.device());
         }
         if matches!(self.device(), Device::Cuda(_)) {
             let (out_shape, _vals_buf, idxs_buf) =
                 self.with_view(|v| fire_backend::run_topk_cuda(v, k, d, largest, true))?;
-            return Ok(Tensor::from_storage_buffer(idxs_buf, out_shape, DType::I32));
+            return Ok(Tensor::from_storage_buffer(idxs_buf, out_shape, DType::I64));
         }
         crate::record_host_fallback(self.device());
         let sb = self.to_bytes()?;
@@ -692,10 +692,10 @@ impl Tensor {
             let keys = decode_bytes_to_i64(&sb, self.dtype())?;
             topk_lanes(&keys, (outer, axis, inner), k, largest, i64::cmp)
         };
-        Tensor::from_i32(&id, &out_dims, self.device())
+        Tensor::from_i64(&id, &out_dims, self.device())
     }
 
-    /// Returns the `k` largest (or smallest) values and their `I32` indices along `dim`.
+    /// Returns the `k` largest (or smallest) values and their `I64` indices along `dim`.
     pub fn topk(
         &self,
         k: usize,
@@ -710,18 +710,18 @@ impl Tensor {
                 )));
             }
             if k == 0 {
-                let idxs = Tensor::zeros(&[0], DType::I32, self.device())?;
+                let idxs = Tensor::zeros(&[0], DType::I64, self.device())?;
                 return Ok((self.index_select(0, &idxs)?, idxs));
             }
             return Ok((
                 self.clone_tensor()?,
-                Tensor::zeros(&[], DType::I32, self.device())?,
+                Tensor::zeros(&[], DType::I64, self.device())?,
             ));
         };
         if matches!(self.device(), Device::Cuda(_)) {
             let (out_shape, vals_buf, idxs_buf) =
                 self.with_view(|v| fire_backend::run_topk_cuda(v, k, d, largest, sorted))?;
-            let idxs = Tensor::from_storage_buffer(idxs_buf, out_shape.clone(), DType::I32);
+            let idxs = Tensor::from_storage_buffer(idxs_buf, out_shape.clone(), DType::I64);
             if is_grad_enabled() && self.requires_grad() && self.dtype().is_floating_point() {
                 drop(vals_buf);
                 return Ok((self.gather(d as isize, &idxs)?, idxs));
@@ -733,21 +733,21 @@ impl Tensor {
         Ok((self.gather(d as isize, &idxs)?, idxs))
     }
 
-    /// Stably sorts elements along `dim`, returning `(sorted_values, i32_indices)`.
+    /// Stably sorts elements along `dim`, returning `(sorted_values, i64_indices)`.
     pub fn sort(&self, dim: isize, descending: bool) -> FireResult<(Tensor, Tensor)> {
         let Some(d) = self.shape().resolve_dim_or_scalar(dim)? else {
             return Ok((
                 self.clone_tensor()?,
-                Tensor::zeros(&[], DType::I32, self.device())?,
+                Tensor::zeros(&[], DType::I64, self.device())?,
             ));
         };
         self.topk(self.dims()[d], dim, descending, true)
     }
 
-    /// Returns `I32` indices that stably sort elements along `dim`.
+    /// Returns `I64` indices that stably sort elements along `dim`.
     pub fn argsort(&self, dim: isize, descending: bool) -> FireResult<Tensor> {
         let Some(d) = self.shape().resolve_dim_or_scalar(dim)? else {
-            return Tensor::zeros(&[], DType::I32, self.device());
+            return Tensor::zeros(&[], DType::I64, self.device());
         };
         self.topk_indices(self.dims()[d], d, descending)
     }

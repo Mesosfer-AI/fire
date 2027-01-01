@@ -348,7 +348,7 @@ impl IgpuContext {
         Ok((plan.out_shape, out, compile_us, hit))
     }
 
-    /// Runs `min(dim)` natively on iGPU returning `(shape, values, i32_indices, compile_us, hit)`.
+    /// Runs `min(dim)` natively on iGPU returning `(shape, values, i64_indices, compile_us, hit)`.
     pub fn run_min_dim(
         &self,
         x: TensorView<'_>,
@@ -381,7 +381,7 @@ impl IgpuContext {
         let _ = to_u32(total, "min_dim total")?;
 
         let vals = self.pool.alloc_uninit(out_numel * x.dtype.byte_size())?;
-        let idxs = self.pool.alloc_uninit(out_numel * 4)?;
+        let idxs = self.pool.alloc_uninit(out_numel * 8)?;
         let vals_mem = require_raw_mem(&vals)?;
         let idxs_mem = require_raw_mem(&idxs)?;
         let outer_u32 = to_u32(outer, "min_dim outer")?;
@@ -431,7 +431,7 @@ impl IgpuContext {
         Ok((out_shape, vals, idxs, compile_us, hit))
     }
 
-    /// Runs `max(dim)` natively on iGPU returning `(shape, values, i32_indices, compile_us, hit)`.
+    /// Runs `max(dim)` natively on iGPU returning `(shape, values, i64_indices, compile_us, hit)`.
     pub fn run_max_dim(
         &self,
         x: TensorView<'_>,
@@ -464,7 +464,7 @@ impl IgpuContext {
         let _ = to_u32(total, "max_dim total")?;
 
         let vals = self.pool.alloc_uninit(out_numel * x.dtype.byte_size())?;
-        let idxs = self.pool.alloc_uninit(out_numel * 4)?;
+        let idxs = self.pool.alloc_uninit(out_numel * 8)?;
         let vals_mem = require_raw_mem(&vals)?;
         let idxs_mem = require_raw_mem(&idxs)?;
         let outer_u32 = to_u32(outer, "max_dim outer")?;
@@ -513,7 +513,7 @@ impl IgpuContext {
         Ok((out_shape, vals, idxs, compile_us, hit))
     }
 
-    /// Runs `argmin(dim)` natively on iGPU returning compact `I32` indices.
+    /// Runs `argmin(dim)` natively on iGPU returning `I64` indices.
     pub fn run_argmin(
         &self,
         x: TensorView<'_>,
@@ -539,7 +539,7 @@ impl IgpuContext {
         let total = outer * inner;
         let _ = to_u32(total, "argmin total")?;
 
-        let idxs = self.pool.alloc_uninit(out_numel * 4)?;
+        let idxs = self.pool.alloc_uninit(out_numel * 8)?;
         let idxs_mem = require_raw_mem(&idxs)?;
         let outer_u32 = to_u32(outer, "argmin outer")?;
         let len_u32 = to_u32(reduce_len, "argmin len")?;

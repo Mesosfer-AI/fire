@@ -45,11 +45,12 @@ fn f32_slice_to_le_bytes(vals: &[f32]) -> Vec<u8> {
     out
 }
 
+/// Widens host-simulated `i32` indices into the public `I64` index byte layout.
 #[inline]
-fn i32_slice_to_le_bytes(vals: &[i32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(vals.len().saturating_mul(4));
+fn i32_slice_to_i64_le_bytes(vals: &[i32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len().saturating_mul(8));
     for &v in vals {
-        out.extend_from_slice(&v.to_le_bytes());
+        out.extend_from_slice(&i64::from(v).to_le_bytes());
     }
     out
 }
@@ -380,7 +381,7 @@ fn simulate_gumbel_scores_host(
 
 impl CudaContext {
     /// Runs stable `topk` along `dim` natively on CUDA across all 15 non-complex dtypes,
-    /// returning `(out_shape, values_buf, i32_indices_buf)`.
+    /// returning `(out_shape, values_buf, i64_indices_buf)`.
     ///
     /// Uses single-CTA radix selection + bitonic sort for `k <= 512` and multi-launch GPU
     /// bitonic sort for `k > 512` with zero host fallbacks.
@@ -451,7 +452,7 @@ impl CudaContext {
             .alloc_uninit(checked_elem_bytes(out_numel, elem_bytes, OP, "out_vals")?)?;
         let mut out_idxs = self
             .pool
-            .alloc_uninit(checked_elem_bytes(out_numel, 4, OP, "out_idxs")?)?;
+            .alloc_uninit(checked_elem_bytes(out_numel, 8, OP, "out_idxs")?)?;
 
         let mut src_ptr = x_buf.device_ptr();
         let mut vals_ptr = out_vals.device_ptr();
@@ -617,13 +618,13 @@ impl CudaContext {
             };
             let (host_vals, host_idxs) = simulate_topk_host(&src_bytes, &layout);
             out_vals.write_from_host_bytes(&host_vals)?;
-            out_idxs.write_from_host_bytes(&i32_slice_to_le_bytes(&host_idxs))?;
+            out_idxs.write_from_host_bytes(&i32_slice_to_i64_le_bytes(&host_idxs))?;
         }
 
         Ok((out_shape, out_vals, out_idxs))
     }
 
-    /// Draws `num_samples` `I32` category indices per row from 1-D `[C]` or 2-D `[B, C]`
+    /// Draws `num_samples` `I64` category indices per row from 1-D `[C]` or 2-D `[B, C]`
     /// floating-point weights natively on CUDA.
     ///
     /// Uses inline-uniform CDF sampling (`<= 16` total samples, zero HtoD) or device-buffer
@@ -728,7 +729,7 @@ impl CudaContext {
 
             let mut out = self
                 .pool
-                .alloc_uninit(checked_elem_bytes(out_numel, 4, OP, "out")?)?;
+                .alloc_uninit(checked_elem_bytes(out_numel, 8, OP, "out")?)?;
             let mut out_ptr = out.device_ptr();
             let mut num_samples_u64 = checked_u64(num_samples, OP, "num_samples")?;
             let gx = checked_u32(rows.min(MAX_GRID_X), OP, "grid_x")?;
@@ -795,7 +796,7 @@ impl CudaContext {
             if is_mock_cuda(self) && !current_cuda_stream(self.ordinal).is_capturing() {
                 let probs_bytes = probs_buf.as_buf().read_to_host_bytes()?;
                 let host_idxs = simulate_multinomial_cdf_host(&probs_bytes, &layout, &uniforms)?;
-                out.write_from_host_bytes(&i32_slice_to_le_bytes(&host_idxs))?;
+                out.write_from_host_bytes(&i32_slice_to_i64_le_bytes(&host_idxs))?;
             }
             return Ok((out_shape, out));
         }
@@ -888,13 +889,14 @@ mod tests {
             .collect()
     }
 
-    fn read_i32s(buf: &CudaBuffer) -> Vec<i32> {
-        let bytes = buf.read_to_host_bytes().expect("d2h i32");
+    /// Reads `I64` index bytes, narrowing to `i32` for compact assertions.
+    fn read_idxs(buf: &CudaBuffer) -> Vec<i32> {
+        let bytes = buf.read_to_host_bytes().expect("d2h idx");
         bytes
-            .as_chunks::<4>()
+            .as_chunks::<8>()
             .0
             .iter()
-            .map(|c| i32::from_le_bytes(*c))
+            .map(|c| i32::try_from(i64::from_le_bytes(*c)).expect("idx fits i32"))
             .collect()
     }
 
@@ -1117,7 +1119,7 @@ mod tests {
             .expect("topk largest");
         assert_eq!(out_sh.dims(), &[6]);
         let v = read_f32s(&vals);
-        let idx = read_i32s(&idxs);
+        let idx = read_idxs(&idxs);
         assert!(v[0].is_nan() && v[1].is_nan());
         assert_eq!(idx, vec![3, 6, 1, 0, 2, 4]);
         assert_eq!(v[2], f32::INFINITY);
@@ -1129,7 +1131,7 @@ mod tests {
             .run_topk_cuda(view_of(&xb, &sh, &st, DType::F32), 5, 0, false, true)
             .expect("topk smallest");
         assert_eq!(out_sh_s.dims(), &[5]);
-        assert_eq!(read_i32s(&idxs_s), vec![5, 2, 4, 7, 0]);
+        assert_eq!(read_idxs(&idxs_s), vec![5, 2, 4, 7, 0]);
         let vs = read_f32s(&vals_s);
         assert_eq!(vs[0], -2.0);
         assert_eq!(vs[1].to_bits(), (-0.0f32).to_bits());
@@ -1150,7 +1152,7 @@ mod tests {
             .expect("topk k=1");
         assert_eq!(sh1.dims(), &[1]);
         assert_eq!(read_f32s(&v1), vec![-2.0]);
-        assert_eq!(read_i32s(&i1), vec![5]);
+        assert_eq!(read_idxs(&i1), vec![5]);
 
         assert!(mock_cuda_launch_count() > before);
     }
@@ -1169,7 +1171,7 @@ mod tests {
             .run_topk_cuda(view_of(&f16_buf, &sh5, &st5, DType::F16), 3, 0, true, true)
             .expect("topk f16");
         assert_eq!(read_f16s(&v_f16), vec![3.0, 3.0, 2.0]);
-        assert_eq!(read_i32s(&i_f16), vec![2, 3, 4]);
+        assert_eq!(read_idxs(&i_f16), vec![2, 3, 4]);
 
         // BF16
         let bf16_buf =
@@ -1184,7 +1186,7 @@ mod tests {
             )
             .expect("topk bf16");
         assert_eq!(read_bf16s(&v_bf16), vec![-1.5, 0.5]);
-        assert_eq!(read_i32s(&i_bf16), vec![1, 0]);
+        assert_eq!(read_idxs(&i_bf16), vec![1, 0]);
 
         // I64 with values beyond f64 mantissa precision (2^53)
         let i64_data = [
@@ -1208,7 +1210,7 @@ mod tests {
                 (1i64 << 55) + 1,
             ]
         );
-        assert_eq!(read_i32s(&i_i64), vec![3, 2, 4, 1]);
+        assert_eq!(read_idxs(&i_i64), vec![3, 2, 4, 1]);
 
         // k = 50 on 2D [2, 128]
         let mut data_128 = Vec::with_capacity(256);
@@ -1234,7 +1236,7 @@ mod tests {
             .expect("topk k=50");
         assert_eq!(out_50.dims(), &[2, 50]);
         let v50_vec = read_f32s(&v_50);
-        let i50_vec = read_i32s(&i_50);
+        let i50_vec = read_idxs(&i_50);
         for row in 0..2 {
             for r in 0..50 {
                 let expected = (127 - r) as f32;
@@ -1257,7 +1259,7 @@ mod tests {
             .expect("topk dim=1");
         assert_eq!(out3.dims(), &[2, 2, 3]);
         let v3_vec = read_f32s(&v3);
-        let i3_vec = read_i32s(&i3);
+        let i3_vec = read_idxs(&i3);
         for o in 0..2 {
             for inner in 0..3 {
                 let mut lane: Vec<(f32, i32)> = (0..4)
@@ -1285,7 +1287,7 @@ mod tests {
             .expect("topk strided");
         assert_eq!(out_t.dims(), &[3, 1]);
         assert_eq!(read_f32s(&v_t), vec![8.0, 9.0, 6.0]);
-        assert_eq!(read_i32s(&i_t), vec![1, 0, 1]);
+        assert_eq!(read_idxs(&i_t), vec![1, 0, 1]);
 
         // General path: k > 512 (full sort of 600 elements)
         let n_big = 600usize;
@@ -1307,7 +1309,7 @@ mod tests {
             .expect("topk general k=600");
         assert_eq!(out_big.dims(), &[n_big]);
         let vb = read_f32s(&v_big);
-        let ib = read_i32s(&i_big);
+        let ib = read_idxs(&i_big);
         for r in 0..n_big {
             assert_eq!(vb[r], r as f32);
             assert_eq!(big[ib[r] as usize], r as f32);
@@ -1335,7 +1337,7 @@ mod tests {
             )
             .expect("mn 1d s=1 u=0");
         assert_eq!(os1.dims(), &[1]);
-        assert_eq!(read_i32s(&out1), vec![1]);
+        assert_eq!(read_idxs(&out1), vec![1]);
 
         let (_, out1b) = ctx
             .run_multinomial_cuda(
@@ -1345,7 +1347,7 @@ mod tests {
                 MultinomialRngInput::Uniforms(&[0.9999]),
             )
             .expect("mn 1d s=1 u~1");
-        assert_eq!(read_i32s(&out1b), vec![3]);
+        assert_eq!(read_idxs(&out1b), vec![3]);
 
         // 2D F16 with replacement (> 16 total samples to exercise cdf_buf path)
         let w2 = [0.0f32, 1.0, 0.0, 3.0, 2.0, 0.0, 2.0, 0.0];
@@ -1362,7 +1364,7 @@ mod tests {
             )
             .expect("mn 2d f16 replacement");
         assert_eq!(os2.dims(), &[2, 10]);
-        let idx2 = read_i32s(&out2);
+        let idx2 = read_idxs(&out2);
         for &c in &idx2[0..10] {
             assert!(c == 1 || c == 3, "row 0 sampled zero-weight category {c}");
         }
@@ -1387,7 +1389,7 @@ mod tests {
             )
             .expect("mn 2d bf16 without replacement");
         assert_eq!(os_nr.dims(), &[2, 3]);
-        let nr_idx = read_i32s(&out_nr);
+        let nr_idx = read_idxs(&out_nr);
         for row in 0..2 {
             let slice = &nr_idx[row * 3..(row + 1) * 3];
             let unique: HashSet<i32> = slice.iter().copied().collect();
@@ -1417,7 +1419,7 @@ mod tests {
             )
             .expect("mn strided 2d");
         assert_eq!(os_wt.dims(), &[2, 1]);
-        assert_eq!(read_i32s(&out_wt), vec![1, 0]);
+        assert_eq!(read_idxs(&out_wt), vec![1, 0]);
 
         // Invalid weights rejected on mock CUDA: negative, NaN, all-zero, too few positive weights
         let bad_cases: [(&str, [f32; 4], usize, bool); 4] = [

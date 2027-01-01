@@ -234,13 +234,13 @@ extern "C" __global__ void fire_cuda_reduce_axis(
 "#
 );
 
-/// CUDA C++ axis argmax/argmin kernel (`fire_cuda_argmax`) writing compact `I32` indices.
+/// CUDA C++ axis argmax/argmin kernel (`fire_cuda_argmax`) writing `I64` indices.
 pub const CUDA_ARGMAX_SRC: &str = concat!(
     cuda_dtype_header_str!(),
     r#"
 extern "C" __global__ void fire_cuda_argmax(
     const unsigned char* __restrict__ x,
-    int* __restrict__ out_indices,
+    long long* __restrict__ out_indices,
     unsigned long long x_off,
     unsigned long long outer,
     unsigned long long axis,
@@ -257,18 +257,18 @@ extern "C" __global__ void fire_cuda_argmax(
     unsigned long long base = o * axis * inner + i;
 
     float best = fire_load_elem(x, x_off + base, dtype_code);
-    int best_idx = 0;
+    unsigned long long best_idx = 0ULL;
     for (unsigned long long a = 1ULL; a < axis; ++a) {
         float v = fire_load_elem(x, x_off + base + a * inner, dtype_code);
         if (!isnan(best)) {
             bool better = isnan(v) || ((find_min != 0) ? (v < best) : (v > best));
             if (better) {
                 best = v;
-                best_idx = (int)a;
+                best_idx = a;
             }
         }
     }
-    out_indices[slice] = best_idx;
+    out_indices[slice] = (long long)best_idx;
 }
 "#
 );

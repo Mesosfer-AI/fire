@@ -227,10 +227,9 @@ class AdaptiveLogSoftmaxWithLoss(Module):
             preds = [int(v) for v in head_pred.reshape(-1).tolist()]
             tail_rows = [i for i, p in enumerate(preds) if p >= self.shortlist_size]
             if not tail_rows:
-                out = head_pred.to(dtype="i64")
-                return out.squeeze(0) if unbatched else out
+                return head_pred.squeeze(0) if unbatched else head_pred
             if len(tail_rows) == n:
-                out = ops.argmax(self._full_log_prob(x2d, head_logits), dim=1).to(dtype="i64")
+                out = ops.argmax(self._full_log_prob(x2d, head_logits), dim=1)
                 return out.squeeze(0) if unbatched else out
             rows_idx = tensor(tail_rows, dtype="i64", device=dev)
             sub_lp = self._full_log_prob(ops.index_select(x2d, 0, rows_idx), ops.index_select(head_logits, 0, rows_idx))
