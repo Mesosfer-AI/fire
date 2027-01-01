@@ -324,7 +324,7 @@ pub(super) fn eval_math_linalg_ops(payload: &Value, device: Device) -> FireResul
             let mut obj = Map::new();
             obj.insert("shape".into(), json!(vals.dims()));
             obj.insert("values".into(), json!(canon_tensor(&vals)?));
-            obj.insert("indices".into(), json!(idxs.to_i32_vec()?));
+            obj.insert("indices".into(), json!(idxs.to_i64_vec()?));
             if do_bwd {
                 weighted_backward(&vals)?;
                 obj.insert("grad_x".into(), json!(require_grad(&x, "x")?));

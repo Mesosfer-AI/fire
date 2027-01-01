@@ -467,7 +467,13 @@ fn reduce_slice(
     }
 }
 
-/// Computes `argmax` along `dim`, producing a compact `DType::I32` index buffer.
+/// Writes index `v` as a little-endian `i64` at element `j` of a byte buffer.
+#[inline]
+fn put_i64_index(dst: &mut [u8], j: usize, v: usize) {
+    dst[j * 8..j * 8 + 8].copy_from_slice(&(v as i64).to_le_bytes());
+}
+
+/// Computes `argmax` along `dim`, producing a `DType::I64` index buffer.
 pub(crate) fn run_argmax(
     pool: &Arc<CpuSlabPool>,
     x: TensorView<'_>,
@@ -493,13 +499,13 @@ pub(crate) fn run_argmax(
     }
 
     let out_numel = out_shape.numel();
-    let mut out = pool.alloc_zeroed(out_numel * DType::I32.byte_size())?;
+    let mut out = pool.alloc_zeroed(out_numel * DType::I64.byte_size())?;
     if out_numel == 0 {
         return Ok((out_shape, out));
     }
 
     let src_bytes = src_buf.as_slice();
-    let dst = out.as_i32_mut_slice();
+    let dst = out.as_mut_slice();
 
     if x.dtype == DType::I16 {
         for o in 0..outer {
@@ -514,7 +520,7 @@ pub(crate) fn run_argmax(
                         best_idx = k;
                     }
                 }
-                dst[o * inner + i] = best_idx as i32;
+                put_i64_index(dst, o * inner + i, best_idx);
             }
         }
         return Ok((out_shape, out));
@@ -540,7 +546,7 @@ pub(crate) fn run_argmax(
                     }
                 }
             }
-            dst[o * inner + i] = best_idx as i32;
+            put_i64_index(dst, o * inner + i, best_idx);
         }
     }
 
@@ -910,21 +916,18 @@ fn run_extremum_dim_cpu(
             "Cannot compute {op} over an empty dimension"
         )));
     }
-    i32::try_from(reduce_len - 1).map_err(|_| {
-        FireError::InvalidArgument(format!("{op}_dim axis {reduce_len} overflows I32"))
-    })?;
 
     let out_numel = out_shape.numel();
     let eb = x.dtype.byte_size();
     let mut vals = pool.alloc_zeroed(out_numel * eb)?;
-    let mut idxs = pool.alloc_zeroed(out_numel * DType::I32.byte_size())?;
+    let mut idxs = pool.alloc_zeroed(out_numel * DType::I64.byte_size())?;
     if out_numel == 0 {
         return Ok((out_shape, vals, idxs));
     }
 
     let src_bytes = src_buf.as_slice();
     let val_bytes = vals.as_mut_slice();
-    let idx_dst = idxs.as_i32_mut_slice();
+    let idx_dst = idxs.as_mut_slice();
 
     for o in 0..outer {
         for i in 0..inner {
@@ -943,14 +946,14 @@ fn run_extremum_dim_cpu(
             let s0 = win_elem * eb;
             let d0 = out_idx * eb;
             val_bytes[d0..d0 + eb].copy_from_slice(&src_bytes[s0..s0 + eb]);
-            idx_dst[out_idx] = best_idx as i32;
+            put_i64_index(idx_dst, out_idx, best_idx);
         }
     }
 
     Ok((out_shape, vals, idxs))
 }
 
-/// Computes `min(dim)` returning `(shape, values, i32_indices)` with first-occurrence tie-break
+/// Computes `min(dim)` returning `(shape, values, i64_indices)` with first-occurrence tie-break
 /// and NaN propagation matching PyTorch `Tensor.min(dim)` across all 15 non-complex dtypes.
 pub(crate) fn run_min_dim(
     pool: &Arc<CpuSlabPool>,
@@ -961,7 +964,7 @@ pub(crate) fn run_min_dim(
     run_extremum_dim_cpu(pool, x, dim, keepdim, true)
 }
 
-/// Computes `max(dim)` returning `(shape, values, i32_indices)` with first-occurrence tie-break
+/// Computes `max(dim)` returning `(shape, values, i64_indices)` with first-occurrence tie-break
 /// and NaN propagation matching PyTorch `Tensor.max(dim)` across all 15 non-complex dtypes.
 pub(crate) fn run_max_dim(
     pool: &Arc<CpuSlabPool>,
@@ -972,7 +975,7 @@ pub(crate) fn run_max_dim(
     run_extremum_dim_cpu(pool, x, dim, keepdim, false)
 }
 
-/// Computes `argmin` along `dim`, producing a compact `DType::I32` index buffer with
+/// Computes `argmin` along `dim`, producing a `DType::I64` index buffer with
 /// first-occurrence tie-break and NaN propagation matching PyTorch `torch.argmin`.
 pub(crate) fn run_argmin(
     pool: &Arc<CpuSlabPool>,
@@ -999,13 +1002,13 @@ pub(crate) fn run_argmin(
     }
 
     let out_numel = out_shape.numel();
-    let mut out = pool.alloc_zeroed(out_numel * DType::I32.byte_size())?;
+    let mut out = pool.alloc_zeroed(out_numel * DType::I64.byte_size())?;
     if out_numel == 0 {
         return Ok((out_shape, out));
     }
 
     let src_bytes = src_buf.as_slice();
-    let dst = out.as_i32_mut_slice();
+    let dst = out.as_mut_slice();
 
     if x.dtype == DType::I16 {
         for o in 0..outer {
@@ -1020,7 +1023,7 @@ pub(crate) fn run_argmin(
                         best_idx = k;
                     }
                 }
-                dst[o * inner + i] = best_idx as i32;
+                put_i64_index(dst, o * inner + i, best_idx);
             }
         }
         return Ok((out_shape, out));
@@ -1046,7 +1049,7 @@ pub(crate) fn run_argmin(
                     }
                 }
             }
-            dst[o * inner + i] = best_idx as i32;
+            put_i64_index(dst, o * inner + i, best_idx);
         }
     }
 

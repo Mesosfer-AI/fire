@@ -306,7 +306,7 @@ fn group31_seventeen_dtypes_iinfo_promotion_casts_i16_ops_and_safetensors() -> F
 
     assert_eq!(a.sum_dim(1, false)?.to_i16_vec()?, vec![-2, -1]);
     assert_eq!(a.max_dim(1, false)?.to_i16_vec()?, vec![4, 8]);
-    assert_eq!(a.argmax_dim(1, false)?.to_i32_vec()?, vec![1, 1]);
+    assert_eq!(a.argmax_dim(1, false)?.to_i64_vec()?, vec![1, 1]);
 
     assert_eq!(
         bitwise_and(&a, &b)?.to_i16_vec()?,
@@ -338,7 +338,7 @@ fn group31_seventeen_dtypes_iinfo_promotion_casts_i16_ops_and_safetensors() -> F
 
     let (sorted_vals, sorted_idx) = a.sort(1, false)?;
     assert_eq!(sorted_vals.to_i16_vec()?, vec![-6, 0, 4, -11, 2, 8]);
-    assert_eq!(sorted_idx.to_i32_vec()?, vec![0, 2, 1, 0, 2, 1]);
+    assert_eq!(sorted_idx.to_i64_vec()?, vec![0, 2, 1, 0, 2, 1]);
 
     let sel_idx = Tensor::from_i32(&[2, 0], &[2], Device::Cpu)?;
     assert_eq!(
@@ -2301,7 +2301,7 @@ fn wave13_igpu_zero_fallback_gate() -> FireResult<()> {
         let (sv_buf, si_buf) = run_sort_igpu(sort_view, 1, false)?;
         assert_eq!(sv_buf.device(), dev);
         assert_eq!(sv_buf.copy_to_host_i16()?, sort_vals_c.to_i16_vec()?);
-        assert_eq!(si_buf.copy_to_host_i32()?, sort_idx_c.to_i32_vec()?);
+        assert_eq!(si_buf.copy_to_host_i64()?, sort_idx_c.to_i64_vec()?);
     }
 
     // 3. `grouped_mm` (fwd + bwd) & `scaled_grouped_mm` on Device::Igpu

@@ -84,7 +84,7 @@ pub(crate) const CUDA_ARGEXT_SRC: &str = concat!(
     cuda_argext_helpers_str!(),
     r#"
 extern "C" __global__ void fire_cuda_argext(
-    const unsigned char* __restrict__ src, int* __restrict__ out, unsigned long long src_off,
+    const unsigned char* __restrict__ src, long long* __restrict__ out, unsigned long long src_off,
     unsigned long long outer, unsigned long long axis, unsigned long long inner, int dt, int is_min
 ) {
     __shared__ unsigned long long s_keys[8];
@@ -106,7 +106,7 @@ extern "C" __global__ void fire_cuda_argext(
             best_key = (lane < 8u) ? s_keys[lane] : 0ULL;
             best_idx = (lane < 8u) ? s_idxs[lane] : -1;
             fire_argext_warp_reduce(best_key, best_idx, 4);
-            if (lane == 0u) out[slice] = best_idx;
+            if (lane == 0u) out[slice] = (long long)best_idx;
         }
         __syncthreads();
     }
@@ -115,14 +115,14 @@ extern "C" __global__ void fire_cuda_argext(
 );
 
 /// Standalone zero-`#include` NVRTC CUDA C++ source for `fire_cuda_argext_val`
-/// (1-pass `max_dim`/`min_dim` returning both winning element bytes and `I32` indices).
+/// (1-pass `max_dim`/`min_dim` returning both winning element bytes and `I64` indices).
 pub(crate) const CUDA_ARGEXT_VAL_SRC: &str = concat!(
     cuda_argext_helpers_str!(),
     r#"
 extern "C" __global__ void fire_cuda_argext_val(
     const unsigned char* __restrict__ src,
     unsigned char* __restrict__ out_vals,
-    int* __restrict__ out_idxs,
+    long long* __restrict__ out_idxs,
     unsigned long long src_off,
     unsigned long long outer,
     unsigned long long axis,
@@ -151,7 +151,7 @@ extern "C" __global__ void fire_cuda_argext_val(
             best_idx = (lane < 8u) ? s_idxs[lane] : -1;
             fire_argext_warp_reduce(best_key, best_idx, 4);
             if (lane == 0u) {
-                out_idxs[slice] = best_idx;
+                out_idxs[slice] = (long long)best_idx;
                 unsigned long long eb = (unsigned long long)elem_bytes;
                 unsigned long long src_b = (base + (unsigned long long)best_idx * inner) * eb;
                 unsigned long long dst_b = slice * eb;
@@ -232,7 +232,7 @@ fn simulate_argext_host(
             raw.len()
         )));
     }
-    let mut out = Vec::with_capacity(outer.saturating_mul(inner).saturating_mul(4));
+    let mut out = Vec::with_capacity(outer.saturating_mul(inner).saturating_mul(8));
     for o in 0..outer {
         for i in 0..inner {
             let base = src_off + o * axis * inner + i;
@@ -244,7 +244,7 @@ fn simulate_argext_host(
                     (best_key, best_idx) = (ck, ci);
                 }
             }
-            out.extend_from_slice(&best_idx.to_le_bytes());
+            out.extend_from_slice(&i64::from(best_idx).to_le_bytes());
         }
     }
     Ok(out)
@@ -273,7 +273,7 @@ fn simulate_argext_val_host(
     }
     let slices = outer.saturating_mul(inner);
     let mut vals = Vec::with_capacity(slices.saturating_mul(eb));
-    let mut idxs = Vec::with_capacity(slices.saturating_mul(4));
+    let mut idxs = Vec::with_capacity(slices.saturating_mul(8));
     for o in 0..outer {
         for i in 0..inner {
             let base = src_off + o * axis * inner + i;
@@ -287,7 +287,7 @@ fn simulate_argext_val_host(
             }
             let win = (base + (best_idx as usize) * inner) * eb;
             vals.extend_from_slice(&raw[win..win + eb]);
-            idxs.extend_from_slice(&best_idx.to_le_bytes());
+            idxs.extend_from_slice(&i64::from(best_idx).to_le_bytes());
         }
     }
     Ok((vals, idxs))
@@ -295,7 +295,7 @@ fn simulate_argext_val_host(
 
 impl CudaContext {
     /// Runs `argmax` (`is_min == false`) or `argmin` (`is_min == true`) along `dim` natively on
-    /// CUDA across all 15 non-complex dtypes, returning `(out_shape, i32_indices_buf)`.
+    /// CUDA across all 15 non-complex dtypes, returning `(out_shape, i64_indices_buf)`.
     pub fn run_argext_cuda(
         &self,
         x: TensorView<'_>,
@@ -342,7 +342,7 @@ impl CudaContext {
 
         let mut out = self
             .pool
-            .alloc_uninit(checked_elem_bytes(out_numel, 4, OP, "out")?)?;
+            .alloc_uninit(checked_elem_bytes(out_numel, 8, OP, "out")?)?;
         let (mut sp, mut op_ptr) = (x_buf.device_ptr(), out.device_ptr());
         let mut soff = checked_u64(x_off_sz, OP, "src_off")?;
         let mut o_u64 = checked_u64(outer, OP, "outer")?;
@@ -361,7 +361,7 @@ impl CudaContext {
             arg_ptr(&mut min_i32),
         ];
         // SAFETY: `x_buf` and `out` belong to `self.pool` with validated capacities covering
-        // `x_off_sz + outer * axis * inner` inputs and `slices` `i32` outputs; `args` matches
+        // `x_off_sz + outer * axis * inner` inputs and `slices` `i64` outputs; `args` matches
         // `fire_cuda_argext` in `CUDA_ARGEXT_SRC`.
         unsafe {
             self.launch_cached_kernel(
@@ -384,7 +384,7 @@ impl CudaContext {
     }
 
     /// Runs `max(dim)` (`is_min == false`) or `min(dim)` (`is_min == true`) in 1 pass natively on
-    /// CUDA across all 15 non-complex dtypes, returning `(out_shape, vals_buf, i32_indices_buf)`.
+    /// CUDA across all 15 non-complex dtypes, returning `(out_shape, vals_buf, i64_indices_buf)`.
     pub fn run_argext_val_cuda(
         &self,
         x: TensorView<'_>,
@@ -439,7 +439,7 @@ impl CudaContext {
             .alloc_uninit(checked_elem_bytes(out_numel, eb, OP, "out_vals")?)?;
         let mut out_idxs = self
             .pool
-            .alloc_uninit(checked_elem_bytes(out_numel, 4, OP, "out_idxs")?)?;
+            .alloc_uninit(checked_elem_bytes(out_numel, 8, OP, "out_idxs")?)?;
         let mut sp = x_buf.device_ptr();
         let mut vp = out_vals.device_ptr();
         let mut ip = out_idxs.device_ptr();
@@ -503,12 +503,12 @@ mod tests {
     use crate::cuda::CudaContext;
     use crate::{execution_stats, run_argmax, run_argmin, StorageBuffer, TensorView};
 
-    fn i32s(b: &[u8]) -> Vec<i32> {
-        b.as_chunks::<4>()
+    fn i64s(b: &[u8]) -> Vec<i64> {
+        b.as_chunks::<8>()
             .0
             .iter()
             .copied()
-            .map(i32::from_le_bytes)
+            .map(i64::from_le_bytes)
             .collect()
     }
 
@@ -527,7 +527,7 @@ mod tests {
         dt: DType,
         enc: impl Fn(T) -> [u8; N],
         vals: &[T],
-        (emax, emin): (i32, i32),
+        (emax, emin): (i64, i64),
     ) {
         let bytes: Vec<u8> = vals.iter().copied().flat_map(enc).collect();
         let (sh, st) = (Shape::new(&[vals.len()]), Strides::new(&[1]));
@@ -536,8 +536,8 @@ mod tests {
         let (s_mx, mx) = c.run_argext_cuda(v, 0, true, false).expect("mx");
         let (s_mn, mn) = c.run_argext_cuda(v, 0, false, true).expect("mn");
         assert_eq!((s_mx.dims(), s_mn.dims()), (&[1][..], &[][..]));
-        assert_eq!(i32s(&mx.read_to_host_bytes().expect("d2h")), vec![emax]);
-        assert_eq!(i32s(&mn.read_to_host_bytes().expect("d2h")), vec![emin]);
+        assert_eq!(i64s(&mx.read_to_host_bytes().expect("d2h")), vec![emax]);
+        assert_eq!(i64s(&mn.read_to_host_bytes().expect("d2h")), vec![emin]);
     }
 
     #[test]
@@ -604,8 +604,8 @@ mod tests {
         let (s_mx, mx) = c.run_argext_cuda(view, 1, true, false).expect("mx");
         let (s_mn, mn) = c.run_argext_cuda(view, 1, false, true).expect("mn");
         assert_eq!((s_mx.dims(), s_mn.dims()), (&[3, 1][..], &[3][..]));
-        assert_eq!(i32s(&mx.read_to_host_bytes().expect("d2h")), vec![1, 0, 1]);
-        assert_eq!(i32s(&mn.read_to_host_bytes().expect("d2h")), vec![0, 1, 0]);
+        assert_eq!(i64s(&mx.read_to_host_bytes().expect("d2h")), vec![1, 0, 1]);
+        assert_eq!(i64s(&mn.read_to_host_bytes().expect("d2h")), vec![0, 1, 0]);
         let (se, te) = (Shape::new(&[2, 0]), Strides::new(&[0, 1]));
         let (sc, tc) = (Shape::new(&[1]), Strides::new(&[1]));
         let ev = tv(&bt, &se, &te, DType::F32);
@@ -630,7 +630,7 @@ mod tests {
         let (sh, st) = (Shape::new(&[2, v]), Strides::new(&[v, 1]));
         let bv = StorageBuffer::Cuda(ctx.alloc_from_bytes(&bytes).expect("v"));
         let view = tv(&bv, &sh, &st, DType::F32);
-        let got = |b: &StorageBuffer| i32s(&b.copy_to_host_bytes().expect("d2h"));
+        let got = |b: &StorageBuffer| i64s(&b.copy_to_host_bytes().expect("d2h"));
 
         let before = execution_stats();
         let lt_before = mock_cuda_thread_launch_count();
@@ -653,7 +653,7 @@ mod tests {
         let la = mock_cuda_thread_launch_count();
         graph.capture_end().expect("end");
         set_current_cuda_stream(prev);
-        assert_eq!((cap_sh.dims(), cap_buf.len()), (&[2][..], 8));
+        assert_eq!((cap_sh.dims(), cap_buf.len()), (&[2][..], 16));
         assert_eq!(la, lb + 1);
         let unavail =
             crate::dispatch_cuda_rocm::ensure_discrete_gpu_ready(Device::Cuda(usize::MAX));
@@ -677,8 +677,8 @@ mod tests {
                           bytes: &[u8],
                           dims: &[usize],
                           dim: usize,
-                          exp_max: (&[u8], &[i32]),
-                          exp_min: (&[u8], &[i32])| {
+                          exp_max: (&[u8], &[i64]),
+                          exp_min: (&[u8], &[i64])| {
             let sh = Shape::new(dims);
             let st = Strides::contiguous(&sh);
             let buf = StorageBuffer::Cuda(ctx.alloc_from_bytes(bytes).expect("alloc"));
@@ -697,7 +697,7 @@ mod tests {
                 "max vals dtype={dt}"
             );
             assert_eq!(
-                i32s(&i_mx.copy_to_host_bytes().expect("d2h")),
+                i64s(&i_mx.copy_to_host_bytes().expect("d2h")),
                 exp_max.1,
                 "max idxs dtype={dt}"
             );
@@ -707,7 +707,7 @@ mod tests {
                 "min vals dtype={dt}"
             );
             assert_eq!(
-                i32s(&i_mn.copy_to_host_bytes().expect("d2h")),
+                i64s(&i_mn.copy_to_host_bytes().expect("d2h")),
                 exp_min.1,
                 "min idxs dtype={dt}"
             );
@@ -913,7 +913,7 @@ mod tests {
             f32::from_le_bytes(v_mn.copy_to_host_bytes().expect("d2h").try_into().unwrap())
                 .is_nan()
         );
-        assert_eq!(i32s(&i_mx.copy_to_host_bytes().expect("d2h")), vec![1]);
-        assert_eq!(i32s(&i_mn.copy_to_host_bytes().expect("d2h")), vec![1]);
+        assert_eq!(i64s(&i_mx.copy_to_host_bytes().expect("d2h")), vec![1]);
+        assert_eq!(i64s(&i_mn.copy_to_host_bytes().expect("d2h")), vec![1]);
     }
 }

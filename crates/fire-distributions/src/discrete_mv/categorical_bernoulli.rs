@@ -155,7 +155,7 @@ impl Categorical {
         self.num_events
     }
 
-    /// Most probable category index (`argmax` along the last dimension, `DType::I32`).
+    /// Most probable category index (`argmax` along the last dimension, `DType::I64`).
     pub fn mode(&self) -> FireResult<Tensor> {
         self.probs.argmax_dim(-1, false)
     }
@@ -304,7 +304,7 @@ impl Distribution for Categorical {
         let ext = extended_shape(sample_shape, &self.batch_shape, &[])?;
         let device = self.probs.device();
         if device == Device::Meta || ext.numel() == 0 {
-            return Tensor::zeros(ext.dims(), DType::I32, device);
+            return Tensor::zeros(ext.dims(), DType::I64, device);
         }
         let num_samples: usize = sample_shape.iter().copied().product();
         let batch_numel: usize = self.batch_shape.iter().copied().product();

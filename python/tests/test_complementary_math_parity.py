@@ -1215,7 +1215,7 @@ class FireComplementaryMathParityTest(unittest.TestCase):
                     yf_explicit = fn_f(x_f, mask_f)
                     yf_mt = fn_f(mt_all, None)
                     if name in ("argmax", "argmin"):
-                        self.assertEqual(yf_explicit.dtype, "i32")
+                        self.assertEqual(yf_explicit.dtype, "i64")
                         torch.testing.assert_close(yf_explicit.to_torch().to(torch.int64), yt.to(torch.int64), rtol=0.0, atol=0.0)
                         torch.testing.assert_close(yf_mt.to_torch().to(torch.int64), yt.to(torch.int64), rtol=0.0, atol=0.0)
                     else:

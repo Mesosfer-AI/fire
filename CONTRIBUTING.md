@@ -24,8 +24,6 @@ Fire is a fast-compiling, memory-efficient deep learning engine in Rust with a P
 
 ## 3. AI / LLM Contribution Policy (Mandatory Disclosure)
 
-Inspired directly by `nanochat`'s disclosure policy:
-
 1. **Disclose substantial AI usage:** In the Pull Request template, you **must** declare any code, tests, kernels, or documentation with substantial LLM / AI assistance.
 2. **Full human ownership:** You are 100% responsible for reading, understanding, and empirically verifying every line you submit. Do **not** submit AI-generated code that you cannot explain or defend during review.
 3. **Zero AI slop:** Drive-by or unverified LLM-generated PRs, hallucinated PyTorch behavior, superficial tests, or verbose boilerplate will be closed immediately.

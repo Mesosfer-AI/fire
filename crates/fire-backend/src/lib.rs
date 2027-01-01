@@ -270,7 +270,7 @@ pub fn run_reduce(
     }
 }
 
-/// Dispatches `argmax` along `dim`, producing compact `DType::I32` indices.
+/// Dispatches `argmax` along `dim`, producing `DType::I64` indices.
 pub fn run_argmax(
     x: TensorView<'_>,
     dim: usize,
@@ -307,7 +307,7 @@ pub fn run_argmax(
                 ));
             }
             record_meta_op();
-            let buf = meta::empty_output(&out_shape, DType::I32);
+            let buf = meta::empty_output(&out_shape, DType::I64);
             Ok((out_shape, buf))
         }
         Device::Cuda(_) | Device::Rocm(_) => {

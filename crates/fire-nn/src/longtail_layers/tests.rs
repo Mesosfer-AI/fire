@@ -124,12 +124,7 @@ fn adaptive_log_softmax_forward_log_prob_predict_and_grad() -> FireResult<()> {
 
     // Predictions match argmax of log_prob.
     let pred_vals = pred.to_i64_vec()?;
-    let expected_pred: Vec<i64> = lp
-        .argmax_dim(1, false)?
-        .to_i32_vec()?
-        .into_iter()
-        .map(i64::from)
-        .collect();
+    let expected_pred = lp.argmax_dim(1, false)?.to_i64_vec()?;
     assert_eq!(pred_vals, expected_pred);
 
     // Loss equals -mean(output) and differentiates wrt input, head, and both tail clusters.

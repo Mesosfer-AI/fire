@@ -107,7 +107,7 @@ __device__ __forceinline__ unsigned long long fire_elem_to_sortable_u64(
 extern "C" __global__ void fire_cuda_topk_radix(
     const unsigned char* __restrict__ src,
     unsigned char* __restrict__ out_vals,
-    int* __restrict__ out_idxs,
+    long long* __restrict__ out_idxs,
     unsigned long long src_off,
     unsigned long long outer,
     unsigned long long axis,
@@ -293,14 +293,14 @@ extern "C" __global__ void fire_cuda_topk_radix(
             }
         }
 
-        // Emit exact source bytes and i32 indices for top-k entries.
+        // Emit exact source bytes and i64 indices for top-k entries.
         for (unsigned int rank = tid; rank < k; rank += 256u) {
             int chosen_a = s_cand_idxs[rank];
             unsigned long long dst_elem =
                 (o * (unsigned long long)k + (unsigned long long)rank) * inner + in_idx;
             unsigned long long src_elem =
                 src_off + (o * axis + (unsigned long long)chosen_a) * inner + in_idx;
-            out_idxs[dst_elem] = chosen_a;
+            out_idxs[dst_elem] = (long long)chosen_a;
             const unsigned char* s_ptr = src + src_elem * (unsigned long long)elem_bytes;
             unsigned char* d_ptr = out_vals + dst_elem * (unsigned long long)elem_bytes;
             for (unsigned int b = 0u; b < elem_bytes; ++b) {
@@ -384,7 +384,7 @@ extern "C" __global__ void fire_cuda_topk_gather_pairs(
     const unsigned char* __restrict__ src,
     const int* __restrict__ sorted_idxs,
     unsigned char* __restrict__ out_vals,
-    int* __restrict__ out_idxs,
+    long long* __restrict__ out_idxs,
     unsigned long long src_off,
     unsigned long long outer,
     unsigned long long axis,
@@ -403,7 +403,7 @@ extern "C" __global__ void fire_cuda_topk_gather_pairs(
         unsigned long long o = tmp / k;
         unsigned long long lane = o * inner + in_idx;
         int chosen_a = sorted_idxs[lane * pad_n + rank];
-        out_idxs[idx] = chosen_a;
+        out_idxs[idx] = (long long)chosen_a;
         unsigned long long src_elem =
             src_off + (o * axis + (unsigned long long)chosen_a) * inner + in_idx;
         const unsigned char* s_ptr = src + src_elem * (unsigned long long)elem_bytes;
@@ -493,7 +493,7 @@ __device__ __forceinline__ float fire_splitmix_open01(
 
 __device__ __forceinline__ void fire_mn_cdf_row_core(
     const unsigned char* __restrict__ probs,
-    int* __restrict__ out,
+    long long* __restrict__ out,
     unsigned long long probs_off,
     unsigned long long row,
     unsigned long long cols,
@@ -628,7 +628,7 @@ __device__ __forceinline__ void fire_mn_cdf_row_core(
         }
 
         if (tid == 0u) {
-            out[row * num_samples + s] = (s_found_pos >= 0) ? s_found_pos : last_pos;
+            out[row * num_samples + s] = (long long)((s_found_pos >= 0) ? s_found_pos : last_pos);
         }
         __syncthreads();
     }
@@ -636,7 +636,7 @@ __device__ __forceinline__ void fire_mn_cdf_row_core(
 
 extern "C" __global__ void fire_cuda_multinomial_cdf_small(
     const unsigned char* __restrict__ probs,
-    int* __restrict__ out,
+    long long* __restrict__ out,
     unsigned long long probs_off,
     unsigned long long rows,
     unsigned long long cols,
@@ -683,7 +683,7 @@ extern "C" __global__ void fire_cuda_multinomial_cdf_small(
 extern "C" __global__ void fire_cuda_multinomial_cdf_buf(
     const unsigned char* __restrict__ probs,
     const float* __restrict__ uniforms,
-    int* __restrict__ out,
+    long long* __restrict__ out,
     unsigned long long probs_off,
     unsigned long long rows,
     unsigned long long cols,

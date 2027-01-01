@@ -290,13 +290,11 @@ pub(super) fn eval_lt_int16_ops(payload: &Value, device: Device) -> FireResult<V
             };
             let d = validate_dim_signed(raw_d, x.rank())? as isize;
             let (vals, idxs) = if fn_name == "max" {
-                let v = x.max_dim(d, keepdim)?;
-                let i = x.argmax_dim(d, keepdim)?;
-                (v, i)
+                x.max_dim_with_indices(d, keepdim)?
             } else {
                 x.min_dim(d, keepdim)?
             };
-            let idx_vals: Vec<i64> = idxs.to_i32_vec()?.into_iter().map(i64::from).collect();
+            let idx_vals = idxs.to_i64_vec()?;
             Ok(json!({
                 "dtype": canon_dtype_name(vals.dtype()),
                 "shape": vals.dims(),
@@ -315,13 +313,11 @@ pub(super) fn eval_lt_int16_ops(payload: &Value, device: Device) -> FireResult<V
                     } else {
                         x.reshape(&[x.numel()])?
                     };
-                    flat.argmax_dim(0, false)?
-                        .reshape(&[])?
-                        .to_dtype(DType::I64)?
+                    flat.argmax_dim(0, false)?.reshape(&[])?
                 }
                 Some(raw_d) => {
                     let d = validate_dim_signed(raw_d, x.rank())? as isize;
-                    x.argmax_dim(d, keepdim)?.to_dtype(DType::I64)?
+                    x.argmax_dim(d, keepdim)?
                 }
             };
             Ok(json!({
@@ -349,7 +345,7 @@ pub(super) fn eval_lt_int16_ops(payload: &Value, device: Device) -> FireResult<V
             let d = validate_dim_signed(opt_isize(payload, "dim", -1)?, x.rank())? as isize;
             let descending = opt_bool(payload, "descending", false)?;
             let (vals, idxs) = x.sort(d, descending)?;
-            let idx_vals: Vec<i64> = idxs.to_i32_vec()?.into_iter().map(i64::from).collect();
+            let idx_vals = idxs.to_i64_vec()?;
             Ok(json!({
                 "dtype": canon_dtype_name(vals.dtype()),
                 "shape": vals.dims(),

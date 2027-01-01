@@ -360,7 +360,7 @@ fn eval_reduce(payload: &Value, device: Device) -> FireResult<Value> {
     let keepdim = opt_bool(payload, "keepdim", false)?;
     if name == "argmax" {
         let idx = x.argmax_dim(dim, keepdim)?;
-        return Ok(json!({ "shape": idx.dims(), "indices": idx.to_i32_vec()? }));
+        return Ok(json!({ "shape": idx.dims(), "indices": idx.to_i64_vec()? }));
     }
     let out = match name {
         "sum" => x.sum_dim(dim, keepdim)?,
@@ -648,13 +648,13 @@ fn eval_indexing_ops(payload: &Value, device: Device) -> FireResult<Value> {
             let largest = opt_bool(payload, "largest", true)?;
             let sorted = opt_bool(payload, "sorted", true)?;
             let (vals, idxs) = x.topk(k as usize, dim, largest, sorted)?;
-            (vals, Some(idxs.to_i32_vec()?), None)
+            (vals, Some(idxs.to_i64_vec()?), None)
         }
         "sort" => {
             let dim = opt_isize(payload, "dim", -1)?;
             let descending = opt_bool(payload, "descending", false)?;
             let (vals, idxs) = x.sort(dim, descending)?;
-            (vals, Some(idxs.to_i32_vec()?), None)
+            (vals, Some(idxs.to_i64_vec()?), None)
         }
         other => {
             return Err(FireError::InvalidArgument(format!(

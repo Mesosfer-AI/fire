@@ -715,13 +715,13 @@ __kernel void reduce_float(
 "#
 );
 
-/// Axis argmax kernel outputting compact `int32` indices for `F32`/`F16`/`BF16`.
+/// Axis argmax kernel outputting `int64` indices for `F32`/`F16`/`BF16`.
 pub(crate) const ARGMAX_SRC: &str = concat!(
     dtype_conv_header_str!(),
     r#"
 __kernel void argmax_float(
     const __global uchar* x,
-    __global int* out,
+    __global long* out,
     const uint x_off,
     const uint outer,
     const uint reduce_len,
@@ -735,15 +735,15 @@ __kernel void argmax_float(
     ulong i = idx % (ulong)inner;
     ulong base = (ulong)x_off + o * (ulong)reduce_len * (ulong)inner + i;
     float best = load_elem(x, base, dtype_code);
-    int best_idx = 0;
+    uint best_idx = 0u;
     for (uint k = 1u; k < reduce_len; ++k) {
         float v = load_elem(x, base + (ulong)k * (ulong)inner, dtype_code);
         if ((!isnan(best) && isnan(v)) || (v > best)) {
             best = v;
-            best_idx = (int)k;
+            best_idx = k;
         }
     }
-    out[idx] = best_idx;
+    out[idx] = (long)best_idx;
 }
 "#
 );
@@ -1189,7 +1189,7 @@ __kernel void reduce_int(
 __kernel void argextremum_int(
     const __global uchar* x,
     __global uchar* vals_out,
-    __global int* idxs_out,
+    __global long* idxs_out,
     const uint x_off,
     const uint outer,
     const uint reduce_len,
@@ -1206,7 +1206,7 @@ __kernel void argextremum_int(
     ulong base = (ulong)x_off + o * (ulong)reduce_len * (ulong)inner + i;
     int is_u = int_code_is_unsigned(int_code);
     ulong best = load_int_bits(x, base, int_code);
-    int best_idx = 0;
+    uint best_idx = 0u;
     for (uint k = 1u; k < reduce_len; ++k) {
         ulong v = load_int_bits(x, base + (ulong)k * (ulong)inner, int_code);
         int better;
@@ -1217,13 +1217,13 @@ __kernel void argextremum_int(
         }
         if (better != 0) {
             best = v;
-            best_idx = (int)k;
+            best_idx = k;
         }
     }
     if (write_vals != 0u) {
         store_int_bits(vals_out, idx, int_code, best);
     }
-    idxs_out[idx] = best_idx;
+    idxs_out[idx] = (long)best_idx;
 }
 "#
 );

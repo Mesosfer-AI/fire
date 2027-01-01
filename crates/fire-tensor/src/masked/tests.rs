@@ -240,19 +240,19 @@ fn all_17_masked_functional_ops_values_edge_cases_and_nan_backward() -> FireResu
 
     // 8 & 9. masked_argmax & masked_argmin
     assert_eq!(
-        masked_argmax(&x0, Some(1), false, Some(&mask))?.to_i32_vec()?,
+        masked_argmax(&x0, Some(1), false, Some(&mask))?.to_i64_vec()?,
         vec![2, 0, 1]
     );
     assert_eq!(
-        masked_argmin(&x0, Some(1), false, Some(&mask))?.to_i32_vec()?,
+        masked_argmin(&x0, Some(1), false, Some(&mask))?.to_i64_vec()?,
         vec![0, 0, 1]
     );
     assert_eq!(
-        masked_argmax(&x0, None, false, Some(&mask))?.to_i32_vec()?,
+        masked_argmax(&x0, None, false, Some(&mask))?.to_i64_vec()?,
         vec![7]
     );
     assert_eq!(
-        masked_argmin(&x0, None, false, Some(&mask))?.to_i32_vec()?,
+        masked_argmin(&x0, None, false, Some(&mask))?.to_i64_vec()?,
         vec![0]
     );
 
@@ -617,11 +617,11 @@ fn masked_broadcasting_all_methods_none_mask_and_meta() -> FireResult<()> {
         1e-6,
     );
     assert_eq!(
-        masked_argmax(&u, Some(1), false, None)?.to_i32_vec()?,
+        masked_argmax(&u, Some(1), false, None)?.to_i64_vec()?,
         vec![1, 1]
     );
     assert_eq!(
-        masked_argmin(&u, Some(1), false, None)?.to_i32_vec()?,
+        masked_argmin(&u, Some(1), false, None)?.to_i64_vec()?,
         vec![0, 0]
     );
     assert_f32_close(
@@ -678,7 +678,7 @@ fn masked_broadcasting_all_methods_none_mask_and_meta() -> FireResult<()> {
     assert_eq!(masked_softmax(&mx, -1, Some(&mm))?.dims(), &[2, 3, 4]);
     assert_eq!(
         masked_argmax(&mx, Some(-1), false, Some(&mm))?.dtype(),
-        DType::I32
+        DType::I64
     );
     Ok(())
 }

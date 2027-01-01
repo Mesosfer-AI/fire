@@ -755,7 +755,7 @@ impl Tensor {
         Ok(Self::from_storage_buffer(buf, shape_obj, dtype))
     }
 
-    /// Draws `num_samples` `I32` category indices per row from 1-D `[C]` or 2-D `[B, C]` weights.
+    /// Draws `num_samples` `I64` category indices per row from 1-D `[C]` or 2-D `[B, C]` weights.
     pub fn multinomial(
         &self,
         num_samples: usize,
@@ -799,9 +799,9 @@ impl Tensor {
             )));
         }
         if self.device() == Device::Meta {
-            let byte_len = checked_byte_len(out_shape.numel(), DType::I32)?;
+            let byte_len = checked_byte_len(out_shape.numel(), DType::I64)?;
             let buf = StorageBuffer::alloc_zeroed(Device::Meta, byte_len)?;
-            return Ok(Self::from_storage_buffer(buf, out_shape, DType::I32));
+            return Ok(Self::from_storage_buffer(buf, out_shape, DType::I64));
         }
         if matches!(self.device(), Device::Cuda(_)) {
             let rows = match self.dims() {
@@ -841,7 +841,7 @@ impl Tensor {
                     )
                 })?
             };
-            return Ok(Self::from_storage_buffer(buf, shape, DType::I32));
+            return Ok(Self::from_storage_buffer(buf, shape, DType::I64));
         }
 
         crate::record_host_fallback(self.device());
@@ -850,7 +850,7 @@ impl Tensor {
         for row in weights.chunks_exact(num_categories) {
             sample_multinomial_row(row, num_samples, replacement, rng, &mut indices)?;
         }
-        Tensor::from_i32(&indices, out_shape.dims(), self.device())
+        Tensor::from_i64(&indices, out_shape.dims(), self.device())
     }
 
     /// Allocates a bit-identical deterministic sinusoidal `F32` tensor shared with the oracle.
@@ -877,7 +877,7 @@ fn sample_multinomial_row(
     num_samples: usize,
     replacement: bool,
     rng: &mut Generator,
-    out: &mut Vec<i32>,
+    out: &mut Vec<i64>,
 ) -> FireResult<()> {
     let mut total = 0.0f64;
     let mut num_nonzero = 0usize;
@@ -922,7 +922,7 @@ fn sample_multinomial_row(
             } else {
                 last_pos
             };
-            out.push(chosen as i32);
+            out.push(chosen as i64);
         }
         return Ok(());
     }
@@ -945,7 +945,7 @@ fn sample_multinomial_row(
         scored.sort_by(cmp);
     }
     for &(_, idx) in &scored[..num_samples] {
-        out.push(idx as i32);
+        out.push(idx as i64);
     }
     Ok(())
 }

@@ -785,7 +785,7 @@ impl IgpuContext {
     }
 
     /// Runs stable `topk` along `dim` natively on iGPU across all 15 non-complex dtypes
-    /// (including `I16`, `U16`, `U32`, `U64`, `F64`), returning `(out_shape, values, i32_indices, cu, hit)`.
+    /// (including `I16`, `U16`, `U32`, `U64`, `F64`), returning `(out_shape, values, i64_indices, cu, hit)`.
     pub fn run_topk(
         &self,
         x: TensorView<'_>,
@@ -839,7 +839,7 @@ impl IgpuContext {
         let slices = outer * inner;
 
         let vals = self.pool.alloc_uninit(out_numel * elem_bytes)?;
-        let idxs = self.pool.alloc_uninit(out_numel * 4)?;
+        let idxs = self.pool.alloc_uninit(out_numel * 8)?;
         let scratch = self.pool.alloc_uninit(slices * axis * 4)?;
         let vals_mem = require_raw_mem(&vals)?;
         let idxs_mem = require_raw_mem(&idxs)?;
@@ -877,7 +877,7 @@ impl IgpuContext {
     }
 
     /// Runs stable `sort` along `dim` natively on iGPU across all 15 non-complex dtypes,
-    /// returning `(sorted_values, i32_indices, compile_us, hit)`.
+    /// returning `(sorted_values, i64_indices, compile_us, hit)`.
     pub fn run_sort(
         &self,
         x: TensorView<'_>,

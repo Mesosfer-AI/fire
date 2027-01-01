@@ -412,7 +412,7 @@ pub(super) const MIN_DIM_SRC: &str = concat!(
 __kernel void min_dim_float(
     const __global uchar* x,
     __global uchar* vals_out,
-    __global int* idxs_out,
+    __global long* idxs_out,
     const uint x_off,
     const uint outer,
     const uint reduce_len,
@@ -427,18 +427,18 @@ __kernel void min_dim_float(
     ulong i = idx % (ulong)inner;
     ulong base = (ulong)x_off + o * (ulong)reduce_len * (ulong)inner + i;
     float best = load_elem(x, base, dtype_code);
-    int best_idx = 0;
+    uint best_idx = 0u;
     for (uint k = 1u; k < reduce_len; ++k) {
         float v = load_elem(x, base + (ulong)k * (ulong)inner, dtype_code);
         if ((!isnan(best) && isnan(v)) || (v < best)) {
             best = v;
-            best_idx = (int)k;
+            best_idx = k;
         }
     }
     if (write_vals != 0u) {
         store_elem(vals_out, idx, dtype_code, best);
     }
-    idxs_out[idx] = best_idx;
+    idxs_out[idx] = (long)best_idx;
 }
 "#
 );
@@ -449,7 +449,7 @@ pub(super) const MAX_DIM_SRC: &str = concat!(
 __kernel void max_dim_float(
     const __global uchar* x,
     __global uchar* vals_out,
-    __global int* idxs_out,
+    __global long* idxs_out,
     const uint x_off,
     const uint outer,
     const uint reduce_len,
@@ -463,16 +463,16 @@ __kernel void max_dim_float(
     ulong i = idx % (ulong)inner;
     ulong base = (ulong)x_off + o * (ulong)reduce_len * (ulong)inner + i;
     float best = load_elem(x, base, dtype_code);
-    int best_idx = 0;
+    uint best_idx = 0u;
     for (uint k = 1u; k < reduce_len; ++k) {
         float v = load_elem(x, base + (ulong)k * (ulong)inner, dtype_code);
         if ((!isnan(best) && isnan(v)) || (v > best)) {
             best = v;
-            best_idx = (int)k;
+            best_idx = k;
         }
     }
     store_elem(vals_out, idx, dtype_code, best);
-    idxs_out[idx] = best_idx;
+    idxs_out[idx] = (long)best_idx;
 }
 "#
 );

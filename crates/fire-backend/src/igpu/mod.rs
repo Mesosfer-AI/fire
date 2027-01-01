@@ -565,7 +565,7 @@ impl IgpuContext {
     }
 
     /// Runs axis `argmax` natively on iGPU for `F32`, `F16`, `BF16`, and all 8 integer dtypes,
-    /// outputting compact `DType::I32` indices.
+    /// outputting `DType::I64` indices.
     pub fn run_argmax(
         &self,
         x: TensorView<'_>,
@@ -590,7 +590,7 @@ impl IgpuContext {
         let inner: usize = dims[dim + 1..].iter().product();
         let total = outer * inner;
 
-        let out = self.pool.alloc_uninit(out_numel * 4)?;
+        let out = self.pool.alloc_uninit(out_numel * 8)?;
         let out_mem = require_raw_mem(&out)?;
         let outer_u32 = to_u32(outer, "argmax outer")?;
         let len_u32 = to_u32(reduce_len, "argmax len")?;

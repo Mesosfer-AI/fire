@@ -909,7 +909,7 @@ fn remediation_types_and_backend_edge_cases() -> FireResult<()> {
 
     // 5. argmax NaN propagation, addmm alpha=0 NaN suppression, pool2d C/H/W=0 rejection
     let am_nan = Tensor::from_f32(&[1.0, f32::NAN, 5.0, 2.0], &[1, 4], Device::Cpu)?;
-    assert_eq!(am_nan.argmax_dim(-1, false)?.to_i32_vec()?, vec![1]);
+    assert_eq!(am_nan.argmax_dim(-1, false)?.to_i64_vec()?, vec![1]);
 
     let bias = Tensor::from_f32(&[1.5, -2.5], &[1, 2], Device::Cpu)?;
     let m1 = Tensor::from_f32(&[f32::NAN, 1.0], &[1, 2], Device::Cpu)?;

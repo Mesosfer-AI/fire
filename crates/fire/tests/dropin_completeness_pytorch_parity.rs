@@ -1283,8 +1283,8 @@ fn verify_mock_discrete_gpu(dev: Device, is_cuda: bool) -> FireResult<()> {
         "{label}: explicit host-fallback telemetry must increment cpu_fallback_ops cleanly"
     );
     assert_eq!(
-        argm_d.to_i32_vec()?,
-        x_a_c.argmax_dim(1, false)?.to_i32_vec()?
+        argm_d.to_i64_vec()?,
+        x_a_c.argmax_dim(1, false)?.to_i64_vec()?
     );
 
     Ok(())

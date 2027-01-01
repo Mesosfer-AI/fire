@@ -127,7 +127,7 @@ pub extern "C" fn fire_op_min_all(x: u64) -> u64 {
     catch_handle(|| insert_tensor(get_tensor(x)?.min_all()?))
 }
 
-/// Computes `argmax` along `dim`, returning an `I32` index tensor.
+/// Computes `argmax` along `dim`, returning an `I64` index tensor.
 #[no_mangle]
 pub extern "C" fn fire_op_argmax(x: u64, dim: isize, keepdim: i32) -> u64 {
     catch_handle(|| insert_tensor(get_tensor(x)?.argmax_dim(dim, keepdim != 0)?))
@@ -915,22 +915,54 @@ pub unsafe extern "C" fn fire_min_dim(
 ) -> u64 {
     catch_handle(|| {
         let (vals, idxs) = get_tensor(x)?.min_dim(dim, keepdim != 0)?;
-        let val_h = insert_tensor(vals)?;
-        if !out_indices.is_null() {
-            let slot = write_slice(out_indices, 1, "out_indices")?;
-            match insert_tensor(idxs) {
-                Ok(idx_h) => slot[0] = idx_h,
-                Err(err) => {
-                    let _ = remove_tensor(val_h);
-                    return Err(err);
-                }
-            }
-        }
-        Ok(val_h)
+        insert_pair(vals, idxs, out_indices)
     })
 }
 
-/// Computes `argmin` along `dim`, returning an `I32` index tensor.
+/// Computes `(values, indices) = x.max(dim, keepdim)`, writing the index handle into `out_indices`.
+///
+/// # Safety
+/// `out_indices` must be null or a valid writable pointer to a `u64`.
+#[no_mangle]
+pub unsafe extern "C" fn fire_max_dim(
+    x: u64,
+    dim: isize,
+    keepdim: i32,
+    out_indices: *mut u64,
+) -> u64 {
+    catch_handle(|| {
+        let (vals, idxs) = get_tensor(x)?.max_dim_with_indices(dim, keepdim != 0)?;
+        insert_pair(vals, idxs, out_indices)
+    })
+}
+
+/// Inserts `vals` and (when `out_indices` is non-null) `idxs`, releasing `vals` if the second
+/// insert fails.
+///
+/// # Safety
+/// `out_indices` must be null or a valid writable pointer to a `u64`.
+unsafe fn insert_pair(
+    vals: Tensor,
+    idxs: Tensor,
+    out_indices: *mut u64,
+) -> fire_types::FireResult<u64> {
+    if !out_indices.is_null() {
+        validate_out_ptr(out_indices, 1, "out_indices")?;
+    }
+    let val_h = insert_tensor(vals)?;
+    if !out_indices.is_null() {
+        match insert_tensor(idxs) {
+            Ok(idx_h) => write_out_scalar(out_indices, idx_h),
+            Err(err) => {
+                let _ = remove_tensor(val_h);
+                return Err(err);
+            }
+        }
+    }
+    Ok(val_h)
+}
+
+/// Computes `argmin` along `dim`, returning an `I64` index tensor.
 #[no_mangle]
 pub extern "C" fn fire_argmin(x: u64, dim: isize, keepdim: i32) -> u64 {
     catch_handle(|| insert_tensor(get_tensor(x)?.argmin(dim, keepdim != 0)?))

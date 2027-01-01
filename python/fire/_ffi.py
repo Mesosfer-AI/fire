@@ -178,7 +178,7 @@ def _configure_signatures(lib: CDLL) -> CDLL:
     reg(["fire_op_rms_norm", "fire_rms_norm_opt"], [U, U, F], U)
     reg(["fire_op_cat", "fire_op_stack"], [PU, Z, S], U)
     reg(["fire_op_index_select", "fire_op_gather"], [U, S, U], U)
-    reg(["fire_op_sort", "fire_min_dim"], [U, S, I, PU], U)
+    reg(["fire_op_sort", "fire_min_dim", "fire_max_dim"], [U, S, I, PU], U)
     reg(["fire_sum_dims", "fire_mean_dims"], [U, PS, Z, I], U)
     reg(["fire_adamw_new", "fire_adamw8bit_new"], [PU, Z, F, F, F, F, F], U)
     reg(["fire_grad_scaler_unscale_step_adamw", "fire_grad_scaler_unscale_step_sgd", "fire_grad_scaler_unscale_step_muon"], [U, U, PU, Z], I)

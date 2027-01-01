@@ -1389,7 +1389,7 @@ static inline void copy_elem_bytes(
 __kernel void sort_heapsort_any(
     const __global uchar* x,
     __global uchar* vals_out,
-    __global int* idxs_out,
+    __global long* idxs_out,
     __global int* scratch_idxs,
     const uint x_off,
     const uint outer,
@@ -1487,14 +1487,14 @@ __kernel void sort_heapsort_any(
     for (uint r = 0u; r < k_out; ++r) {
         int pos = scratch_idxs[sc_base + (ulong)r];
         ulong dst_pos = out_base + (ulong)r * (ulong)inner;
-        idxs_out[dst_pos] = pos;
+        idxs_out[dst_pos] = (long)pos;
         copy_elem_bytes(x, x_base + (ulong)(uint)pos * (ulong)inner, vals_out, dst_pos, elem_bytes);
     }
 }
 
 __kernel void unique_compact_sorted(
     const __global uchar* sorted_vals,
-    const __global int* sorted_idxs,
+    const __global long* sorted_idxs,
     __global uchar* uniq_vals,
     __global long* inv_out,
     __global long* counts_out,
@@ -1513,7 +1513,7 @@ __kernel void unique_compact_sorted(
     for (uint i = 0u; i < numel; ++i) {
         int is_nan = sort_elem_is_nan(sorted_vals, (ulong)i, dtype_code);
         ulong k = load_sort_key(sorted_vals, (ulong)i, dtype_code);
-        int orig_idx = sorted_idxs[i];
+        int orig_idx = (int)sorted_idxs[i];
         int is_new = (i == 0u || is_nan != 0 || prev_nan != 0 || k != prev_key) ? 1 : 0;
         if (is_new != 0) {
             copy_elem_bytes(sorted_vals, (ulong)i, uniq_vals, (ulong)u, elem_bytes);
@@ -1535,7 +1535,7 @@ __kernel void unique_compact_sorted(
 __kernel void unique_reorder_unsorted(
     const __global uchar* src_vals,
     const __global long* src_counts,
-    const __global int* order,
+    const __global long* order,
     __global uchar* dst_vals,
     __global long* dst_counts,
     __global int* old_to_new,
@@ -1545,7 +1545,7 @@ __kernel void unique_reorder_unsorted(
 ) {
     uint i = get_global_id(0);
     if (i >= uniq_len) return;
-    int old_id = order[i];
+    int old_id = (int)order[i];
     copy_elem_bytes(src_vals, (ulong)(uint)old_id, dst_vals, (ulong)i, elem_bytes);
     if (has_counts != 0u) {
         dst_counts[i] = src_counts[old_id];

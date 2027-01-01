@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 from ctypes import c_void_p
 import itertools
+import math
 import operator
 import sys
 from typing import Any, Callable, Sequence
@@ -22,6 +23,8 @@ _UNSET: Any = object()
 _PY_SCALAR_TYPES: tuple[type, ...] = (float, int, bool, complex)
 _SIGNED_PROMOTE_I64: frozenset[str] = frozenset({"bool", "i8", "u8", "i16", "i32"})
 _UNSIGNED_PROMOTE_U64: frozenset[str] = frozenset({"u16", "u32"})
+_F32_EXACT_MAX_ABS: dict[str, int] = {"bool": 1, "u8": 255, "i8": 128, "i16": 32768, "u16": 65535}
+_F32_REDUCE_NATIVE_DEVICES: frozenset[str] = frozenset({"cpu", "cuda", "igpu"})
 
 _is_finalizing = sys.is_finalizing
 _POST_HOOK_TOKEN = itertools.count(1)
@@ -243,9 +246,8 @@ def _norm_axis(dim: Any, rank: int) -> int:
     return ax
 
 
-def _sum_int64(x: Tensor, dim: int | Sequence[int] | None, keepdim: bool) -> Tensor:
-    if str(x.device) == "meta":
-        return ops.sum(x.to(dtype="f64"), dim=dim, keepdim=keepdim).to(dtype=str(x.dtype))
+def _sum_axes(x: Tensor, dim: int | Sequence[int] | None) -> list[int]:
+    """Validates `dim` and returns sorted unique reduced axes (`[]` for 0-D tensors)."""
     rank = x.ndim
     if rank == 0:
         if dim is not None:
@@ -254,16 +256,39 @@ def _sum_int64(x: Tensor, dim: int | Sequence[int] | None, keepdim: bool) -> Ten
                 raise _ffi.FireError("Duplicate reduction dimension for 0-D tensor", code="INVALID_ARGUMENT")
             if len(ds) == 1:
                 _norm_axis(ds[0], 0)
-        return x.clone()
+        return []
     if dim is None:
-        axes = list(range(rank))
-    elif isinstance(dim, int) and not isinstance(dim, bool):
-        axes = [_norm_axis(dim, rank)]
-    else:
-        raw_dims = list(dim)
-        axes = list(range(rank)) if not raw_dims else sorted({_norm_axis(d, rank) for d in raw_dims})
-        if raw_dims and len(axes) != len(raw_dims):
-            raise _ffi.FireError("Duplicate reduction dimension", code="INVALID_ARGUMENT")
+        return list(range(rank))
+    if isinstance(dim, int) and not isinstance(dim, bool):
+        return [_norm_axis(dim, rank)]
+    raw_dims = list(dim)
+    axes = list(range(rank)) if not raw_dims else sorted({_norm_axis(d, rank) for d in raw_dims})
+    if raw_dims and len(axes) != len(raw_dims):
+        raise _ffi.FireError("Duplicate reduction dimension", code="INVALID_ARGUMENT")
+    return axes
+
+
+def _f32_exact_sum(x: Tensor, dim: int | Sequence[int] | None, keepdim: bool) -> Tensor | None:
+    """I64 sum via the parallel native F32 reduce, or None when F32 may be inexact.
+
+    Exact because each output adds at most `extent` values of magnitude <= `max_abs`, so every
+    partial sum is an integer below 2**24 regardless of reduction order.
+    """
+    max_abs = _F32_EXACT_MAX_ABS.get(str(x.dtype))
+    if max_abs is None or str(x.device).split(":")[0] not in _F32_REDUCE_NATIVE_DEVICES:
+        return None
+    axes = _sum_axes(x, dim)
+    if math.prod(x.shape[a] for a in axes) * max_abs >= 1 << 24:
+        return None
+    return ops.sum(x.to(dtype="f32"), dim=axes, keepdim=keepdim).to(dtype="i64")
+
+
+def _sum_int64(x: Tensor, dim: int | Sequence[int] | None, keepdim: bool) -> Tensor:
+    if str(x.device) == "meta":
+        return ops.sum(x.to(dtype="f64"), dim=dim, keepdim=keepdim).to(dtype=str(x.dtype))
+    axes = _sum_axes(x, dim)
+    if x.ndim == 0:
+        return x.clone()
     cur = x
     for ax in reversed(axes):
         n = cur.shape[ax]
@@ -292,9 +317,17 @@ def _tensor_sum(
     if not isinstance(self, Tensor) and hasattr(self, "sum"):
         return self.sum(dim=dim, keepdim=keepdim)
     cur_dt = str(self.dtype)
+    if dim is not None and not isinstance(dim, int):
+        dim = tuple(dim)  # one-shot iterables are read by both the fast path and the fallback
     target = _promoted_int_dtype(self, dtype)
     if target is None:
         return _sum_int64(self, dim, keepdim) if cur_dt in ("i64", "u64") else ops.sum(self, dim=dim, keepdim=keepdim)
+    int_target = target in ("i64", "u64") or target in _SIGNED_PROMOTE_I64 or target in _UNSIGNED_PROMOTE_U64
+    # Negative i8/i16 sums cast to u64 must keep today's per-element u64 wraparound: skip them.
+    if int_target and not (target == "u64" and cur_dt in ("i8", "i16")):
+        fast = _f32_exact_sum(self, dim, keepdim)
+        if fast is not None:
+            return fast if target == "i64" else fast.to(dtype=target)
     if target in ("i64", "u64"):
         return _sum_int64(self.to(dtype=target), dim, keepdim)
     if target in _SIGNED_PROMOTE_I64 or target in _UNSIGNED_PROMOTE_U64:

@@ -377,7 +377,7 @@ extern "C" __global__ void fire_hip_reduce_axis(
 
 extern "C" __global__ void fire_hip_argmax(
     const unsigned char* __restrict__ x,
-    int* __restrict__ out,
+    long long* __restrict__ out,
     unsigned long long x_off,
     unsigned long long outer,
     unsigned long long axis,
@@ -393,15 +393,15 @@ extern "C" __global__ void fire_hip_argmax(
     unsigned long long base = o * axis * inner + i;
 
     float best_val = fire_load_elem(x, x_off + base, dtype_code);
-    int best_idx = 0;
+    unsigned long long best_idx = 0ULL;
     for (unsigned long long a = 1ULL; a < axis; ++a) {
         float v = fire_load_elem(x, x_off + base + a * inner, dtype_code);
         if (v > best_val || (fire_isnan_f32(v) && !fire_isnan_f32(best_val))) {
             best_val = v;
-            best_idx = (int)a;
+            best_idx = a;
         }
     }
-    out[slice] = best_idx;
+    out[slice] = (long long)best_idx;
 }
 "#
 );

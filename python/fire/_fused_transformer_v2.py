@@ -117,6 +117,26 @@ def embedding_cast(indices: Tensor, weight: Tensor, out_dtype: Any = None) -> Te
     return out if str(out.dtype) == tgt_dt else out.to(dtype=tgt_dt)
 
 
+def _autocast_input(x: Tensor, *weights: Tensor) -> Tensor:
+    """Casts an f32 CUDA input to the active f16/bf16 autocast dtype when every weight is f32 on its device.
+
+    Autocast matmul would cast it anyway; casting first keeps norm-upcast activations on the fused fast path.
+    Like native autocast, the device type of the active region is ignored.
+    """
+    if not (_is_cuda(x) and str(x.dtype) == "f32"):
+        return x
+    if any(str(w.device) != str(x.device) or str(w.dtype) != "f32" for w in weights):
+        return x
+    from . import amp
+
+    # `amp.autocast` is the only native enter/exit caller and pushes this stack in lockstep.
+    stack = amp._autocast_stack()
+    if not stack or not stack[-1][2]:
+        return x
+    dt = str(stack[-1][1])
+    return x.to(dtype=dt) if dt in ("f16", "bf16") else x
+
+
 def qkv_linear_fp32_grad(
     input: Tensor,
     w_q: Tensor,
@@ -142,6 +162,7 @@ def qkv_linear_fp32_grad(
             code="SHAPE_MISMATCH",
         )
 
+    x = _autocast_input(x, wq, wk, wv)
     dev = str(x.device)
     if (
         _is_cuda(x) and str(wq.device) == dev and str(wk.device) == dev and str(wv.device) == dev

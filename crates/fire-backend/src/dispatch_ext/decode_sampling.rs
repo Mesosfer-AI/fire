@@ -106,7 +106,7 @@ pub fn run_topk_cuda(
     Ok((shape, StorageBuffer::Cuda(vals), StorageBuffer::Cuda(idxs)))
 }
 
-/// Draws `num_samples` `I32` category indices per row natively on CUDA (`cpu_fallback_ops == 0`).
+/// Draws `num_samples` `I64` category indices per row natively on CUDA (`cpu_fallback_ops == 0`).
 pub fn run_multinomial_cuda(
     probs: TensorView<'_>,
     num_samples: usize,

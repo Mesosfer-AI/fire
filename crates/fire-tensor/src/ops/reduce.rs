@@ -521,6 +521,12 @@ impl Tensor {
     /// Computes maximum values along `dim` with NaN-propagating forward/backward parity
     /// across all 15 non-complex dtypes.
     pub fn max_dim(&self, dim: isize, keepdim: bool) -> FireResult<Self> {
+        Ok(self.max_dim_with_indices(dim, keepdim)?.0)
+    }
+
+    /// Computes maximum values and `I64` argmax indices along `dim` (PyTorch `x.max(dim)`),
+    /// differentiable wrt values.
+    pub fn max_dim_with_indices(&self, dim: isize, keepdim: bool) -> FireResult<(Self, Self)> {
         if self.dtype().is_complex() {
             return Err(FireError::DTypeMismatch(format!(
                 "max_dim does not support complex dtype {}",
@@ -530,7 +536,7 @@ impl Tensor {
         let d = self.shape().resolve_dim(dim)?;
         let (out_shape, val_buf, idx_buf) =
             self.with_view(|vx| fire_backend::run_max_dim(vx, d, keepdim))?;
-        let indices = Self::from_storage_buffer(idx_buf, out_shape.clone(), DType::I32);
+        let indices = Self::from_storage_buffer(idx_buf, out_shape.clone(), DType::I64);
         let grad_fn: Option<Arc<dyn GradNode>> =
             if is_grad_enabled() && self.requires_grad() && self.dtype().is_floating_point() {
                 Some(Arc::new(MinMaxDimBackward {
@@ -542,12 +548,8 @@ impl Tensor {
             } else {
                 None
             };
-        Ok(Self::from_buffer_with_grad(
-            val_buf,
-            out_shape,
-            self.dtype(),
-            grad_fn,
-        ))
+        let values = Self::from_buffer_with_grad(val_buf, out_shape, self.dtype(), grad_fn);
+        Ok((values, indices))
     }
 
     /// Computes global maximum over all elements into a 0-D scalar tensor (PyTorch `x.max()`).
@@ -564,11 +566,11 @@ impl Tensor {
         self.reshape(&[self.numel()])?.max_dim(0, false)
     }
 
-    /// Returns indices (`DType::I32`) of maximum elements along `dim` (non-differentiable).
+    /// Returns indices (`DType::I64`) of maximum elements along `dim` (non-differentiable).
     pub fn argmax_dim(&self, dim: isize, keepdim: bool) -> FireResult<Self> {
         let d = self.shape().resolve_dim(dim)?;
         let (out_shape, out_buf) = self.with_view(|vx| fire_backend::run_argmax(vx, d, keepdim))?;
-        Ok(Self::from_storage_buffer(out_buf, out_shape, DType::I32))
+        Ok(Self::from_storage_buffer(out_buf, out_shape, DType::I64))
     }
 
     /// Numerically stable softmax along `dim`.
@@ -680,7 +682,7 @@ impl Tensor {
         ))
     }
 
-    /// Computes minimum values and `I32` argmin indices along `dim` (differentiable wrt values)
+    /// Computes minimum values and `I64` argmin indices along `dim` (differentiable wrt values)
     /// across all 15 non-complex dtypes.
     pub fn min_dim(&self, dim: isize, keepdim: bool) -> FireResult<(Self, Self)> {
         if self.dtype().is_complex() {
@@ -692,7 +694,7 @@ impl Tensor {
         let d = self.shape().resolve_dim(dim)?;
         let (out_shape, val_buf, idx_buf) =
             self.with_view(|vx| fire_backend::run_min_dim(vx, d, keepdim))?;
-        let indices = Self::from_storage_buffer(idx_buf, out_shape.clone(), DType::I32);
+        let indices = Self::from_storage_buffer(idx_buf, out_shape.clone(), DType::I64);
         let grad_fn: Option<Arc<dyn GradNode>> =
             if is_grad_enabled() && self.requires_grad() && self.dtype().is_floating_point() {
                 Some(Arc::new(MinMaxDimBackward {
@@ -722,14 +724,14 @@ impl Tensor {
         Ok(self.reshape(&[self.numel()])?.min_dim(0, false)?.0)
     }
 
-    /// Returns indices (`DType::I32`) of minimum elements along `dim` (non-differentiable).
+    /// Returns indices (`DType::I64`) of minimum elements along `dim` (non-differentiable).
     pub fn argmin(&self, dim: isize, keepdim: bool) -> FireResult<Self> {
         if self.dtype() != DType::I16 {
             validate_float_dtype("argmin", self)?;
         }
         let d = self.shape().resolve_dim(dim)?;
         let (out_shape, out_buf) = self.with_view(|vx| fire_backend::run_argmin(vx, d, keepdim))?;
-        Ok(Self::from_storage_buffer(out_buf, out_shape, DType::I32))
+        Ok(Self::from_storage_buffer(out_buf, out_shape, DType::I64))
     }
 
     /// Computes Lp / Inf vector norm over `dims` (`dims: &[]` reduces all axes), matching

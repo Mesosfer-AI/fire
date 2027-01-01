@@ -49,10 +49,11 @@ class ZeroFallbackUtilityOpsTests(unittest.TestCase):
         self.assertAlmostEqual(float(s0.max().item()), 3.5, places=6)
         self.assertAlmostEqual(float(s0.min().item()), 3.5, places=6)
 
-        # Explicit dim preserves existing Fire return types (max -> Tensor, min -> (values, indices)).
-        mx_d = x.detach().max(dim=-1)
+        # Explicit dim returns (values, indices) for both max and min, like PyTorch.
+        mx_d, mx_i = x.detach().max(dim=-1)
         mn_v, mn_i = x.detach().min(dim=-1)
         self.assertEqual(mx_d.tolist(), [5.0, 5.0])
+        self.assertEqual(mx_i.tolist(), [1, 1])
         self.assertEqual(mn_v.tolist(), [-2.0, -7.0])
         self.assertEqual(mn_i.tolist(), [2, 2])
 
@@ -108,7 +109,7 @@ class ZeroFallbackUtilityOpsTests(unittest.TestCase):
                 # 1. Tensor.max() / Tensor.min() (0-arg & dim)
                 mx0 = logits.max()
                 mn0 = logits.min()
-                mx_d = logits.max(dim=-1)
+                mx_d = logits.max(dim=-1)[0]
                 mn_v, mn_i = logits.min(dim=-1)
 
                 # 2. fire.isin

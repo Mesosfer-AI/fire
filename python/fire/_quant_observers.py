@@ -108,7 +108,7 @@ class MinMaxObserver(Module):
             if xd.numel > 0:
                 flat = xd.to(device="cpu", dtype="f64").reshape(-1)
                 cur_min = float(flat.min(0)[0].item())
-                cur_max = float(flat.max(0).item())
+                cur_max = float(flat.max(0)[0].item())
                 self.min_val = min(self.min_val, cur_min)
                 self.max_val = max(self.max_val, cur_max)
                 self._count += 1
@@ -154,7 +154,7 @@ class MovingAverageMinMaxObserver(MinMaxObserver):
             if xd.numel > 0:
                 flat = xd.to(device="cpu", dtype="f64").reshape(-1)
                 cur_min = float(flat.min(0)[0].item())
-                cur_max = float(flat.max(0).item())
+                cur_max = float(flat.max(0)[0].item())
                 if self._count == 0:
                     self.min_val, self.max_val = cur_min, cur_max
                 else:
@@ -214,7 +214,7 @@ class PerChannelMinMaxObserver(Module):
             c = xc.shape[0]
             flat2d = xc.reshape([c, -1])
             c_min = flat2d.min(1)[0]
-            c_max = flat2d.max(1)
+            c_max = flat2d.max(1)[0]
             if self._min_vals is None or self._max_vals is None:
                 self._min_vals, self._max_vals = c_min, c_max
             else:
